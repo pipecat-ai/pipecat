@@ -16,6 +16,7 @@ from loguru import logger
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
+from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
@@ -54,6 +55,7 @@ from pipecat.frames.frames import (
     LLMThoughtEndFrame,
     LLMThoughtStartFrame,
     LLMThoughtTextFrame,
+    ManuallySwitchServiceFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     SpeechControlParamsFrame,
@@ -72,10 +74,12 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
     UserTurnInferenceCompletedFrame,
     UserTurnResponseCancelFrame,
+    VADParamsUpdateFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.service_switcher import ServiceSwitcher
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
@@ -93,6 +97,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     UserTurnStoppedMessage,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.stt_service import STTService
 from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.turns.empty_user_turn import DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT
 from pipecat.turns.user_mute import (
@@ -109,6 +114,7 @@ from pipecat.turns.user_stop import (
     BaseUserTurnStopStrategy,
     ExternalUserTurnStopStrategy,
     SpeechTimeoutUserTurnStopStrategy,
+    TurnAnalyzerUserTurnStopStrategy,
 )
 from pipecat.turns.user_turn_strategies import (
     ExternalUserTurnStrategies,
@@ -178,6 +184,26 @@ class _LoggedExternalStop(ExternalUserTurnStopStrategy):
 
 def _transcription(text: str = "Hello") -> TranscriptionFrame:
     return TranscriptionFrame(text=text, user_id="", timestamp="now")
+
+
+class _RecommendingSTT(STTService):
+    def __init__(self, recommended: type[UserTurnStrategies] | None = None):
+        super().__init__(ttfs_p99_latency=0.0)
+        self.recommended = recommended
+
+    def service_metadata_frame(self) -> STTMetadataFrame:
+        frame = super().service_metadata_frame()
+        frame.user_turn_strategies = self.recommended() if self.recommended else None
+        return frame
+
+    async def run_stt(self, audio: bytes):
+        yield None
+
+
+def _stt_switcher() -> tuple[ServiceSwitcher, STTService]:
+    plain_stt = _RecommendingSTT()
+    switcher = ServiceSwitcher(services=[_RecommendingSTT(ExternalUserTurnStrategies), plain_stt])
+    return switcher, plain_stt
 
 
 async def _run_user_turns(
@@ -561,6 +587,82 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             any(isinstance(f, SpeechControlParamsFrame) and f.turn_params for f in down_frames)
         )
+        self.assertIn((existing_stop, probe), log)
+
+    async def test_switch_to_an_stt_recommending_nothing_restores_the_defaults(self):
+        switcher, plain_stt = _stt_switcher()
+        user_aggregator = LLMUserAggregator(LLMContext())  # no user_turn_strategies
+
+        started, stopped = await _run_user_turns(
+            user_aggregator,
+            [ManuallySwitchServiceFrame(service=plain_stt), SleepFrame(), _transcription()],
+            pipeline=Pipeline([switcher, user_aggregator]),
+        )
+
+        self.assertEqual([type(s) for s in started], [TranscriptionUserTurnStartStrategy])
+        self.assertEqual([type(s) for s in stopped], [TurnAnalyzerUserTurnStopStrategy])
+
+    async def test_switch_to_an_stt_recommending_nothing_resumes_the_default_vad(self):
+        switcher, plain_stt = _stt_switcher()
+        user_aggregator = LLMUserAggregator(LLMContext())
+        update = VADParamsUpdateFrame(params=VADParams(stop_secs=0.3))
+
+        down_frames, _ = await run_test(
+            Pipeline([switcher, user_aggregator]),
+            frames_to_send=[ManuallySwitchServiceFrame(service=plain_stt), SleepFrame(), update],
+        )
+
+        # A running analyzer announces the update.
+        announced = [
+            f.vad_params
+            for f in down_frames
+            if isinstance(f, SpeechControlParamsFrame) and f.vad_params
+        ]
+        self.assertEqual(announced[-1], update.params)
+
+    async def test_metadata_from_outside_a_switcher_keeps_the_recommendation(self):
+        switcher, plain_stt = _stt_switcher()
+        user_aggregator = LLMUserAggregator(LLMContext())
+        recommended = ExternalUserTurnStrategies()
+        started, _ = await _run_user_turns(
+            user_aggregator,
+            [
+                STTMetadataFrame(
+                    service_name="some-stt", ttfs_p99_latency=0.0, user_turn_strategies=recommended
+                ),
+                STTMetadataFrame(service_name="some-transport", ttfs_p99_latency=0.0),
+                ManuallySwitchServiceFrame(service=plain_stt),
+                SleepFrame(),
+                _transcription(),
+                SleepFrame(),
+                UserStartedSpeakingFrame(),
+            ],
+            pipeline=Pipeline([switcher, user_aggregator]),
+        )
+
+        self.assertEqual(started, recommended.start)
+
+    async def test_switch_to_an_stt_recommending_nothing_keeps_an_extending_list(self):
+        log = []
+        existing_stop = _LoggedSpeechTimeoutStop(log, user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+        switcher, plain_stt = _stt_switcher()
+        user_aggregator = LLMUserAggregator(
+            LLMContext(),
+            params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(stop=[existing_stop]),
+                user_turn_strategies_params=UserTurnStrategiesParams(
+                    stop_merge_mode=MergeMode.EXTEND
+                ),
+            ),
+        )
+
+        probe = _transcription()
+        await _run_user_turns(
+            user_aggregator,
+            [ManuallySwitchServiceFrame(service=plain_stt), SleepFrame(), probe],
+            pipeline=Pipeline([switcher, user_aggregator]),
+        )
+
         self.assertIn((existing_stop, probe), log)
 
     async def _resume_after_the_answer_started(
@@ -4692,6 +4794,89 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(started, second.start)
         # Mutation re-applied after the second broadcast (not skipped by the guard).
         self.assertFalse(second.stop[0].wait_for_transcript)
+
+    async def _switch_to_an_stt_recommending_nothing(
+        self, realtime_service_mode: bool | None, *announcement: Frame
+    ) -> tuple[list, int]:
+        """Return the strategies that started user turns, and the stop timeouts."""
+        switcher, plain_stt = _stt_switcher()
+        _, pair = self._build_pair(
+            realtime_service_mode=realtime_service_mode,
+            user_params=LLMUserAggregatorParams(user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT),
+        )
+        timeouts = []
+
+        @pair.user().event_handler("on_user_turn_stop_timeout")
+        async def on_user_turn_stop_timeout(aggregator):
+            timeouts.append(aggregator)
+
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                *announcement,
+                ManuallySwitchServiceFrame(service=plain_stt),
+                SleepFrame(),
+                _transcription(),
+                SleepFrame(),
+                VADUserStartedSpeakingFrame(),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=USER_TURN_STOP_TIMEOUT + 0.1),
+            ],
+            pipeline=Pipeline([switcher, pair.user(), pair.assistant()]),
+        )
+        return started, len(timeouts)
+
+    async def test_switch_to_an_stt_recommending_nothing_restores_the_realtime_defaults(self):
+        cases = {
+            "explicit": (True, []),
+            "detected": (
+                None,
+                [
+                    LLMServiceMetadataFrame(
+                        service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                    )
+                ],
+            ),
+        }
+        for case, (realtime_service_mode, announcement) in cases.items():
+            with self.subTest(case):
+                started, timeouts = await self._switch_to_an_stt_recommending_nothing(
+                    realtime_service_mode, *announcement
+                )
+
+                # Without audio the turn analyzer can't end the turn; the stop
+                # timeout does.
+                self.assertEqual([type(s) for s in started], [VADUserTurnStartStrategy])
+                self.assertEqual(timeouts, 1)
+
+    async def test_realtime_recommendation_survives_an_stt_switch(self):
+        # The switch back has the switcher's STT recommend again after the LLM did.
+        switcher, plain_stt = _stt_switcher()
+        turn_stt = switcher.services[0]
+        _, pair = self._build_pair()
+
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM",
+                    kind=LLMServiceKind.REALTIME,
+                    user_turn_strategies=ExternalUserTurnStrategies(),
+                ),
+                ManuallySwitchServiceFrame(service=plain_stt),
+                SleepFrame(),
+                ManuallySwitchServiceFrame(service=turn_stt),
+                SleepFrame(),
+                ManuallySwitchServiceFrame(service=plain_stt),
+                SleepFrame(),
+                VADUserStartedSpeakingFrame(),
+                SleepFrame(),
+                UserStartedSpeakingFrame(),
+            ],
+            pipeline=Pipeline([switcher, pair.user(), pair.assistant()]),
+        )
+
+        self.assertEqual([type(s) for s in started], [ExternalUserTurnStartStrategy])
 
     async def test_realtime_mode_requires_paired_user_aggregator(self):
         # Realtime mode needs the assistant's back-reference to the user half to
