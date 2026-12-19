@@ -1,0 +1,98 @@
+#
+# Copyright (c) 2024-2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""English: what each transform should say.
+
+``tests/test_voice_formatting.py`` covers English in depth; these cases are the
+template for another language's test file.
+"""
+
+import pytest
+
+from pipecat.transcriptions.language import Language
+from pipecat.utils.text.transforms.languages import English
+from tests.text_transform_language_helpers import TRANSFORMS, case_params, categories_with_cases
+
+CASES = {
+    "expand_numbers": [
+        (Language.EN, "I have 42 apples", "I have forty-two apples"),
+        (
+            Language.EN,
+            "It's 1,234.5 km",
+            "It's one thousand, two hundred and thirty-four point five km",
+        ),
+        (Language.EN_IN, "About 1,00,000 people", "About one hundred thousand people"),
+        (Language.EN, "Version 1.2.3", "Version 1.2.3"),
+        (Language.EN, "Update to version 2.10", "Update to version 2.10"),
+        (Language.EN, "I have 5 100 things", "I have 5 100 things"),
+        (Language.EN, "It takes 2-3 days", "It takes two-three days"),
+    ],
+    "expand_numbers(digit_cutoff=2025)": [
+        (Language.EN, "Code 2030", "Code 2 0 3 0"),
+    ],
+    "expand_percentages": [
+        (Language.EN, "Up 12.5%", "Up twelve point five percent"),
+        (Language.EN, "Down -3%", "Down minus three percent"),
+        (Language.EN, "Up 12,5%", "Up 12,5%"),
+    ],
+    "expand_percentages(read_trailing_zeros=True)": [
+        (Language.EN, "Up 1.10%", "Up one point one zero percent"),
+    ],
+    "expand_currency": [
+        (Language.EN, "Pay $10 000 now", "Pay $10 000 now"),
+        (Language.EN, "It costs $42.50", "It costs forty-two dollars and fifty cents"),
+        (Language.EN, "It raised $2.5bn", "It raised two point five billion dollars"),
+        (Language.EN, "Only ₹5 lakhs", "Only five lakh rupees"),
+        (Language.EN, "From $10-20", "From ten dollars to twenty dollars"),
+    ],
+    "expand_units": [
+        (Language.EN, "It has 5m users", "It has 5m users"),
+        (Language.EN, "Rolling out 5g networks", "Rolling out 5g networks"),
+        (Language.EN, "Add 2g of salt", "Add 2 grams of salt"),
+        (Language.EN, "Only 1km left", "Only 1 kilometer left"),
+        (Language.EN, "Run 5km at 100kph", "Run 5 kilometers at 100 kilometers per hour"),
+        (Language.EN, "It's 25°C", "It's 25 degrees Celsius"),
+    ],
+    "email_to_speech": [
+        (Language.EN, "Write to ana@example.com", "Write to ana at example dot com"),
+    ],
+    "normalize_dates": [
+        (Language.EN_US, "Due 05/10/2023", "Due May 10th, twenty twenty-three"),
+        (Language.EN_GB, "Due 05/10/2023", "Due October 5th, twenty twenty-three"),
+        (Language.EN_IN, "Due 05/10/2023", "Due October 5th, twenty twenty-three"),
+        (Language.EN, "On 05/10/2023", "On May 10th, twenty twenty-three"),
+        (Language.EN, "On 2023-05-10", "On May 10th, twenty twenty-three"),
+    ],
+    "normalize_times": [
+        (Language.EN, "The call is at 9:05", "The call is at nine oh five"),
+        (Language.EN, "Open 9:00 to 14:30", "Open nine o'clock to fourteen thirty"),
+        (Language.EN, "Lands at 14:00", "Lands at fourteen hundred"),
+        (Language.EN, "Mixed 3:1 and 25:00", "Mixed 3:1 and 25:00"),
+        (Language.EN, "A 16:10 aspect ratio", "A 16:10 aspect ratio"),
+        (Language.EN, "Open 9:00-17:30", "Open nine o'clock to seventeen thirty"),
+    ],
+    "expand_ordinals": [
+        (Language.EN, "She finished 3rd", "She finished third"),
+        (Language.EN, "The 21st century", "The twenty-first century"),
+        (Language.EN, "Room 3rds", "Room 3rds"),
+    ],
+    "VoiceFormatter": [
+        (Language.EN, "**15%** of $40", "fifteen percent of forty dollars"),
+    ],
+    "VoiceFormatter(all)": [
+        (Language.EN, "The 2nd call is at 9:05", "The second call is at nine oh five"),
+    ],
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("transform", "language", "written", "spoken"), case_params(CASES))
+async def test_case(transform, language, written, spoken):
+    assert await TRANSFORMS[transform](written, "*", language) == spoken
+
+
+def test_every_category_english_writes_has_cases():
+    assert English.categories <= categories_with_cases(CASES)

@@ -7,27 +7,64 @@
 """Expand numeric expressions into spoken form for TTS."""
 
 import re
-
-from num2words import num2words
+from dataclasses import dataclass
+from functools import cache
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import (
-    GROUPED_DIGITS,
+    NOT_AFTER_SPACE_GROUP,
+    NOT_BEFORE_SPACE_GROUP,
     minus_before,
     missing_zero,
     say_minus,
+    word_after,
+)
+from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
+from pipecat.utils.text.transforms.languages import (
+    SpokenLanguage,
+    TransformCategory,
+    write_in_language,
 )
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
-# Matches integers and decimals, accepting both thousands grouping ("1,000,000")
-# and Indian lakh/crore grouping ("1,00,000"). A dotted sequence such as a version
-# ("1.2.3") or an IP address is not a decimal, and a clock time ("9:05") or ratio
-# ("3:1") is not two numbers, so no part of either matches.
-_NUMBER_RE = re.compile(rf"(?<!\d[.:])\b({GROUPED_DIGITS})(?:\.(\d+))?\b(?![.:]\d)")
-
-_MISSING_ZERO_RE = missing_zero(r"\b(?![.:]\d)")
-
 _NEGATIVE_NUMBER_RE = minus_before(r"\d")
+
+
+@dataclass(frozen=True)
+class _NumberPatterns:
+    number: re.Pattern[str]
+    range: re.Pattern[str]
+    missing_zero: re.Pattern[str]
+
+
+@cache
+def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
+    """Build the patterns for numbers written the way *spoken* writes them."""
+    d = re.escape(spoken.decimal)
+    # A dot next to a number continues it in every language, and so does the
+    # language's decimal separator: a dotted sequence such as a version ("1.2.3") or
+    # an IP address is not a decimal, and neither is a number written with the other
+    # convention's separators ("3.5" in Spain). A clock time ("9:05") or ratio
+    # ("3:1") is not two numbers. No part of any of them matches.
+    joined = re.escape("".join(dict.fromkeys("." + spoken.decimal))) + ":"
+    # A number grouped with spaces ("10 000") is left whole rather than read as two.
+    number = (
+        rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?\b"
+        rf"(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
+    )
+    return _NumberPatterns(
+        # An integer or a decimal, with the language's grouping ("1,000,000", and
+        # in English also lakh/crore grouping, "1,00,000").
+        number=re.compile(number),
+        # Two numbers joined by a dash ("2-3 gün"), unspaced or spaced on both sides.
+        # Neither may be glued to a word or another dash ("Q3-5", "1-2-3").
+        range=re.compile(
+            rf"(?<![\w.,\-–])({spoken.grouped_digits})(?:[-–]|\s[-–]\s)"
+            rf"(?=({spoken.grouped_digits})(?![\w%\-–]|[{joined}]\d))"
+        ),
+        missing_zero=missing_zero(rf"\b(?![{joined}]\d)", spoken.decimal),
+    )
 
 
 def expand_numbers(
@@ -40,6 +77,16 @@ def expand_numbers(
     numbers written with thousand separators (``"5,000"``), are expanded as
     quantities (e.g. ``"42"`` → ``"forty-two"``). Pass ``None`` to expand all
     numbers as words regardless of magnitude.
+
+    The transform writes English, Spanish and any language registered with
+    :func:`~pipecat.utils.text.transforms.languages.register_language`, each read
+    with its own separators:
+    ``"1.234,5"`` in Spanish is ``"mil doscientos treinta y cuatro coma cinco"``.
+    Text in any other language is left unchanged, and text whose language is
+    unknown is read as English. A number is spelled on its own, without knowing the
+    noun after it, so in Spanish it doesn't agree with one (``"21 personas"`` is
+    ``"veintiuno personas"``). The transforms that know the noun (currency, units)
+    spell their own numbers in agreement.
 
     Decimals are read as the whole part followed by their fractional digits, one at a
     time, so every written digit is spoken (``"1.0"`` → ``"one point zero"``). A
@@ -61,8 +108,8 @@ def expand_numbers(
         # "Room forty-two has one thousand, two hundred and thirty-four seats and opens in 2 0 2 6"
     """
 
-    def _num_to_words(match: re.Match) -> str:
-        whole_str = match.group(1).replace(",", "")
+    def _num_to_words(match: re.Match, spoken: SpokenLanguage) -> str:
+        whole_str = match.group(1).replace(spoken.group, "")
         frac_str = match.group(2)
         whole = int(whole_str)
         # Thousand separators mark a quantity ("5,000 people"), never an ID or a year.
@@ -71,22 +118,40 @@ def expand_numbers(
         if digit_cutoff is not None and whole > digit_cutoff and not grouped:
             result = " ".join(whole_str)
             if frac_str:
-                result += " point " + " ".join(frac_str)
+                result += f" {spoken.point} " + " ".join(frac_str)
             return result
 
-        if frac_str:
-            # Reading the fraction one digit at a time keeps trailing zeros audible,
-            # which also keeps a decimal agreeing with the plural unit expand_units
-            # picks for it ("1.0 kilometers").
-            return f"{num2words(whole, lang='en')} point " + " ".join(
-                num2words(int(digit), lang="en") for digit in frac_str
-            )
+        # Reading the fraction one digit at a time keeps trailing zeros audible,
+        # which also keeps a decimal agreeing with the plural unit expand_units
+        # picks for it ("1.0 kilometers").
+        return spoken.spell_decimal(whole, frac_str or "")
 
-        return num2words(whole, lang="en")
+    def _range(match: re.Match, spoken: SpokenLanguage) -> str:
+        # A range the language is sure of has its dash read as the range word; each
+        # number is then read on its own.
+        end = match.end(2)
+        if not is_sure_at(
+            spoken, TransformCategory.NUMBERS, match.string, match.start(), end, is_range=True
+        ):
+            return match.group(0)
+        return f"{match.group(1)} {spoken.range_word(word_after(match.string, end))} "
 
-    async def _transform(text: str, text_type: str | TextType) -> str:
-        text = _MISSING_ZERO_RE.sub("0", text)
-        text = say_minus(_NEGATIVE_NUMBER_RE, text)
-        return _NUMBER_RE.sub(_num_to_words, text)
+    async def _transform(
+        text: str, text_type: str | TextType, language: Language | str | None = None
+    ) -> str:
+        return await write_in_language(TransformCategory.NUMBERS, text, language, _write)
+
+    def _write(spoken: SpokenLanguage, text: str) -> str:
+        patterns = _patterns(spoken)
+        text = patterns.missing_zero.sub("0", text)
+        text = patterns.range.sub(lambda m: _range(m, spoken), text)
+        text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
+        return say_matches(
+            patterns.number,
+            lambda m: _num_to_words(m, spoken),
+            text,
+            spoken,
+            TransformCategory.NUMBERS,
+        )
 
     return _transform
