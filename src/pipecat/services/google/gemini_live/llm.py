@@ -454,10 +454,11 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         """Whether the model takes a call's intermediate results.
 
         They ride the tool-response channel as a generator (``will_continue``),
-        which only a NON_BLOCKING call allows, so this follows the same model
-        gating as the rest of the async-tool support.
+        which requires both NON_BLOCKING tool support and response scheduling
+        (background-thinking sessions speak intermediate text and drop the
+        final result).
         """
-        return self._supports_non_blocking_tools
+        return self._supports_response_scheduling
 
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Realtime service; emits no server-side turn frames, so recommends no external strategies."""
@@ -473,6 +474,11 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     # MINIMAL), applied when no level is configured. Lowest keeps reply
     # latency down, matching the thinking defaults of GoogleLLMService.
     _DEFAULT_THINKING_LEVEL = ThinkingLevel.LOW
+
+    # Thinking levels above MINIMAL on Gemini 4 Live (and later) enable
+    # background reasoning, where the server rejects BLOCKING tool
+    # declarations and response scheduling hints.
+    _BACKGROUND_THINKING_LEVELS = frozenset({"LOW", "MEDIUM", "HIGH"})
 
     @property
     def _uses_gemini_3_protocol(self) -> bool:
@@ -566,9 +572,39 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
             )
         return thinking
 
+    @staticmethod
+    def _thinking_level_name(thinking: ThinkingConfig | None) -> str | None:
+        level = getattr(thinking, "thinking_level", None) if thinking is not None else None
+        if level is None:
+            return None
+        raw = level.value if hasattr(level, "value") else str(level)
+        return raw.upper()
+
+    def _uses_background_thinking(self, thinking: ThinkingConfig | None = None) -> bool:
+        """Whether the model + thinking config reasons in the background.
+
+        Live thinking models (3.8+) always do. Gemini 4 Live and later do
+        when ``thinking_level`` is above MINIMAL (LOW, MEDIUM or HIGH).
+        """
+        if self._expects_interaction_status:
+            return True
+        version = self._gemini_version
+        if version is None or version < (4, 0):
+            return False
+        if thinking is None:
+            thinking = self._resolved_thinking_config()
+        return self._thinking_level_name(thinking) in self._BACKGROUND_THINKING_LEVELS
+
+    @property
+    def _active_background_thinking(self) -> bool:
+        """Background-thinking mode latched for the active connection (or current settings before connect)."""
+        if self._session_background_thinking is not None:
+            return self._session_background_thinking
+        return self._uses_background_thinking()
+
     @property
     def _supports_non_blocking_tools(self) -> bool:
-        """Whether the current model supports the NON_BLOCKING tool behavior + scheduling hints.
+        """Whether the current model supports the NON_BLOCKING tool behavior.
 
         Before 3.8, Gemini 3.x models did not support NON_BLOCKING function declarations.
         Thinking models (the first of which is gemini-3.8-live-extended-thinking) require
@@ -576,6 +612,15 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         """
         version = self._gemini_version
         return version is None or version < (3, 0) or version >= (3, 8)
+
+    @property
+    def _supports_response_scheduling(self) -> bool:
+        """Whether async tool responses can carry ``scheduling`` (WHEN_IDLE / SILENT).
+
+        Live thinking models and Gemini 4 Live at thinking levels above
+        MINIMAL reject ``scheduling`` on function responses with 1007.
+        """
+        return self._supports_non_blocking_tools and not self._active_background_thinking
 
     @property
     def _tools_default_to_non_blocking(self) -> bool:
@@ -591,10 +636,22 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
     def _supports_blocking_tools(self) -> bool:
         """Whether the model accepts BLOCKING function declarations.
 
-        Live thinking models run every function call NON_BLOCKING and don't
-        accept a BLOCKING declaration.
+        Live thinking models and Gemini 4 Live at thinking levels above
+        MINIMAL run every function call NON_BLOCKING and don't accept a
+        BLOCKING declaration.
         """
-        return not self._expects_interaction_status
+        return not self._active_background_thinking
+
+    def _warn_no_response_scheduling_once(self) -> None:
+        """Warn once that async tool results are answered immediately without scheduling."""
+        if self._async_scheduling_warning_logged:
+            return
+        self._async_scheduling_warning_logged = True
+        logger.warning(
+            f"{self}: {self._settings.model} does not support function response scheduling "
+            f"(WHEN_IDLE or SILENT) in background thinking mode; async tool results will be "
+            f"answered as soon as they arrive."
+        )
 
     def _tag_tool_behaviors(self, tools: list) -> None:
         """Set each function declaration's ``behavior`` for the current model.
@@ -605,8 +662,9 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         the result lands, avoiding the "let me look that up for you" filler it
         produces when it knows the result is async — so where NON_BLOCKING is
         the model's default they are explicitly declared BLOCKING. Live
-        thinking models accept only NON_BLOCKING: synchronous tools can't
-        block there, which is warned about once.
+        thinking models and Gemini 4 Live at thinking levels above MINIMAL
+        accept only NON_BLOCKING: synchronous tools can't declare BLOCKING
+        there, which is warned about once.
 
         https://ai.google.dev/gemini-api/docs/live-api/tools#async-function-calling
         """
@@ -625,16 +683,21 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                     continue
                 if self._function_is_async(name):
                     decl["behavior"] = "NON_BLOCKING"
+                    if not self._supports_response_scheduling:
+                        self._warn_no_response_scheduling_once()
                 elif declare_blocking:
                     decl["behavior"] = "BLOCKING"
-                elif self._tools_default_to_non_blocking and not self._sync_tool_warning_logged:
-                    self._sync_tool_warning_logged = True
-                    logger.warning(
-                        f"{self}: {self._settings.model} runs every function call "
-                        f"NON_BLOCKING; synchronous tools like '{name}' won't pause "
-                        f"the conversation while they execute, so the model may keep "
-                        f"talking before the result arrives."
-                    )
+                else:
+                    if not self._supports_blocking_tools and decl.get("behavior") == "BLOCKING":
+                        decl.pop("behavior", None)
+                    if self._tools_default_to_non_blocking and not self._sync_tool_warning_logged:
+                        self._sync_tool_warning_logged = True
+                        logger.warning(
+                            f"{self}: {self._settings.model} runs every function call "
+                            f"NON_BLOCKING; synchronous tools like '{name}' won't pause "
+                            f"the conversation while they execute, so the model may keep "
+                            f"talking before the result arrives."
+                        )
 
     def __init__(
         self,
@@ -876,6 +939,10 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         self._tool_call_id_to_name: dict[str, str] = {}
         self._async_tool_warning_logged: bool = False
         self._sync_tool_warning_logged: bool = False
+        self._async_scheduling_warning_logged: bool = False
+        # Latched on each connect because Gemini Live applies settings updates
+        # only on the next connection.
+        self._session_background_thinking: bool | None = None
 
     def create_client(self):
         """Create the Gemini API client instance. Subclasses can override this."""
@@ -1496,8 +1563,10 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
                 config.context_window_compression = compression_config
 
-            # Add thinking configuration to configuration, if provided
+            # Add thinking configuration to configuration, if provided, and
+            # latch whether this connection runs in background-thinking mode.
             thinking = self._resolved_thinking_config()
+            self._session_background_thinking = self._uses_background_thinking(thinking)
             if thinking:
                 config.thinking_config = thinking
 
@@ -2158,7 +2227,10 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # mid-turn — so we mirror the gating used at tool-declaration time.
         # https://ai.google.dev/gemini-api/docs/live-api/tools#async-function-calling
         non_blocking = self._supports_non_blocking_tools and self._function_is_async(tool_name)
-        scheduling = ("WHEN_IDLE" if spoken else "SILENT") if non_blocking else None
+        use_scheduling = non_blocking and self._supports_response_scheduling
+        if non_blocking and not use_scheduling:
+            self._warn_no_response_scheduling_once()
+        scheduling = ("WHEN_IDLE" if spoken else "SILENT") if use_scheduling else None
         response_payload = (
             {**tool_result_message, "scheduling": scheduling} if scheduling else tool_result_message
         )
@@ -2171,8 +2243,9 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         # there. will_continue only exists as a field: True keeps the call open
         # for more responses, and False closes it, which the last response has
         # to say or the call stays open for good.
-        if non_blocking:
+        if use_scheduling:
             response.scheduling = FunctionResponseScheduling(scheduling)
+        if non_blocking:
             response.will_continue = not is_final
 
         try:
