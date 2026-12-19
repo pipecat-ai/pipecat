@@ -3680,8 +3680,8 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    async def test_developer_message_becomes_user(self):
-        """Developer message is converted to user, not extracted as system instruction."""
+    async def test_developer_message_becomes_a_system_item(self):
+        """A developer message opening the context is an item, not the system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
@@ -3690,11 +3690,10 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
-        # Developer converted to user, then packed with the other user message
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["system", "user"])
 
-    async def test_subsequent_developer_message_becomes_user(self):
-        """Non-initial developer message is converted to user."""
+    async def test_subsequent_developer_message_becomes_a_system_item(self):
+        """A developer message after the system instruction is a system item."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "developer", "content": "Extra context."},
@@ -3703,8 +3702,7 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
-        # Developer message converted to user
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["system"])
 
     async def test_empty_messages(self):
         """Empty messages list returns empty."""
@@ -3731,7 +3729,7 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(params["system_instruction"], "Be concise.")
 
     async def test_both_system_instruction_and_developer_message_no_warning(self):
-        """system_instruction + initial developer message: no warning, developer becomes user."""
+        """system_instruction + initial developer message: no warning."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
@@ -3762,11 +3760,7 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
 class TestRealtimePackedHistoryKeepsNonAscii(unittest.IsolatedAsyncioTestCase):
     async def test_packed_history_is_not_escaped(self):
         """Multi-message history packed into one text item keeps non-ASCII text readable."""
-        for cls in (
-            OpenAIRealtimeLLMAdapter,
-            GrokRealtimeLLMAdapter,
-            AzureVoiceLiveLLMAdapter,
-        ):
+        for cls in (AzureVoiceLiveLLMAdapter,):
             with self.subTest(adapter=cls.__name__):
                 messages: list[LLMStandardMessage] = [
                     {"role": "user", "content": "मेरा ऑर्डर कहाँ है?"},
@@ -3794,8 +3788,8 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    async def test_developer_message_becomes_user(self):
-        """Developer message is converted to user, not extracted as system instruction."""
+    async def test_developer_message_becomes_a_user_item(self):
+        """A developer message opening the context is an item, not the system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
@@ -3804,11 +3798,10 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
-        # Developer converted to user, then packed with the other user message
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["user", "user"])
 
-    async def test_subsequent_developer_message_becomes_user(self):
-        """Non-initial developer message is converted to user."""
+    async def test_subsequent_developer_message_becomes_a_user_item(self):
+        """A developer message after the system instruction is a user item."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "developer", "content": "Extra context."},
@@ -3817,7 +3810,7 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["user"])
 
     async def test_empty_messages(self):
         """Empty messages list returns empty."""
@@ -3844,7 +3837,7 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["system_instruction"], "Be concise.")
 
     async def test_both_system_instruction_and_developer_message_no_warning(self):
-        """system_instruction + initial developer message: no warning, developer becomes user."""
+        """system_instruction + initial developer message: no warning."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},

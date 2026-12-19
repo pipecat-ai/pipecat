@@ -271,8 +271,14 @@ class LivePipeline:
                 await self.worker.cancel()
             await run
 
-    async def send(self, *frames: Frame):
-        """Queue frames and wait until the pipeline has processed them."""
+    async def send(self, *frames: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Queue frames and wait until the pipeline has processed them.
+
+        Args:
+            *frames: The frames to queue.
+            direction: The direction the frames travel. Upstream frames enter at
+                the end of the pipeline, as frames from an assistant aggregator do.
+        """
         for frame in frames:
-            await self.worker.queue_frame(frame)
+            await self.worker.queue_frame(frame, direction)
         assert await self.worker.flush_pipeline(), "the pipeline did not drain"
