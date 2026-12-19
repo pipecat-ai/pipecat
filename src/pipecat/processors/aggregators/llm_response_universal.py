@@ -2270,9 +2270,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 await self.push_context_frame(FrameDirection.UPSTREAM)
         elif isinstance(frame, LLMServiceMetadataFrame):
             # Auto-configure the assistant half too — the broadcast reaches
-            # both halves. The assistant only needs the kind for its trailing
-            # flush; the user half owns the strategy mutations. As in the user
-            # half, a cascade LLM needs no configuration.
+            # both halves. The assistant needs the kind for its trailing flush
+            # and for its warning about a context edit that carries no patch;
+            # the user half owns the strategy mutations. As in the user half,
+            # a cascade LLM needs no configuration.
             if self._realtime_service_mode is None and frame.kind is not LLMServiceKind.CASCADE:
                 self._llm_kind = frame.kind
                 if self._llm_kind.user_transcript_can_arrive_after_turn_end:
@@ -2402,6 +2403,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if frame.realtime_patch is not None:
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
+            self._warn_if_no_patch_from_realtime_service(frame)
             self.add_messages(frame.messages)
         await self._push_context_when_its_turn(frame.run_llm)
 
@@ -2409,6 +2411,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if frame.realtime_patch is not None:
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
+            self._warn_if_no_patch_from_realtime_service(frame)
             self.set_messages(frame.messages)
         await self._push_context_when_its_turn(frame.run_llm)
 
@@ -2416,6 +2419,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if frame.realtime_patch is not None:
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
+            self._warn_if_no_patch_from_realtime_service(frame)
             try:
                 self.transform_messages(frame.transform)
             except Exception:
@@ -2427,6 +2431,28 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 await self._push_context_when_its_turn(run_llm=False)
                 raise
         await self._push_context_when_its_turn(frame.run_llm)
+
+    def _warn_if_no_patch_from_realtime_service(
+        self, frame: LLMMessagesAppendFrame | LLMMessagesUpdateFrame | LLMMessagesTransformFrame
+    ):
+        """Warn about a context edit that carries no patch from the realtime LLM service.
+
+        A realtime LLM service that handles context edits with
+        ``RealtimeContextSync`` puts a patch on every edit it handles, having
+        made the change in its provider's conversation. An edit that arrives
+        here with no patch either got here another way, such as from a
+        processor placed after the service, or passed through a service that
+        doesn't use ``RealtimeContextSync``. Either way this aggregator has no
+        record of a change at the provider.
+        """
+        if self._llm_kind.keeps_own_conversation_history:
+            logger.warning(
+                f"{self}: {frame.name} changes the context only, as far as the assistant "
+                "aggregator can tell: it carries no patch from the realtime LLM service. Either "
+                "it didn't pass through the service, so the provider's conversation is unchanged "
+                "and the model still has the earlier messages, or the service doesn't handle "
+                "context edits with RealtimeContextSync."
+            )
 
     async def _push_context_when_its_turn(self, run_llm: bool | None):
         """Push a context frame for a context edit once the bot and the user are done talking.

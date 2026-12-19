@@ -4317,6 +4317,63 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(context.has_applied_realtime_patch(update.realtime_patch))
         self.assertTrue(context.has_applied_realtime_patch(append.realtime_patch))
 
+    async def test_the_assistant_warns_about_an_edit_a_realtime_service_never_handled(self):
+        """An edit with no patch from the service is made in the context, with a warning."""
+        context, pair = self._build_pair(realtime_service_mode=True)
+        warnings = self._capture_context_only_warnings()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        await run_test(pair.assistant(), frames_to_send=[LLMMessagesAppendFrame(messages=[note])])
+
+        self.assertEqual(context.get_messages(), [note])
+        (warning,) = warnings
+        self.assertIn("LLMMessagesAppendFrame", warning)
+        self.assertIn("carries no patch from the realtime LLM service", warning)
+        self.assertIn("RealtimeContextSync", warning)
+
+    async def test_the_assistant_warns_for_a_kind_that_keeps_its_own_conversation(self):
+        """The warning follows the kind the service announces in its metadata."""
+        note = {"role": "developer", "content": "The order has shipped."}
+        for kind, warnings_expected in (
+            (LLMServiceKind.REALTIME, 1),
+            (LLMServiceKind.AUDIO_INPUT, 0),
+        ):
+            with self.subTest(kind=kind):
+                context, pair = self._build_pair()
+                warnings = self._capture_context_only_warnings()
+
+                await run_test(
+                    pair.assistant(),
+                    frames_to_send=[
+                        LLMServiceMetadataFrame(service_name="FakeLLM", kind=kind),
+                        LLMMessagesAppendFrame(messages=[note]),
+                    ],
+                )
+
+                self.assertEqual(context.get_messages(), [note])
+                self.assertEqual(len(warnings), warnings_expected)
+
+    async def test_the_assistant_applies_an_edit_with_no_patch_quietly_with_a_cascade_llm(self):
+        context, pair = self._build_pair()
+        warnings = self._capture_context_only_warnings()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        await run_test(pair.assistant(), frames_to_send=[LLMMessagesAppendFrame(messages=[note])])
+
+        self.assertEqual(context.get_messages(), [note])
+        self.assertEqual(warnings, [])
+
+    def _capture_context_only_warnings(self) -> list[str]:
+        warnings: list[str] = []
+        handler_id = logger.add(
+            warnings.append,
+            level="WARNING",
+            format="{message}",
+            filter=lambda record: "changes the context only" in record["message"],
+        )
+        self.addCleanup(logger.remove, handler_id)
+        return warnings
+
     async def _run_spoken_exchange(self, *, provider_item_ids: bool):
         """Run a user turn and a bot reply as a realtime service reports them.
 
