@@ -70,6 +70,7 @@ from pipecat.frames.frames import (
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     ServiceMetadataFrame,
+    SpeechControlParamsFrame,
     StartFrame,
     STTMetadataFrame,
     TextFrame,
@@ -184,8 +185,9 @@ class LLMUserAggregatorParams:
             need VAD (see ``UserTurnStrategies.requires_vad``), as the
             defaults do. It stops running when a service recommends strategies
             that don't, such as a realtime LLM service or an STT service with
-            its own turn detection. Silero supports 8000 and 16000 Hz input;
-            at other rates no default analyzer runs.
+            its own turn detection. It doesn't run after a ``VADProcessor``
+            in the pipeline. Silero supports 8000 and 16000 Hz input; at
+            other rates no default analyzer runs.
         empty_user_turn: How to respond to a user turn that ends with no
             transcript. By default, the bot answers such a turn when it
             interrupted the bot, and leaves it unanswered otherwise. ``None``
@@ -898,6 +900,9 @@ class LLMUserAggregator(LLMContextAggregator):
             self._params.vad_analyzer is None and user_turn_strategies.requires_vad
         )
         self._vad_active = True
+        # Our own analyzer's announcements also come back through
+        # process_frame; only another one means a VAD runs upstream.
+        self._own_vad_announcement_ids: set[int] = set()
         if self._params.vad_analyzer:
             self._vad_controller = self._create_vad_controller(self._params.vad_analyzer)
 
@@ -1007,6 +1012,12 @@ class LLMUserAggregator(LLMContextAggregator):
             self.set_tool_choice(frame.tool_choice)
         elif isinstance(frame, ServiceMetadataFrame):
             await self._handle_service_metadata(frame)
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, SpeechControlParamsFrame):
+            if frame.id in self._own_vad_announcement_ids:
+                self._own_vad_announcement_ids.discard(frame.id)
+            elif frame.vad_params and direction == FrameDirection.DOWNSTREAM:
+                self._disable_default_vad()
             await self.push_frame(frame, direction)
         elif isinstance(frame, ProposedUserStartedSpeakingFrame):
             # A proposal is resolved once. Forwarding one our own strategies
@@ -1265,6 +1276,14 @@ class LLMUserAggregator(LLMContextAggregator):
                 logger.debug(
                     f"{self}: default VAD analyzer stopped; the active strategies don't need it."
                 )
+
+    def _disable_default_vad(self):
+        """Leave VAD to the processor upstream that announced its parameters."""
+        if not self._vad_is_default:
+            return
+        self._vad_is_default = False
+        self._vad_active = False
+        logger.debug(f"{self}: default VAD analyzer disabled; another runs upstream.")
 
     def _warn_on_discarded_interruption_setting(
         self, service_name: str, recommended: UserTurnStrategies
@@ -1561,6 +1580,8 @@ class LLMUserAggregator(LLMContextAggregator):
         upstream_frame = frame_cls(**kwargs)
         downstream_frame.broadcast_sibling_id = upstream_frame.id
         upstream_frame.broadcast_sibling_id = downstream_frame.id
+        if isinstance(downstream_frame, SpeechControlParamsFrame) and downstream_frame.vad_params:
+            self._own_vad_announcement_ids.add(downstream_frame.id)
         await self.queue_frame(downstream_frame)
         await self.push_frame(upstream_frame, FrameDirection.UPSTREAM)
 
