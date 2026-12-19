@@ -429,16 +429,18 @@ class ProviderRemovalTests:
 
     async def test_a_user_message_the_service_added_is_not_taken_for_an_unrecorded_turn(self):
         # The API reports every item it adds, the ones the service created included. An
-        # update that keeps such a message must leave its item where it is.
+        # update that removes the conversation's last message deletes what the user said
+        # that the context has yet to record, and must leave a user message it keeps.
         question = {"role": "user", "content": "What's the weather?"}
-        await self._process(LLMContextFrame(context=LLMContext([question])))
-        (item,) = self._created_items()
+        answer = {"role": "assistant", "content": "It's sunny."}
+        await self._process(LLMContextFrame(context=LLMContext([question, answer])))
+        question_item, answer_item = self._created_items()
         self.socket.sent.clear()
-        await self._api_reports_an_item(item)
+        await self._api_reports_an_item(question_item)
 
         await self._process(LLMMessagesUpdateFrame(messages=[question]))
 
-        self.assertEqual(self._deleted_item_ids(), [])
+        self.assertEqual(self._deleted_item_ids(), [answer_item["id"]])
 
     async def test_an_update_removes_what_the_user_and_the_bot_said(self):
         opening = {"role": "user", "content": "Hello."}
