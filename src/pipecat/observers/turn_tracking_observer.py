@@ -42,6 +42,13 @@ class TurnTrackingObserver(BaseObserver):
       - The user starts speaking again
       - A timeout period elapses with no more bot speech
 
+    - When the pipeline ends, the active turn is closed. An ``EndFrame`` is
+      queued behind the bot speech before it, so a turn still active when it is
+      seen is closed only after that speech has played, when the observer is
+      cleaned up. A ``CancelFrame`` closes it at once. Either way the turn
+      counts as completed, ending when the bot stopped speaking, if the bot had
+      finished speaking; otherwise it counts as interrupted.
+
     Events:
 
     - on_turn_started: Triggered when a turn starts, providing the turn number
@@ -74,6 +81,9 @@ class TurnTrackingObserver(BaseObserver):
         self._is_bot_speaking = False
         self._has_bot_spoken = False
         self._turn_start_time = 0
+        self._bot_stopped_time = 0
+        self._pipeline_ending = False
+        self._pipeline_end_time = 0
         self._turn_end_timeout_secs = turn_end_timeout_secs
         self._end_turn_timer = None
 
@@ -98,17 +108,21 @@ class TurnTrackingObserver(BaseObserver):
         # We only want to end the turn if the bot was previously speaking
         elif isinstance(data.frame, BotStoppedSpeakingFrame) and self._is_bot_speaking:
             await self._handle_bot_stopped_speaking(data)
-        elif isinstance(data.frame, (EndFrame, CancelFrame)):
+        elif isinstance(data.frame, EndFrame):
             await self._handle_pipeline_end(data)
+        elif isinstance(data.frame, CancelFrame):
+            await self._handle_pipeline_cancel(data)
 
     async def cleanup(self):
-        """Cancel the pending turn end timer.
+        """Close a turn left open by an EndFrame and cancel the turn end timer.
 
         The pipeline can be torn down before this observer receives its
         EndFrame or CancelFrame, and the timer's callback holds the pipeline
         until it fires.
         """
         self._cancel_turn_end_timer()
+        if self._pipeline_ending:
+            await self._close_turn(self._pipeline_end_time)
         await super().cleanup()
 
     def _schedule_turn_end(self, data: FramePushed):
@@ -118,9 +132,10 @@ class TurnTrackingObserver(BaseObserver):
 
         # Create a new timer
         loop = asyncio.get_event_loop()
+        timestamp = data.timestamp
         self._end_turn_timer = loop.call_later(
             self._turn_end_timeout_secs,
-            lambda: asyncio.create_task(self._end_turn_after_timeout(data)),
+            lambda: asyncio.create_task(self._end_turn_after_timeout(timestamp)),
         )
 
     def _cancel_turn_end_timer(self):
@@ -129,11 +144,11 @@ class TurnTrackingObserver(BaseObserver):
             self._end_turn_timer.cancel()
             self._end_turn_timer = None
 
-    async def _end_turn_after_timeout(self, data: FramePushed):
+    async def _end_turn_after_timeout(self, timestamp: int):
         """End turn after timeout has expired."""
         if self._is_turn_active and not self._is_bot_speaking:
             logger.trace(f"Turn {self._turn_count} ending due to timeout")
-            await self._end_turn(data, was_interrupted=False)
+            await self._end_turn(timestamp, was_interrupted=False)
             self._end_turn_timer = None
 
     async def _handle_user_started_speaking(self, data: FramePushed):
@@ -141,13 +156,13 @@ class TurnTrackingObserver(BaseObserver):
         if self._is_bot_speaking:
             # Handle interruption - end current turn and start a new one
             self._cancel_turn_end_timer()  # Cancel any pending end turn timer
-            await self._end_turn(data, was_interrupted=True)
+            await self._end_turn(data.timestamp, was_interrupted=True)
             self._is_bot_speaking = False  # Bot is considered interrupted
             await self._start_turn(data)
         elif self._is_turn_active and self._has_bot_spoken:
             # User started speaking during the turn_end_timeout_secs period after bot speech
             self._cancel_turn_end_timer()  # Cancel any pending end turn timer
-            await self._end_turn(data, was_interrupted=False)
+            await self._end_turn(data.timestamp, was_interrupted=False)
             await self._start_turn(data)
         elif not self._is_turn_active:
             # Start a new turn after previous one ended
@@ -166,16 +181,43 @@ class TurnTrackingObserver(BaseObserver):
     async def _handle_bot_stopped_speaking(self, data: FramePushed):
         """Handle bot stopped speaking events."""
         self._is_bot_speaking = False
+        self._bot_stopped_time = data.timestamp
         # Schedule turn end with timeout
         # This is needed to handle cases where the bot's speech ends and then resumes
         # This can happen with HTTP TTS services or function calls
         self._schedule_turn_end(data)
 
     async def _handle_pipeline_end(self, data: FramePushed):
-        """Handle pipeline end or cancellation by flushing any active turn."""
+        """Handle the pipeline ending.
+
+        The observer sees the EndFrame when it enters the pipeline, but the
+        frames queued ahead of it, such as the bot's goodbye, are still
+        processed and played first. So the active turn is not closed here: it
+        keeps tracking that speech, and is closed when the observer is cleaned
+        up, unless the turn end timeout closes it first.
+        """
+        self._pipeline_ending = True
+        self._pipeline_end_time = data.timestamp
+
+    async def _handle_pipeline_cancel(self, data: FramePushed):
+        """Handle pipeline cancellation by closing any active turn at once."""
         self._cancel_turn_end_timer()
-        if self._is_turn_active:
-            await self._end_turn(data, was_interrupted=True)
+        await self._close_turn(data.timestamp)
+
+    async def _close_turn(self, timestamp: int):
+        """Close the active turn because the pipeline is ending.
+
+        A turn whose bot speech had finished is completed, and ends when the
+        bot stopped speaking, as it would have at the turn end timeout. Any
+        other turn is interrupted, and ends at the given time.
+        """
+        if not self._is_turn_active:
+            return
+        if self._has_bot_spoken and not self._is_bot_speaking:
+            await self._end_turn(self._bot_stopped_time, was_interrupted=False)
+        else:
+            # A turn started after the EndFrame was seen ends no earlier than it began.
+            await self._end_turn(max(timestamp, self._turn_start_time), was_interrupted=True)
 
     async def _start_turn(self, data: FramePushed):
         """Start a new turn."""
@@ -186,12 +228,12 @@ class TurnTrackingObserver(BaseObserver):
         logger.trace(f"Turn {self._turn_count} started")
         await self._call_event_handler("on_turn_started", self._turn_count)
 
-    async def _end_turn(self, data: FramePushed, was_interrupted: bool):
+    async def _end_turn(self, timestamp: int, was_interrupted: bool):
         """End the current turn."""
         if not self._is_turn_active:
             return
 
-        duration = (data.timestamp - self._turn_start_time) / 1_000_000_000  # Convert to seconds
+        duration = (timestamp - self._turn_start_time) / 1_000_000_000  # Convert to seconds
         self._is_turn_active = False
 
         status = "interrupted" if was_interrupted else "completed"
