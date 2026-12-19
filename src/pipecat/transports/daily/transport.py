@@ -2255,6 +2255,8 @@ class DailyOutputTransport(BaseOutputTransport):
     including audio destination registration and message transmission.
     """
 
+    _params: DailyParams
+
     def __init__(
         self, transport: BaseTransport, client: DailyTransportClient, params: DailyParams, **kwargs
     ):
@@ -2272,6 +2274,12 @@ class DailyOutputTransport(BaseOutputTransport):
         self._client = client
         # Set once a failed send is reported, until a send succeeds.
         self._send_message_failure_reported = False
+
+    def _audio_out_channels_for_destination(self, destination: str | None) -> int:
+        if not destination:
+            return self._params.audio_out_channels
+        track_params = (self._params.custom_audio_track_params or {}).get(destination)
+        return track_params.channels if track_params else 1
 
     async def setup(self, setup: FrameProcessorSetup):
         """Setup the output transport with shared client setup.
