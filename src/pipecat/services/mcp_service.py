@@ -271,7 +271,8 @@ class MCPClient(BaseObject):
 
         Args:
             server_params: Server connection parameters (stdio, SSE, or streamable HTTP).
-            tools_filter: Optional list of tool names to register. If None, all tools are registered.
+            tools_filter: Optional list of tool names to register. None registers all tools;
+                          an empty list registers none.
             tools_output_filters: Optional dict mapping tool names to filter functions that process tool outputs.
                                   Each filter function receives the raw tool output (any type) and returns the processed output (any type).
             tools_arguments: Optional dict mapping tool names to fixed arguments that are
@@ -721,7 +722,7 @@ class MCPClient(BaseObject):
             tool_name = tool.name
 
             # Apply tools filter if configured
-            if self._tools_filter and tool_name not in self._tools_filter:
+            if self._tools_filter is not None and tool_name not in self._tools_filter:
                 logger.debug(f"Skipping tool '{tool_name}' - not in allowed tools list")
                 continue
 
