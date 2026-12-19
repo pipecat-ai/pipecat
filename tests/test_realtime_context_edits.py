@@ -60,7 +60,9 @@ from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
 SESSION_UPDATED = {"type": "session.updated", "event_id": "ev_session", "session": {}}
+
 RESPONSE = {"id": "resp_1", "object": "realtime.response", "status": "completed", "output": []}
+
 RESPONSE_DONE = {"type": "response.done", "event_id": "ev_done", "response": RESPONSE}
 
 
@@ -716,72 +718,118 @@ class ProviderInsertionTests:
         self.assertEqual(event["item_id"], item_id)
 
 
-class TestOpenAIRealtimeContextEdits(
-    ProviderRemovalTests,
-    SetUpItemPerMessageTests,
-    ProviderInsertionTests,
-    unittest.IsolatedAsyncioTestCase,
-):
-    module = "pipecat.services.openai.realtime.llm"
-    refused_change_error_codes = (
-        "item_delete_invalid_item_id",
-        "item_create_invalid_previous_item_id",
-    )
+class FakeUltravoxSocket:
+    """An open Ultravox call that records the messages sent on it."""
 
-    def _build_service(self):
-        return OpenAIRealtimeLLMService(api_key="test")
+    def __init__(self):
+        self.sent: list[dict] = []
+        self._closed = asyncio.Event()
 
-    async def test_an_update_removes_a_function_calls_intermediate_result_with_the_call(self):
+    async def send(self, message: str | bytes):
+        if isinstance(message, str):
+            self.sent.append(json.loads(message))
+
+    async def close(self):
+        self._closed.set()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        await self._closed.wait()
+        raise StopAsyncIteration
+
+
+class TestUltravoxContextEdits(unittest.IsolatedAsyncioTestCase):
+    """Ultravox only adds to the end of its conversation.
+
+    An edit that removes a message, or adds one anywhere else, changes the
+    context only.
+    """
+
+    async def asyncSetUp(self):
+        mod = pytest.importorskip("pipecat.services.ultravox.llm")
+        self.service = mod.UltravoxRealtimeLLMService(
+            params=mod.JoinUrlInputParams(join_url="wss://ultravox.test/call"),
+        )
+        self.socket = FakeUltravoxSocket()
+
+        async def connect(url):
+            return self.socket
+
+        task_manager = TaskManager()
+        await self.service.setup(frame_processor_setup(task_manager))
+        self.addAsyncCleanup(self._clean_up, task_manager)
+        # The call is connected.
+        with patch(
+            "pipecat.services.ultravox.llm.websocket_client", SimpleNamespace(connect=connect)
+        ):
+            await self._process(StartFrame())
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _clean_up(self, task_manager: TaskManager):
+        await self.service.cleanup()
+        for task in list(task_manager.current_tasks()):
+            await task_manager.cancel_task(task)
+
+    async def _process(self, frame):
+        await self.service.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    async def test_an_update_changes_the_context_only_and_says_so(self):
         question = {"role": "user", "content": "What's the weather?"}
-        await self._set_up_conversation([question])
-        call_messages = await self._model_calls_a_function()
-        await self._function_returns("looking", is_final=False)
-        await self._function_returns("sunny")
-        progress_item_id, output_item_id = self._created_item_ids()
-        self.socket.sent.clear()
-        progress = async_tool_messages.build_intermediate_result_message("call_1", "looking")
-        self.context.add_messages([*call_messages, progress])
+        await self._process(LLMContextFrame(context=LLMContext([question])))
 
-        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+        frame = LLMMessagesUpdateFrame(messages=[])
+        await self._process(frame)
 
-        self.assertEqual(self._deleted_item_ids(), ["item_call", progress_item_id, output_item_id])
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self.socket.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't remove messages", warning)
 
-    async def test_a_camera_frame_the_service_sent_is_not_taken_for_an_unrecorded_turn(self):
-        # The service sends a camera frame as a user item, and the API reports it back as
-        # added. An update that removes the conversation's last message deletes what the
-        # user said that the context has yet to record, and must leave the camera frame.
+    async def test_a_transform_changes_the_context_only_and_says_so(self):
         question = {"role": "user", "content": "What's the weather?"}
+        await self._process(LLMContextFrame(context=LLMContext([question])))
+
+        frame = LLMMessagesTransformFrame(
+            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
+        )
+        await self._process(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.assertEqual(self.socket.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can only add messages at the end", warning)
+
+    async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._process(LLMContextFrame(context=LLMContext([question])))
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+
+        (message,) = self.socket.sent
+        self.assertEqual(message["type"], "user_text_message")
+        self.assertEqual(message["text"], "The user is in Lisbon.")
+        self.assertEqual([w for w in self.warnings if "changes the context only" in w], [])
+
+    async def test_an_appended_assistant_message_changes_the_context_only_and_says_so(self):
+        await self._process(
+            LLMContextFrame(
+                context=LLMContext([{"role": "user", "content": "What's the weather?"}])
+            )
+        )
         answer = {"role": "assistant", "content": "It's sunny."}
-        _, answer_item_id = await self._set_up_conversation([question, answer])
-        await self._process(InputImageRawFrame(image=bytes(12), size=(2, 2), format="RGB"))
-        (camera_item,) = self._created_items()
-        self.socket.sent.clear()
-        await self._api_reports_an_item(camera_item)
 
-        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+        frame = LLMMessagesAppendFrame(messages=[answer])
+        await self._process(frame)
 
-        self.assertEqual(self._deleted_item_ids(), [answer_item_id])
-
-    async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
-        await self._api_sends_reply_text("response.output_text.delta")
-
-        (llm_text,) = self._pushed(LLMTextFrame)
-        self.assertEqual(llm_text.llm_provider_item_id, "item_reply")
-
-
-class TestInworldRealtimeContextEdits(
-    ProviderRemovalTests,
-    SetUpItemPerMessageTests,
-    ProviderInsertionTests,
-    unittest.IsolatedAsyncioTestCase,
-):
-    module = "pipecat.services.inworld.realtime.llm"
-    refused_change_error_codes = ("item_not_found",)
-    # With a Gemini model, Inworld fails on a conversation that holds only "system" items.
-    system_message_item_role = "user"
-
-    def _build_service(self):
-        return InworldRealtimeLLMService(api_key="test")
+        self.assertEqual(frame.realtime_patch.appends, [answer])
+        self.assertEqual(self.socket.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't add an assistant message", warning)
 
 
 class AzureVoiceLiveContextEditTests(ProviderRemovalTests, SetUpItemPerMessageTests):
@@ -891,6 +939,211 @@ class TestAzureVoiceLiveRealtimeModelContextEdits(
 
     model = "gpt-realtime"
     assistant_content_type = "text"
+
+
+class TestInworldRealtimeContextEdits(
+    ProviderRemovalTests,
+    SetUpItemPerMessageTests,
+    ProviderInsertionTests,
+    unittest.IsolatedAsyncioTestCase,
+):
+    module = "pipecat.services.inworld.realtime.llm"
+    refused_change_error_codes = ("item_not_found",)
+    # With a Gemini model, Inworld fails on a conversation that holds only "system" items.
+    system_message_item_role = "user"
+
+    def _build_service(self):
+        return InworldRealtimeLLMService(api_key="test")
+
+
+class FakeBedrockStream:
+    """Stands in for a Nova Sonic stream and records the events sent on it."""
+
+    def __init__(self):
+        self.events: list[dict] = []
+        self.input_stream = SimpleNamespace(send=self._send)
+
+    async def _send(self, chunk):
+        self.events.append(json.loads(chunk.value.bytes_.decode("utf-8"))["event"])
+
+    async def await_output(self):
+        await asyncio.Event().wait()
+
+    async def close(self):
+        pass
+
+    def texts(self) -> list[tuple[str, str]]:
+        """Each text sent, with the role it was sent in."""
+        roles = {}
+        texts = []
+        for event in self.events:
+            if "contentStart" in event and event["contentStart"]["type"] == "TEXT":
+                start = event["contentStart"]
+                roles[start["contentName"]] = start["role"]
+            elif "textInput" in event:
+                text = event["textInput"]
+                texts.append((text["content"], roles[text["contentName"]]))
+        return texts
+
+    def tool_results(self) -> list[dict]:
+        return [e["toolResult"] for e in self.events if "toolResult" in e]
+
+
+class TestNovaSonicContextEdits(unittest.IsolatedAsyncioTestCase):
+    """Nova Sonic only adds to the end of its conversation.
+
+    An edit that removes a message, or adds one anywhere else, changes the
+    context only.
+    """
+
+    async def asyncSetUp(self):
+        pytest.importorskip("aws_sdk_bedrock_runtime")
+        from pipecat.services.aws.nova_sonic.llm import AWSNovaSonicLLMService
+
+        stream = FakeBedrockStream()
+        self.stream = stream
+
+        class FakeStreamNovaSonic(AWSNovaSonicLLMService):
+            def create_client(self):
+                return SimpleNamespace(
+                    invoke_model_with_bidirectional_stream=AsyncMock(return_value=stream)
+                )
+
+        self.service = FakeStreamNovaSonic(secret_access_key="k", access_key_id="i", region="r")
+        # Setting the service up opens the stream, which then waits for the
+        # session's first context.
+        task_manager = TaskManager()
+        await self.service.setup(frame_processor_setup(task_manager))
+        # Cancel the service's tasks rather than disconnect, which pauses for a
+        # second to let the stream close.
+        self.addAsyncCleanup(self._cancel_tasks, task_manager)
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _cancel_tasks(self, task_manager: TaskManager):
+        for task in task_manager.current_tasks():
+            await task_manager.cancel_task(task)
+
+    async def _process(self, frame):
+        await self.service.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    def _texts(self) -> list[str]:
+        return [text for text, _ in self.stream.texts()]
+
+    async def _start_session(self, context: LLMContext):
+        """Run the session's first context frame."""
+        await self._process(LLMContextFrame(context=context))
+        self.stream.events.clear()
+
+    async def test_an_update_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesUpdateFrame(messages=[])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self._texts(), [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't remove messages", warning)
+
+    async def test_a_transform_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesTransformFrame(
+            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
+        )
+        await self._process(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.assertEqual(self._texts(), [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can only add messages at the end", warning)
+
+    async def test_an_appended_assistant_message_changes_the_context_only_and_says_so(self):
+        await self._start_session(LLMContext([{"role": "user", "content": "What's the weather?"}]))
+        answer = {"role": "assistant", "content": "It's sunny."}
+
+        frame = LLMMessagesAppendFrame(messages=[answer])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.appends, [answer])
+        self.assertEqual(self._texts(), [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't add an assistant message", warning)
+
+    async def test_an_appended_developer_message_goes_in_as_user_text(self):
+        await self._start_session(LLMContext([{"role": "user", "content": "What's the weather?"}]))
+
+        await self._process(
+            LLMMessagesAppendFrame(
+                messages=[{"role": "developer", "content": "The user is in Lisbon."}]
+            )
+        )
+
+        self.assertEqual(self.stream.texts(), [("The user is in Lisbon.", "USER")])
+
+    async def test_a_function_call_result_a_context_only_edit_adds_is_not_sent(self):
+        # A transform adds a function call and its result, which Nova Sonic can't take: the
+        # edit changes the context only. Nova never made the call, and closes its stream
+        # ("Not expecting a tool result") if the result is sent at the next context frame.
+        question = {"role": "user", "content": "What's the weather?"}
+        context = LLMContext([question])
+        await self._start_session(context)
+        call = {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{}"},
+                }
+            ],
+        }
+        result = {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+
+        frame = LLMMessagesTransformFrame(transform=lambda messages: [*messages, call, result])
+        await self._process(frame)
+        context.apply_realtime_patch(frame.realtime_patch)
+        await self.service.process_frame(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
+
+        self.assertEqual(len([w for w in self.warnings if "changes the context only" in w]), 1)
+        self.assertEqual(self.stream.tool_results(), [])
+
+    async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+
+        self.assertEqual(self._texts(), ["The user is in Lisbon."])
+        self.assertEqual([w for w in self.warnings if "changes the context only" in w], [])
+
+    async def test_an_update_ahead_of_the_first_context_is_in_the_session_it_starts(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+
+        for frame in (
+            LLMContextRealtimeAttachFrame(context=context),
+            LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
+            LLMContextFrame(context=context),
+        ):
+            await self._process(frame)
+
+        self.assertEqual(self._texts(), ["What's the time?"])
+
+    async def test_an_append_ahead_of_the_first_context_is_in_the_session_it_starts(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+
+        for frame in (
+            LLMMessagesAppendFrame(messages=[{"role": "user", "content": "And the time?"}]),
+            LLMContextFrame(context=context),
+        ):
+            await self._process(frame)
+
+        self.assertEqual(self._texts(), ["What's the weather?", "And the time?"])
 
 
 class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
@@ -1506,308 +1759,57 @@ class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
         self.assertIn("changes the context only", warning)
 
 
-class FakeBedrockStream:
-    """Stands in for a Nova Sonic stream and records the events sent on it."""
+class TestOpenAIRealtimeContextEdits(
+    ProviderRemovalTests,
+    SetUpItemPerMessageTests,
+    ProviderInsertionTests,
+    unittest.IsolatedAsyncioTestCase,
+):
+    module = "pipecat.services.openai.realtime.llm"
+    refused_change_error_codes = (
+        "item_delete_invalid_item_id",
+        "item_create_invalid_previous_item_id",
+    )
 
-    def __init__(self):
-        self.events: list[dict] = []
-        self.input_stream = SimpleNamespace(send=self._send)
+    def _build_service(self):
+        return OpenAIRealtimeLLMService(api_key="test")
 
-    async def _send(self, chunk):
-        self.events.append(json.loads(chunk.value.bytes_.decode("utf-8"))["event"])
-
-    async def await_output(self):
-        await asyncio.Event().wait()
-
-    async def close(self):
-        pass
-
-    def texts(self) -> list[tuple[str, str]]:
-        """Each text sent, with the role it was sent in."""
-        roles = {}
-        texts = []
-        for event in self.events:
-            if "contentStart" in event and event["contentStart"]["type"] == "TEXT":
-                start = event["contentStart"]
-                roles[start["contentName"]] = start["role"]
-            elif "textInput" in event:
-                text = event["textInput"]
-                texts.append((text["content"], roles[text["contentName"]]))
-        return texts
-
-    def tool_results(self) -> list[dict]:
-        return [e["toolResult"] for e in self.events if "toolResult" in e]
-
-
-class TestNovaSonicContextEdits(unittest.IsolatedAsyncioTestCase):
-    """Nova Sonic only adds to the end of its conversation.
-
-    An edit that removes a message, or adds one anywhere else, changes the
-    context only.
-    """
-
-    async def asyncSetUp(self):
-        pytest.importorskip("aws_sdk_bedrock_runtime")
-        from pipecat.services.aws.nova_sonic.llm import AWSNovaSonicLLMService
-
-        stream = FakeBedrockStream()
-        self.stream = stream
-
-        class FakeStreamNovaSonic(AWSNovaSonicLLMService):
-            def create_client(self):
-                return SimpleNamespace(
-                    invoke_model_with_bidirectional_stream=AsyncMock(return_value=stream)
-                )
-
-        self.service = FakeStreamNovaSonic(secret_access_key="k", access_key_id="i", region="r")
-        # Setting the service up opens the stream, which then waits for the
-        # session's first context.
-        task_manager = TaskManager()
-        await self.service.setup(frame_processor_setup(task_manager))
-        # Cancel the service's tasks rather than disconnect, which pauses for a
-        # second to let the stream close.
-        self.addAsyncCleanup(self._cancel_tasks, task_manager)
-        self.warnings: list[str] = []
-        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
-        self.addCleanup(logger.remove, handler_id)
-
-    async def _cancel_tasks(self, task_manager: TaskManager):
-        for task in task_manager.current_tasks():
-            await task_manager.cancel_task(task)
-
-    async def _process(self, frame):
-        await self.service.process_frame(frame, FrameDirection.DOWNSTREAM)
-
-    def _texts(self) -> list[str]:
-        return [text for text, _ in self.stream.texts()]
-
-    async def _start_session(self, context: LLMContext):
-        """Run the session's first context frame."""
-        await self._process(LLMContextFrame(context=context))
-        self.stream.events.clear()
-
-    async def test_an_update_changes_the_context_only_and_says_so(self):
+    async def test_an_update_removes_a_function_calls_intermediate_result_with_the_call(self):
         question = {"role": "user", "content": "What's the weather?"}
-        await self._start_session(LLMContext([question]))
+        await self._set_up_conversation([question])
+        call_messages = await self._model_calls_a_function()
+        await self._function_returns("looking", is_final=False)
+        await self._function_returns("sunny")
+        progress_item_id, output_item_id = self._created_item_ids()
+        self.socket.sent.clear()
+        progress = async_tool_messages.build_intermediate_result_message("call_1", "looking")
+        self.context.add_messages([*call_messages, progress])
 
-        frame = LLMMessagesUpdateFrame(messages=[])
-        await self._process(frame)
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
 
-        self.assertEqual(frame.realtime_patch.removals, [question])
-        self.assertEqual(self._texts(), [])
-        (warning,) = [w for w in self.warnings if "changes the context only" in w]
-        self.assertIn("can't remove messages", warning)
+        self.assertEqual(self._deleted_item_ids(), ["item_call", progress_item_id, output_item_id])
 
-    async def test_a_transform_changes_the_context_only_and_says_so(self):
+    async def test_a_camera_frame_the_service_sent_is_not_taken_for_an_unrecorded_turn(self):
+        # The service sends a camera frame as a user item, and the API reports it back as
+        # added. An update that removes the conversation's last message deletes what the
+        # user said that the context has yet to record, and must leave the camera frame.
         question = {"role": "user", "content": "What's the weather?"}
-        await self._start_session(LLMContext([question]))
-
-        frame = LLMMessagesTransformFrame(
-            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
-        )
-        await self._process(frame)
-
-        self.assertEqual(len(frame.realtime_patch.insertions), 1)
-        self.assertEqual(self._texts(), [])
-        (warning,) = [w for w in self.warnings if "changes the context only" in w]
-        self.assertIn("can only add messages at the end", warning)
-
-    async def test_an_appended_assistant_message_changes_the_context_only_and_says_so(self):
-        await self._start_session(LLMContext([{"role": "user", "content": "What's the weather?"}]))
         answer = {"role": "assistant", "content": "It's sunny."}
+        _, answer_item_id = await self._set_up_conversation([question, answer])
+        await self._process(InputImageRawFrame(image=bytes(12), size=(2, 2), format="RGB"))
+        (camera_item,) = self._created_items()
+        self.socket.sent.clear()
+        await self._api_reports_an_item(camera_item)
 
-        frame = LLMMessagesAppendFrame(messages=[answer])
-        await self._process(frame)
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
 
-        self.assertEqual(frame.realtime_patch.appends, [answer])
-        self.assertEqual(self._texts(), [])
-        (warning,) = [w for w in self.warnings if "changes the context only" in w]
-        self.assertIn("can't add an assistant message", warning)
+        self.assertEqual(self._deleted_item_ids(), [answer_item_id])
 
-    async def test_an_appended_developer_message_goes_in_as_user_text(self):
-        await self._start_session(LLMContext([{"role": "user", "content": "What's the weather?"}]))
+    async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
+        await self._api_sends_reply_text("response.output_text.delta")
 
-        await self._process(
-            LLMMessagesAppendFrame(
-                messages=[{"role": "developer", "content": "The user is in Lisbon."}]
-            )
-        )
-
-        self.assertEqual(self.stream.texts(), [("The user is in Lisbon.", "USER")])
-
-    async def test_a_function_call_result_a_context_only_edit_adds_is_not_sent(self):
-        # A transform adds a function call and its result, which Nova Sonic can't take: the
-        # edit changes the context only. Nova never made the call, and closes its stream
-        # ("Not expecting a tool result") if the result is sent at the next context frame.
-        question = {"role": "user", "content": "What's the weather?"}
-        context = LLMContext([question])
-        await self._start_session(context)
-        call = {
-            "role": "assistant",
-            "tool_calls": [
-                {
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": "get_weather", "arguments": "{}"},
-                }
-            ],
-        }
-        result = {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
-
-        frame = LLMMessagesTransformFrame(transform=lambda messages: [*messages, call, result])
-        await self._process(frame)
-        context.apply_realtime_patch(frame.realtime_patch)
-        await self.service.process_frame(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
-
-        self.assertEqual(len([w for w in self.warnings if "changes the context only" in w]), 1)
-        self.assertEqual(self.stream.tool_results(), [])
-
-    async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        await self._start_session(LLMContext([question]))
-        note = {"role": "developer", "content": "The user is in Lisbon."}
-
-        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
-
-        self.assertEqual(self._texts(), ["The user is in Lisbon."])
-        self.assertEqual([w for w in self.warnings if "changes the context only" in w], [])
-
-    async def test_an_update_ahead_of_the_first_context_is_in_the_session_it_starts(self):
-        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
-
-        for frame in (
-            LLMContextRealtimeAttachFrame(context=context),
-            LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
-            LLMContextFrame(context=context),
-        ):
-            await self._process(frame)
-
-        self.assertEqual(self._texts(), ["What's the time?"])
-
-    async def test_an_append_ahead_of_the_first_context_is_in_the_session_it_starts(self):
-        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
-
-        for frame in (
-            LLMMessagesAppendFrame(messages=[{"role": "user", "content": "And the time?"}]),
-            LLMContextFrame(context=context),
-        ):
-            await self._process(frame)
-
-        self.assertEqual(self._texts(), ["What's the weather?", "And the time?"])
-
-
-class FakeUltravoxSocket:
-    """An open Ultravox call that records the messages sent on it."""
-
-    def __init__(self):
-        self.sent: list[dict] = []
-        self._closed = asyncio.Event()
-
-    async def send(self, message: str | bytes):
-        if isinstance(message, str):
-            self.sent.append(json.loads(message))
-
-    async def close(self):
-        self._closed.set()
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self) -> str:
-        await self._closed.wait()
-        raise StopAsyncIteration
-
-
-class TestUltravoxContextEdits(unittest.IsolatedAsyncioTestCase):
-    """Ultravox only adds to the end of its conversation.
-
-    An edit that removes a message, or adds one anywhere else, changes the
-    context only.
-    """
-
-    async def asyncSetUp(self):
-        mod = pytest.importorskip("pipecat.services.ultravox.llm")
-        self.service = mod.UltravoxRealtimeLLMService(
-            params=mod.JoinUrlInputParams(join_url="wss://ultravox.test/call"),
-        )
-        self.socket = FakeUltravoxSocket()
-
-        async def connect(url):
-            return self.socket
-
-        task_manager = TaskManager()
-        await self.service.setup(frame_processor_setup(task_manager))
-        self.addAsyncCleanup(self._clean_up, task_manager)
-        # The call is connected.
-        with patch(
-            "pipecat.services.ultravox.llm.websocket_client", SimpleNamespace(connect=connect)
-        ):
-            await self._process(StartFrame())
-        self.warnings: list[str] = []
-        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
-        self.addCleanup(logger.remove, handler_id)
-
-    async def _clean_up(self, task_manager: TaskManager):
-        await self.service.cleanup()
-        for task in list(task_manager.current_tasks()):
-            await task_manager.cancel_task(task)
-
-    async def _process(self, frame):
-        await self.service.process_frame(frame, FrameDirection.DOWNSTREAM)
-
-    async def test_an_update_changes_the_context_only_and_says_so(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        await self._process(LLMContextFrame(context=LLMContext([question])))
-
-        frame = LLMMessagesUpdateFrame(messages=[])
-        await self._process(frame)
-
-        self.assertEqual(frame.realtime_patch.removals, [question])
-        self.assertEqual(self.socket.sent, [])
-        (warning,) = [w for w in self.warnings if "changes the context only" in w]
-        self.assertIn("can't remove messages", warning)
-
-    async def test_a_transform_changes_the_context_only_and_says_so(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        await self._process(LLMContextFrame(context=LLMContext([question])))
-
-        frame = LLMMessagesTransformFrame(
-            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
-        )
-        await self._process(frame)
-
-        self.assertEqual(len(frame.realtime_patch.insertions), 1)
-        self.assertEqual(self.socket.sent, [])
-        (warning,) = [w for w in self.warnings if "changes the context only" in w]
-        self.assertIn("can only add messages at the end", warning)
-
-    async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
-        question = {"role": "user", "content": "What's the weather?"}
-        await self._process(LLMContextFrame(context=LLMContext([question])))
-        note = {"role": "developer", "content": "The user is in Lisbon."}
-
-        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
-
-        (message,) = self.socket.sent
-        self.assertEqual(message["type"], "user_text_message")
-        self.assertEqual(message["text"], "The user is in Lisbon.")
-        self.assertEqual([w for w in self.warnings if "changes the context only" in w], [])
-
-    async def test_an_appended_assistant_message_changes_the_context_only_and_says_so(self):
-        await self._process(
-            LLMContextFrame(
-                context=LLMContext([{"role": "user", "content": "What's the weather?"}])
-            )
-        )
-        answer = {"role": "assistant", "content": "It's sunny."}
-
-        frame = LLMMessagesAppendFrame(messages=[answer])
-        await self._process(frame)
-
-        self.assertEqual(frame.realtime_patch.appends, [answer])
-        self.assertEqual(self.socket.sent, [])
-        (warning,) = [w for w in self.warnings if "changes the context only" in w]
-        self.assertIn("can't add an assistant message", warning)
+        (llm_text,) = self._pushed(LLMTextFrame)
+        self.assertEqual(llm_text.llm_provider_item_id, "item_reply")
 
 
 if __name__ == "__main__":

@@ -31,7 +31,9 @@ from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
 SESSION_UPDATED = {"type": "session.updated", "event_id": "ev_session", "session": {}}
+
 RESPONSE = {"id": "resp_1", "object": "realtime.response", "status": "completed", "output": []}
+
 RESPONSE_DONE = {"type": "response.done", "event_id": "ev_done", "response": RESPONSE}
 
 
@@ -174,17 +176,6 @@ class TestGrokRealtimeAppendedMessages(
         return GrokRealtimeLLMService(api_key="test")
 
 
-class TestInworldRealtimeAppendedMessages(
-    OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
-):
-    module = "pipecat.services.inworld.realtime.llm"
-    # With a Gemini model, Inworld fails on a conversation that holds only "system" items.
-    system_message_item_role = "user"
-
-    def _build_service(self):
-        return InworldRealtimeLLMService(api_key="test")
-
-
 class TestAzureVoiceLiveAppendedMessages(
     OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
 ):
@@ -200,3 +191,14 @@ class TestAzureVoiceLiveAppendedMessages(
         await self.socket.receive(
             {"type": "conversation.item.created", "event_id": "ev_created", "item": item}
         )
+
+
+class TestInworldRealtimeAppendedMessages(
+    OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
+):
+    module = "pipecat.services.inworld.realtime.llm"
+    # With a Gemini model, Inworld fails on a conversation that holds only "system" items.
+    system_message_item_role = "user"
+
+    def _build_service(self):
+        return InworldRealtimeLLMService(api_key="test")
