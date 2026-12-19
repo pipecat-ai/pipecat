@@ -400,8 +400,9 @@ class GladiaSTTService(WebsocketSTTService):
                 stacklevel=2,
             )
             # A Gladia Connect address is its region, so the query parameter goes
-            # only to an address set with `url`.
-            if url == _CONNECT_EU_URL:
+            # only to an address set with `url`. An empty region, which a blank
+            # environment variable gives, is no region.
+            if region and url == _CONNECT_EU_URL:
                 url = _CONNECT_EU_URL if region == "eu-west" else _CONNECT_US_URL
                 region = None
 
