@@ -1,0 +1,1 @@
+- `extract_deepgram_probability()` returns a probability instead of `None` for transcripts from `DeepgramFluxSTTService`, `DeepgramFluxSageMakerSTTService` and `DeepgramSegmentedSTTService`: the mean of a Flux turn's word confidences, and the confidence of the transcribed alternative in a pre-recorded response.
