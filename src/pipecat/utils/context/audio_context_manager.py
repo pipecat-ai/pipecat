@@ -158,7 +158,14 @@ class AudioContextManager:
         queue = self._contexts[context_id]
         item = self._KEEPALIVE
         while item is self._KEEPALIVE:
-            item = await asyncio.wait_for(queue.get(), timeout=timeout)
+            try:
+                item = await asyncio.wait_for(queue.get(), timeout=timeout)
+            except TimeoutError:
+                # An item or keepalive may arrive as the wait expires; take it
+                # rather than treating a non-empty queue as timed out.
+                if queue.empty():
+                    raise
+                item = queue.get_nowait()
         return item
 
     def remove(self, context_id: str):
