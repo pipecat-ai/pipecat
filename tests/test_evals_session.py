@@ -1818,6 +1818,41 @@ class TestFunctionCallEval(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure.kind, "judge_no")
         self.assertEqual([ask[0] for ask in judge.call_asks], ["lookup", "submit"])
 
+    async def test_overlapping_calls_are_matched_in_either_order_and_judged_once(self):
+        exp = EvalExpectation(
+            event="function_call",
+            calls=[
+                EvalFunctionCall(name="weather"),
+                EvalFunctionCall(name="weather", args={"city": "Paris"}),
+            ],
+            eval=self.CRITERION,
+        )
+        for cities in (("Paris", "London"), ("London", "Paris")):
+            with self.subTest(cities=cities):
+                judge = _FakeJudge(["yes", "yes"])
+                s, stream = _matcher(judge)
+                for city in cities:
+                    await stream.append(_call("weather", {"city": city}))
+                self.assertIsNone(await self._match(s, exp, budget_ms=200))
+                self.assertCountEqual(
+                    judge.call_asks,
+                    [("weather", {"city": city}, self.CRITERION) for city in cities],
+                )
+
+    async def test_one_call_cannot_satisfy_two_overlapping_entries(self):
+        s, stream = _matcher()
+        await stream.append(_call("weather", {"city": "Paris"}))
+        exp = EvalExpectation(
+            event="function_call",
+            calls=[
+                EvalFunctionCall(name="weather"),
+                EvalFunctionCall(name="weather", args={"city": "Paris"}),
+            ],
+        )
+        failure = await self._match(s, exp, budget_ms=200)
+        assert failure is not None
+        self.assertEqual(failure.kind, "missing_function_call")
+
     async def test_verbatim_args_are_checked_before_the_judge(self):
         judge = _FakeJudge([])  # would IndexError if the judge were asked
         s, stream = _matcher(judge)
