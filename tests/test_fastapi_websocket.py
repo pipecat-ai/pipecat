@@ -447,6 +447,28 @@ async def test_terminal_frames_reach_serializer_without_sending_after_disconnect
 
 
 @pytest.mark.asyncio
+async def test_disconnected_terminal_frame_does_not_wait_indefinitely_for_serializer():
+    cancelled = asyncio.Event()
+
+    async def hang_up(frame):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(side_effect=hang_up)
+    output, websocket = await _make_output(serializer, serializer_shutdown_timeout=0.01)
+    websocket.client_state = WebSocketState.DISCONNECTED
+    frame = EndFrame()
+
+    assert not await asyncio.wait_for(output.write_frame(frame), timeout=1)
+    serializer.serialize.assert_awaited_once_with(frame)
+    assert cancelled.is_set()
+    assert websocket.send_attempts == 0
+
+
+@pytest.mark.asyncio
 async def test_disconnected_nonterminal_frames_do_not_reach_serializer():
     serializer = _CoalescingSerializer()
     serializer.serialize = AsyncMock()
