@@ -26,7 +26,9 @@ from websockets.protocol import State
 
 pytest.importorskip("sarvamai")
 
+from sarvamai import AsyncSarvamAI
 from sarvamai.core.events import EventType
+from sarvamai.environment import SarvamAIEnvironment
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat import version as pipecat_version
@@ -2173,6 +2175,259 @@ async def test_settings_keyterms_take_precedence_over_the_constructor_argument(c
     )
 
     assert json.loads((await _query(service, connect))["keyterms"][0]) == ["Sarvam"]
+
+
+# ---------------------------------------------------------------------------
+# SarvamSTTService: reconnecting against a local server
+# ---------------------------------------------------------------------------
+
+
+def _sarvam_at(monkeypatch, port: int):
+    """Point the SarvamSTTService the test makes next at a server on ``port``."""
+
+    def client(**kwargs):
+        return AsyncSarvamAI(
+            **kwargs,
+            environment=SarvamAIEnvironment(
+                base=f"http://127.0.0.1:{port}", production=f"ws://127.0.0.1:{port}"
+            ),
+        )
+
+    monkeypatch.setattr("pipecat.services.sarvam.stt.AsyncSarvamAI", client)
+
+
+def _legacy_service(**kwargs) -> SarvamSTTService:
+    return SarvamSTTService(api_key="secret-key", sample_rate=16000, **kwargs)
+
+
+def _record_events(service, *names) -> list:
+    """Record the names of the events ``service`` fires, in order."""
+    events = []
+    for name in names:
+        service.add_event_handler(name, lambda _service, *_args, name=name: events.append(name))
+    return events
+
+
+def _refuse(status, refused_handshakes):
+    """Build a handshake hook that refuses the given handshake numbers with ``status``."""
+    handshakes = []
+
+    def process_request(connection, request):
+        handshakes.append(request)
+        if refused_handshakes is None or len(handshakes) in refused_handshakes:
+            return connection.respond(status, "refused\n")
+
+    return process_request, handshakes
+
+
+_START_SPEECH = json.dumps(
+    {"type": "events", "data": {"signal_type": "START_SPEECH", "occured_at": 1.0}}
+)
+
+
+@pytest.mark.asyncio
+async def test_legacy_reconnects_after_the_connection_drops(monkeypatch):
+    monkeypatch.setattr("pipecat.services.sarvam.stt.exponential_backoff_time", lambda _: 0)
+    handshakes = []
+
+    async def endpoint(websocket):
+        handshakes.append(websocket)
+        if len(handshakes) == 1:
+            await websocket.close(1011, "internal server error")
+            return
+        await websocket.wait_closed()
+
+    async with serve(endpoint, "127.0.0.1", 0) as server:
+        _sarvam_at(monkeypatch, server.sockets[0].getsockname()[1])
+        service = _legacy_service()
+        events = _record_events(service, "on_connected", "on_disconnected", "on_connection_error")
+        async with _running(service) as (before, _):
+            await _until(lambda: events.count("on_connected") == 2, timeout=5)
+            await _send(service, EndFrame())
+
+    assert len(handshakes) == 2
+    assert before.of(ErrorFrame) == []
+    assert service.is_usable
+    assert events[:3] == ["on_connected", "on_disconnected", "on_connected"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_cleanup_closes_the_connection_without_an_end_frame(monkeypatch):
+    """A pipeline torn down before it starts only cleans up, which still closes the connection."""
+    closed = asyncio.Event()
+
+    async def endpoint(websocket):
+        await websocket.wait_closed()
+        closed.set()
+
+    async with serve(endpoint, "127.0.0.1", 0) as server:
+        _sarvam_at(monkeypatch, server.sockets[0].getsockname()[1])
+        service = _legacy_service()
+        events = _record_events(service, "on_connected")
+        manager = TaskManager()
+        await service.setup(frame_processor_setup(manager))
+        try:
+            await _until(lambda: events == ["on_connected"])
+            await service.cleanup()
+            async with asyncio.timeout(2):
+                await closed.wait()
+        finally:
+            for task in list(manager.current_tasks()):
+                await manager.cancel_task(task)
+
+
+@pytest.mark.asyncio
+async def test_legacy_rejected_key_gives_up_without_reporting_the_key(monkeypatch):
+    process_request, handshakes = _refuse(HTTPStatus.UNAUTHORIZED, None)
+    connection_errors = []
+    async with serve(AsyncMock(), "127.0.0.1", 0, process_request=process_request) as server:
+        _sarvam_at(monkeypatch, server.sockets[0].getsockname()[1])
+        service = _legacy_service()
+        service.add_event_handler(
+            "on_connection_error", lambda _service, error: connection_errors.append(error)
+        )
+        async with _running(service) as (before, _):
+            await _until(lambda: not service.is_usable, timeout=5)
+            await asyncio.sleep(0.1)
+
+    errors = before.of(ErrorFrame)
+    assert len(handshakes) == 1
+    assert len(errors) == 1
+    assert connection_errors == [errors[0].error]
+    assert errors[0].category is ErrorCategory.AUTHENTICATION
+    assert "401" in connection_errors[0]
+    assert "secret-key" not in connection_errors[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [HTTPStatus.SERVICE_UNAVAILABLE, HTTPStatus.TOO_MANY_REQUESTS])
+async def test_legacy_gives_up_after_repeated_failed_connects(monkeypatch, status):
+    """A refusal that may clear on its own, such as a rate limit, is retried before giving up."""
+    monkeypatch.setattr("pipecat.services.sarvam.stt.exponential_backoff_time", lambda _: 0)
+    process_request, handshakes = _refuse(status, None)
+    async with serve(AsyncMock(), "127.0.0.1", 0, process_request=process_request) as server:
+        _sarvam_at(monkeypatch, server.sockets[0].getsockname()[1])
+        service = _legacy_service()
+        async with _running(service) as (before, _):
+            await _until(lambda: not service.is_usable, timeout=5)
+            await asyncio.sleep(0.1)
+
+    attempts = QuickFailureTracker().max_consecutive_failures
+    errors = before.of(ErrorFrame)
+    assert len(handshakes) == attempts
+    # One error per refusal, none of them permanent, then the one giving up.
+    assert len(errors) == attempts + 1
+    assert not any(error.category and error.category.is_permanent for error in errors[:-1])
+
+
+@pytest.mark.asyncio
+async def test_legacy_failed_first_connect_is_retried_in_the_background(monkeypatch):
+    monkeypatch.setattr("pipecat.services.sarvam.stt.exponential_backoff_time", lambda _: 0.2)
+    process_request, handshakes = _refuse(HTTPStatus.SERVICE_UNAVAILABLE, {1})
+
+    async def endpoint(websocket):
+        await websocket.wait_closed()
+
+    async with serve(endpoint, "127.0.0.1", 0, process_request=process_request) as server:
+        _sarvam_at(monkeypatch, server.sockets[0].getsockname()[1])
+        service = _legacy_service()
+        events = _record_events(service, "on_connected")
+        async with _running(service) as (before, _):
+            # Setup returns after the refused attempt instead of waiting out the retry.
+            assert events == []
+            await _until(lambda: events == ["on_connected"], timeout=5)
+            await _send(service, EndFrame())
+
+    assert len(handshakes) == 2
+    assert len(before.of(ErrorFrame)) == 1
+    assert service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_legacy_rejected_settings_give_up_at_once(monkeypatch):
+    """Sarvam rejects a setting with a 4000 close right after the handshake."""
+    monkeypatch.setattr("pipecat.services.sarvam.stt.exponential_backoff_time", lambda _: 0)
+    handshakes = []
+    reason = "Invalid model 'saarika:nope'."
+
+    async def endpoint(websocket):
+        handshakes.append(websocket)
+        await websocket.close(4000, reason)
+
+    async with serve(endpoint, "127.0.0.1", 0) as server:
+        _sarvam_at(monkeypatch, server.sockets[0].getsockname()[1])
+        service = _legacy_service()
+        async with _running(service) as (before, _):
+            await _until(lambda: not service.is_usable, timeout=5)
+            await asyncio.sleep(0.1)
+
+    errors = before.of(ErrorFrame)
+    assert len(handshakes) == 1
+    assert len(errors) == 1
+    assert errors[0].category is ErrorCategory.INVALID_REQUEST
+    assert reason in errors[0].error
+
+
+@pytest.mark.asyncio
+async def test_legacy_drop_mid_speech_ends_the_speech(monkeypatch):
+    """A new connection never sends the old one's END_SPEECH, so the drop ends the speech."""
+    monkeypatch.setattr("pipecat.services.sarvam.stt.exponential_backoff_time", lambda _: 0)
+    handshakes = []
+
+    async def endpoint(websocket):
+        handshakes.append(websocket)
+        if len(handshakes) == 1:
+            await websocket.send(_START_SPEECH)
+            await asyncio.sleep(0.05)
+            await websocket.close(1011, "internal server error")
+            return
+        await websocket.wait_closed()
+
+    async with serve(endpoint, "127.0.0.1", 0) as server:
+        _sarvam_at(monkeypatch, server.sockets[0].getsockname()[1])
+        service = _legacy_service(
+            settings=SarvamSTTService.Settings(model="saaras:v3", vad_signals=True)
+        )
+        events = _record_events(service, "on_connected")
+        async with _running(service) as (_, after):
+            await _until(lambda: events.count("on_connected") == 2, timeout=5)
+            await _send(service, EndFrame())
+
+    speech = after.of(ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame)
+    assert [type(frame) for frame in speech] == [
+        ProposedUserStartedSpeakingFrame,
+        ProposedUserStoppedSpeakingFrame,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_legacy_settings_reconnect_mid_speech_ends_the_speech(monkeypatch):
+    """A settings change mid-speech reconnects, so it ends the speech like a drop does."""
+    handshakes = []
+
+    async def endpoint(websocket):
+        handshakes.append(websocket)
+        if len(handshakes) == 1:
+            await websocket.send(_START_SPEECH)
+        await websocket.wait_closed()
+
+    async with serve(endpoint, "127.0.0.1", 0) as server:
+        _sarvam_at(monkeypatch, server.sockets[0].getsockname()[1])
+        service = _legacy_service(
+            settings=SarvamSTTService.Settings(model="saaras:v3", vad_signals=True)
+        )
+        events = _record_events(service, "on_connected")
+        async with _running(service) as (_, after):
+            await after.wait_for(ProposedUserStartedSpeakingFrame)
+            await _send(service, _update(SarvamSTTService.Settings(language=Language.EN_IN)))
+            await _until(lambda: events.count("on_connected") == 2, timeout=5)
+            await _send(service, EndFrame())
+
+    speech = after.of(ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame)
+    assert [type(frame) for frame in speech] == [
+        ProposedUserStartedSpeakingFrame,
+        ProposedUserStoppedSpeakingFrame,
+    ]
 
 
 # ---------------------------------------------------------------------------
