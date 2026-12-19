@@ -271,8 +271,8 @@ class OpenAIProtocolIntermediateResultsTests(OpenAIProtocolHarness):
         self.assertEqual(len(self._items()), 1)
 
     async def test_a_result_for_a_call_the_api_lost_goes_in_as_a_message(self):
-        # A reconnect replays the conversation as text, so the API no longer
-        # knows the id and would reject an output for it.
+        # The API isn't waiting on this call, as after a reconnect, so the
+        # result has no call to answer.
         await self.service.push_frame(_result("call_lost", is_final=True))
 
         (item,) = self._items()
@@ -383,7 +383,6 @@ class TestOpenAIRealtimeIntermediateResults(
     OpenAIProtocolIntermediateResultsTests, unittest.IsolatedAsyncioTestCase
 ):
     module = "pipecat.services.openai.realtime.llm"
-    _append_role = "system"
 
     def _build_service(self):
         return OpenAIRealtimeLLMService(api_key="test")
@@ -484,7 +483,9 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         pytest.importorskip("google.genai")
 
-    async def _start(self, model: str | None = None, *, with_context: bool = True):
+    async def _start(
+        self, model: str | None = None, *, with_context: bool = True, async_tool: bool = True
+    ):
         from google.genai.types import FunctionCall, LiveServerMessage, LiveServerToolCall
 
         from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
@@ -499,9 +500,12 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         settings = GeminiLiveLLMService.Settings(model=model) if model else None
         with patch("pipecat.services.google.gemini_live.llm.Client", return_value=client):
             self.service = GeminiLiveLLMService(api_key="test", settings=settings)
-        # The tool the results belong to is an async one, which is what the
-        # NON_BLOCKING declaration and the scheduling hints follow.
-        self.service.register_function("delegate", _keeps_running, cancel_on_interruption=False)
+        # The tool the results belong to is an async one unless the test asks
+        # for one that isn't: the NON_BLOCKING declaration and the scheduling
+        # hints follow that.
+        self.service.register_function(
+            "delegate", _keeps_running, cancel_on_interruption=not async_tool
+        )
         await self.service.setup(_setup())
         self.addAsyncCleanup(self.service.cleanup)
         await self.session.wait_idle()
@@ -557,6 +561,41 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         )
         await self._push_context_upstream()
         self.assertEqual(len(self.session.tool_responses), 1)
+
+    async def test_a_call_cancelled_by_its_timeout_is_answered_as_cancelled(self):
+        await self._start()
+        await self.service.push_frame(_cancel(run_llm=True))
+
+        (response,) = self.session.tool_responses
+        self.assertEqual(response.id, "call_1")
+        self.assertEqual(response.response["value"], "CANCELLED")
+
+    async def test_a_call_cancelled_by_an_interruption_is_left_without_a_result(self):
+        # An interruption cancels the calls of tools that aren't async. Gemini
+        # answers such a call's result by itself, so one sent here would have
+        # the model start speaking after the interruption.
+        await self._start(async_tool=False)
+
+        await self.service.push_frame(_cancel())
+
+        self.assertEqual(self.session.tool_responses, [])
+
+    async def test_a_cancelled_async_call_is_answered_silently(self):
+        await self._start()
+        await self.service.push_frame(_cancel())
+
+        (response,) = self.session.tool_responses
+        self.assertEqual(response.response["value"], "CANCELLED")
+        self.assertEqual(response.scheduling, "SILENT")
+        self.assertFalse(response.will_continue)
+
+    async def test_a_result_is_left_for_the_model_to_answer_by_itself(self):
+        await self._start()
+        await self.service.push_frame(_result(is_final=True))
+
+        await self._push_context_upstream()
+
+        self.assertEqual(self.session.client_content, [])
 
     async def test_an_appended_message_goes_in_without_completing_the_turn(self):
         await self._start()
@@ -643,8 +682,18 @@ class FakeBedrockStream:
                 texts.append((text["content"], interactive[text["contentName"]]))
         return texts
 
-    def tool_results(self) -> list[dict]:
-        return [e["toolResult"] for e in self.events if "toolResult" in e]
+    def tool_results(self) -> list[tuple[str, str]]:
+        """Each tool result sent, as the id of the call it answers and its content."""
+        call_ids = {}
+        tool_results = []
+        for event in self.events:
+            if "contentStart" in event and event["contentStart"]["type"] == "TOOL":
+                start = event["contentStart"]
+                call_ids[start["contentName"]] = start["toolResultInputConfiguration"]["toolUseId"]
+            elif "toolResult" in event:
+                tool_result = event["toolResult"]
+                tool_results.append((call_ids[tool_result["contentName"]], tool_result["content"]))
+        return tool_results
 
 
 class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
@@ -705,8 +754,8 @@ class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
         await self.service.push_frame(_result(is_final=True))
 
         self.assertEqual(self.stream.texts(), [])
-        (tool_result,) = self.stream.tool_results()
-        self.assertEqual(json.loads(tool_result["content"]), WEATHER)
+        ((_, content),) = self.stream.tool_results()
+        self.assertEqual(json.loads(content), WEATHER)
 
         # Settled: the result, once the aggregator records it, isn't sent again.
         self.context.add_message(
@@ -716,6 +765,22 @@ class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
             LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
         )
         self.assertEqual(len(self.stream.tool_results()), 1)
+
+    async def test_a_call_cancelled_by_its_timeout_is_answered_as_cancelled(self):
+        await self._set_up_session()
+        await self.service.push_frame(_cancel(run_llm=True))
+
+        # Nova Sonic takes a tool result as JSON.
+        self.assertEqual(self.stream.tool_results(), [("call_1", '{"status": "CANCELLED"}')])
+
+    async def test_a_call_cancelled_by_an_interruption_is_left_without_a_result(self):
+        # Nova Sonic folds every tool result into what it says next, so one
+        # sent here would have the model start speaking after the interruption.
+        await self._set_up_session()
+        await self.service.push_frame(_cancel())
+
+        self.assertEqual(self.stream.tool_results(), [])
+        self.assertEqual(self.stream.texts(), [])
 
     async def test_an_appended_message_goes_in_as_text_interactive_as_asked(self):
         await self._set_up_session()
@@ -788,6 +853,21 @@ class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message["type"], "client_tool_result")
         self.assertEqual(message["invocationId"], "call_1")
 
+    async def test_a_call_cancelled_by_its_timeout_is_answered_as_cancelled(self):
+        await self.service.push_frame(_cancel(run_llm=True))
+
+        (message,) = self.socket.sent
+        self.assertEqual(message["type"], "client_tool_result")
+        self.assertEqual(message["invocationId"], "call_1")
+        self.assertEqual(message["result"], "CANCELLED")
+
+    async def test_a_call_cancelled_by_an_interruption_is_left_without_a_result(self):
+        # Ultravox answers a result by itself, so one sent here would have the
+        # model start speaking after the interruption.
+        await self.service.push_frame(_cancel())
+
+        self.assertEqual(self.socket.sent, [])
+
     async def test_a_final_result_for_an_async_call_goes_in_as_text(self):
         # The model calls the async tool, which the placeholder settles at once.
         await self.socket.feed(
@@ -806,3 +886,21 @@ class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
         (message,) = self.socket.sent
         self.assertEqual(message["type"], "user_text_message")
         self.assertIn("Async tool result", message["text"])
+
+    async def test_an_appended_message_goes_in_as_text_urgent_as_asked(self):
+        await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
+        await self.service.process_frame(
+            _append("Backend (working): read_file()", run_llm=False), FrameDirection.DOWNSTREAM
+        )
+
+        self.assertEqual(
+            self.socket.sent,
+            [
+                {"type": "user_text_message", "text": "Backend: On it.", "urgency": "soon"},
+                {
+                    "type": "user_text_message",
+                    "text": "Backend (working): read_file()",
+                    "urgency": "later",
+                },
+            ],
+        )

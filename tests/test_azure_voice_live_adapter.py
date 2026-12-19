@@ -10,6 +10,8 @@ The adapter converts the universal context and tool schemas into the shapes the
 Voice Live API accepts. It has no I/O, so these tests call it directly.
 """
 
+import json
+
 import pytest
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
@@ -106,26 +108,24 @@ async def test_an_empty_context_sends_nothing(adapter):
 
 
 @pytest.mark.asyncio
-async def test_a_history_is_packed_into_one_user_message(adapter):
-    """The realtime API has no way to load a long history."""
+async def test_a_history_is_sent_as_an_item_for_each_message(adapter):
     context = LLMContext(
         [
             {"role": "user", "content": "What is the capital of France?"},
             {"role": "assistant", "content": "Paris."},
-            {"role": "user", "content": "And of Spain?"},
+            {"role": "developer", "content": "Keep answers to one word."},
         ]
     )
 
     params = await adapter.get_llm_invocation_params(context)
 
-    assert len(params["messages"]) == 1
-    packed = params["messages"][0]
-    assert packed.role == "user"
-    text = packed.content[0].text
-    assert "previously saved conversation" in text
-    assert "What is the capital of France?" in text
-    assert "Paris." in text
-    assert "And of Spain?" in text
+    assert [
+        (item.role, item.content[0].type, item.content[0].text) for item in params["messages"]
+    ] == [
+        ("user", "input_text", "What is the capital of France?"),
+        ("assistant", "text", "Paris."),
+        ("system", "input_text", "Keep answers to one word."),
+    ]
 
 
 @pytest.mark.asyncio
@@ -145,6 +145,35 @@ async def test_list_content_is_flattened_to_text(adapter):
     params = await adapter.get_llm_invocation_params(context)
 
     assert params["messages"][0].content[0].text == "What is the time?"
+
+
+def test_an_assistant_tool_call_becomes_a_function_call_item(adapter):
+    message = {
+        "role": "assistant",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "function": {"name": "get_current_weather", "arguments": '{"location":"Pune"}'},
+            }
+        ],
+    }
+
+    (item,) = adapter.to_conversation_items(message)
+
+    assert item.type == "function_call"
+    assert item.call_id == "call_1"
+    assert item.name == "get_current_weather"
+    assert json.loads(item.arguments) == {"location": "Pune"}
+
+
+def test_a_function_call_result_becomes_a_function_call_output_item(adapter):
+    message = {"role": "tool", "tool_call_id": "call_1", "content": '{"temperature": 21}'}
+
+    (item,) = adapter.to_conversation_items(message)
+
+    assert item.type == "function_call_output"
+    assert item.call_id == "call_1"
+    assert item.output == '{"temperature": 21}'
 
 
 @pytest.mark.asyncio
