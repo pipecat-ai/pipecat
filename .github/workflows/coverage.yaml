@@ -59,6 +59,7 @@ jobs:
             --extra speechmatics \
             --extra tracing \
             --extra typesafe \
+            --extra webrtc \
             --extra websocket
 
       - name: Run tests with coverage

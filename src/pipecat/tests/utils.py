@@ -39,6 +39,23 @@ class SleepFrame(SystemFrame):
     sleep: float = 0.2
 
 
+@dataclass
+class WaitUntilFrame(SystemFrame):
+    """A system frame that holds the test pipeline until a condition holds.
+
+    Like :class:`SleepFrame`, but the next frame is sent as soon as the
+    condition is true instead of after a fixed delay, so a test waiting for an
+    asynchronous result doesn't depend on how fast the machine is.
+
+    Parameters:
+        condition: Called until it returns a true value.
+        timeout: Seconds to wait before failing the test.
+    """
+
+    condition: Callable[[], object]
+    timeout: float = 5.0
+
+
 class HeartbeatsObserver(BaseObserver):
     """Observer that monitors heartbeat frames from a specific processor.
 
@@ -145,7 +162,9 @@ async def run_test(
         enable_rtvi: Whether RTVI should be enabled in this test.
         expected_down_frames: Expected frame types flowing downstream (optional).
         expected_up_frames: Expected frame types flowing upstream (optional).
-        frames_to_send: Sequence of frames to send through the processor.
+        frames_to_send: Sequence of frames to send through the processor. A
+            :class:`SleepFrame` or :class:`WaitUntilFrame` among them holds
+            back the frames after it.
         frames_to_send_direction: Direction to send frames_to_send. Downstream
             frames are pushed from the beginning of the pipeline, upstream frames
             from the end. Defaults to DOWNSTREAM.
@@ -162,7 +181,9 @@ async def run_test(
 
     Raises:
         AssertionError: If the received frames don't match the expected frame types.
-        TimeoutError: If the pipeline doesn't start within ``start_timeout``.
+        TimeoutError: If the pipeline doesn't start within ``start_timeout``,
+            or a :class:`WaitUntilFrame`'s condition doesn't hold within its
+            timeout.
     """
     observers = observers or []
     # Metrics frames would land among the frames a test checks.
@@ -207,6 +228,10 @@ async def run_test(
             for frame in frames_to_send:
                 if isinstance(frame, SleepFrame):
                     await asyncio.sleep(frame.sleep)
+                elif isinstance(frame, WaitUntilFrame):
+                    async with asyncio.timeout(frame.timeout):
+                        while not frame.condition():
+                            await asyncio.sleep(0.01)
                 else:
                     await worker.queue_frame(frame, frames_to_send_direction)
 

@@ -128,7 +128,7 @@ class VonageFrameSerializer(FrameSerializer):
 
         return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Vonage WebSocket data to Pipecat frames.
 
         Handles conversion of Vonage events to appropriate Pipecat frames.
@@ -139,20 +139,22 @@ class VonageFrameSerializer(FrameSerializer):
             data: The raw WebSocket data from Vonage.
 
         Returns:
-            A Pipecat frame corresponding to the Vonage event, or None if unhandled.
+            The Pipecat frame for the Vonage event, or an empty list if unhandled.
         """
         # Check if this is binary audio data
         if isinstance(data, bytes):
             # Binary message = audio data (16-bit linear PCM)
             audio = await self._resample_audio_in(data)
             if not audio:
-                return None
+                return []
 
-            return InputAudioRawFrame(
-                audio=audio,
-                num_channels=1,  # Vonage uses mono audio
-                sample_rate=self._sample_rate,
-            )
+            return [
+                InputAudioRawFrame(
+                    audio=audio,
+                    num_channels=1,  # Vonage uses mono audio
+                    sample_rate=self._sample_rate,
+                )
+            ]
         else:
             # Text message = JSON event
             try:
@@ -164,32 +166,32 @@ class VonageFrameSerializer(FrameSerializer):
                     logger.debug(
                         f"Vonage WebSocket connected: content-type={message.get('content-type')}"
                     )
-                    return None
+                    return []
                 elif event == "websocket:cleared":
                     logger.debug("Vonage audio buffer cleared")
-                    return None
+                    return []
                 elif event == "websocket:notify":
                     logger.debug(f"Vonage notify event: {message.get('payload')}")
-                    return None
+                    return []
                 elif event == "websocket:dtmf":
                     # Handle DTMF input
                     # Vonage may send digit in different formats, try both
                     digit = message.get("digit") or message.get("dtmf", {}).get("digit")
                     if digit is None:
                         logger.warning(f"DTMF event received but no digit found: {message}")
-                        return None
+                        return []
 
                     digit = str(digit)
                     logger.debug(f"Received DTMF digit: {digit}")
                     try:
-                        return InputDTMFFrame(KeypadEntry(digit))
+                        return [InputDTMFFrame(KeypadEntry(digit))]
                     except ValueError:
                         logger.warning(f"Invalid DTMF digit received: {digit}")
-                        return None
+                        return []
                 else:
                     logger.debug(f"Vonage event: {event}")
-                    return None
+                    return []
 
             except json.JSONDecodeError:
                 logger.warning(f"Failed to parse JSON message from Vonage: {data}")
-                return None
+                return []

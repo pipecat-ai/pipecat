@@ -123,16 +123,23 @@ def _try_instantiate(cls, **overrides):
 _OFFLINE_SERVICES = {
     "pipecat.services.kokoro.tts.KokoroTTSService": (
         [
-            patch("pipecat.services.kokoro.tts._ensure_model_files"),
             patch(
                 "pipecat.services.kokoro.tts.Kokoro",
                 return_value=SimpleNamespace(voices={"af_heart"}),
             ),
         ],
-        lambda cls: {"settings": cls.Settings(voice="af_heart")},
+        # Existing files, so nothing is downloaded.
+        lambda cls: {
+            "settings": cls.Settings(voice="af_heart"),
+            "model_path": __file__,
+            "voices_path": __file__,
+        },
     ),
     "pipecat.services.moonshine.stt.MoonshineSTTService": (
-        [patch("pipecat.services.moonshine.stt.MoonshineSTTService._load", return_value=None)],
+        [
+            patch("pipecat.services.moonshine.stt.get_model_for_language", return_value=("", 0)),
+            patch("pipecat.services.moonshine.stt.Transcriber"),
+        ],
         lambda cls: {},
     ),
     "pipecat.services.whisper.stt.WhisperSTTService": (
@@ -226,18 +233,18 @@ def test_delta_defaults_are_not_given(settings_cls):
 
 @pytest.mark.parametrize("service_cls", ALL_SERVICE_CLASSES, ids=lambda c: c.__qualname__)
 def test_service_settings_complete(service_cls):
-    """After construction, _settings must have no NOT_GIVEN values.
+    """After construction, settings must have no NOT_GIVEN values.
 
     This is what validate_complete() checks in start().  Catching it
     here means we don't need a running pipeline to find missing defaults.
     """
     svc = _instantiate(service_cls)
-    if not hasattr(svc, "_settings"):
-        pytest.skip("Service has no _settings")
-    for f in fields(svc._settings):
+    if not hasattr(svc, "settings"):
+        pytest.skip("Service has no settings")
+    for f in fields(svc.settings):
         if f.name == "extra":
             continue
-        val = getattr(svc._settings, f.name)
+        val = getattr(svc.settings, f.name)
         assert is_given(val), (
-            f"{service_cls.__qualname__}._settings.{f.name} is NOT_GIVEN after construction"
+            f"{service_cls.__qualname__}.settings.{f.name} is NOT_GIVEN after construction"
         )

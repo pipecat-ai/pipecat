@@ -397,8 +397,8 @@ class TestEnvExampleCoverage:
         env_vars = set(re.findall(r'os\.getenv\("([A-Z0-9_]+)"', config_code))
 
         config = ProjectConfig(project_name="test", bot_type="web", **{slot: service.value})
-        ProjectGenerator(config)._generate_env_example(tmp_path)
-        env_example = (tmp_path / ".env.example").read_text()
+        project = ProjectGenerator(config).generate(output_dir=tmp_path, non_interactive=True)
+        env_example = (project / "server" / ".env.example").read_text()
 
         # A variable counts as present whether it is written as a line to fill in
         # or as a commented-out optional line.
@@ -434,8 +434,8 @@ class TestGeneratedServiceCode:
         config = ProjectConfig(
             project_name="test", bot_type="web", mode=mode, **{slot: service.value}
         )
-        ProjectGenerator(config)._generate_bot_file(tmp_path)
-        tree = ast.parse((tmp_path / "bot.py").read_text())
+        project = ProjectGenerator(config).generate(output_dir=tmp_path, non_interactive=True)
+        tree = ast.parse((project / "server" / "bot.py").read_text())
 
         values = [
             node.value

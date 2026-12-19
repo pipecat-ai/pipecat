@@ -6,211 +6,287 @@
 
 """Tests for the Sentry transactions SentryMetrics sends."""
 
-import asyncio
-import time
-from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
-from unittest.mock import ANY, MagicMock, patch
+from datetime import datetime
+from unittest.mock import patch
 
 import pytest
 
 sentry_sdk = pytest.importorskip("sentry_sdk")
 
-from pipecat.processors.metrics import sentry as sentry_metrics  # noqa: E402
+from sentry_sdk.transport import Transport  # noqa: E402
+
+from pipecat.frames.frames import Frame, MetricsFrame, TextFrame  # noqa: E402
+from pipecat.metrics.metrics import TTFBMetricsData  # noqa: E402
+from pipecat.pipeline.worker import PipelineParams  # noqa: E402
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor  # noqa: E402
 from pipecat.processors.metrics.sentry import SentryMetrics  # noqa: E402
-from pipecat.utils.asyncio.task_manager import TaskManager  # noqa: E402
+from pipecat.tests.utils import run_test  # noqa: E402
 
 
-async def _ttfb_transactions(report_only_initial_ttfb: bool, measurements: int) -> MagicMock:
-    """Measure TTFB a number of times and return the patched start_transaction."""
-    with (
-        patch.object(sentry_sdk, "is_initialized", return_value=True),
-        patch.object(
-            sentry_metrics,
-            "_start_transaction",
-            return_value=MagicMock(spec=["finish", "span_id", "name"]),  # a 2.x transaction
-        ) as start_transaction,
-        patch.object(sentry_sdk, "flush"),
+class Transaction:
+    """A sentry-sdk 2.x transaction, which only has finish()."""
+
+    span_id = "span-id"
+    name = "transaction"
+
+    def __init__(self, start_timestamp: float | None, sampled: bool):
+        self.start_timestamp = start_timestamp
+        self.end_timestamp: float | None = None
+        self.sampled = sampled
+        self.finished = 0
+
+    def finish(self, scope=None, end_timestamp: float | None = None):
+        self.finished += 1
+        self.end_timestamp = end_timestamp
+
+
+class Span:
+    """A sentry-sdk 3.x span, which ends with end(); its finish() is deprecated."""
+
+    span_id = "span-id"
+    name = "span"
+
+    def __init__(self, sampled: bool):
+        self.start_timestamp: float | None = None
+        self.end_timestamp: float | None = None
+        self.sampled = sampled
+        self.ended = 0
+        self.finished = 0
+
+    def end(self, end_timestamp: float | None = None):
+        self.ended += 1
+        self.end_timestamp = end_timestamp
+
+    def finish(self):
+        self.finished += 1
+
+
+class SentrySDK:
+    """What both sentry-sdk versions share: initialization and flushing."""
+
+    def __init__(self, initialized: bool = True, sampled: bool = True):
+        self.initialized = initialized
+        self.sampled = sampled
+        self.flushes: list[float | None] = []
+        # (op, name, transaction) for each transaction started, in order.
+        self.started: list[tuple[str, str, Transaction | Span]] = []
+
+    def is_initialized(self) -> bool:
+        return self.initialized
+
+    def flush(self, timeout: float | None = None):
+        self.flushes.append(timeout)
+
+    def ops(self) -> list[tuple[str, str]]:
+        """The (op, name) of each transaction started, in order."""
+        return [(op, name) for op, name, _ in self.started]
+
+
+class SentrySDK2(SentrySDK):
+    """sentry-sdk 2.x, which starts transactions with start_transaction()."""
+
+    def start_transaction(
+        self, *, op: str, name: str, start_timestamp: float | None = None
+    ) -> Transaction:
+        transaction = Transaction(start_timestamp, self.sampled)
+        self.started.append((op, name, transaction))
+        return transaction
+
+
+class SentrySDK3(SentrySDK):
+    """sentry-sdk 3.x, which has no start_transaction() and starts root spans instead."""
+
+    def start_span(self, *, name: str, attributes: dict, parent_span, active: bool) -> Span:
+        assert parent_span is None, "a transaction is a root span"
+        assert active is False, "a transaction must not become the current span"
+        assert list(attributes) == ["sentry.op"]
+        span = Span(self.sampled)
+        self.started.append((attributes["sentry.op"], name, span))
+        return span
+
+
+class SentrySDK31(SentrySDK3):
+    """sentry-sdk 3.1, whose start_span() also takes the span's start."""
+
+    def start_span(self, *, start_timestamp: float | None = None, **kwargs) -> Span:
+        span = super().start_span(**kwargs)
+        span.start_timestamp = start_timestamp
+        return span
+
+
+class MemoryTransport(Transport):
+    """A sentry-sdk transport that keeps the transactions it would send."""
+
+    def __init__(self):
+        super().__init__()
+        self.transactions: list[dict] = []
+
+    def capture_envelope(self, envelope):
+        self.transactions += [
+            item.payload.json for item in envelope.items if item.type == "transaction"
+        ]
+
+
+class TimedProcessor(FrameProcessor):
+    """Measures processing and TTFB for each text frame, reporting to Sentry."""
+
+    def __init__(
+        self, start_time: float | None = None, end_time: float | None = None, cancel: bool = False
     ):
-        metrics = SentryMetrics()
-        metrics.set_processor_name("TestProcessor")
-        await metrics.setup(TaskManager())
-        for _ in range(measurements):
-            await metrics.start_ttfb_metrics(report_only_initial_ttfb=report_only_initial_ttfb)
-            await metrics.stop_ttfb_metrics()
-        await metrics.cleanup()
-    return start_transaction
+        super().__init__(name="TestProcessor", metrics=SentryMetrics())
+        self._start_time = start_time
+        self._end_time = end_time
+        self._cancel = cancel
+
+    def can_generate_metrics(self) -> bool:
+        return True
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TextFrame):
+            await self.start_processing_metrics()
+            await self.start_ttfb_metrics(start_time=self._start_time)
+            if self._cancel:
+                await self.cancel_ttfb_metrics()
+            await self.stop_ttfb_metrics(end_time=self._end_time)
+            await self.stop_processing_metrics()
+        await self.push_frame(frame, direction)
+
+
+async def _run(
+    sdk: SentrySDK, texts: int, report_only_initial_ttfb: bool = False, **measurement
+) -> list[float]:
+    """Run a TimedProcessor on ``texts`` text frames with ``sdk`` as the Sentry SDK."""
+    with patch("pipecat.processors.metrics.sentry.sentry_sdk", sdk):
+        down, _ = await run_test(
+            TimedProcessor(**measurement),
+            frames_to_send=[TextFrame(f"text {i}") for i in range(texts)],
+            pipeline_params=PipelineParams(
+                enable_metrics=True,
+                report_only_initial_ttfb=report_only_initial_ttfb,
+                send_initial_empty_metrics=False,
+            ),
+        )
+    return [
+        data.value
+        for frame in down
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, TTFBMetricsData)
+    ]
+
+
+PROCESSING = ("processing", "Processing for TestProcessor")
+TTFB = ("ttfb", "TTFB for TestProcessor")
+
+SDKS = pytest.mark.parametrize("sdk_class", [SentrySDK2, SentrySDK3], ids=["sdk2", "sdk3"])
 
 
 @pytest.mark.asyncio
-async def test_only_the_initial_ttfb_is_sent_when_only_the_initial_one_is_reported():
-    start_transaction = await _ttfb_transactions(report_only_initial_ttfb=True, measurements=2)
+@SDKS
+async def test_only_the_initial_ttfb_is_sent_when_only_the_initial_one_is_reported(sdk_class):
+    sdk = sdk_class()
 
-    start_transaction.assert_called_once_with(
-        op="ttfb", name="TTFB for TestProcessor", start_timestamp=ANY
-    )
-    start_transaction.return_value.finish.assert_called_once()
+    await _run(sdk, texts=2, report_only_initial_ttfb=True)
 
-
-@pytest.mark.asyncio
-async def test_every_ttfb_is_sent_when_every_one_is_reported():
-    start_transaction = await _ttfb_transactions(report_only_initial_ttfb=False, measurements=2)
-
-    assert start_transaction.call_count == 2
-    assert start_transaction.return_value.finish.call_count == 2
+    assert sdk.ops() == [PROCESSING, TTFB, PROCESSING]
 
 
 @pytest.mark.asyncio
-async def test_ttfb_is_reported_when_sentry_returns_a_span_without_a_name():
-    # sentry-sdk 2.x returns a NoOpSpan, which has no name, with instrumenter="otel".
-    no_op_span = MagicMock(spec=["finish", "span_id"])
-    with (
-        patch.object(sentry_sdk, "is_initialized", return_value=True),
-        patch.object(sentry_metrics, "_start_transaction", return_value=no_op_span),
-        patch.object(sentry_sdk, "flush"),
-    ):
-        metrics = await _sentry_metrics()
-        await metrics.start_ttfb_metrics(report_only_initial_ttfb=False)
-        frame = await metrics.stop_ttfb_metrics()
-        await metrics.cleanup()
+@SDKS
+async def test_every_ttfb_is_sent_when_every_one_is_reported(sdk_class):
+    sdk = sdk_class()
 
-    assert frame is not None
-    no_op_span.finish.assert_called_once()
+    await _run(sdk, texts=2)
+
+    assert sdk.ops() == [PROCESSING, TTFB, PROCESSING, TTFB]
 
 
-def test_start_transaction_uses_start_transaction_on_sentry_sdk_2():
-    with patch.object(sentry_metrics, "sentry_sdk") as sdk:
-        tx = sentry_metrics._start_transaction(op="ttfb", name="TTFB for TestProcessor")
+@pytest.mark.asyncio
+async def test_sentry_sdk_2_transactions_are_finished_and_flushed():
+    sdk = SentrySDK2()
 
-    sdk.start_transaction.assert_called_once_with(
-        op="ttfb", name="TTFB for TestProcessor", start_timestamp=None
-    )
-    assert tx is sdk.start_transaction.return_value
+    await _run(sdk, texts=1)
 
-
-def test_start_transaction_uses_an_inactive_root_span_on_sentry_sdk_3():
-    sdk = MagicMock(spec=["start_span"])  # sentry-sdk 3 has no start_transaction
-    with patch.object(sentry_metrics, "sentry_sdk", sdk):
-        tx = sentry_metrics._start_transaction(op="ttfb", name="TTFB for TestProcessor")
-
-    sdk.start_span.assert_called_once_with(
-        name="TTFB for TestProcessor",
-        attributes={"sentry.op": "ttfb"},
-        parent_span=None,
-        active=False,
-    )
-    assert tx is sdk.start_span.return_value
+    assert [transaction.finished for _, _, transaction in sdk.started] == [1, 1]
+    assert sdk.flushes == [5.0]
 
 
-def test_start_transaction_passes_the_start_to_a_sentry_sdk_3_1_span():
-    sdk = MagicMock(spec=["start_span", "traces"])  # sentry-sdk 3 has no start_transaction
-    sdk.traces.start_span = lambda *, name, attributes, parent_span, active, start_timestamp: None
-    with patch.object(sentry_metrics, "sentry_sdk", sdk):
-        sentry_metrics._start_transaction(op="ttfb", name="TTFB", start_timestamp=1.5)
+@pytest.mark.asyncio
+async def test_sentry_sdk_3_spans_are_ended_not_finished_and_flushed():
+    sdk = SentrySDK3()
 
-    sdk.start_span.assert_called_once_with(
-        name="TTFB",
-        attributes={"sentry.op": "ttfb"},
-        parent_span=None,
-        active=False,
-        start_timestamp=1.5,
-    )
+    await _run(sdk, texts=1)
+
+    assert [(span.ended, span.finished) for _, _, span in sdk.started] == [(1, 0), (1, 0)]
+    assert sdk.flushes == [5.0]
 
 
-def test_start_transaction_sets_the_start_of_a_sentry_sdk_3_0_span():
-    sdk = MagicMock(spec=["start_span", "traces"])  # sentry-sdk 3 has no start_transaction
-    sdk.traces.start_span = lambda *, name, attributes, parent_span, active: None
-    with patch.object(sentry_metrics, "sentry_sdk", sdk):
-        span = sentry_metrics._start_transaction(op="ttfb", name="TTFB", start_timestamp=1.5)
+@pytest.mark.asyncio
+async def test_nothing_is_sent_when_sentry_is_not_initialized():
+    sdk = SentrySDK2(initialized=False)
 
-    assert span._start_timestamp == datetime.fromtimestamp(1.5, UTC)
+    await _run(sdk, texts=1)
 
-
-def test_end_transaction_finishes_a_sentry_sdk_2_transaction():
-    tx = MagicMock(spec=["finish"])
-    sentry_metrics._end_transaction(tx, 2.5)
-
-    tx.finish.assert_called_once_with(end_timestamp=2.5)
+    assert sdk.started == []
+    assert sdk.flushes == []
 
 
-def test_end_transaction_ends_a_sentry_sdk_3_span():
-    span = MagicMock(spec=["end", "finish"])  # finish() is deprecated on 3.x
-    sentry_metrics._end_transaction(span, 2.5)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk_class", [SentrySDK2, SentrySDK31], ids=["sdk2", "sdk3.1"])
+@pytest.mark.parametrize(
+    "start_time, end_time", [(None, None), (0.0, None), (1.0, 1.5)], ids=["now", "zero", "given"]
+)
+async def test_the_ttfb_transaction_spans_the_reported_ttfb(sdk_class, start_time, end_time):
+    sdk = sdk_class()
 
-    span.end.assert_called_once_with(end_timestamp=2.5)
-    span.finish.assert_not_called()
+    [ttfb] = await _run(sdk, texts=1, start_time=start_time, end_time=end_time)
+
+    [transaction] = [transaction for op, _, transaction in sdk.started if op == "ttfb"]
+    assert transaction.end_timestamp - transaction.start_timestamp == ttfb
+    if end_time:
+        assert (transaction.start_timestamp, transaction.end_timestamp) == (start_time, end_time)
 
 
-@pytest.fixture
-def sentry_envelopes():
-    """Run a real sentry-sdk client whose transport keeps envelopes in memory."""
-    envelopes = []
-
-    class InMemoryTransport(sentry_sdk.Transport):
-        def capture_envelope(self, envelope):
-            envelopes.append(envelope)
-
-    sentry_sdk.init(
-        dsn="https://key@example.com/1",
-        transport=InMemoryTransport,
+@pytest.mark.asyncio
+@pytest.mark.skipif(not hasattr(sentry_sdk, "start_transaction"), reason="reads 2.x transactions")
+async def test_a_real_client_sends_the_reported_ttfb():
+    transport = MemoryTransport()
+    client = sentry_sdk.Client(
+        dsn="https://key@example.invalid/1",
         traces_sample_rate=1.0,
+        transport=transport,
         default_integrations=False,
+        auto_enabling_integrations=False,
     )
-    yield envelopes
-    sentry_sdk.get_client().close()
-    sentry_sdk.get_global_scope().set_client(None)
+    sentry_sdk.get_global_scope().set_client(client)
+    try:
+        assert await _run(sentry_sdk, texts=1, start_time=1.0, end_time=1.5) == [0.5]
+    finally:
+        sentry_sdk.get_global_scope().set_client(None)
+        client.close()
 
-
-def _intervals(envelopes) -> list[tuple[float, float]]:
-    """Return the start and end of each transaction (sentry-sdk 2.x) or span (3.x) sent."""
-    intervals = []
-    for item in (item for envelope in envelopes for item in envelope.items):
-        payload = item.payload.json
-        if item.type == "transaction":
-            start = datetime.fromisoformat(payload["start_timestamp"]).timestamp()
-            intervals.append((start, datetime.fromisoformat(payload["timestamp"]).timestamp()))
-        elif item.type == "span":
-            intervals += [
-                (span["start_timestamp"], span["end_timestamp"]) for span in payload["items"]
-            ]
-    return intervals
-
-
-async def _sentry_metrics() -> SentryMetrics:
-    metrics = SentryMetrics()
-    metrics.set_processor_name("TestProcessor")
-    await metrics.setup(TaskManager())
-    return metrics
+    [transaction] = [t for t in transport.transactions if t["contexts"]["trace"]["op"] == "ttfb"]
+    start, end = (
+        datetime.fromisoformat(transaction[key]).timestamp()
+        for key in ("start_timestamp", "timestamp")
+    )
+    assert (start, end) == (1.0, 1.5)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("end_offset", [0.5, None], ids=["start and end", "start only"])
-async def test_ttfb_transaction_spans_the_reported_interval(sentry_envelopes, end_offset):
-    # Transactions end in the executor; keep its one worker busy so a late end shows.
-    loop = asyncio.get_running_loop()
-    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
-    metrics = await _sentry_metrics()
-    start = time.time() - 1.0
-    await metrics.start_ttfb_metrics(start_time=start, report_only_initial_ttfb=False)
-    end_time = None if end_offset is None else start + end_offset
-    busy = loop.run_in_executor(None, time.sleep, 0.2)
-    frame = await metrics.stop_ttfb_metrics(end_time=end_time)
-    await metrics.cleanup()
-    await busy
+@pytest.mark.parametrize(
+    "measurement",
+    [{"start_time": 2.0, "end_time": 1.0}, {"cancel": True}],
+    ids=["refused", "cancelled"],
+)
+@pytest.mark.parametrize(
+    "sampled, ended", [(True, 0), (False, 1)], ids=["sampled-dropped", "unsampled-ended"]
+)
+async def test_no_transaction_is_sent_for_a_ttfb_that_is_not_reported(measurement, sampled, ended):
+    sdk = SentrySDK3(sampled=sampled)
 
-    [interval] = _intervals(sentry_envelopes)
-    assert interval == pytest.approx((start, start + frame.data[0].value), abs=1e-3)
+    assert await _run(sdk, texts=1, **measurement) == []
 
-
-@pytest.mark.asyncio
-async def test_no_transaction_is_sent_for_a_ttfb_that_is_not_reported(sentry_envelopes):
-    metrics = await _sentry_metrics()
-    # Refused: the end predates the start.
-    await metrics.start_ttfb_metrics(report_only_initial_ttfb=False)
-    await metrics.stop_ttfb_metrics(end_time=time.time() - 1.0)
-    await metrics.start_ttfb_metrics(report_only_initial_ttfb=False)
-    await metrics.cancel_ttfb_metrics()
-    await metrics.stop_ttfb_metrics()
-    await metrics.cleanup()
-
-    assert _intervals(sentry_envelopes) == []
+    [span] = [span for op, _, span in sdk.started if op == "ttfb"]
+    assert span.ended == ended
