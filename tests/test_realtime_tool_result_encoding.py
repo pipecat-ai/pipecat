@@ -176,22 +176,6 @@ class TestAzureVoiceLiveToolResultEncoding(
             endpoint="https://my-resource.services.ai.azure.com", api_key="test"
         )
 
-    async def _sent_output(self, result) -> str:
-        """The output the service sends for a function call's result the context records."""
-        self.context.add_message(
-            {"role": "tool", "tool_call_id": "call_123", "content": json.dumps(result)}
-        )
-        await self.service.process_frame(
-            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
-        )
-        (item,) = [
-            e["item"]
-            for e in self.socket.sent
-            if e.get("item", {}).get("type") == "function_call_output"
-        ]
-        self.assertEqual(item["call_id"], "call_123")
-        return item["output"]
-
 
 class TestXAIRealtimeToolResultEncoding(
     RealtimeToolResultEncodingTests, unittest.IsolatedAsyncioTestCase

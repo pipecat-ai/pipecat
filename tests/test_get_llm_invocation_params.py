@@ -87,7 +87,6 @@ from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.adapters.llm.services.anthropic_adapter import AnthropicLLMAdapter
 from pipecat.adapters.llm.services.aws_nova_sonic_adapter import AWSNovaSonicLLMAdapter
-from pipecat.adapters.llm.services.azure_voice_live_adapter import AzureVoiceLiveLLMAdapter
 from pipecat.adapters.llm.services.bedrock_adapter import AWSBedrockLLMAdapter
 from pipecat.adapters.llm.services.deepseek_adapter import DeepSeekLLMAdapter
 from pipecat.adapters.llm.services.gemini_adapter import (
@@ -97,7 +96,6 @@ from pipecat.adapters.llm.services.gemini_adapter import (
 )
 from pipecat.adapters.llm.services.gemini_live_adapter import GeminiLiveLLMAdapter
 from pipecat.adapters.llm.services.grok_realtime_adapter import GrokRealtimeLLMAdapter
-from pipecat.adapters.llm.services.inworld_realtime_adapter import InworldRealtimeLLMAdapter
 from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMAdapter
 from pipecat.adapters.llm.services.open_ai_realtime_adapter import OpenAIRealtimeLLMAdapter
 from pipecat.adapters.llm.services.open_ai_responses_adapter import OpenAIResponsesLLMAdapter
@@ -3681,8 +3679,8 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    async def test_developer_message_becomes_user(self):
-        """Developer message is converted to user, not extracted as system instruction."""
+    async def test_developer_message_becomes_a_system_item(self):
+        """A developer message opening the context is an item, not the system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
@@ -3691,11 +3689,10 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
-        # Developer converted to user, then packed with the other user message
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["system", "user"])
 
-    async def test_subsequent_developer_message_becomes_user(self):
-        """Non-initial developer message is converted to user."""
+    async def test_subsequent_developer_message_becomes_a_system_item(self):
+        """A developer message after the system instruction is a system item."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "developer", "content": "Extra context."},
@@ -3704,8 +3701,7 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
-        # Developer message converted to user
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["system"])
 
     async def test_empty_messages(self):
         """Empty messages list returns empty."""
@@ -3732,7 +3728,7 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(params["system_instruction"], "Be concise.")
 
     async def test_both_system_instruction_and_developer_message_no_warning(self):
-        """system_instruction + initial developer message: no warning, developer becomes user."""
+        """system_instruction + initial developer message: no warning."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
@@ -3760,26 +3756,6 @@ class TestOpenAIRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(params["system_instruction"], "Be concise.")
 
 
-class TestRealtimePackedHistoryKeepsNonAscii(unittest.IsolatedAsyncioTestCase):
-    async def test_packed_history_is_not_escaped(self):
-        """Multi-message history packed into one text item keeps non-ASCII text readable."""
-        for cls in (
-            OpenAIRealtimeLLMAdapter,
-            GrokRealtimeLLMAdapter,
-            InworldRealtimeLLMAdapter,
-            AzureVoiceLiveLLMAdapter,
-        ):
-            with self.subTest(adapter=cls.__name__):
-                messages: list[LLMStandardMessage] = [
-                    {"role": "user", "content": "मेरा ऑर्डर कहाँ है?"},
-                    {"role": "assistant", "content": "आपका ऑर्डर कल पहुँचेगा।"},
-                ]
-                params = await cls().get_llm_invocation_params(LLMContext(messages=messages))
-                text = params["messages"][0].content[0].text
-                self.assertIn("मेरा ऑर्डर कहाँ है?", text)
-                self.assertIn("आपका ऑर्डर कल पहुँचेगा।", text)
-
-
 class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.adapter = GrokRealtimeLLMAdapter()
@@ -3796,8 +3772,8 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["system_instruction"], "You are helpful.")
         self.assertEqual(len(params["messages"]), 1)
 
-    async def test_developer_message_becomes_user(self):
-        """Developer message is converted to user, not extracted as system instruction."""
+    async def test_developer_message_becomes_a_user_item(self):
+        """A developer message opening the context is an item, not the system instruction."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
@@ -3806,11 +3782,10 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertIsNone(params["system_instruction"])
-        # Developer converted to user, then packed with the other user message
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["user", "user"])
 
-    async def test_subsequent_developer_message_becomes_user(self):
-        """Non-initial developer message is converted to user."""
+    async def test_subsequent_developer_message_becomes_a_user_item(self):
+        """A developer message after the system instruction is a user item."""
         messages: list[LLMStandardMessage] = [
             {"role": "system", "content": "You are helpful."},
             {"role": "developer", "content": "Extra context."},
@@ -3819,7 +3794,7 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         params = await self.adapter.get_llm_invocation_params(context)
 
         self.assertEqual(params["system_instruction"], "You are helpful.")
-        self.assertEqual(len(params["messages"]), 1)
+        self.assertEqual([item.role for item in params["messages"]], ["user"])
 
     async def test_empty_messages(self):
         """Empty messages list returns empty."""
@@ -3846,7 +3821,7 @@ class TestGrokRealtimeGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["system_instruction"], "Be concise.")
 
     async def test_both_system_instruction_and_developer_message_no_warning(self):
-        """system_instruction + initial developer message: no warning, developer becomes user."""
+        """system_instruction + initial developer message: no warning."""
         messages: list[LLMStandardMessage] = [
             {"role": "developer", "content": "Extra context."},
             {"role": "user", "content": "Hello"},
