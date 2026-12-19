@@ -17,15 +17,23 @@ from pipecat.frames.frames import (
     EndWorkerFrame,
     ErrorFrame,
     Frame,
+    InterruptionFrame,
     LLMContextSummaryRequestFrame,
     LLMContextSummaryResultFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMSummarizeContextFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMAssistantAggregator,
+    LLMAssistantAggregatorParams,
+)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import LLMService
 from pipecat.services.settings import LLMSettings
-from pipecat.tests.utils import run_test
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.context.llm_context_summarization import (
     LLMAutoContextSummarizationConfig,
     LLMContextSummarizationConfig,
@@ -1062,6 +1070,104 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsNotNone(request_frame)
         self.assertIsInstance(request_frame, LLMContextSummaryRequestFrame)
+
+        await summarizer.cleanup()
+
+    def _create_assistant_aggregator(self, context, config):
+        return LLMAssistantAggregator(
+            context,
+            params=LLMAssistantAggregatorParams(
+                enable_auto_context_summarization=True,
+                auto_context_summarization_config=config,
+            ),
+        )
+
+    async def test_interruption_keeps_dedicated_llm_summary(self):
+        """Test that an interruption does not restart a dedicated LLM summary."""
+        dedicated_llm = LLMService()
+        calls = 0
+
+        async def slow_inference(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.5)
+            return f"Summary {calls}"
+
+        dedicated_llm.run_inference = slow_inference
+
+        context, config = self._create_context_and_config(dedicated_llm)
+        aggregator = self._create_assistant_aggregator(context, config)
+
+        frames_to_send = [
+            LLMFullResponseStartFrame(),
+            LLMFullResponseEndFrame(),
+            SleepFrame(sleep=0.05),
+            InterruptionFrame(),
+            LLMFullResponseStartFrame(),
+            LLMFullResponseEndFrame(),
+            SleepFrame(sleep=0.8),
+        ]
+        await run_test(aggregator, frames_to_send=frames_to_send)
+
+        self.assertEqual(calls, 1)
+        self.assertIn("Summary 1", context.messages[0]["content"])
+
+    async def test_end_frame_cancels_dedicated_llm_summary(self):
+        """Test that ending the pipeline cancels a dedicated LLM summary."""
+        dedicated_llm = LLMService()
+        cancelled = False
+
+        async def slow_inference(*args, **kwargs):
+            nonlocal cancelled
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            return "Summary"
+
+        dedicated_llm.run_inference = slow_inference
+
+        context, config = self._create_context_and_config(dedicated_llm)
+        aggregator = self._create_assistant_aggregator(context, config)
+
+        frames_to_send = [
+            LLMFullResponseStartFrame(),
+            LLMFullResponseEndFrame(),
+            SleepFrame(sleep=0.05),
+        ]
+        await run_test(aggregator, frames_to_send=frames_to_send)
+
+        self.assertTrue(cancelled)
+
+    async def test_interruption_unblocks_pipeline_summary_after_dedicated_llm_summary(self):
+        """Test that a finished dedicated LLM summary leaves pipeline requests interruptible."""
+        from pipecat.processors.aggregators.llm_context_summarizer import LLMContextSummarizer
+
+        dedicated_llm = LLMService()
+        dedicated_llm.run_inference = AsyncMock(return_value="Dedicated summary")
+
+        context, _ = self._create_context_and_config(dedicated_llm)
+        config = LLMAutoContextSummarizationConfig(max_context_tokens=20)
+        summarizer = LLMContextSummarizer(context=context, config=config)
+        await summarizer.setup(frame_processor_setup(self.task_manager))
+
+        requests = []
+
+        @summarizer.event_handler("on_request_summarization")
+        async def on_request_summarization(summarizer, frame):
+            requests.append(frame)
+
+        await summarizer.process_frame(
+            LLMSummarizeContextFrame(config=LLMContextSummaryConfig(llm=dedicated_llm))
+        )
+        await self._summaries_done()
+
+        await summarizer.process_frame(LLMFullResponseStartFrame())
+        self.assertEqual(len(requests), 1)
+        await summarizer.process_frame(InterruptionFrame())
+        await summarizer.process_frame(LLMFullResponseStartFrame())
+        self.assertEqual(len(requests), 2)
 
         await summarizer.cleanup()
 
