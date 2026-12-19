@@ -17,6 +17,7 @@ part: they come from a live run, not from what was said.
 import json
 from dataclasses import dataclass
 
+from pipecat.evals.conversation import check_conversation
 from pipecat.evals.judge import EvalJudge, JudgeVerdict
 from pipecat.evals.results import EvalSimulationMetricScore, EvalSimulationTurnVerdict, EvalTrace
 from pipecat.evals.simulation import EvalRubric, EvalSimulationMetric, EvalSimulationScenario
@@ -99,7 +100,12 @@ class EvalSimulationJudge:
 
         Returns:
             The verdict on the goal and the criterion metrics' outcomes.
+
+        Raises:
+            ValueError: If a message is not one a conversation file holds, so
+                the judge would decide without it.
         """
+        check_conversation(messages)
         if self._judge is not None:
             return await self._ask(self._judge, messages)
         judge = self._build_judge()
