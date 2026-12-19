@@ -399,8 +399,11 @@ def is_silence(pcm_bytes: bytes) -> bool:
         (SPEAKING_THRESHOLD) is set well below typical speech levels to
         reliably detect silence vs. speech.
     """
-    # Convert raw audio bytes to a NumPy array of int16 samples
-    audio_data = np.frombuffer(pcm_bytes, dtype=np.int16)
+    # Convert raw audio bytes to a NumPy array of int16 samples, dropping a
+    # trailing partial sample. Audio with no complete sample is silence.
+    audio_data = np.frombuffer(pcm_bytes, dtype=np.int16, count=len(pcm_bytes) // 2)
+    if audio_data.size == 0:
+        return True
 
     # Check the maximum absolute amplitude in the frame
     max_value = np.abs(audio_data.astype(np.int32)).max()
