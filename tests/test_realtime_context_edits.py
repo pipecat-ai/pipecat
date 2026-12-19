@@ -27,6 +27,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from loguru import logger
 
 from pipecat.frames.frames import (
@@ -34,6 +35,7 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
+    InputImageRawFrame,
     LLMContextFrame,
     LLMContextRealtimeAttachFrame,
     LLMContextRealtimeMessageWrittenFrame,
@@ -44,15 +46,19 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     TTSTextFrame,
 )
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallParams
+from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
 SESSION_UPDATED = {"type": "session.updated", "event_id": "ev_session", "session": {}}
+
 RESPONSE = {"id": "resp_1", "object": "realtime.response", "status": "completed", "output": []}
+
 RESPONSE_DONE = {"type": "response.done", "event_id": "ev_done", "response": RESPONSE}
 
 
@@ -331,6 +337,34 @@ class ProviderRemovalTests:
 
         self.assertIn("What's the weather?", items)
         self.assertIn("The order has shipped.", items)
+
+    async def test_an_append_while_the_conversation_is_being_set_up_goes_in_as_an_item(self):
+        # Setting the conversation up ends with a session update. A message appended while
+        # the service is sending that update came too late for the items the set-up sent.
+        sending_session_update = asyncio.Event()
+        session_update_may_finish = asyncio.Event()
+        send = self.socket.send
+
+        async def hold_the_session_update(message: str):
+            if json.loads(message)["type"] == "session.update":
+                sending_session_update.set()
+                await session_update_may_finish.wait()
+            await send(message)
+
+        self.socket.send = hold_the_session_update
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+        set_up = asyncio.create_task(self._process(LLMContextFrame(context=context)))
+        await asyncio.wait_for(sending_session_update.wait(), timeout=5)
+
+        await self._process(
+            LLMMessagesAppendFrame(
+                messages=[{"role": "developer", "content": "The order has shipped."}]
+            )
+        )
+        session_update_may_finish.set()
+        await set_up
+
+        self.assertIn("The order has shipped.", json.dumps(self._created_items()))
 
     async def test_an_update_deletes_the_item_of_a_message_it_removes(self):
         question = {"role": "user", "content": "What's the weather?"}
@@ -1162,6 +1196,188 @@ class TestGrokRealtimeContextEdits(unittest.IsolatedAsyncioTestCase):
         await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
 
         self.assertEqual([e["type"] for e in self._sent()], ["response.create"])
+
+
+class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
+    """The Gemini Live API only adds to the end of its conversation.
+
+    An edit that removes a message, or adds one anywhere else, changes the
+    context only.
+    """
+
+    async def asyncSetUp(self):
+        pytest.importorskip("google.genai")
+        from tests.gemini_live_helpers import FakeLiveAPI, LivePipeline
+
+        live = FakeLiveAPI()
+        self.pipeline = LivePipeline(live.service())
+        await self.enterAsyncContext(self.pipeline.running())
+        await live.connected()
+        self.session = live.session
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _process(self, frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        await self.pipeline.send(frame, direction=direction)
+
+    async def _start_session(self, context: LLMContext):
+        """Run the session's first context frame."""
+        await self._process(LLMContextFrame(context=context))
+        self.session.sent.clear()
+
+    async def test_an_update_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesUpdateFrame(messages=[])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self.session.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't remove messages", warning)
+
+    async def test_a_transform_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesTransformFrame(
+            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
+        )
+        await self._process(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.assertEqual(self.session.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can only add messages at the end", warning)
+
+    async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+
+        (sent,) = self.session.client_contents()
+        self.assertIn("The user is in Lisbon.", str(sent["turns"]))
+        self.assertFalse(sent["turn_complete"])
+        self.assertEqual([w for w in self.warnings if "changes the context only" in w], [])
+
+    async def test_an_appended_message_goes_in_on_the_side_its_role_names(self):
+        await self._start_session(LLMContext([{"role": "user", "content": "What's the weather?"}]))
+
+        await self._process(
+            LLMMessagesAppendFrame(
+                messages=[
+                    {"role": "assistant", "content": "It's sunny."},
+                    {"role": "developer", "content": "The user is in Lisbon."},
+                    {"role": "user", "content": "And tomorrow?"},
+                ]
+            )
+        )
+
+        (sent,) = self.session.client_contents()
+        self.assertEqual(
+            [(turn["role"], turn["parts"][0]["text"]) for turn in sent["turns"]],
+            [
+                ("model", "It's sunny."),
+                ("user", "The user is in Lisbon."),
+                ("user", "And tomorrow?"),
+            ],
+        )
+
+    async def test_an_update_ahead_of_the_first_context_is_in_the_session_it_starts(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+
+        for frame in (
+            LLMContextRealtimeAttachFrame(context=context),
+            LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
+            LLMContextFrame(context=context),
+        ):
+            await self._process(frame)
+
+        (sent,) = self.session.client_contents()
+        turns = str(sent["turns"])
+        self.assertIn("What's the time?", turns)
+        self.assertNotIn("What's the weather?", turns)
+
+    async def test_an_update_that_asks_to_run_is_answered_when_the_aggregator_asks(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        context = LLMContext([question])
+        await self._start_session(context)
+        note = {"role": "user", "content": "And tomorrow?"}
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note], run_llm=True))
+        self.session.sent.clear()
+
+        await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
+
+        self.assertEqual(self.session.client_contents(), [{"turn_complete": True}])
+
+    async def test_an_update_that_changes_the_context_only_is_not_answered(self):
+        """The Live API can't remove a message, so the session has nothing new to answer."""
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+        await self._start_session(context)
+        await self._process(LLMMessagesUpdateFrame(messages=[], run_llm=True))
+
+        await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
+
+        self.assertEqual(self.session.client_contents(), [])
+        (warning,) = self.warnings
+        self.assertIn("changes the context only", warning)
+
+
+class TestOpenAIRealtimeContextEdits(
+    ProviderRemovalTests,
+    SetUpItemPerMessageTests,
+    ProviderInsertionTests,
+    unittest.IsolatedAsyncioTestCase,
+):
+    module = "pipecat.services.openai.realtime.llm"
+    refused_change_error_codes = (
+        "item_delete_invalid_item_id",
+        "item_create_invalid_previous_item_id",
+    )
+
+    def _build_service(self):
+        return OpenAIRealtimeLLMService(api_key="test")
+
+    async def test_an_update_removes_a_function_calls_intermediate_result_with_the_call(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._set_up_conversation([question])
+        call_messages = await self._model_calls_a_function()
+        await self._function_returns("looking", is_final=False)
+        await self._function_returns("sunny")
+        progress_item_id, output_item_id = self._created_item_ids()
+        self.socket.sent.clear()
+        progress = async_tool_messages.build_intermediate_result_message("call_1", "looking")
+        self.context.add_messages([*call_messages, progress])
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), ["item_call", progress_item_id, output_item_id])
+
+    async def test_a_camera_frame_the_service_sent_is_not_taken_for_an_unrecorded_turn(self):
+        # The service sends a camera frame as a user item, and the API reports it back as
+        # added. An update that removes the conversation's last message deletes what the
+        # user said that the context has yet to record, and must leave the camera frame.
+        question = {"role": "user", "content": "What's the weather?"}
+        answer = {"role": "assistant", "content": "It's sunny."}
+        _, answer_item_id = await self._set_up_conversation([question, answer])
+        await self._process(InputImageRawFrame(image=bytes(12), size=(2, 2), format="RGB"))
+        (camera_item,) = self._created_items()
+        self.socket.sent.clear()
+        await self._api_reports_an_item(camera_item)
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question]))
+
+        self.assertEqual(self._deleted_item_ids(), [answer_item_id])
+
+    async def test_the_text_of_a_text_reply_names_the_item_the_api_holds_it_in(self):
+        await self._api_sends_reply_text("response.output_text.delta")
+
+        (llm_text,) = self._pushed(LLMTextFrame)
+        self.assertEqual(llm_text.llm_provider_item_id, "item_reply")
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMMessagesAppendFrame,
+    LLMMessagesUpdateFrame,
     LLMUpdateSettingsFrame,
     StartFrame,
     TTSAudioRawFrame,
@@ -674,8 +675,11 @@ async def test_a_tool_result_is_created_right_after_its_call(voice_agent):
     service.register_function("f", f)
     async with _running(service) as run:
         connection = voice_agent.connection
-        await run.send(LLMContextFrame(context=LLMContext()))
+        context = LLMContext()
+        await run.send(LLMContextFrame(context=context))
         await connection.receive(
+            SESSION_CREATED,
+            SESSION_UPDATED,
             {
                 "type": "conversation.item.created",
                 "previous_item_id": "user_1",
@@ -702,6 +706,26 @@ async def test_a_tool_result_is_created_right_after_its_call(voice_agent):
         assert event["item"]["type"] == "function_call_output"
         assert event["item"]["call_id"] == "call_1"
         assert json.loads(event["item"]["output"]) == {"ok": True}
+
+        # The output is one of the call's items, so an edit that removes the call deletes it too.
+        context.add_messages(
+            [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "f", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": '{"ok": true}'},
+            ]
+        )
+        await run.send(LLMMessagesUpdateFrame(messages=[]))
+        deleted = [e["item_id"] for e in connection.of("conversation.item.delete")]
+        assert deleted == ["fc_1", event["item"]["id"]]
 
 
 @pytest.mark.asyncio
@@ -985,6 +1009,59 @@ async def test_a_session_ending_between_replies_restores_the_conversation_only(v
         assert [(i["role"], i["content"][0]["text"]) for i in items] == [("user", "My mug broke.")]
         assert second.of("response.create") == []  # no reply was cut short
         assert run.errors == []
+
+
+@pytest.mark.asyncio
+async def test_a_restored_conversation_has_a_message_the_context_has_yet_to_record(voice_agent):
+    async with _recorded_backoff(), _running(_service()) as run:
+        first = voice_agent.connection
+        context = LLMContext(messages=[{"role": "user", "content": "My mug broke."}])
+        await run.send(LLMContextFrame(context=context))
+        await first.receive(
+            SESSION_CREATED,
+            SESSION_UPDATED,
+            {"type": "response.done", "response": {"id": "r1", "status": "completed"}},
+        )
+        # The session ends before the assistant aggregator records the appended message.
+        await run.send(
+            LLMMessagesAppendFrame(
+                messages=[{"role": "developer", "content": "The order has shipped."}]
+            )
+        )
+        first.hang_up()
+        await _wait_until(lambda: len(voice_agent.connections) == 2)
+
+        second = voice_agent.connection
+        await second.receive(SESSION_CREATED, SESSION_UPDATED)
+        items = [e["item"] for e in second.of("conversation.item.create")]
+        assert [i["content"][0]["text"] for i in items] == [
+            "My mug broke.",
+            "The order has shipped.",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_an_update_deletes_the_item_of_a_restored_message_it_removes(voice_agent):
+    async with _recorded_backoff(), _running(_service()) as run:
+        first = voice_agent.connection
+        context = LLMContext(messages=[{"role": "user", "content": "My mug broke."}])
+        await run.send(LLMContextFrame(context=context))
+        await first.receive(
+            SESSION_CREATED,
+            SESSION_UPDATED,
+            {"type": "response.done", "response": {"id": "r1", "status": "completed"}},
+        )
+        first.hang_up()
+        await _wait_until(lambda: len(voice_agent.connections) == 2)
+
+        second = voice_agent.connection
+        await second.receive(SESSION_CREATED, SESSION_UPDATED)
+        (restored,) = second.of("conversation.item.create")
+
+        await run.send(LLMMessagesUpdateFrame(messages=[]))
+
+        (deleted,) = second.of("conversation.item.delete")
+        assert deleted["item_id"] == restored["item"]["id"]
 
 
 @pytest.mark.asyncio
