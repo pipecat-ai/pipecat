@@ -403,10 +403,10 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
         turn always comes before its proposed end, and a turn Omnio dropped
         has none.
 
-        ``is_realtime_service`` is left off on purpose: the aggregators'
-        realtime mode defers the user-message write until the assistant
-        responds, and that would place tool calls ahead of the user message
-        that caused them.
+        The frame's ``kind`` is left as a cascade LLM's on purpose: for a
+        realtime service the aggregators defer the user-message write until
+        the assistant responds, and that would place tool calls ahead of the
+        user message that caused them.
         """
         return LLMServiceMetadataFrame(
             service_name=self.name,
