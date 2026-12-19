@@ -1169,6 +1169,7 @@ class SegmentedSTTService(STTService):
         self._wave = None
         self._speech_buffer = SpeechSegmentBuffer()
         self._segment_resampler = create_file_resampler()
+        self._input_resampler_rates: tuple[int, int] | None = None
         # Numbers the user's speech segments, so a transcript can tell whether
         # its segment is still the latest.
         self._segment_count = 0
@@ -1302,7 +1303,8 @@ class SegmentedSTTService(STTService):
         if not self.is_usable:
             return
 
-        pcm = segment + self._trailing_silence()
+        tail = await self._send_resampler.flush()
+        pcm = segment + tail + self._trailing_silence()
 
         # The padded segment is what the provider receives, so it is what
         # usage measures. Usage is reported before transcription so tracing
@@ -1380,8 +1382,9 @@ class SegmentedSTTService(STTService):
         Continuously buffers audio, growing the buffer while user is speaking and
         maintaining a small buffer when not speaking to account for VAD delay.
 
-        If the service is muted, the frame is dropped. If the frame has a
-        user_id, it is stored for later use in transcription.
+        If the service is muted, the frame is dropped. Audio at another sample
+        rate is resampled to :attr:`send_sample_rate` before buffering. If the
+        frame has a user_id, it is stored for later use in transcription.
 
         Args:
             frame: The audio frame to process.
@@ -1397,7 +1400,28 @@ class SegmentedSTTService(STTService):
         else:
             self._user_id = ""
 
-        self._speech_buffer.append(frame.audio)
+        if not frame.audio:
+            return
+
+        # A stream resampler converts from one pair of rates, so switching
+        # rates flushes any buffered tail before starting a new resampler.
+        rates = (frame.sample_rate, self.send_sample_rate)
+        if rates != self._input_resampler_rates:
+            if self._input_resampler_rates is not None:
+                tail = await self._send_resampler.flush()
+                if tail:
+                    self._speech_buffer.append(tail)
+            if frame.sample_rate != self.send_sample_rate:
+                self._send_resampler = create_stream_resampler()
+                self._input_resampler_rates = rates
+            else:
+                self._input_resampler_rates = None
+
+        audio = await self._resample_audio_frame(frame)
+        if not audio:
+            return
+
+        self._speech_buffer.append(audio)
 
 
 class WebsocketSTTService(STTService, WebsocketService):
