@@ -388,6 +388,16 @@ async def test_deprecated_region_is_sent_as_query_parameter_to_a_set_url(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("service_kwargs", [{}, {"url": "https://eu.api.gladia.io/v2/live"}])
+async def test_empty_deprecated_region_keeps_the_eu_address(monkeypatch, service_kwargs):
+    with pytest.warns(DeprecationWarning, match="region"):
+        request = await _init_request(monkeypatch, region="", **service_kwargs)
+
+    assert request.url == "https://eu.api.gladia.io/v2/live"
+    assert request.params == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("url", "hint"),
     [
