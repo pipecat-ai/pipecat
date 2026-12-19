@@ -22,22 +22,17 @@ from pipecat.evals.serializer import (
     EVAL_IMAGE_MESSAGE_TYPE,
     EvalClientSerializer,
     EvalConnectionFlags,
-    EvalFunctionCallCancelFrame,
     EvalSerializer,
     eval_connect_message,
     parse_eval_connect,
 )
 from pipecat.frames.frames import (
-    FunctionCallResultFrame,
     InputAudioRawFrame,
     InputTransportMessageFrame,
-    LLMFullResponseStartFrame,
     LLMMessagesUpdateFrame,
     OutputAudioRawFrame,
     OutputImageRawFrame,
     OutputTransportMessageUrgentFrame,
-    SystemFrame,
-    TranscriptionFrame,
     UserImageRawFrame,
     UserImageRequestFrame,
 )
@@ -56,7 +51,7 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
             "id": "1",
             "data": {"content": "hi"},
         }
-        frame = await self.serializer.deserialize(json.dumps(msg))
+        [frame] = await self.serializer.deserialize(json.dumps(msg))
         self.assertIsInstance(frame, InputTransportMessageFrame)
         self.assertEqual(frame.message, msg)
 
@@ -69,13 +64,13 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
             "id": "2",
             "data": {"base64Audio": "AAAA", "sampleRate": 16000, "numChannels": 1},
         }
-        frame = await self.serializer.deserialize(json.dumps(msg))
+        [frame] = await self.serializer.deserialize(json.dumps(msg))
         self.assertIsInstance(frame, InputTransportMessageFrame)
         self.assertEqual(frame.message["type"], "raw-audio")
 
     async def test_other_rtvi_message_wraps_as_transport_message(self):
         msg = {"label": RTVI.MESSAGE_LABEL, "type": "client-ready", "id": "3", "data": {}}
-        frame = await self.serializer.deserialize(json.dumps(msg))
+        [frame] = await self.serializer.deserialize(json.dumps(msg))
         self.assertIsInstance(frame, InputTransportMessageFrame)
 
     async def test_eval_context_short_circuits_to_messages_update(self):
@@ -88,7 +83,7 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
                 "d": {"messages": [{"role": "system", "content": "be terse"}]},
             },
         }
-        frame = await self.serializer.deserialize(json.dumps(msg))
+        [frame] = await self.serializer.deserialize(json.dumps(msg))
         self.assertIsInstance(frame, LLMMessagesUpdateFrame)
         self.assertEqual(frame.messages, [{"role": "system", "content": "be terse"}])
         self.assertFalse(frame.run_llm)
@@ -103,7 +98,7 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
                 "d": {"function_call_report_level": {"*": "full"}},
             },
         }
-        frame = await self.serializer.deserialize(json.dumps(msg))
+        [frame] = await self.serializer.deserialize(json.dumps(msg))
         self.assertIsInstance(frame, RTVIConfigureObserverFrame)
         self.assertEqual(frame.function_call_report_level, {"*": RTVIFunctionCallReportLevel.FULL})
 
@@ -117,7 +112,7 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
                 "d": {"vad_user_speaking": True},
             },
         }
-        frame = await self.serializer.deserialize(json.dumps(msg))
+        [frame] = await self.serializer.deserialize(json.dumps(msg))
         self.assertIsInstance(frame, RTVIConfigureObserverFrame)
         self.assertTrue(frame.vad_user_speaking_enabled)
         # Unset report level stays None, so it isn't disturbed.
@@ -134,7 +129,7 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
                 "d": {"llm_markers": True},
             },
         }
-        frame = await self.serializer.deserialize(json.dumps(msg))
+        [frame] = await self.serializer.deserialize(json.dumps(msg))
         self.assertIsInstance(frame, RTVIConfigureObserverFrame)
         self.assertTrue(frame.bot_llm_marker_enabled)
         self.assertIsNone(frame.vad_user_speaking_enabled)
@@ -151,12 +146,12 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
             },
         }
         # eval-image is consumed (not forwarded) and kept for a later image request.
-        self.assertIsNone(await self.serializer.deserialize(json.dumps(msg)))
+        self.assertEqual(await self.serializer.deserialize(json.dumps(msg)), [])
         self.assertEqual(self.serializer.get_user_image(), (img, "image/png"))
 
     async def test_eval_connect_consumed_and_not_forwarded(self):
         message = eval_connect_message(EvalConnectionFlags(skip_tts=True))
-        self.assertIsNone(await self.serializer.deserialize(message))
+        self.assertEqual(await self.serializer.deserialize(message), [])
 
     async def test_user_image_frame_decodes_the_registered_image(self):
         buffer = io.BytesIO()
@@ -197,7 +192,7 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
             "id": "9",
             "data": {"button": "#"},
         }
-        frame = await self.serializer.deserialize(json.dumps(msg))
+        [frame] = await self.serializer.deserialize(json.dumps(msg))
         self.assertIsInstance(frame, InputTransportMessageFrame)
         self.assertEqual(frame.message["type"], "dtmf")
 
@@ -208,15 +203,15 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
             "id": "5",
             "data": {"t": "something-else", "d": {}},
         }
-        frame = await self.serializer.deserialize(json.dumps(msg))
+        [frame] = await self.serializer.deserialize(json.dumps(msg))
         self.assertIsInstance(frame, InputTransportMessageFrame)
 
     async def test_non_rtvi_message_dropped(self):
         frame = await self.serializer.deserialize(json.dumps({"type": "send-text"}))
-        self.assertIsNone(frame)
+        self.assertEqual(frame, [])
 
     async def test_non_json_dropped(self):
-        self.assertIsNone(await self.serializer.deserialize("not json"))
+        self.assertEqual(await self.serializer.deserialize("not json"), [])
 
 
 class TestEvalSerializerSerialize(unittest.IsolatedAsyncioTestCase):
@@ -226,16 +221,16 @@ class TestEvalSerializerSerialize(unittest.IsolatedAsyncioTestCase):
     async def test_rtvi_server_message_serialized_to_json(self):
         message = RTVI.BotLLMStartedMessage().model_dump()
         frame = OutputTransportMessageUrgentFrame(message=message)
-        payload = await self.serializer.serialize(frame)
+        [payload] = await self.serializer.serialize(frame)
         self.assertEqual(json.loads(payload)["type"], "bot-llm-started")
 
     async def test_non_rtvi_transport_message_dropped(self):
         frame = OutputTransportMessageUrgentFrame(message={"label": "other", "type": "x"})
-        self.assertIsNone(await self.serializer.serialize(frame))
+        self.assertEqual([], await self.serializer.serialize(frame))
 
     async def test_audio_frame_dropped(self):
         frame = OutputAudioRawFrame(audio=b"\x00\x00", sample_rate=16000, num_channels=1)
-        self.assertIsNone(await self.serializer.serialize(frame))
+        self.assertEqual([], await self.serializer.serialize(frame))
 
 
 class TestEvalClientSerializer(unittest.IsolatedAsyncioTestCase):
@@ -250,7 +245,7 @@ class TestEvalClientSerializer(unittest.IsolatedAsyncioTestCase):
     async def test_eval_bot_audio_becomes_input_audio(self):
         # Already at the harness STT rate (16 kHz): passes through unchanged.
         pcm = b"\x01\x02\x03\x04"
-        frame = await self.serializer.deserialize(
+        [frame] = await self.serializer.deserialize(
             self._server(
                 EVAL_BOT_AUDIO_TYPE,
                 {"audio": base64.b64encode(pcm).decode("ascii"), "sampleRate": 16000},
@@ -264,7 +259,7 @@ class TestEvalClientSerializer(unittest.IsolatedAsyncioTestCase):
     async def test_eval_bot_audio_resampled_to_harness_rate(self):
         # A different rate is resampled to the harness STT rate for the pipeline VAD/STT.
         pcm = b"\x00\x00" * 480  # 20ms @ 24kHz
-        frame = await self.serializer.deserialize(
+        [frame] = await self.serializer.deserialize(
             self._server(
                 EVAL_BOT_AUDIO_TYPE,
                 {"audio": base64.b64encode(pcm).decode("ascii"), "sampleRate": 24000},
@@ -273,27 +268,26 @@ class TestEvalClientSerializer(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(frame, InputAudioRawFrame)
         self.assertEqual(frame.sample_rate, 16000)
 
-    async def test_user_transcription_is_dropped(self):
-        # user-input carries the same transcriptions; the base serializer would
-        # make this a TranscriptionFrame, the STT's transcription of the bot's audio.
+    async def test_user_transcription_stays_a_raw_message(self):
+        # Not a TranscriptionFrame, which in the harness is its STT's
+        # transcription of the bot's audio.
         data = {"text": "hello", "user_id": "u", "final": True}
-        self.assertIsNone(
-            await self.serializer.deserialize(self._server("user-transcription", data))
-        )
+        [frame] = await self.serializer.deserialize(self._server("user-transcription", data))
+        self.assertIsInstance(frame, InputTransportMessageFrame)
 
     async def test_bot_output_and_user_input_stay_raw_messages(self):
         # Kept as raw messages (not a TranscriptionFrame) so the sink can tell the
         # user's transcriptions apart from the STT's transcription of the bot's
         # audio, and find the backchannels.
         for msg_type in ("bot-output", "user-input"):
-            frame = await self.serializer.deserialize(self._server(msg_type, {"text": "mhm"}))
+            [frame] = await self.serializer.deserialize(self._server(msg_type, {"text": "mhm"}))
             self.assertIsInstance(frame, InputTransportMessageFrame)
             self.assertEqual(frame.message["type"], msg_type)
 
     async def test_metrics_stay_a_raw_message(self):
         # The base serializer drops metrics; the harness reports them as sent.
         data = {"ttfb": [{"processor": "DeepgramSTTService#0", "value": 0.31}]}
-        frame = await self.serializer.deserialize(self._server("metrics", data))
+        [frame] = await self.serializer.deserialize(self._server("metrics", data))
         self.assertIsInstance(frame, InputTransportMessageFrame)
         self.assertEqual(frame.message["type"], "metrics")
         self.assertEqual(frame.message["data"], data)
@@ -301,53 +295,43 @@ class TestEvalClientSerializer(unittest.IsolatedAsyncioTestCase):
     async def test_server_message_stays_a_raw_message(self):
         # The base serializer drops it; the harness reports the bot's own data.
         data = {"done": True, "transcript": "hello"}
-        frame = await self.serializer.deserialize(self._server("server-message", data))
+        [frame] = await self.serializer.deserialize(self._server("server-message", data))
         self.assertIsInstance(frame, InputTransportMessageFrame)
         self.assertEqual(frame.message["type"], "server-message")
         self.assertEqual(frame.message["data"], data)
 
-    async def test_cancelled_function_call_is_not_a_system_frame(self):
-        # Queued like the in-progress and result frames, so it can't overtake
-        # the bot's earlier function-call reports.
-        frame = await self.serializer.deserialize(
-            self._server(
-                "llm-function-call-stopped",
-                {"function_name": "write_report", "tool_call_id": "call_1", "cancelled": True},
-            )
-        )
-        self.assertIsInstance(frame, EvalFunctionCallCancelFrame)
-        self.assertNotIsInstance(frame, SystemFrame)
-        self.assertFalse(frame.interruptible)
-        self.assertEqual(frame.function_name, "write_report")
-        self.assertEqual(frame.tool_call_id, "call_1")
+    async def test_flow_node_entered_stays_a_raw_message(self):
+        data = {"node": "verify.ask", "previous_node": "start", "parent": "verify"}
+        [frame] = await self.serializer.deserialize(self._server("flow-node-entered", data))
+        self.assertIsInstance(frame, InputTransportMessageFrame)
+        self.assertEqual(frame.message["type"], "flow-node-entered")
+        self.assertEqual(frame.message["data"], data)
 
-    async def test_finished_function_call_is_a_result(self):
-        frame = await self.serializer.deserialize(
-            self._server(
-                "llm-function-call-stopped",
-                {"function_name": "write_report", "tool_call_id": "call_1", "cancelled": False},
+    async def test_function_calls_are_kept_like_the_bots_other_reports(self):
+        # The same kind of frame as the bot's other reports, so none can
+        # overtake another: they reach the harness in the order the bot sent them.
+        for cancelled in (True, False):
+            [frame] = await self.serializer.deserialize(
+                self._server(
+                    "llm-function-call-stopped",
+                    {
+                        "function_name": "write_report",
+                        "tool_call_id": "call_1",
+                        "cancelled": cancelled,
+                    },
+                )
             )
-        )
-        self.assertIsInstance(frame, FunctionCallResultFrame)
+            self.assertIsInstance(frame, InputTransportMessageFrame)
+            self.assertEqual(frame.message["data"]["cancelled"], cancelled)
 
     async def test_generic_messages_delegate_to_base(self):
         # Non-eval RTVI messages keep the base RTVIClientSerializer mapping.
-        self.assertIsInstance(
-            await self.serializer.deserialize(self._server("bot-llm-started")),
-            LLMFullResponseStartFrame,
-        )
-        self.assertIsNone(await self.serializer.deserialize(self._server("bot-ready")))
-        self.assertIsNone(await self.serializer.deserialize("not json"))
-
-    async def test_base_no_longer_maps_user_transcription_to_transcription(self):
-        # Sanity: only the eval subclass diverts user-transcription; the generic
-        # base still produces a TranscriptionFrame (unchanged for other clients).
-        from pipecat.serializers.rtvi_client import RTVIClientSerializer
-
-        frame = await RTVIClientSerializer().deserialize(
-            self._server("user-transcription", {"text": "hi", "final": True})
-        )
-        self.assertIsInstance(frame, TranscriptionFrame)
+        [frame] = await self.serializer.deserialize(self._server("bot-llm-started"))
+        self.assertIsInstance(frame, InputTransportMessageFrame)
+        self.assertEqual(frame.message["type"], "bot-llm-started")
+        [frame] = await self.serializer.deserialize(self._server("bot-ready"))
+        self.assertIsInstance(frame, InputTransportMessageFrame)
+        self.assertEqual(await self.serializer.deserialize("not json"), [])
 
 
 if __name__ == "__main__":
@@ -361,12 +345,13 @@ class TestEvalSerializerBotImages(unittest.IsolatedAsyncioTestCase):
         return OutputImageRawFrame(image=b"\x00" * 12, size=(2, 2), format="RGB")
 
     async def test_image_dropped_by_default(self):
-        self.assertIsNone(await EvalSerializer().serialize(self._image()))
+        self.assertEqual([], await EvalSerializer().serialize(self._image()))
 
     async def test_image_reported_when_captured(self):
         serializer = EvalSerializer()
         serializer.set_capture_images(True)
-        message = json.loads(await serializer.serialize(self._image()))
+        [payload] = await serializer.serialize(self._image())
+        message = json.loads(payload)
         self.assertEqual(message["type"], EVAL_BOT_IMAGE_TYPE)
         self.assertEqual(message["data"], {"width": 2, "height": 2, "format": "RGB"})
 
@@ -375,7 +360,7 @@ class TestEvalClientSerializerBotImages(unittest.IsolatedAsyncioTestCase):
     """The bot's image reports reach the harness as raw messages."""
 
     async def test_bot_image_stays_a_raw_message(self):
-        frame = await EvalClientSerializer().deserialize(
+        [frame] = await EvalClientSerializer().deserialize(
             json.dumps(
                 {
                     "label": RTVI.MESSAGE_LABEL,

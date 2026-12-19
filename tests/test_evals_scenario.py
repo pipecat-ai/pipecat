@@ -5,6 +5,7 @@
 #
 
 import tempfile
+import textwrap
 import unittest
 import warnings
 from pathlib import Path
@@ -20,10 +21,8 @@ from pipecat.evals.scenario import (
     EvalScriptTurn,
     EvalSendAfter,
     EvalSimulationScenario,
-    _load_mapping,
     load_scenario_file,
 )
-from pipecat.evals.script import _parse_script
 
 
 def _write(yaml_text: str) -> Path:
@@ -35,8 +34,18 @@ def _write(yaml_text: str) -> Path:
 
 
 def _script(path: Path) -> EvalScriptScenario:
-    """Parse a file holding one scripted scenario's own keys at its top level."""
-    return _parse_script(_load_mapping(path), path)
+    """Load a file holding one scripted scenario's own keys at its top level.
+
+    The keys become the one entry of a ``scenarios:`` list in a file named ``t``,
+    written beside the original so relative paths resolve the same.
+    """
+    lines = textwrap.dedent(path.read_text(encoding="utf-8")).strip("\n").splitlines()
+    entry = "\n".join([f"  - {lines[0]}", *(f"    {line}" for line in lines[1:])])
+    group = path.with_name(f"{path.stem}.group.yaml")
+    group.write_text(f"name: t\nscenarios:\n{entry}\n", encoding="utf-8")
+    scenario = EvalScenarioFile.load(group).scenarios[0]
+    assert isinstance(scenario, EvalScriptScenario)
+    return scenario
 
 
 GROUP = """
@@ -221,6 +230,10 @@ class TestScenarioGroups(unittest.TestCase):
             EvalScenarioFile.load(_write("scenarios: [{name: a, turns: []}]\n"))
         self.assertIn("missing or invalid 'name:'", str(cm.exception))
 
+    def test_a_file_that_is_not_valid_yaml_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "not valid YAML"):
+            EvalScenarioFile.load(_write("name: broken\nscenarios: [\n"))
+
     def test_group_needs_entries(self):
         with self.assertRaises(ValueError) as cm:
             EvalScenarioFile.load(_write("name: g\nscenarios: []\n"))
@@ -284,7 +297,7 @@ class TestEvalsScenarioParser(unittest.TestCase):
                 """
             )
         )
-        self.assertEqual(s.name, "minimal")
+        self.assertEqual(s.name, "t/minimal")
         self.assertEqual(len(s.turns), 1)
         self.assertEqual(s.turns[0].user, "hello")
         self.assertEqual(s.turns[0].expect[0].event, "user_started_speaking")
@@ -465,6 +478,44 @@ class TestEvalsScenarioParser(unittest.TestCase):
                             expect:
                               - event: llm_response
                                 text_matches: {value}
+                        """
+                    )
+                )
+
+    def test_allow_continue_false_parsed(self):
+        s = _script(
+            _write(
+                """
+                name: final
+                turns:
+                  - user: "x"
+                    expect:
+                      - event: llm_response
+                        eval: "says it is still working"
+                        allow_continue: false
+                      - event: llm_response
+                        eval: "gives the result"
+                """
+            )
+        )
+        self.assertIs(s.turns[0].expect[0].allow_continue, False)
+        self.assertIsNone(s.turns[0].expect[1].allow_continue)
+
+    def test_allow_continue_needs_eval_and_a_boolean(self):
+        for extra in (
+            "allow_continue: false",
+            'eval: "x"\n                                allow_continue: no way',
+        ):
+            with self.assertRaises(ValueError):
+                _script(
+                    _write(
+                        f"""
+                        name: bad_allow_continue
+                        turns:
+                          - user: "x"
+                            expect:
+                              - event: llm_response
+                                {extra}
                         """
                     )
                 )
@@ -656,6 +707,19 @@ class TestEvalsScenarioParser(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad) as ctx:
                 EvalScriptScenario.load(_write(f'name: bad\nturns:\n  - user: "x"\n    {bad}\n'))
             self.assertIn(message, str(ctx.exception))
+
+    def test_llm_marker_silent_kind_parsed(self):
+        s = _script(
+            _write(
+                """
+                name: silent_marker
+                turns:
+                  - user: "x"
+                    expect: [{event: llm_marker, marker: silent}]
+                """
+            )
+        )
+        self.assertEqual(s.turns[0].expect[0].marker, "silent")
 
     def test_llm_marker_unknown_kind_rejected(self):
         with self.assertRaises(ValueError) as ctx:

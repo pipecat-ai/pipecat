@@ -18,11 +18,11 @@ import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     CancelFrame,
+    ClientFunctionCallResultFrame,
     EndFrame,
     EndWorkerFrame,
     ErrorFrame,
     Frame,
-    FunctionCallResultFrame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InputTransportMessageFrame,
@@ -113,6 +113,11 @@ class RTVIProcessor(FrameProcessor):
         Defaults to [0, 0, 0] until the client sends a ``client-ready`` message.
         """
         return self._client_version
+
+    @property
+    def client_ready(self) -> bool:
+        """Whether the client has sent its ``client-ready`` message."""
+        return self._client_ready
 
     def create_rtvi_observer(self, *, params: RTVIObserverParams | None = None, **kwargs):
         """Creates a new RTVI Observer.
@@ -601,13 +606,12 @@ class RTVIProcessor(FrameProcessor):
         )
 
     async def _handle_function_call_result(self, data):
-        """Handle a function call result from the client."""
-        frame = FunctionCallResultFrame(
-            function_name=data.function_name,
-            tool_call_id=data.tool_call_id,
-            arguments=data.arguments,
-            result=data.result,
-        )
+        """Handle a function call result from the client.
+
+        The LLM service accepts it only for a call to a function registered
+        with ``register_client_function()``.
+        """
+        frame = ClientFunctionCallResultFrame(tool_call_id=data.tool_call_id, result=data.result)
         await self.push_frame(frame)
 
     async def _send_bot_ready(self, about: Mapping[str, Any] | None = None):
