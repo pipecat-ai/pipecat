@@ -2228,12 +2228,17 @@ class LLMAssistantAggregator(LLMContextAggregator):
         elif isinstance(frame, LLMMessagesTransformFrame):
             await self._handle_llm_messages_transform(frame)
         elif isinstance(frame, LLMSetToolsFrame):
-            # Normalize and validate (a plain list of direct functions / FunctionSchema
-            # objects becomes a ToolsSchema) so the tool-change diff and
-            # set_tools see a consistent type.
-            normalized_tools = LLMContext._normalize_and_validate_tools(frame.tools)
-            self._maybe_add_tool_change_messages(normalized_tools)
-            self.set_tools(normalized_tools)
+            # A downstream frame was applied by the paired user aggregator before
+            # being forwarded; this aggregator sits behind the output queue and
+            # can see it after a newer LLMSetToolsFrame has already replaced the
+            # tools, so writing it again would roll the shared context back.
+            if self._paired_user_aggregator is None or direction == FrameDirection.UPSTREAM:
+                # Normalize and validate (a plain list of direct functions / FunctionSchema
+                # objects becomes a ToolsSchema) so the tool-change diff and
+                # set_tools see a consistent type.
+                normalized_tools = LLMContext._normalize_and_validate_tools(frame.tools)
+                self._maybe_add_tool_change_messages(normalized_tools)
+                self.set_tools(normalized_tools)
         elif isinstance(frame, LLMSetToolChoiceFrame):
             self.set_tool_choice(frame.tool_choice)
         elif isinstance(frame, ExpressionMetadataFrame):
