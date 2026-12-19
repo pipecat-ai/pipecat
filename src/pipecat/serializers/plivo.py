@@ -237,7 +237,7 @@ class PlivoFrameSerializer(FrameSerializer):
             return []
 
         if not isinstance(message, dict):
-            logger.warning(f"Ignoring non-object JSON message: {data}")
+            logger.warning(f"Ignoring non-object JSON message: got {type(message).__name__}")
             return []
 
         if message.get("event") == "media":

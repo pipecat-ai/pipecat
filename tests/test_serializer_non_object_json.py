@@ -5,6 +5,7 @@ value that is not an object must not reach the serializers' ``.get()`` calls.
 """
 
 import pytest
+from loguru import logger
 
 from pipecat.serializers.exotel import ExotelFrameSerializer
 from pipecat.serializers.genesys import GenesysAudioHookSerializer
@@ -67,3 +68,17 @@ SERIALIZERS = [
 async def test_non_object_json_is_ignored(serializer_factory, data):
     serializer = serializer_factory()
     assert await serializer.deserialize(data) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("serializer_factory", SERIALIZERS)
+async def test_non_object_json_log_omits_payload(serializer_factory):
+    messages = []
+    sink_id = logger.add(messages.append, level="WARNING", format="{message}")
+    try:
+        serializer = serializer_factory()
+        assert await serializer.deserialize('"secret-token"') == []
+    finally:
+        logger.remove(sink_id)
+    assert messages
+    assert all("secret-token" not in message for message in messages)
