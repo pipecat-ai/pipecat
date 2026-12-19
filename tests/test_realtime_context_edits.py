@@ -27,6 +27,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from loguru import logger
 
 from pipecat.frames.frames import (
@@ -707,6 +708,135 @@ class ProviderInsertionTests:
         (event,) = self._sent()
         self.assertEqual(event["type"], "conversation.item.delete")
         self.assertEqual(event["item_id"], item_id)
+
+
+class TestGeminiLiveContextEdits(unittest.IsolatedAsyncioTestCase):
+    """The Gemini Live API only adds to the end of its conversation.
+
+    An edit that removes a message, or adds one anywhere else, changes the
+    context only.
+    """
+
+    async def asyncSetUp(self):
+        pytest.importorskip("google.genai")
+        from tests.gemini_live_helpers import FakeLiveAPI, LivePipeline
+
+        live = FakeLiveAPI()
+        self.pipeline = LivePipeline(live.service())
+        await self.enterAsyncContext(self.pipeline.running())
+        await live.connected()
+        self.session = live.session
+        self.warnings: list[str] = []
+        handler_id = logger.add(self.warnings.append, level="WARNING", format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+
+    async def _process(self, frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        await self.pipeline.send(frame, direction=direction)
+
+    async def _start_session(self, context: LLMContext):
+        """Run the session's first context frame."""
+        await self._process(LLMContextFrame(context=context))
+        self.session.sent.clear()
+
+    async def test_an_update_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesUpdateFrame(messages=[])
+        await self._process(frame)
+
+        self.assertEqual(frame.realtime_patch.removals, [question])
+        self.assertEqual(self.session.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can't remove messages", warning)
+
+    async def test_a_transform_changes_the_context_only_and_says_so(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+
+        frame = LLMMessagesTransformFrame(
+            transform=lambda messages: [{"role": "developer", "content": "Be brief."}, *messages]
+        )
+        await self._process(frame)
+
+        self.assertEqual(len(frame.realtime_patch.insertions), 1)
+        self.assertEqual(self.session.sent, [])
+        (warning,) = [w for w in self.warnings if "changes the context only" in w]
+        self.assertIn("can only add messages at the end", warning)
+
+    async def test_an_update_that_adds_at_the_end_reaches_the_api(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        await self._start_session(LLMContext([question]))
+        note = {"role": "developer", "content": "The user is in Lisbon."}
+
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note]))
+
+        (sent,) = self.session.client_contents()
+        self.assertIn("The user is in Lisbon.", str(sent["turns"]))
+        self.assertFalse(sent["turn_complete"])
+        self.assertEqual([w for w in self.warnings if "changes the context only" in w], [])
+
+    async def test_an_appended_message_goes_in_on_the_side_its_role_names(self):
+        await self._start_session(LLMContext([{"role": "user", "content": "What's the weather?"}]))
+
+        await self._process(
+            LLMMessagesAppendFrame(
+                messages=[
+                    {"role": "assistant", "content": "It's sunny."},
+                    {"role": "developer", "content": "The user is in Lisbon."},
+                    {"role": "user", "content": "And tomorrow?"},
+                ]
+            )
+        )
+
+        (sent,) = self.session.client_contents()
+        self.assertEqual(
+            [(turn["role"], turn["parts"][0]["text"]) for turn in sent["turns"]],
+            [
+                ("model", "It's sunny."),
+                ("user", "The user is in Lisbon."),
+                ("user", "And tomorrow?"),
+            ],
+        )
+
+    async def test_an_update_ahead_of_the_first_context_is_in_the_session_it_starts(self):
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+
+        for frame in (
+            LLMContextRealtimeAttachFrame(context=context),
+            LLMMessagesUpdateFrame(messages=[{"role": "user", "content": "What's the time?"}]),
+            LLMContextFrame(context=context),
+        ):
+            await self._process(frame)
+
+        (sent,) = self.session.client_contents()
+        turns = str(sent["turns"])
+        self.assertIn("What's the time?", turns)
+        self.assertNotIn("What's the weather?", turns)
+
+    async def test_an_update_that_asks_to_run_is_answered_when_the_aggregator_asks(self):
+        question = {"role": "user", "content": "What's the weather?"}
+        context = LLMContext([question])
+        await self._start_session(context)
+        note = {"role": "user", "content": "And tomorrow?"}
+        await self._process(LLMMessagesUpdateFrame(messages=[question, note], run_llm=True))
+        self.session.sent.clear()
+
+        await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
+
+        self.assertEqual(self.session.client_contents(), [{"turn_complete": True}])
+
+    async def test_an_update_that_changes_the_context_only_is_not_answered(self):
+        """The Live API can't remove a message, so the session has nothing new to answer."""
+        context = LLMContext([{"role": "user", "content": "What's the weather?"}])
+        await self._start_session(context)
+        await self._process(LLMMessagesUpdateFrame(messages=[], run_llm=True))
+
+        await self._process(LLMContextFrame(context=context), FrameDirection.UPSTREAM)
+
+        self.assertEqual(self.session.client_contents(), [])
+        (warning,) = self.warnings
+        self.assertIn("changes the context only", warning)
 
 
 class TestOpenAIRealtimeContextEdits(
