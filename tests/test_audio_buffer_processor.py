@@ -734,6 +734,66 @@ class TestBotSilenceGapInsertion(_GapTestCase):
         await p.cleanup()
 
 
+class TestBufferSize(_GapTestCase):
+    """Tests that a recording emitted every ``buffer_size`` bytes has no added silence."""
+
+    async def _record(self, buffer_size: int, user_chunks: int, bot_chunks: int):
+        """Record a mic sending 20 ms frames and a bot sending 40 ms frames."""
+        p = await _make_processor(buffer_size=buffer_size)
+        emitted: list[tuple[bytes, bytes]] = []
+
+        async def on_track_audio_data(_, user, bot, sample_rate, num_channels):
+            emitted.append((user, bot))
+
+        p.add_event_handler("on_track_audio_data", on_track_audio_data)
+
+        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
+            mock_time.monotonic.return_value = 0.0
+            await p.process_frame(BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            for i in range(max(user_chunks, 2 * bot_chunks)):
+                at = i * 0.02
+                if i % 2 == 0 and i // 2 < bot_chunks:
+                    await self._send_at(mock_time, at, self._send_bot_frame, p, self._audio(i, 40))
+                if i < user_chunks:
+                    await self._send_at(mock_time, at, self._send_user_frame, p, self._audio(i, 20))
+            await p.stop_recording()
+        await p.cleanup()
+        return emitted
+
+    def _audio(self, index: int, ms: int) -> bytes:
+        """Audio without any zero sample, different for every 20 ms of the recording."""
+        return b"".join(struct.pack("<h", index + n + 1) * 320 for n in range(ms // 20))
+
+    async def test_audio_is_the_same_as_without_a_buffer_size(self):
+        whole = await self._record(0, user_chunks=100, bot_chunks=50)
+        self.assertEqual(len(whole), 1)
+        self.assertNotIn(b"\x00\x00" * 320, whole[0][0] + whole[0][1])
+
+        # 100 ms and 330 ms aren't a whole number of the bot's frames.
+        for ms in (100, 330, 500):
+            with self.subTest(ms=ms):
+                emitted = await self._record(ms * 32, user_chunks=100, bot_chunks=50)
+
+                self.assertGreater(len(emitted), 3)
+                self.assertEqual(b"".join(user for user, _ in emitted), whole[0][0])
+                self.assertEqual(b"".join(bot for _, bot in emitted), whole[0][1])
+                for user, bot in emitted[:-1]:
+                    self.assertGreaterEqual(len(user), ms * 32)
+                    self.assertEqual(len(user), len(bot))
+
+    async def test_a_track_whose_audio_stopped_is_padded(self):
+        """A speaker that goes quiet mid-buffer doesn't hold back the other's audio."""
+        emitted = await self._record(500 * 32, user_chunks=100, bot_chunks=10)
+
+        self.assertEqual(len(emitted), 4)
+        for user, _ in emitted[:-1]:
+            # The wait for more of the bot's audio ends 200 ms after its last frame.
+            self.assertLessEqual(len(user), 720 * 32)
+        bot = b"".join(bot for _, bot in emitted)
+        spoken = b"".join(self._audio(i, 40) for i in range(0, 20, 2))
+        self.assertEqual(bot, spoken + bytes(len(bot) - len(spoken)))
+
+
 class TestResamplingAcrossPauses(unittest.IsolatedAsyncioTestCase):
     """Audio resumed after a pause doesn't start with audio from before it.
 
