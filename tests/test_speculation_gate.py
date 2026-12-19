@@ -270,6 +270,19 @@ class TestEagerMatchPolicies(unittest.IsolatedAsyncioTestCase):
         assert not policy.matches("book a flight", "book a flight tomorrow")
         assert not policy.matches("i want to cancel", "I want to reschedule.")
 
+    async def test_normalized_match_compares_combining_marks(self):
+        from pipecat.turns.user_stop import NormalizedMatch
+
+        policy = NormalizedMatch()
+        # Hindi "Goa" and "village" differ only in their vowel signs.
+        assert not policy.matches("गोवा", "गाँव")
+        # Thai "rice" and "news" differ only in their tone mark.
+        assert not policy.matches("ข้าว", "ข่าว")
+        # A Hindi full stop, a zero width joiner and an emoji are formatting.
+        assert policy.matches("मुझे गोवा जाना है", "मुझे गोवा जाना है।")
+        assert policy.matches("क्\u200dष", "क्ष")
+        assert policy.matches("Great \u2764\ufe0f", "great")
+
 
 class TestSpeculationGateOrdering(unittest.IsolatedAsyncioTestCase):
     async def test_a_withdrawn_response_is_not_released_by_the_turn_ending(self):

@@ -10,11 +10,19 @@ import re
 import unicodedata
 from abc import ABC, abstractmethod
 
-# Apostrophes are dropped rather than spaced out, so a service that writes
-# "it's" matches one that writes "its".
-_APOSTROPHES = re.compile(r"['\u2019\u02bc]")
-_PUNCTUATION = re.compile(r"[^\w\s]", re.UNICODE)
+# Dropped rather than spaced out: apostrophes, so a service that writes "it's"
+# matches one that writes "its", and the zero width joiner and the variation
+# selectors, which only change how a character is drawn.
+_IGNORED = re.compile(r"['\u2019\u02bc\u200d\ufe0e\ufe0f]")
+_NON_WORD = re.compile(r"[^\w\s]", re.UNICODE)
 _WHITESPACE = re.compile(r"\s+")
+
+
+def _space_out_punctuation(match: re.Match[str]) -> str:
+    # Combining marks aren't `\w`, but they write the vowels and tones of scripts
+    # such as Devanagari and Thai, so they stay with their word.
+    char = match[0]
+    return char if unicodedata.category(char) in ("Mn", "Mc") else " "
 
 
 class EagerMatchPolicy(ABC):
@@ -62,6 +70,6 @@ class NormalizedMatch(EagerMatchPolicy):
     @staticmethod
     def _normalize(text: str) -> str:
         text = unicodedata.normalize("NFKC", text).casefold()
-        text = _APOSTROPHES.sub("", text)
-        text = _PUNCTUATION.sub(" ", text)
+        text = _IGNORED.sub("", text)
+        text = _NON_WORD.sub(_space_out_punctuation, text)
         return _WHITESPACE.sub(" ", text).strip()
