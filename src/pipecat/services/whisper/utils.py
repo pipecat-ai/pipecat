@@ -119,7 +119,14 @@ def extract_deepgram_probability(frame: TranscriptionFrame) -> float | None:
     if not isinstance(frame.result, dict):
         return None
 
-    alternatives = (frame.result.get("channel") or {}).get("alternatives") or []
+    if frame.result.get("type") == "TurnInfo":
+        # A Flux turn has no alternatives: its words carry the confidences.
+        alternatives = [frame.result]
+    elif isinstance(frame.result.get("results"), dict):
+        channels = frame.result["results"].get("channels") or []
+        alternatives = channels[0].get("alternatives") or [] if channels else []
+    else:
+        alternatives = (frame.result.get("channel") or {}).get("alternatives") or []
     if not alternatives:
         return None
 

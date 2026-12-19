@@ -43,6 +43,7 @@ from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
 from pipecat.services.deepgram.flux.stt_base import DeepgramFluxSTTSettings, FluxFatalError
+from pipecat.services.whisper.utils import extract_deepgram_probability
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import (
     EagerUserTurnStrategies,
@@ -606,6 +607,18 @@ async def test_min_confidence_is_applied_to_results_as_they_arrive(transport):
             assert len(endpoint.received) == 1
 
     assert _unsupported_updates(warnings) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+async def test_extract_deepgram_probability_averages_the_turns_word_confidences(transport):
+    words = [{"word": "hello", "confidence": 0.5}, {"word": "there", "confidence": 1.0}]
+    async with _flux(transport) as (endpoint, session):
+        await endpoint.send(_turn_info("EndOfTurn", words=words))
+        await _eventually(lambda: session.transcriptions)
+
+    frame = next(f for f in session.down.frames if isinstance(f, TranscriptionFrame))
+    assert extract_deepgram_probability(frame) == 0.75
 
 
 @pytest.mark.asyncio
