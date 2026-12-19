@@ -379,12 +379,16 @@ class LLMContextSummarizer(BaseObject):
             frame: The summarization request frame.
         """
         timeout = frame.summarization_timeout or DEFAULT_SUMMARIZATION_TIMEOUT
+        messages = list(self._context.messages)
 
         try:
             summary, last_index = await asyncio.wait_for(
                 llm._generate_summary(frame),
                 timeout=timeout,
             )
+            # The summary only replaces the messages it was generated from.
+            if self._context.messages[: last_index + 1] != messages[: last_index + 1]:
+                last_index = -1
             result_frame = LLMContextSummaryResultFrame(
                 request_id=frame.request_id,
                 summary=summary,
