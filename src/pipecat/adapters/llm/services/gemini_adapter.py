@@ -91,7 +91,7 @@ def _adapt_gemini_schema(schema: Any, notes: set[str]) -> Any:
 
     Tool schemas are JSON Schema, but Gemini takes only a limited subset of it
     — its schema object follows OpenAPI 3.0's, which predates JSON Schema
-    alignment — and it rejects anything outside that subset. Three constructs
+    alignment — and it rejects anything outside that subset. Four constructs
     need adapting:
 
     - Keys it has no field for, namely ``additionalProperties`` and vendor
@@ -100,6 +100,9 @@ def _adapt_gemini_schema(schema: Any, notes: set[str]) -> Any:
     - A union ``type`` (a list of types) becomes the equivalent ``anyOf``.
     - ``enum`` members must be strings, so an ``enum`` holding other values is
       dropped and its constraint lost.
+    - ``prefixItems`` (a type per array position) has no equivalent, so it
+      becomes an ``items`` ``anyOf`` over the positions and the per-position
+      constraint is lost; ``minItems`` and ``maxItems`` still pin the length.
 
     Args:
         schema: The JSON schema to process.
@@ -110,6 +113,13 @@ def _adapt_gemini_schema(schema: Any, notes: set[str]) -> Any:
     """
     if not isinstance(schema, dict):
         return schema
+
+    prefix_items = schema.get("prefixItems")
+    if isinstance(prefix_items, list):
+        notes.add("converted 'prefixItems' to an 'items' anyOf, losing per-position types")
+        schema = {key: value for key, value in schema.items() if key != "prefixItems"}
+        if not isinstance(schema.get("items"), dict):
+            schema["items"] = {"anyOf": prefix_items}
 
     result: dict[str, Any] = {}
 
