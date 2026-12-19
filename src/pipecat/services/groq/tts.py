@@ -170,6 +170,11 @@ class GroqTTSService(TTSService):
 
         self._client = AsyncGroq(api_key=self._api_key)
 
+    async def cleanup(self):
+        """Release TTS resources and close the Groq client."""
+        await super().cleanup()
+        await self._client.close()
+
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
 
