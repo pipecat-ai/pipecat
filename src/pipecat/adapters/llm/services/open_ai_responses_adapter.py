@@ -19,6 +19,7 @@ from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
     LLMSpecificMessage,
+    standard_message_text,
 )
 
 
@@ -227,7 +228,9 @@ class OpenAIResponsesLLMAdapter(BaseLLMAdapter[OpenAIResponsesLLMInvocationParam
 
             elif role == "tool":
                 content = message.get("content", "")
-                if not isinstance(content, str):
+                if isinstance(content, list):
+                    content = standard_message_text(message)
+                elif not isinstance(content, str):
                     content = str(content)
                 result.append(
                     {

@@ -24,6 +24,7 @@ from pipecat.processors.aggregators.llm_context import (
     LLMContextToolChoice,
     LLMSpecificMessage,
     LLMStandardMessage,
+    standard_message_text,
 )
 
 _MIME_TO_BEDROCK_FORMAT: dict[str, str] = {
@@ -418,15 +419,18 @@ class AWSBedrockLLMAdapter(BaseLLMAdapter[AWSBedrockLLMInvocationParams]):
         # the transformations below.
         msg = cast(dict[str, Any], copy.deepcopy(message))
         if msg["role"] == "tool":
+            content = msg["content"]
+            if isinstance(content, list):
+                content = standard_message_text(msg)
             # Try to parse the content as JSON if it looks like JSON
             try:
-                if msg["content"].strip().startswith("{") and msg["content"].strip().endswith("}"):
-                    content_json = json.loads(msg["content"])
+                if content.strip().startswith("{") and content.strip().endswith("}"):
+                    content_json = json.loads(content)
                     tool_result_content = [{"json": content_json}]
                 else:
-                    tool_result_content = [{"text": msg["content"]}]
+                    tool_result_content = [{"text": content}]
             except (json.JSONDecodeError, ValueError, AttributeError):
-                tool_result_content = [{"text": msg["content"]}]
+                tool_result_content = [{"text": content}]
 
             return {
                 "role": "user",
