@@ -52,6 +52,8 @@ def funasr_module(monkeypatch):
     module = importlib.import_module("pipecat.services.funasr.stt")
     yield module, FakeAutoModel
 
+    sys.modules.pop("pipecat.services.funasr.stt", None)
+
 
 def test_funasr_stt_defaults_use_stt_settings(funasr_module):
     stt, fake_auto_model = funasr_module

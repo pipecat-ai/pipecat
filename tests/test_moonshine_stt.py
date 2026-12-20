@@ -91,6 +91,8 @@ def moonshine_module(monkeypatch):
     FakeTranscriber.instances = []
     yield module, FakeTranscriber
 
+    sys.modules.pop("pipecat.services.moonshine.stt", None)
+
 
 def test_defaults_load_the_english_streaming_model(moonshine_module):
     stt, fake_transcriber = moonshine_module
