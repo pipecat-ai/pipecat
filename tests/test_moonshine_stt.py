@@ -81,13 +81,15 @@ def moonshine_module(monkeypatch):
     moonshine_voice.supported_languages_friendly = lambda: ", ".join(FAKE_MODELS)
 
     monkeypatch.setitem(sys.modules, "moonshine_voice", moonshine_voice)
-    sys.modules.pop("pipecat.services.moonshine.stt", None)
+    # Restore the real module afterwards so later patches by module path still reach its classes.
+    monkeypatch.delitem(sys.modules, "pipecat.services.moonshine.stt", raising=False)
+    monkeypatch.setattr(
+        importlib.import_module("pipecat.services.moonshine"), "stt", None, raising=False
+    )
 
     module = importlib.import_module("pipecat.services.moonshine.stt")
     FakeTranscriber.instances = []
     yield module, FakeTranscriber
-
-    sys.modules.pop("pipecat.services.moonshine.stt", None)
 
 
 def test_defaults_load_the_english_streaming_model(moonshine_module):
