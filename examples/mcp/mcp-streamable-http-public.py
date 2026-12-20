@@ -45,6 +45,18 @@ from pipecat.workers.runner import WorkerRunner
 load_dotenv(override=True)
 
 DEFAULT_PUBLIC_MCP_URL = "https://api.battle.training/mcp"
+DEFAULT_READ_ONLY_TOOLS = [
+    "get_started",
+    "controller_api",
+    "get_rules",
+    "get_bot",
+    "get_ladder",
+    "list_matches",
+    "get_match",
+    "list_ladders",
+    "get_cup",
+    "get_live",
+]
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -77,14 +89,32 @@ Just respond with short sentences when you are carrying out tool calls.
     )
 
     mcp_url = os.getenv("MCP_SERVER_URL", DEFAULT_PUBLIC_MCP_URL)
+    raw_filter = os.getenv("MCP_TOOLS_FILTER", "")
+    tools_filter = (
+        [t.strip() for t in raw_filter.split(",") if t.strip()]
+        if raw_filter.strip()
+        else DEFAULT_READ_ONLY_TOOLS
+    )
     logger.info(f"Connecting to public Streamable HTTP MCP server: {mcp_url}")
 
     # Public read-only Streamable HTTP MCP endpoint — no Authorization header required.
     mcp = MCPClient(
         server_params=StreamableHttpParameters(
             url=mcp_url,
-        )
+        ),
+        tools_filter=tools_filter,
     )
+
+    try:
+        tools_schema = await mcp.tools()
+    except Exception:
+        await mcp.close()
+        raise
+
+    if not getattr(tools_schema, "standard_tools", None):
+        logger.warning("No matching read-only MCP tools discovered; closing MCP session.")
+        await mcp.close()
+        return
 
     context = LLMContext(
         messages=[
@@ -93,7 +123,7 @@ Just respond with short sentences when you are carrying out tool calls.
                 "content": "Please introduce yourself and summarize what tools you have available.",
             }
         ],
-        tools=await mcp.tools(),
+        tools=tools_schema,
     )
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
