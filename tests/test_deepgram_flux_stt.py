@@ -929,6 +929,23 @@ async def test_a_multilingual_model_sends_language_hints(transport, model):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("model", _ENGLISH_MODELS)
+async def test_an_english_model_drops_language_hints(transport, model):
+    settings = DeepgramFluxSTTSettings(model=model, language_hints=[Language.ES])
+    with _warnings() as warnings:
+        async with _flux(transport, settings=settings) as (endpoint, session):
+            await session.update(language_hints=[Language.KO])
+            await session.sync(endpoint)
+
+            assert "language_hint" not in endpoint.query(0)
+            assert _configures(endpoint.received[0]) == []
+
+    dropped = [w for w in warnings if "language_hints only supported" in w]
+    assert len(dropped) == 2  # at connect, and for the update
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
 @pytest.mark.parametrize(
     "model,detected,language",
     [(model, None, Language.EN) for model in _ENGLISH_MODELS]

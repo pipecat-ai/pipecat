@@ -760,6 +760,10 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
                 else:
                     message["language_hints"] = _prepare_language_hints(hints)
 
+        if len(message) == 1:
+            # Every changed field was skipped, so there is nothing to configure.
+            return
+
         self._configure_in_flight = True
         self._configure_sent_at = time.monotonic()
         logger.debug(f"{self}: sending Configure message: {message}")
