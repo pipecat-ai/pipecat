@@ -1167,9 +1167,7 @@ class LLMUserAggregator(LLMContextAggregator):
             perception=perception,
         )
         if generation != self._user_turn_generation:
-            self._context.set_messages(
-                [m for m in self._context.messages if m is not message]
-            )
+            self._context.set_messages([m for m in self._context.messages if m is not message])
             return ""
 
         if run_llm:
