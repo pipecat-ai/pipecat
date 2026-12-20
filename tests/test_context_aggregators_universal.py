@@ -208,57 +208,104 @@ async def _run_user_turns(
 
 
 class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
-    async def test_push_aggregation_drops_a_turn_interrupted_mid_commit(self):
-        async def assert_interrupted_during(interruption_phase: str):
-            context = LLMContext()
-            aggregator = LLMUserAggregator(context)
-            aggregator.aggregation_string = lambda: "superseded turn"
-            aggregator._user_turn_start_timestamp = "now"
-            broadcast_frames: list[type[Frame]] = []
-            llm_ran = False
+    async def _push_interrupted_mid_commit(self, interruption_phase: str):
+        """Push a transcript while the user resumes during the given phase."""
+        context = LLMContext()
+        aggregator = LLMUserAggregator(context)
+        await aggregator._handle_transcription(
+            TranscriptionFrame(text="Book a table", user_id="", timestamp="now")
+        )
+        broadcast_frames: list[type[Frame]] = []
+        interruptions = 0
+        llm_runs = 0
+        original_reset = aggregator.reset
 
-            async def interrupt_turn():
-                await aggregator._on_user_turn_resumed(
-                    None,
-                    UserTurnResumedParams(
-                        enable_interruptions=True,
-                        inference_triggered=True,
-                    ),
-                )
+        async def interrupt_turn():
+            # The user resumes once, during the first push only.
+            nonlocal interruptions
+            if interruptions:
+                return
+            interruptions += 1
+            await aggregator._on_user_turn_resumed(
+                None,
+                UserTurnResumedParams(enable_interruptions=True, inference_triggered=True),
+            )
 
-            async def no_broadcast_interruption():
-                pass
+        async def no_broadcast_interruption():
+            pass
 
-            async def reset():
-                aggregator._aggregation = []
-                aggregator._perception = None
-                if interruption_phase == "reset":
-                    await interrupt_turn()
+        async def reset():
+            await original_reset()
+            if interruption_phase == "reset":
+                await interrupt_turn()
 
-            async def broadcast_frame(frame_cls: type[Frame], **kwargs):
-                broadcast_frames.append(frame_cls)
-                if interruption_phase == "broadcast" and frame_cls is LLMContextUserTurnFrame:
-                    await interrupt_turn()
+        async def broadcast_frame(frame_cls: type[Frame], **kwargs):
+            broadcast_frames.append(frame_cls)
+            if interruption_phase == "broadcast" and frame_cls is LLMContextUserTurnFrame:
+                await interrupt_turn()
 
-            async def run_llm():
-                nonlocal llm_ran
-                llm_ran = True
+        async def run_llm():
+            nonlocal llm_runs
+            llm_runs += 1
+            aggregator._user_turn_answer_pending = False
 
-            aggregator.reset = reset
-            aggregator.broadcast_frame = broadcast_frame
-            aggregator.broadcast_interruption = no_broadcast_interruption
-            aggregator._run_llm = run_llm
+        aggregator.reset = reset
+        aggregator.broadcast_frame = broadcast_frame
+        aggregator.broadcast_interruption = no_broadcast_interruption
+        aggregator._run_llm = run_llm
 
-            result = await aggregator._push_aggregation()
+        result = await aggregator._push_aggregation()
+        return aggregator, context, result, interruptions, lambda: llm_runs
 
-            self.assertEqual(result, "")
-            self.assertEqual(context.messages, [])
-            self.assertNotIn(LLMContextFrame, broadcast_frames)
-            self.assertFalse(llm_ran)
-
+    async def test_push_aggregation_skips_stale_inference_but_keeps_words(self):
         for interruption_phase in ("reset", "broadcast"):
             with self.subTest(interruption_phase=interruption_phase):
-                await assert_interrupted_during(interruption_phase)
+                (
+                    aggregator,
+                    context,
+                    result,
+                    interruptions,
+                    llm_runs,
+                ) = await self._push_interrupted_mid_commit(interruption_phase)
+
+                self.assertEqual(interruptions, 1)
+                # The words stay in the context and the transcript...
+                self.assertEqual(result, "Book a table")
+                self.assertEqual(context.messages, [{"role": "user", "content": "Book a table"}])
+                # ...but no answer starts for the superseded segment.
+                self.assertEqual(llm_runs(), 0)
+
+                # When the user adds words, the next push answers both segments.
+                await aggregator._handle_transcription(
+                    TranscriptionFrame(text="for two", user_id="", timestamp="now")
+                )
+                self.assertEqual(await aggregator._push_aggregation(), "for two")
+                self.assertEqual(
+                    [m["content"] for m in context.messages], ["Book a table", "for two"]
+                )
+                self.assertEqual(llm_runs(), 1)
+
+    async def test_push_aggregation_answers_pending_words_when_nothing_follows(self):
+        aggregator, context, _, _, llm_runs = await self._push_interrupted_mid_commit("broadcast")
+        self.assertEqual(llm_runs(), 0)
+
+        # The resumed turn ends without new words: answer the words already
+        # written instead of asking the user to repeat them.
+        self.assertEqual(await aggregator._push_aggregation(), "")
+        self.assertEqual(llm_runs(), 1)
+        self.assertEqual(context.messages, [{"role": "user", "content": "Book a table"}])
+
+    async def test_push_aggregation_without_interruption_runs_llm_once(self):
+        (
+            aggregator,
+            context,
+            result,
+            interruptions,
+            llm_runs,
+        ) = await self._push_interrupted_mid_commit("none")
+        self.assertEqual(interruptions, 0)
+        self.assertEqual(result, "Book a table")
+        self.assertEqual(llm_runs(), 1)
 
     async def test_llm_run(self):
         context = LLMContext()

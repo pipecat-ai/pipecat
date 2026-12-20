@@ -939,6 +939,10 @@ class LLMUserAggregator(LLMContextAggregator):
         # the context. Without new words, the turn's next inference recovers it
         # like an empty user turn that interrupted the bot.
         self._user_turn_answer_voided = False
+        # Whether words were written to the context without an answer, because
+        # the user spoke again while they were being written. The turn's next
+        # push answers them.
+        self._user_turn_answer_pending = False
         self._user_turn_generation = 0
 
         self._user_turn_controller = UserTurnController(
@@ -1141,7 +1145,9 @@ class LLMUserAggregator(LLMContextAggregator):
             The text written, or "" when there was nothing to write.
         """
         if len(self._aggregation) == 0:
-            if run_llm and self._user_turn_answer_voided:
+            if run_llm and self._user_turn_answer_pending:
+                await self._run_llm()
+            elif run_llm and self._user_turn_answer_voided:
                 self._user_turn_answer_voided = False
                 await self._maybe_recover_empty_user_turn(interrupted_bot=True, turn_inference=True)
             return ""
@@ -1152,9 +1158,6 @@ class LLMUserAggregator(LLMContextAggregator):
         provider_item_ids = self._aggregation_provider_item_ids
         generation = self._user_turn_generation
         await self.reset()
-        if generation != self._user_turn_generation:
-            return ""
-
         message = cast(LLMContextMessage, {"role": self.role, "content": content})
         self._context.add_message(message)
         await self._push_realtime_message_written(
@@ -1166,12 +1169,15 @@ class LLMUserAggregator(LLMContextAggregator):
             timestamp=self._user_turn_start_timestamp,
             perception=perception,
         )
-        if generation != self._user_turn_generation:
-            self._context.set_messages([m for m in self._context.messages if m is not message])
-            return ""
-
         if run_llm:
-            await self._run_llm()
+            if generation != self._user_turn_generation:
+                # The user resumed while this segment was being written, so an
+                # answer to it now would be stale. Keep the words in the context
+                # and transcript; the turn's next push answers them together with
+                # whatever the user adds.
+                self._user_turn_answer_pending = True
+            else:
+                await self._run_llm()
 
         message = UserTurnMessageAddedMessage(
             content=aggregation, timestamp=self._user_turn_start_timestamp
@@ -1182,6 +1188,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
     async def _run_llm(self):
         self._user_turn_answer_voided = False
+        self._user_turn_answer_pending = False
         frame = await self.push_context_frame()
         # A stop strategy that waits for the inference, such as
         # LLMTurnCompletionUserTurnStopStrategy, waits for this one.
@@ -1743,6 +1750,7 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_turn_start_timestamp = time_now_iso8601()
         self._full_user_turn_aggregation = None
         self._user_turn_answer_voided = False
+        self._user_turn_answer_pending = False
 
         # Unless the bot is waiting for the user, it's thinking, speaking or
         # running a function call, and the interruption below cancels that.
@@ -1925,6 +1933,7 @@ class LLMUserAggregator(LLMContextAggregator):
         # Like an empty turn, a voided answer isn't recovered when the session ends.
         if on_session_end:
             self._user_turn_answer_voided = False
+            self._user_turn_answer_pending = False
         segment = await self._push_aggregation(run_llm=run_llm)
         full_aggregation = self._full_user_turn_aggregation
         self._full_user_turn_aggregation = None
