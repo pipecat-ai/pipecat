@@ -64,6 +64,15 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         """Note that the user turn has ended."""
         self._user_turn = False
 
+    async def cleanup(self):
+        """Clean up the strategy.
+
+        An instance set up again may have missed the end of the turn it saw
+        start, so it no longer counts that turn as in progress.
+        """
+        await super().cleanup()
+        self._user_turn = False
+
     async def process_frame(self, frame: Frame):
         """Process an incoming frame to detect the start of a user turn.
 

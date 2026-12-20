@@ -23,6 +23,7 @@ from pipecat.turns.user_start import (
     TranscriptionUserTurnStartStrategy,
     VADUserTurnStartStrategy,
 )
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
@@ -201,6 +202,26 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
 
         # Once the turn has ended, a short transcript is dropped again.
         await strategy.handle_user_turn_stopped()
+        await strategy.process_frame(TranscriptionFrame(text="Okay", user_id="cat", timestamp=""))
+        self.assertEqual(resets, 1)
+
+    async def test_cleanup_forgets_the_turn_in_progress(self):
+        strategy = MinWordsUserTurnStartStrategy(min_words=3)
+
+        resets = 0
+
+        @strategy.event_handler("on_reset_aggregation")
+        async def on_reset_aggregation(strategy):
+            nonlocal resets
+            resets += 1
+
+        await strategy.handle_user_turn_started()
+
+        # Removed during the turn, then set up again after the turn ended.
+        await strategy.cleanup()
+        await strategy.setup(frame_processor_setup())
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
         await strategy.process_frame(TranscriptionFrame(text="Okay", user_id="cat", timestamp=""))
         self.assertEqual(resets, 1)
 
