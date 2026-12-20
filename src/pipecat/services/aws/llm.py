@@ -349,6 +349,8 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             request_params["system"] = system
 
         # Bedrock rejects toolUse/toolResult blocks unless a toolConfig is present.
+        # Only no_operation is sent on purpose: run_inference is an out of band
+        # call that cannot execute tools.
         if self._has_tool_content(messages):
             request_params["toolConfig"] = {"tools": [self._create_no_op_tool()]}
 
@@ -368,9 +370,19 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             ):
                 content = response["output"]["message"]["content"]
                 if isinstance(content, list):
+                    # Nova may wrap reasoning in <thinking> tags, possibly across
+                    # several text blocks, so drop it from each block.
+                    parts = []
                     for item in content:
                         if item.get("text"):
-                            return item["text"]
+                            parser = TaggedLLMTextParser("<thinking>", "</thinking>")
+                            chunks = parser.parse_next_chunk(item["text"]) + parser.flush()
+                            parts.extend(
+                                c.text
+                                for c in chunks
+                                if c.kind == TaggedLLMTextParsedOutputChunkKind.TEXT
+                            )
+                    return "".join(parts).strip() or None
                 elif isinstance(content, str):
                     return content
 

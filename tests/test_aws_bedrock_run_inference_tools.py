@@ -85,3 +85,42 @@ async def test_run_inference_has_no_tool_config_without_tool_blocks():
     request = await _run_inference(_service(), ctx)
 
     assert "toolConfig" not in request
+
+
+async def _run_inference_text(content):
+    client = MagicMock()
+    client.converse = AsyncMock(return_value={"output": {"message": {"content": content}}})
+
+    @asynccontextmanager
+    async def create_client(**kwargs):
+        yield client
+
+    service = _service()
+    service._aws_session = MagicMock(create_client=create_client)
+    return await service.run_inference(_context_with_tool_call())
+
+
+@pytest.mark.asyncio
+async def test_run_inference_strips_nova_thinking_across_blocks():
+    content = [
+        {"text": "<thinking>check the weather</thinking>\n"},
+        {"toolUse": {"toolUseId": "t1", "name": "no_operation", "input": {}}},
+        {"text": "\n\nIt was sunny in Paris."},
+    ]
+    assert await _run_inference_text(content) == "It was sunny in Paris."
+
+
+@pytest.mark.asyncio
+async def test_run_inference_strips_nova_thinking_in_single_block():
+    content = [{"text": "<thinking>x</thinking>\nanswer"}]
+    assert await _run_inference_text(content) == "answer"
+
+
+@pytest.mark.asyncio
+async def test_run_inference_plain_text_unchanged():
+    assert await _run_inference_text([{"text": "Just text."}]) == "Just text."
+
+
+@pytest.mark.asyncio
+async def test_run_inference_thinking_only_returns_none():
+    assert await _run_inference_text([{"text": "<thinking>only this</thinking>"}]) is None
