@@ -39,6 +39,7 @@ from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
     Frame,
+    HeartbeatFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMAssistantPushAggregationFrame,
@@ -446,6 +447,7 @@ class TTSService(AIService):
         # FunctionCallResultFrame) that must not be lost mid-flight.
         self._audio_context_manager = AudioContextManager()
         self._audio_context_task: asyncio.Task | None = None
+        self._pending_heartbeats: list[HeartbeatFrame] = []
 
         self._register_event_handler("on_connected")
         self._register_event_handler("on_disconnected")
@@ -1272,6 +1274,15 @@ class TTSService(AIService):
             await self._handle_tts_speak(frame)
         elif isinstance(frame, TTSUpdateSettingsFrame):
             await self._handle_update_settings(frame, direction)
+        elif (
+            isinstance(frame, HeartbeatFrame)
+            and frame.interruptible
+            and direction == FrameDirection.DOWNSTREAM
+            and self.get_audio_contexts()
+        ):
+            # Wait for playback progress, not the whole reply. Forwarding immediately
+            # would report a healthy pipeline even if audio stopped arriving.
+            self._pending_heartbeats.append(frame)
         else:
             if direction == FrameDirection.DOWNSTREAM and not isinstance(frame, SystemFrame):
                 # Queue non-system downstream frames behind the audio contexts so they
@@ -1664,6 +1675,7 @@ class TTSService(AIService):
             self._word_timestamp_tracker.last_end_pts = 0
 
         self._audio_context_manager.reset()
+        self._pending_heartbeats.clear()
         self._aggregated_frame_sequencer.clear(keep_contexts=preserved)
 
         for context_id in self.get_audio_contexts():
@@ -2409,8 +2421,17 @@ class TTSService(AIService):
         item = await self._next_audio_context_item(context_id)
         while item is not None:
             await self._push_audio_context_item(context_id, item, playback)
+            if isinstance(item, TTSAudioRawFrame) and item.audio and self._pending_heartbeats:
+                await self._push_pending_heartbeats()
             item = await self._next_audio_context_item(context_id)
         await self._end_audio_context(context_id, playback)
+        await self._push_pending_heartbeats()
+
+    async def _push_pending_heartbeats(self):
+        """Release only the heartbeats waiting when playback made progress."""
+        pending, self._pending_heartbeats = self._pending_heartbeats, []
+        for heartbeat in pending:
+            await self.push_frame(heartbeat)
 
     async def _next_audio_context_item(self, context_id: str) -> Frame | WordTimestamp | None:
         """Wait for the context's next item, or None once it ends or goes quiet."""
