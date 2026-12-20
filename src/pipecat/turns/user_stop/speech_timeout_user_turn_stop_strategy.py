@@ -7,6 +7,7 @@
 """Speech timeout-based user turn stop strategy."""
 
 import asyncio
+import time
 
 from loguru import logger
 
@@ -22,6 +23,10 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.turns.user_stop.base_user_turn_stop_strategy import BaseUserTurnStopStrategy
+
+# How long after a VAD stop a transcript may start the turn and still be timed
+# from that stop. Final transcripts usually arrive well within a second of it.
+LATE_TURN_START_SECS = 1.0
 
 
 class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
@@ -82,6 +87,7 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._vad_user_speaking = False
         self._transcript_finalized = False
         self._vad_stopped: bool = False  # Whether VAD reported a stop this turn
+        self._vad_stop_time: float = 0.0  # Wall-clock time of the last VAD stop
 
         self._user_speech_timeout_task: asyncio.Task | None = None
         self._stt_timeout_task: asyncio.Task | None = None
@@ -110,7 +116,18 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
         start after a stop, so clearing the flag for a turn that begins while
         the user is still speaking would leave the strategy with no active VAD
         reference, treating any transcript as a standalone utterance.
+
+        A turn that starts from a transcript can start after VAD has stopped,
+        since the STT often sends a short utterance after the VAD stop. That
+        stop and the timers it started belong to the speech that starts this
+        turn, so they are kept if VAD stopped less than ``LATE_TURN_START_SECS``
+        ago. An older VAD stop belongs to speech that started no turn, and the
+        turn is timed from its transcript. Text from before the turn is dropped
+        either way.
         """
+        if self._vad_stopped and time.time() - self._vad_stop_time < LATE_TURN_START_SECS:
+            self._text = ""
+            return
         await self._reset(clear_vad_user_speaking=False)
 
     async def handle_user_turn_stopped(self):
@@ -197,6 +214,7 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._vad_user_speaking = False
         self._stop_secs = frame.stop_secs
         self._vad_stopped = True
+        self._vad_stop_time = frame.timestamp
 
         if not self._stop_secs_warned:
             if self._stop_secs != VAD_STOP_SECS:
