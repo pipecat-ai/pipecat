@@ -145,6 +145,11 @@ class KrispVivaIPUserTurnStartStrategy(BaseUserTurnStartStrategy):
         except Exception as e:
             raise RuntimeError(f"Failed to initialize Krisp SDK: {e}")
 
+    @property
+    def requires_vad(self) -> bool:
+        """This strategy decides from VAD frames, so it needs VAD."""
+        return True
+
     async def cleanup(self):
         """Release Krisp SDK resources."""
         if self._sdk_acquired:

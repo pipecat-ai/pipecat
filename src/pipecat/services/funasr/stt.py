@@ -160,7 +160,7 @@ class FunASRSTTService(SegmentedSTTService):
         pass
 
     @override
-    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Transcribe an audio segment with FunASR.
 
         Args:

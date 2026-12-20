@@ -138,6 +138,17 @@ class BaseUserTurnStartStrategy(BaseObject):
         """
         return False
 
+    @property
+    def requires_vad(self) -> bool:
+        """Whether this strategy needs voice activity detection to work.
+
+        The user aggregator runs a default VAD analyzer while an active
+        strategy needs one and none was given. Override to True in a strategy
+        that decides from ``VADUserStartedSpeakingFrame`` or
+        ``VADUserStoppedSpeakingFrame``.
+        """
+        return False
+
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the strategy.
 

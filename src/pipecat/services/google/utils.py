@@ -8,6 +8,7 @@
 
 import asyncio
 import json
+import os
 import re
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
@@ -25,14 +26,12 @@ T = TypeVar("T")
 
 # The lowest thinking setting Google documents for each model, sent when the
 # caller doesn't configure ``thinking``, keyed by model name. The 2.5 models
-# take a budget, where 0 turns thinking off and 2.5 Pro's minimum is 128; later
-# models take a level. 3.7 Flash, 3.8 Flash, 3.1 Pro and 4 Argon reject
-# "minimal", and the Flash-Lite models already default to it. Aliases such as
+# take a budget, where 0 turns thinking off; later models take a level. 3.7
+# Flash, 3.8 Flash, 3.1 Pro and the Gemini 4 models reject "minimal", and the
+# Flash-Lite models already default to it. Aliases such as
 # ``gemini-flash-latest`` are left out, since the model they name changes.
 _THINKING_DEFAULTS: dict[str, dict[str, Any]] = {
-    "gemini-2.5-flash": {"thinking_budget": 0},
     "gemini-2.5-flash-lite": {"thinking_budget": 0},
-    "gemini-2.5-pro": {"thinking_budget": 128},
     "gemini-3-flash-preview": {"thinking_level": "minimal"},
     "gemini-3.1-flash-lite": {"thinking_level": "minimal"},
     "gemini-3.1-pro-preview": {"thinking_level": "low"},
@@ -43,20 +42,32 @@ _THINKING_DEFAULTS: dict[str, dict[str, Any]] = {
     "gemini-3.7-flash": {"thinking_level": "low"},
     "gemini-3.8-flash": {"thinking_level": "low"},
     "gemini-4-argon": {"thinking_level": "low"},
+    "gemini-4-carbon": {"thinking_level": "low"},
+    "gemini-4-hydrogen": {"thinking_level": "low"},
+    "gemini-4-neon": {"thinking_level": "low"},
     "gemma-4-26b-a4b-it": {"thinking_level": "minimal"},
     "gemma-4-31b-it": {"thinking_level": "minimal"},
 }
 
 
+# Model names Google serves with a later model, mapped to that model.
+_REROUTED_MODELS = {
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+}
+
+
 def _model_name(model: str) -> str:
-    """The name a model id refers to, for looking the model up.
+    """The name of the model serving a model id, for looking the model up.
 
     ``_THINKING_DEFAULTS`` and ``_MODELS_SUPPORTING_THINKING_LEVEL`` are keyed by
     name. Ids can name a model by resource path (``models/gemini-3.6-flash``,
     ``publishers/google/models/gemini-3.6-flash``) or by version
-    (``gemini-2.5-flash-001``).
+    (``gemini-2.5-flash-lite-001``), and a name in ``_REROUTED_MODELS`` stands
+    for the model Google serves it with.
     """
-    return re.sub(r"-\d{3}$", "", model.lower().rsplit("/", 1)[-1])
+    name = re.sub(r"-\d{3}$", "", model.lower().rsplit("/", 1)[-1])
+    return _REROUTED_MODELS.get(name, name)
 
 
 # Models that take their thinking configuration from thinking_level, keyed by
@@ -172,6 +183,45 @@ def update_google_client_http_options(http_options: dict[str, Any] | Any | None)
         else:
             http_options.headers.update(client_header)
 
+    return http_options
+
+
+#: The Gemini Developer API version clients use unless their http_options name one.
+#: google-genai 3 defaults to v1, which doesn't serve the Gemini Live models or
+#: preview models such as the default TTS model.
+GEMINI_API_VERSION = "v1beta"
+
+
+def gemini_api_http_options(http_options: dict[str, Any] | Any | None) -> Any:
+    """The http_options for a Gemini Developer API client, on v1beta unless they name a version.
+
+    When ``GOOGLE_GENAI_USE_VERTEXAI`` or ``GOOGLE_GENAI_USE_ENTERPRISE`` makes
+    google-genai build a Vertex AI client instead (express mode, with an API
+    key), the http_options are returned as given, so the client keeps the SDK's
+    Vertex default: Vertex AI serves no ``v1beta``.
+
+    Args:
+        http_options: The client's http_options: None, a dictionary, or an
+            object with an ``api_version`` attribute, which is set in place.
+
+    Returns:
+        The http_options with an API version, or as given for a Vertex AI client.
+    """
+    # google-genai's precedence: GOOGLE_GENAI_USE_ENTERPRISE, when set, wins.
+    use_vertex = os.environ.get(
+        "GOOGLE_GENAI_USE_ENTERPRISE", os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "")
+    )
+    if use_vertex.lower() in ("true", "1"):
+        return http_options
+    if http_options is None:
+        return {"api_version": GEMINI_API_VERSION}
+    if isinstance(http_options, dict):
+        return {
+            **http_options,
+            "api_version": http_options.get("api_version") or GEMINI_API_VERSION,
+        }
+    if not getattr(http_options, "api_version", None):
+        http_options.api_version = GEMINI_API_VERSION
     return http_options
 
 

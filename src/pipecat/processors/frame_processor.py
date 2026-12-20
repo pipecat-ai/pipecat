@@ -1202,9 +1202,18 @@ class FrameProcessor(BaseObject):
 
         Returns:
             Whether ``frame`` was in progress and its processing was cancelled.
+
+        Raises:
+            RuntimeError: If called from the processing of ``frame`` itself,
+                which can't cancel itself.
         """
         if self.__process_current_frame is not frame or not self.__process_frame_task:
             return False
+        if asyncio.current_task() is self.__process_frame_task:
+            raise RuntimeError(
+                f"{self}: {frame} can't be cancelled from its own processing; cancel it "
+                "while processing a system frame"
+            )
         await self.__cancel_process_task()
         self.__process_frame_task = self.create_task(self.__process_frame_task_handler())
         return True
@@ -1220,7 +1229,7 @@ class FrameProcessor(BaseObject):
         try:
             timestamp = self.get_clock().get_time() if self._setup else 0
             if direction == FrameDirection.DOWNSTREAM and self._next:
-                logger.trace(f"Pushing {frame} downstream from {self} to {self._next}")
+                logger.trace("Pushing {} downstream from {} to {}", frame, self, self._next)
 
                 if observer:
                     data = FramePushed(
@@ -1233,7 +1242,7 @@ class FrameProcessor(BaseObject):
                     await observer.on_push_frame(data)
                 await self._next.queue_frame(frame, direction)
             elif direction == FrameDirection.UPSTREAM and self._prev:
-                logger.trace(f"Pushing {frame} upstream from {self} to {self._prev}")
+                logger.trace("Pushing {} upstream from {} to {}", frame, self, self._prev)
                 if observer:
                     data = FramePushed(
                         source=self,

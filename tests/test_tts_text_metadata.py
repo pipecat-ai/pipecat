@@ -54,6 +54,14 @@ class _WordTimestampTTSService(TTSService):
         )
 
 
+class _TwoVoiceTTSService(_WordTimestampTTSService):
+    """Word-timestamp TTS that voices two speakers, so it splits text at speaker tags."""
+
+    @property
+    def speakers(self) -> list[str] | None:
+        return ["Ana", "Bo"]
+
+
 class _PushTextTTSService(TTSService):
     """Synchronous TTS without word timestamps: the base class pushes its text."""
 
@@ -307,3 +315,12 @@ async def test_token_mode_sentences_and_words_carry_their_source_metadata():
         ("are", M2),
         ("you?", M2),
     ]
+
+
+@pytest.mark.asyncio
+async def test_each_speakers_part_carries_the_source_metadata():
+    tts = _TwoVoiceTTSService(text_metadata_keys=["source"])
+    down, _ = await run_test(tts, frames_to_send=_response(("Hi.<s1>Hello there.", M1)))
+
+    assert _sentences(down) == [("Hi.", M1), ("Hello there.", M1)]
+    assert _words(down) == [("Hi.", M1), ("Hello", M1), ("there.", M1)]

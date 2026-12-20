@@ -27,6 +27,7 @@ from pipecat.workers.base_worker import BaseWorker
 
 try:
     from pipecat.bus.network.pgmq import PgmqBus
+    from pipecat.bus.network.pgmq_backends import DirectPgmqBackend
 except Exception:
     raise unittest.SkipTest('pgmq extra not installed (`uv add "pipecat-ai[pgmq]"`)')
 
@@ -308,13 +309,14 @@ class TestPgmqBusBroadcast(unittest.IsolatedAsyncioTestCase):
     async def test_publish_skips_dropped_queue(self):
         """If a peer queue disappears mid-publish the broadcast keeps going."""
         await self.bus_a.start()
+        queue_a = await only_queue(self.pgmq)
         await self.bus_b.start()
 
         received_b = []
         await self.bus_b.subscribe(_make_sub(received_b))
 
         # Drop bus_a's own queue out from under it (simulates a crashed peer).
-        await self.pgmq.drop_queue(self.bus_a._queue_name)
+        await self.pgmq.drop_queue(queue_a)
 
         msg = BusDataMessage(source="task_a")
         # Should not raise even though one of the two peer queues is gone.
@@ -324,6 +326,12 @@ class TestPgmqBusBroadcast(unittest.IsolatedAsyncioTestCase):
 
         # bus_b still received the message
         self.assertEqual(len(received_b), 1)
+
+
+async def only_queue(pgmq: FakePgmq) -> str:
+    """The one queue in ``pgmq``: the queue a single started bus reads."""
+    (queue,) = await pgmq.list_queues()
+    return queue
 
 
 class TestPgmqBusEdgeCases(unittest.IsolatedAsyncioTestCase):
@@ -339,7 +347,7 @@ class TestPgmqBusEdgeCases(unittest.IsolatedAsyncioTestCase):
         tm = TaskManager()
         await bus.setup(tm)
         await bus.start()
-        self.assertTrue(bus._queue_name.startswith("custom_channel_"))
+        self.assertTrue((await only_queue(pgmq)).startswith("custom_channel_"))
         await bus.stop()
 
     async def test_channel_sanitization(self):
@@ -355,10 +363,11 @@ class TestPgmqBusEdgeCases(unittest.IsolatedAsyncioTestCase):
         await bus.setup(tm)
         await bus.start()
 
+        queue = await only_queue(pgmq)
         # Queue name must match PGMQ's allowed identifier pattern.
-        self.assertRegex(bus._queue_name, r"^[A-Za-z_][A-Za-z0-9_]*$")
+        self.assertRegex(queue, r"^[A-Za-z_][A-Za-z0-9_]*$")
         # And contain the sanitized prefix.
-        self.assertTrue(bus._queue_name.startswith("pipecat_acme_v2_"))
+        self.assertTrue(queue.startswith("pipecat_acme_v2_"))
 
         await bus.stop()
 
@@ -370,15 +379,12 @@ class TestPgmqBusEdgeCases(unittest.IsolatedAsyncioTestCase):
         await bus.setup(tm)
 
         await bus.start()
-        queue_name = bus._queue_name
-        self.assertIsNotNone(queue_name)
-        self.assertIsNotNone(bus._reader_task)
-        self.assertIn(queue_name, await pgmq.list_queues())
+        self.assertTrue(tm.current_tasks())
+        self.assertTrue(await pgmq.list_queues())
 
         await bus.stop()
-        self.assertIsNone(bus._queue_name)
-        self.assertIsNone(bus._reader_task)
-        self.assertNotIn(queue_name, await pgmq.list_queues())
+        self.assertFalse(tm.current_tasks())
+        self.assertEqual(await pgmq.list_queues(), [])
 
     async def test_deserialize_failure_is_handled(self):
         """A bad payload on the queue is logged and the reader keeps going."""
@@ -397,7 +403,7 @@ class TestPgmqBusEdgeCases(unittest.IsolatedAsyncioTestCase):
         await bus.start()
 
         # Inject a bogus payload directly into the bus's own queue.
-        pgmq.inject(bus._queue_name, {"not": "a real bus message"})
+        pgmq.inject(await only_queue(pgmq), {"not": "a real bus message"})
 
         # Then send a real message through the normal path.
         await bus.send(BusEndMessage(source="task_a", reason="recovered"))
@@ -423,7 +429,7 @@ class TestPgmqBusErrorPaths(unittest.IsolatedAsyncioTestCase):
         await bus.setup(tm)
         await bus.start()
         try:
-            self.assertTrue(bus._queue_name.startswith("q_123corp_"))
+            self.assertTrue((await only_queue(pgmq)).startswith("q_123corp_"))
         finally:
             await bus.stop()
 
@@ -477,33 +483,39 @@ class TestPgmqBusErrorPaths(unittest.IsolatedAsyncioTestCase):
             await bus.stop()
 
     async def test_publish_handles_send_failure_to_cached_peer(self):
-        """A queue dropped after the cache warmed lets publish keep going."""
-        pgmq = FakePgmq()
-        bus = PgmqBus(
-            pgmq=pgmq,
-            channel="cached_drop",
-            poll_interval_ms=10,
-            max_poll_seconds=1,
-        )
-        tm = TaskManager()
-        await bus.setup(tm)
-        await bus.start()
-        try:
-            # Warm the peer cache with the bus's own queue.
-            await bus.send(BusDataMessage(source="warmup"))
-            self.assertIn("cached_drop", bus._backend._peer_cache)
-            # Drop our queue so the cached entry now points at nothing.
-            await pgmq.drop_queue(bus._queue_name)
-            # Force-keep the cache fresh so we hit the cached path on the next publish.
-            cached_at, peers = bus._backend._peer_cache["cached_drop"]
-            bus._backend._peer_cache["cached_drop"] = (float("inf"), peers)
-            # Should swallow the exception from the dropped peer and reset the cache.
-            await bus.send(BusDataMessage(source="dead-letter"))
-            self.assertNotIn("cached_drop", bus._backend._peer_cache)
-        finally:
-            # Re-create the queue so stop() can drop it cleanly without surfacing.
-            await pgmq.create_queue(bus._queue_name)
-            await bus.stop()
+        """A queue dropped after the cache warmed lets publish keep going.
+
+        The failed send drops the cached peer list, so the next publish lists
+        the peers again.
+        """
+
+        class CountingPgmq(FakePgmq):
+            def __init__(self):
+                super().__init__()
+                self.list_calls = 0
+
+            async def list_queues(self):
+                self.list_calls += 1
+                return await super().list_queues()
+
+        pgmq = CountingPgmq()
+        backend = DirectPgmqBackend(pgmq)
+        mine = await backend.join("cached_drop")
+        peer = await backend.join("cached_drop")
+
+        # Warm the peer cache, then drop the peer so the cached list points at
+        # a queue that is gone.
+        await backend.publish("cached_drop", mine, {"n": 1})
+        await pgmq.drop_queue(peer)
+
+        # Within the cache's lifetime: sends to the cached peers, one of which fails.
+        await backend.publish("cached_drop", mine, {"n": 2})
+        self.assertEqual(pgmq.list_calls, 1)
+        self.assertIn((mine, {"n": 2}), pgmq.sent)
+
+        await backend.publish("cached_drop", mine, {"n": 3})
+        self.assertEqual(pgmq.list_calls, 2)
+        self.assertIn((mine, {"n": 3}), pgmq.sent)
 
     async def test_stop_swallows_drop_queue_failure(self):
         """``stop()`` logs but doesn't raise when ``drop_queue`` fails."""
@@ -520,7 +532,6 @@ class TestPgmqBusErrorPaths(unittest.IsolatedAsyncioTestCase):
 
         # Should not raise even though drop_queue throws.
         await bus.stop()
-        self.assertIsNone(bus._queue_name)
 
     async def test_reader_loop_recovers_from_read_failure(self):
         """A failure inside ``read_with_poll`` triggers backoff, not crash."""
@@ -567,7 +578,7 @@ class TestPgmqBusErrorPaths(unittest.IsolatedAsyncioTestCase):
         await bus.setup(tm)
         await bus.start()
         try:
-            pgmq.inject(bus._queue_name, {"junk": True})
+            pgmq.inject(await only_queue(pgmq), {"junk": True})
             # Reader should consume + log + continue without crashing.
             await asyncio.sleep(0.3)
         finally:

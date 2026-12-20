@@ -19,6 +19,7 @@ from pipecat.frames.frames import (
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     STTMetadataFrame,
+    TranscriptionFinalizedFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -55,7 +56,7 @@ from pipecat.turns.user_stop import (
     UserTurnStoppedParams,
     deferred,
 )
-from pipecat.turns.user_turn_completion_mixin import UserTurnCompletionConfig
+from pipecat.turns.user_turn_completion import UserTurnCompletionConfig
 from pipecat.turns.user_turn_controller import UserTurnController
 from pipecat.turns.user_turn_strategies import (
     ExternalUserTurnStrategies,
@@ -63,12 +64,31 @@ from pipecat.turns.user_turn_strategies import (
     UserTurnStrategies,
     UserTurnStrategiesParams,
 )
-from pipecat.utils import deprecation
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
 USER_TURN_STOP_TIMEOUT = 0.2
 TRANSCRIPTION_TIMEOUT = 0.1
+
+
+class EchoingVADStartStrategy(VADUserTurnStartStrategy):
+    """Pushes and broadcasts every VAD frame it sees before deciding on it."""
+
+    async def process_frame(self, frame: Frame):
+        if isinstance(frame, (VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame)):
+            await self.push_frame(frame)
+            await self.broadcast_frame(type(frame))
+        return await super().process_frame(frame)
+
+
+class EchoingSpeechTimeoutStopStrategy(SpeechTimeoutUserTurnStopStrategy):
+    """Pushes and broadcasts every VAD frame it sees before deciding on it."""
+
+    async def process_frame(self, frame: Frame):
+        if isinstance(frame, (VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame)):
+            await self.push_frame(frame)
+            await self.broadcast_frame(type(frame))
+        return await super().process_frame(frame)
 
 
 class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
@@ -152,28 +172,50 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(TRANSCRIPTION_TIMEOUT + 0.1)
         self.assertTrue(should_stop)
 
-    async def test_update_strategies_does_not_accumulate_event_handlers(self):
-        # Regression: re-applying strategies (e.g. realtime mode re-installing the
-        # same instances, or repeated metadata broadcasts) must not accumulate
-        # duplicate controller event handlers on the strategy instances —
-        # _cleanup_strategies removes what _setup_strategies added.
-        start = VADUserTurnStartStrategy()
-        stop = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+    async def _turn_events(self, reapply: int) -> list[str]:
+        """The controller events one turn fires after re-applying its strategies."""
+        start = EchoingVADStartStrategy()
+        stop = EchoingSpeechTimeoutStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
         controller = UserTurnController(
             user_turn_strategies=UserTurnStrategies(start=[start], stop=[stop])
         )
         await controller.setup(frame_processor_setup(self.task_manager))
         await controller.start()
 
-        # Re-apply the same strategy instances several times.
-        for _ in range(3):
+        for _ in range(reapply):
             await controller.update_strategies(UserTurnStrategies(start=[start], stop=[stop]))
 
-        for strategy in (start, stop):
-            for name, handler in strategy._event_handlers.items():
-                self.assertLessEqual(
-                    len(handler.handlers), 1, f"{name} double-registered on {strategy}"
-                )
+        events: list[str] = []
+        for name in (
+            "on_push_frame",
+            "on_broadcast_frame",
+            "on_user_turn_started",
+            "on_user_turn_inference_triggered",
+            "on_user_turn_stopped",
+        ):
+
+            async def record(controller, *args, name=name):
+                events.append(name)
+
+            controller.add_event_handler(name, record)
+
+        await controller.process_frame(VADUserStartedSpeakingFrame())
+        await controller.process_frame(
+            TranscriptionFrame(text="Hello!", user_id="", timestamp="now")
+        )
+        await controller.process_frame(VADUserStoppedSpeakingFrame())
+        await asyncio.sleep(TRANSCRIPTION_TIMEOUT + 0.1)
+        await controller.cleanup()
+        return events
+
+    async def test_update_strategies_does_not_accumulate_event_handlers(self):
+        # Re-applying the same strategy instances (e.g. realtime mode
+        # re-installing them, or repeated metadata broadcasts) leaves a turn
+        # firing each controller event once, as it does with no re-applying.
+        expected = await self._turn_events(reapply=0)
+        self.assertIn("on_user_turn_started", expected)
+        self.assertIn("on_user_turn_stopped", expected)
+        self.assertEqual(await self._turn_events(reapply=3), expected)
 
     async def test_inference_triggered_fires_alongside_stopped(self):
         """Default strategies fire both inference-triggered and stopped, in order."""
@@ -976,6 +1018,51 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
 
         return strategy, released
 
+    async def test_speech_resumed_mid_turn_waits_for_its_own_transcript(self):
+        """Speech resumed within a turn needs its own transcript before the turn ends.
+
+        A turn kept open across a pause (the first part judged incomplete)
+        already holds the first part's transcript. When the user resumes and
+        the analyzer calls the turn complete, that older transcript must not
+        release the turn before the resumed speech is transcribed.
+        """
+        analyzer = MagicMock()
+        verdicts = iter([EndOfTurnState.INCOMPLETE, EndOfTurnState.COMPLETE])
+
+        async def analyze():
+            return (next(verdicts), None)
+
+        analyzer.analyze_end_of_turn = analyze
+        analyzer.cleanup = AsyncMock()
+        strategy = TurnAnalyzerUserTurnStopStrategy(turn_analyzer=analyzer)
+        released = asyncio.Event()
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            released.set()
+
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        # A p99 below stop_secs leaves no STT wait once the user stops.
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.05))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="I was thinking about buying", timestamp="now")
+        )
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        await asyncio.sleep(0.1)
+        self.assertFalse(released.is_set())
+
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="a pair of running shoes", timestamp="now")
+        )
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
     async def test_stt_timeout_anchored_to_speech_end(self):
         """The STT safety-net timeout doesn't grow with analyzer inference time.
 
@@ -1038,6 +1125,47 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
         await vad_task
 
         await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
+    async def test_finalized_frame_releases_the_text_before_it(self):
+        """A finalization confirmed after its text releases the turn.
+
+        A service's own endpointing can deliver the transcript before it is
+        asked to finalize; the confirmation then has no text to carry and
+        arrives as a TranscriptionFinalizedFrame. It releases the turn like a
+        finalized transcript instead of waiting out the safety-net timer.
+        """
+        stt_p99 = 5.0  # timer far out, so an immediate release is unambiguous
+
+        strategy, released = self._make_turn_analyzer_strategy(inference_secs=0.0)
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=stt_p99))
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="hello", timestamp="now", finalized=False)
+        )
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        self.assertFalse(released.is_set())
+
+        await strategy.process_frame(TranscriptionFinalizedFrame())
+
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
+    async def test_finalized_frame_without_text_releases_nothing(self):
+        """A confirmation with no transcript before it has no turn to release."""
+        strategy, released = self._make_turn_analyzer_strategy(inference_secs=0.0)
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=5.0))
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.2))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+
+        await strategy.process_frame(TranscriptionFinalizedFrame())
+        await asyncio.sleep(0.05)
+
+        self.assertFalse(released.is_set())
 
         await strategy.cleanup()
 
@@ -1582,7 +1710,6 @@ class TestStartModeAll(unittest.IsolatedAsyncioTestCase):
     async def test_a_first_list_still_honors_a_stop_with_a_warning(self):
         blocking, other = DecidingStartStrategy(ProcessFrameResult.STOP), DecidingStartStrategy()
         await self._start([blocking, other], start_mode=StrategyMode.FIRST)
-        deprecation._warned_sites.clear()
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -1602,21 +1729,21 @@ class TestStartModeAll(unittest.IsolatedAsyncioTestCase):
             [WakePhraseUserTurnStartStrategy(phrases=["hey pipecat"])],
             start_mode=StrategyMode.FIRST,
         )
-        deprecation._warned_sites.clear()
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
+        with warnings.catch_warnings(record=True) as caught:
             await self.controller.process_frame(VADUserStartedSpeakingFrame())
+
+        self.assertEqual([w for w in caught if issubclass(w.category, DeprecationWarning)], [])
 
     async def test_a_wake_phrase_in_an_all_list_does_not_warn(self):
         await self._start(
             [VADUserTurnStartStrategy(), WakePhraseUserTurnStartStrategy(phrases=["hey pipecat"])]
         )
-        deprecation._warned_sites.clear()
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
+        with warnings.catch_warnings(record=True) as caught:
             await self.controller.process_frame(VADUserStartedSpeakingFrame())
+
+        self.assertEqual([w for w in caught if issubclass(w.category, DeprecationWarning)], [])
 
     async def test_each_turn_needs_its_own_decisions(self):
         first, last = DecidingStartStrategy(), DecidingStartStrategy()
