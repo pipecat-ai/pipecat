@@ -180,7 +180,10 @@ def _keep_code_apart(match: re.Match) -> str:
 
 
 async def expand_currency(text: str, text_type: str | TextType) -> str:
-    """Expand currency amounts to their spoken form.
+    """Expand currency amounts to their English spoken form.
+
+    English-only: expects English decimal/thousands punctuation and produces
+    English currency words.
 
     Args:
         text: Input text possibly containing currency expressions.

@@ -27,7 +27,10 @@ def _email_to_spoken(match: re.Match) -> str:
 
 
 async def email_to_speech(text: str, text_type: str | TextType) -> str:
-    """Transform email addresses into their spoken form.
+    """Transform email addresses into their English spoken form.
+
+    English-only: replaces symbols with English words (``"at"``, ``"dot"``,
+    ``"underscore"``, ``"dash"``, ``"plus"``).
 
     Args:
         text: Input text possibly containing email addresses.

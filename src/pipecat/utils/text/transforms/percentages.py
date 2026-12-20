@@ -47,9 +47,10 @@ def expand_percentages(
     *,
     read_trailing_zeros: bool = False,
 ) -> TextTransform | Awaitable[str]:
-    """Return a transform that expands percentage expressions to their spoken form.
+    """Return a transform that expands percentage expressions to their English spoken form.
 
-    By default a decimal is read as a quantity, so trailing zeros are dropped
+    English-only: produces English number words and ``"percent"``. By default a
+    decimal is read as a quantity, so trailing zeros are dropped
     (``"1.0%"`` becomes ``"one percent"``). With *read_trailing_zeros* set, the
     fraction is read one digit at a time, like ``expand_numbers``, so every
     written digit is spoken (``"1.10%"`` becomes ``"one point one zero percent"``).

@@ -1516,5 +1516,155 @@ class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await formatter(text, "*"), expected)
 
 
+class TestVoiceFormatterLanguage(unittest.IsolatedAsyncioTestCase):
+    async def test_non_english_skips_english_only_transforms(self):
+        formatter = VoiceFormatter(
+            language="fr",
+            expand_numbers=True,
+            custom_replacements=[(r"\bM\.", "Monsieur")],
+        )
+        # English-only transforms (email, date, currency, percent, unit, number) are skipped.
+        self.assertEqual(
+            await formatter(
+                "Contactez user@example.com le 05/10/2026 pour €12.50 (50%, 5km, 42)", "*"
+            ),
+            "Contactez user@example.com le 05/10/2026 pour €12.50 (50%, 5km, 42)",
+        )
+        # Language-agnostic transforms (markdown, phone, acronyms, custom) still run.
+        self.assertEqual(
+            await formatter("**Bonjour** M. API 123-456-7890", "*"),
+            "Bonjour Monsieur A P I 1 2 3 4 5 6 7 8 9 0",
+        )
+
+    async def test_language_enum_and_bcp47_codes(self):
+        from pipecat.transcriptions.language import Language
+
+        for lang in (Language.FR, "fr-FR", Language.DE, "zh-CN"):
+            with self.subTest(lang=lang):
+                formatter = VoiceFormatter(language=lang)
+                self.assertEqual(await formatter("€50 on 05/10/2026", "*"), "€50 on 05/10/2026")
+
+        for lang in (Language.EN, Language.EN_GB, "en-AU", "auto", None):
+            with self.subTest(lang=lang):
+                formatter = VoiceFormatter(language=lang)
+                result = await formatter("$5 on 2023-05-10", "*")
+                self.assertIn("five dollars", result)
+                self.assertIn("May 10th", result)
+
+    async def test_format_fallback_language_and_explicit_override(self):
+        # Without explicit language, format(..., language=...) governs skipping.
+        auto_formatter = VoiceFormatter()
+        self.assertEqual(
+            await auto_formatter.format("**Total**: $42.50 (50%)", "*", language="fr"),
+            "Total: $42.50 (50%)",
+        )
+        self.assertIn(
+            "forty-two dollars",
+            await auto_formatter.format("**Total**: $42.50 (50%)", "*", language="en"),
+        )
+
+        # Explicit language="en" overrides a non-English fallback language.
+        en_formatter = VoiceFormatter(language="en")
+        self.assertIn(
+            "forty-two dollars",
+            await en_formatter.format("$42.50", "*", language="fr"),
+        )
+
+    async def test_standalone_non_english_warns_once_when_english_transforms_enabled(self):
+        from loguru import logger
+
+        warnings: list[str] = []
+        sink_id = logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
+        try:
+            formatter = VoiceFormatter(language="fr")
+            await formatter("$10", "*")
+            await formatter("$20", "*")
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("English-only", warnings[0])
+
+            # No warning when all English-only transforms are disabled.
+            warnings.clear()
+            VoiceFormatter(
+                language="fr",
+                expand_currency=False,
+                expand_numbers=False,
+                expand_percentages=False,
+                expand_units=False,
+                email_to_speech=False,
+                normalize_dates=False,
+            )
+            self.assertEqual(warnings, [])
+        finally:
+            logger.remove(sink_id)
+
+
+class TestTTSServiceVoiceFormatterLanguage(unittest.IsolatedAsyncioTestCase):
+    def _make_tts(self, *, language, formatter: VoiceFormatter):
+        from pipecat.services.settings import TTSSettings
+        from pipecat.services.tts_service import TTSService
+
+        class _DummyTTS(TTSService):
+            async def run_tts(self, text: str, context_id: str):
+                yield None
+
+        return _DummyTTS(
+            settings=TTSSettings(language=language),
+            text_transforms=[("*", formatter)],
+        )
+
+    async def test_tts_service_skips_english_transforms_for_non_english_voice(self):
+        from loguru import logger
+
+        from pipecat.services.settings import TTSSettings
+        from pipecat.transcriptions.language import Language
+
+        warnings: list[str] = []
+        sink_id = logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
+        try:
+            tts = self._make_tts(
+                language=Language.FR,
+                formatter=VoiceFormatter(expand_numbers=True),
+            )
+            # English-only transforms skipped; markdown stripped.
+            result1 = await tts._transform_text("**Prix**: €12.50 le 05/10/2026 (50%, 5km)", "*")
+            self.assertEqual(result1, "Prix: €12.50 le 05/10/2026 (50%, 5km)")
+
+            # Second sentence does not emit a duplicate warning.
+            result2 = await tts._transform_text("Email user@example.com for $99", "*")
+            self.assertEqual(result2, "Email user@example.com for $99")
+            self.assertEqual(len(warnings), 1)
+
+            # Switching to English re-enables English-only transforms.
+            await tts._update_settings(TTSSettings(language=Language.EN))
+            result_en = await tts._transform_text("Price: $10 (50%)", "*")
+            self.assertEqual(result_en, "Price: ten dollars (fifty percent)")
+
+            # Switching back to another non-English language warns once again.
+            await tts._update_settings(TTSSettings(language=Language.DE))
+            result_de = await tts._transform_text("Preis: €10 (50%)", "*")
+            self.assertEqual(result_de, "Preis: €10 (50%)")
+            self.assertEqual(len(warnings), 2)
+        finally:
+            logger.remove(sink_id)
+
+    async def test_tts_service_respects_explicit_formatter_language_override(self):
+        from loguru import logger
+
+        from pipecat.transcriptions.language import Language
+
+        warnings: list[str] = []
+        sink_id = logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
+        try:
+            tts = self._make_tts(
+                language=Language.FR,
+                formatter=VoiceFormatter(language=Language.EN),
+            )
+            result = await tts._transform_text("Total: $10", "*")
+            self.assertEqual(result, "Total: ten dollars")
+            self.assertEqual(warnings, [])
+        finally:
+            logger.remove(sink_id)
+
+
 if __name__ == "__main__":
     unittest.main()

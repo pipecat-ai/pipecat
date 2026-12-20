@@ -139,9 +139,10 @@ _NEGATIVE_UNIT_RE = re.compile(rf"(?<![\w.,/+])[-−](?={_UNIT_QUANTITY})")
 
 
 async def expand_units(text: str, text_type: str | TextType) -> str:
-    """Expand unit abbreviations to their full spoken form.
+    """Expand unit abbreviations to their full English spoken form.
 
-    A quantity of exactly one takes the singular form of the unit.
+    English-only: expands abbreviations to English unit names. A quantity of
+    exactly one takes the singular form of the unit.
 
     Args:
         text: Input text possibly containing unit expressions.

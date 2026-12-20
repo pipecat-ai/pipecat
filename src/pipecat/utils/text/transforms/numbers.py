@@ -33,8 +33,9 @@ _NEGATIVE_NUMBER_RE = minus_before(r"\d")
 def expand_numbers(
     digit_cutoff: int | None = 2025,
 ) -> TextTransform:
-    """Return a transform that expands numbers to their spoken form.
+    """Return a transform that expands numbers to their English spoken form.
 
+    English-only: uses English number words and decimal/thousands conventions.
     When *digit_cutoff* is set, numbers above it are read digit-by-digit
     (e.g. ``"2026"`` → ``"2 0 2 6"``). Numbers at or below the cutoff, and
     numbers written with thousand separators (``"5,000"``), are expanded as

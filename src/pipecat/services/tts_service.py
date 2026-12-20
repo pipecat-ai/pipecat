@@ -86,6 +86,7 @@ from pipecat.utils.text.transforms.pronunciations import (
     pronunciation_transform,
 )
 from pipecat.utils.text.transforms.text_transform import TextTransform
+from pipecat.utils.text.transforms.voice_formatter import VoiceFormatter
 from pipecat.utils.text.word_timestamp_utils import merge_punct_tokens
 from pipecat.utils.types import is_given
 
@@ -398,6 +399,9 @@ class TTSService(AIService):
         # Whether pronunciation transforms are being skipped, so the warning is
         # logged once each time they start being skipped, not for every sentence.
         self._skipping_pronunciations = False
+        # Whether English-only VoiceFormatter transforms are being skipped for a
+        # non-English voice, so the warning is logged once per transition.
+        self._skipping_english_voice_transforms = False
         if text_filters:
             warn_deprecated(
                 "`text_filters` is deprecated since 1.14.0 and will be removed in 2.0.0. "
@@ -2007,11 +2011,16 @@ class TTSService(AIService):
                 await filter.reset_interruption()
                 transformed_text = await filter.filter(transformed_text)
             for transform_type, transform in self._text_transforms:
-                if transform_type in (text_type, "*") and (
-                    not isinstance(transform, PronunciationTransform)
-                    or self._can_apply_pronunciations()
-                ):
-                    transformed_text = await transform(transformed_text, text_type)
+                if transform_type in (text_type, "*"):
+                    if isinstance(transform, PronunciationTransform):
+                        if self._can_apply_pronunciations():
+                            transformed_text = await transform(transformed_text, text_type)
+                    elif isinstance(transform, VoiceFormatter):
+                        transformed_text = await self._apply_voice_formatter(
+                            transform, transformed_text, text_type
+                        )
+                    else:
+                        transformed_text = await transform(transformed_text, text_type)
         except Exception as e:
             # Pushing the error with category "APPLICATION" since the failure came
             # from the application's text transformer. Speaking the untransformed
@@ -2050,6 +2059,23 @@ class TTSService(AIService):
             )
         self._skipping_pronunciations = not supported
         return supported
+
+    async def _apply_voice_formatter(
+        self, formatter: VoiceFormatter, text: str, text_type: str
+    ) -> str:
+        """Apply a VoiceFormatter with this service's language, warning once when skipping."""
+        language = self.text_aggregation_language
+        skipping = (
+            formatter.language is None and formatter.has_english_transforms and language != "en"
+        )
+        if skipping and not self._skipping_english_voice_transforms:
+            logger.warning(
+                f"{self} is configured for language '{language}', so English-only "
+                "VoiceFormatter transforms are skipped"
+            )
+        if formatter.language is None and formatter.has_english_transforms:
+            self._skipping_english_voice_transforms = skipping
+        return await formatter.format(text, text_type, language=language)
 
     def _prepare_text_for_tts(self, text: str) -> str:
         """Prepare text for TTS by applying any transformations required by the TTS service.

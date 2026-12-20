@@ -70,9 +70,10 @@ def _us_replace(match: re.Match) -> str:
 
 
 async def normalize_dates(text: str, text_type: str | TextType) -> str:
-    """Expand date expressions to their spoken form.
+    """Expand date expressions to their English spoken form.
 
-    Handles ISO format (``YYYY-MM-DD``) and US format (``MM/DD/YYYY`` or ``MM-DD-YYYY``).
+    English-only: handles ISO format (``YYYY-MM-DD``) and US format
+    (``MM/DD/YYYY`` or ``MM-DD-YYYY``), speaking English month names and ordinals.
 
     Args:
         text: Input text possibly containing date expressions.
