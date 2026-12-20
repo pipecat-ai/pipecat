@@ -176,6 +176,34 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(should_start)
 
+    async def test_bot_speaking_keeps_the_words_of_a_turn_in_progress(self):
+        strategy = MinWordsUserTurnStartStrategy(min_words=3, enable_interruptions=False)
+
+        resets = 0
+
+        @strategy.event_handler("on_reset_aggregation")
+        async def on_reset_aggregation(strategy):
+            nonlocal resets
+            resets += 1
+
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(
+            TranscriptionFrame(text="I need the report", user_id="cat", timestamp="")
+        )
+        await strategy.handle_user_turn_started()
+
+        # Not interrupted, the bot starts another sentence during the turn.
+        await strategy.process_frame(BotStartedSpeakingFrame())
+        await strategy.process_frame(
+            InterimTranscriptionFrame(text="in", user_id="cat", timestamp="")
+        )
+        self.assertEqual(resets, 0)
+
+        # Once the turn has ended, a short transcript is dropped again.
+        await strategy.handle_user_turn_stopped()
+        await strategy.process_frame(TranscriptionFrame(text="Okay", user_id="cat", timestamp=""))
+        self.assertEqual(resets, 1)
+
 
 class TestVADUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
     async def test_vad_strategy(self):
