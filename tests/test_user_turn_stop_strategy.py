@@ -780,15 +780,21 @@ class TestSpeechTimeoutUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
             nonlocal stop_count
             stop_count += 1
 
+        vad_stop = VADUserStoppedSpeakingFrame()
         await strategy.process_frame(VADUserStartedSpeakingFrame())
-        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+        await strategy.process_frame(vad_stop)
 
         # user_speech_timeout elapses before the transcript arrives.
         await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
         self.assertEqual(stop_count, 0)
 
-        # The transcript starts the turn, then reaches the strategy.
-        await strategy.handle_user_turn_started()
+        # The transcript starts the turn within the window (pinned, so a slow
+        # runner can't age the VAD stop out), then reaches the strategy.
+        with patch(
+            "pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy.time.time",
+            return_value=vad_stop.timestamp + LATE_TURN_START_SECS / 2,
+        ):
+            await strategy.handle_user_turn_started()
         await strategy.process_frame(TranscriptionFrame(text="Yes.", user_id="cat", timestamp=""))
         self.assertEqual(stop_count, 1)
 
@@ -817,6 +823,33 @@ class TestSpeechTimeoutUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(TranscriptionFrame(text="Okay.", user_id="cat", timestamp=""))
         self.assertEqual(stop_count, 0)
 
+        await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
+        self.assertEqual(stop_count, 1)
+
+    async def test_cleanup_drops_a_pending_vad_stop(self):
+        """An instance set up again doesn't keep a VAD stop whose timers were cancelled.
+
+        Re-applying strategies cleans them up and sets them up again. A turn a
+        transcript then starts is timed from the transcript.
+        """
+        strategy = await self._create_strategy()
+
+        stop_count = 0
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal stop_count
+            stop_count += 1
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+
+        # The strategies are re-applied while user_speech_timeout is running.
+        await strategy.cleanup()
+        await strategy.setup(frame_processor_setup(self.task_manager))
+
+        await strategy.handle_user_turn_started()
+        await strategy.process_frame(TranscriptionFrame(text="Yes.", user_id="cat", timestamp=""))
         await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
         self.assertEqual(stop_count, 1)
 

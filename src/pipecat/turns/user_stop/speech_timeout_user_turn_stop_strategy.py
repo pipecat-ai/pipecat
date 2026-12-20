@@ -162,9 +162,13 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
         await super().setup(setup)
 
     async def cleanup(self):
-        """Cleanup the strategy."""
+        """Cleanup the strategy.
+
+        Drops any progress toward an end-of-turn along with its timers, so an
+        instance set up again doesn't keep a VAD stop whose timers no longer run.
+        """
         await super().cleanup()
-        await self._cancel_all_tasks()
+        await self._discard_pending_end_of_turn()
 
     async def process_frame(self, frame: Frame):
         """Process an incoming frame to update strategy state.
