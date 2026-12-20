@@ -1285,9 +1285,13 @@ class SpeechmaticsSTTService(STTService):
             Language.MS: "ms",
             Language.MT: "mt",
             Language.CMN: "cmn",
+            # Speechmatics names Mandarin by its ISO 639-3 code only.
+            Language.ZH: "cmn",
             Language.MR: "mr",
             Language.MN: "mn",
             Language.NO: "no",
+            # Speechmatics' Norwegian pack is Bokmål.
+            Language.NB: "no",
             Language.PL: "pl",
             Language.PT: "pt",
             Language.RO: "ro",
@@ -1337,6 +1341,11 @@ class SpeechmaticsSTTService(STTService):
                 Language.EN_GB: "en-GB",
                 Language.EN_US: "en-US",
                 Language.EN_AU: "en-AU",
+            },
+            "cmn": {
+                Language.CMN_CN: "cmn-Hans",
+                Language.ZH_CN: "cmn-Hans",
+                Language.ZH_TW: "cmn-Hant",
             },
         }
 
