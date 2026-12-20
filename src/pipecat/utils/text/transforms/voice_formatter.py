@@ -6,12 +6,26 @@
 
 """Configurable voice formatting bundle for TTS preprocessing."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from loguru import logger
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.string import resolve_sentence_tokenizer_language
 from pipecat.utils.text.transforms.text_transform import TextTransform
+
+# Base language codes recognized as English after resolve_sentence_tokenizer_language()
+# normalization (covers ISO 639-1 "en", ISO 639-2/3 "eng" e.g. Rime, and full name
+# "english" e.g. MiniMax/PocketTTS/AssemblyAI).
+_ENGLISH_LANGUAGE_CODES: frozenset[str] = frozenset({"en", "eng", "english"})
+
+# Per-task fallback language supplied by TTSService while invoking a VoiceFormatter
+# through __call__, preserving any subclass __call__ overrides.
+_FALLBACK_LANGUAGE: ContextVar[str | Language | None] = ContextVar(
+    "voice_formatter_fallback_language", default=None
+)
 
 
 class VoiceFormatter:
@@ -192,7 +206,17 @@ class VoiceFormatter:
     def _is_non_english(language: str | Language | None) -> bool:
         if language is None:
             return False
-        return resolve_sentence_tokenizer_language(str(language)) != "en"
+        return resolve_sentence_tokenizer_language(str(language)) not in _ENGLISH_LANGUAGE_CODES
+
+    @staticmethod
+    @contextmanager
+    def _fallback_language_context(language: str | Language | None):
+        """Temporarily bind a fallback language for ``__call__`` within the current task."""
+        token = _FALLBACK_LANGUAGE.set(language)
+        try:
+            yield
+        finally:
+            _FALLBACK_LANGUAGE.reset(token)
 
     async def format(
         self,
@@ -213,7 +237,11 @@ class VoiceFormatter:
         Returns:
             Transformed text ready for TTS synthesis.
         """
-        effective_language = self._language if self._language is not None else language
+        effective_language = (
+            self._language
+            if self._language is not None
+            else (language if language is not None else _FALLBACK_LANGUAGE.get())
+        )
         skip_english = self._is_non_english(effective_language)
         for transform, english_only in self._transforms:
             if skip_english and english_only:

@@ -1544,7 +1544,17 @@ class TestVoiceFormatterLanguage(unittest.IsolatedAsyncioTestCase):
                 formatter = VoiceFormatter(language=lang)
                 self.assertEqual(await formatter("€50 on 05/10/2026", "*"), "€50 on 05/10/2026")
 
-        for lang in (Language.EN, Language.EN_GB, "en-AU", "auto", None):
+        for lang in (
+            Language.EN,
+            Language.EN_GB,
+            "en-AU",
+            "eng",
+            "ENG",
+            "English",
+            "english",
+            "auto",
+            None,
+        ):
             with self.subTest(lang=lang):
                 formatter = VoiceFormatter(language=lang)
                 result = await formatter("$5 on 2023-05-10", "*")
@@ -1664,6 +1674,55 @@ class TestTTSServiceVoiceFormatterLanguage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(warnings, [])
         finally:
             logger.remove(sink_id)
+
+    async def test_tts_service_recognizes_english_language_aliases(self):
+        from loguru import logger
+
+        warnings: list[str] = []
+        sink_id = logger.add(lambda msg: warnings.append(str(msg)), level="WARNING")
+        try:
+            for lang in ("eng", "ENG", "English", "english"):
+                with self.subTest(lang=lang):
+                    tts = self._make_tts(language=lang, formatter=VoiceFormatter())
+                    result = await tts._transform_text("Price: $5", "*")
+                    self.assertEqual(result, "Price: five dollars")
+            self.assertEqual(warnings, [])
+        finally:
+            logger.remove(sink_id)
+
+    async def test_tts_service_preserves_voice_formatter_subclass_call_override(self):
+        from pipecat.transcriptions.language import Language
+
+        calls: list[str] = []
+
+        class _GuardedFormatter(VoiceFormatter):
+            async def __call__(self, text: str, text_type):
+                calls.append(text)
+                if "SECRET" in text:
+                    return ""
+                if "BOOM" in text:
+                    raise RuntimeError("blocked")
+                return await super().__call__(text, text_type)
+
+        # English TTS: __call__ override runs and can redact/reject text.
+        tts_en = self._make_tts(language=Language.EN, formatter=_GuardedFormatter())
+        self.assertIsNone(await tts_en._transform_text("SECRET $5", "*"))
+        self.assertEqual(await tts_en._transform_text("Pay $5", "*"), "Pay five dollars")
+        self.assertEqual(calls, ["SECRET $5", "Pay $5"])
+
+        # Non-English TTS: __call__ override runs AND super().__call__ still receives the
+        # service's non-English language to skip English-only transforms.
+        calls.clear()
+        tts_fr = self._make_tts(language=Language.FR, formatter=_GuardedFormatter())
+        self.assertIsNone(await tts_fr._transform_text("SECRET €5", "*"))
+        self.assertEqual(await tts_fr._transform_text("**Prix**: €5", "*"), "Prix: €5")
+        self.assertEqual(calls, ["SECRET €5", "**Prix**: €5"])
+
+        # Exceptions inside __call__ are caught by TTSService and do not leak the fallback
+        # language context to subsequent standalone formatter calls.
+        self.assertIsNone(await tts_fr._transform_text("BOOM", "*"))
+        standalone = VoiceFormatter()
+        self.assertEqual(await standalone("$5", "*"), "five dollars")
 
 
 if __name__ == "__main__":

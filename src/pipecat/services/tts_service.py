@@ -2066,7 +2066,9 @@ class TTSService(AIService):
         """Apply a VoiceFormatter with this service's language, warning once when skipping."""
         language = self.text_aggregation_language
         skipping = (
-            formatter.language is None and formatter.has_english_transforms and language != "en"
+            formatter.language is None
+            and formatter.has_english_transforms
+            and VoiceFormatter._is_non_english(language)
         )
         if skipping and not self._skipping_english_voice_transforms:
             logger.warning(
@@ -2075,7 +2077,8 @@ class TTSService(AIService):
             )
         if formatter.language is None and formatter.has_english_transforms:
             self._skipping_english_voice_transforms = skipping
-        return await formatter.format(text, text_type, language=language)
+        with VoiceFormatter._fallback_language_context(language):
+            return await formatter(text, text_type)
 
     def _prepare_text_for_tts(self, text: str) -> str:
         """Prepare text for TTS by applying any transformations required by the TTS service.
