@@ -1377,6 +1377,27 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             "Population is one hundred thousand.",
         )
 
+    async def test_grouped_number_touching_letters_is_left_alone(self):
+        # A grouped number touching a letter ("6,000kg") is not a quantity boundary
+        # the same way an ungrouped number is; the pattern must not backtrack to
+        # the digits before the comma and spell only that prefix.
+        transform = expand_numbers(digit_cutoff=2025)
+        for text in (
+            "6,000kg",
+            "330,000kg 6,000kg",
+            "1,00,000kg",
+            "1,000,000kg",
+            "330,000.5kg",
+            "6,000\uac00",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), text)
+        self.assertEqual(
+            await transform("330,000 6,000", "*"),
+            "three hundred and thirty thousand six thousand",
+        )
+        self.assertEqual(await transform("6,000?", "*"), "six thousand?")
+
     async def test_cutoff_is_inclusive(self):
         # The cutoff uses `>` not `>=`, so a number equal to it is still expanded.
         result = await expand_numbers(digit_cutoff=2025)("2025", "*")
