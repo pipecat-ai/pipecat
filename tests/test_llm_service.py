@@ -28,6 +28,7 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     InterruptionFrame,
+    LLMCancelFunctionCallsFrame,
     LLMContextFrame,
     LLMSetToolsFrame,
     LLMUpdateSettingsFrame,
@@ -779,6 +780,38 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(frames[-2], FunctionCallCancelFrame)
         self.assertFalse(frames[-2].run_llm)
         self.assertIsInstance(frames[-1], BackgroundWorkFinishedFrame)
+
+    async def test_cancel_frame_cancels_the_listed_calls(self):
+        """Each listed call is cancelled, sync or async, and ids not running are ignored."""
+        service, frames = await self._service()
+        cancelled = []
+        rolled_back = []
+
+        @service.event_handler("on_function_calls_cancelled")
+        async def on_cancelled(service, function_calls):
+            cancelled.extend(f.tool_call_id for f in function_calls)
+
+        async def slow(params: FunctionCallParams):
+            try:
+                await asyncio.sleep(self.HANDLER_DURATION)
+            except asyncio.CancelledError:
+                rolled_back.append(params.tool_call_id)
+                raise
+
+        service.register_function("slow", slow, cancel_on_interruption=False)
+        await self._run_call(service, "slow")
+        await asyncio.sleep(self.TIMEOUT)
+        await service.process_frame(
+            LLMCancelFunctionCallsFrame(tool_call_ids=["call_1", "unknown"]),
+            FrameDirection.DOWNSTREAM,
+        )
+        await asyncio.sleep(self.SETTLE)
+
+        self.assertEqual(rolled_back, ["call_1"])
+        self.assertEqual(cancelled, ["call_1"])
+        cancel_frames = [f for f in frames if isinstance(f, FunctionCallCancelFrame)]
+        self.assertEqual([f.tool_call_id for f in cancel_frames], ["call_1"])
+        self.assertFalse(cancel_frames[0].run_llm)
 
     async def test_sequential_runner_survives_a_timeout(self):
         """A cancelled call must not take the sequential runner down with it."""

@@ -2056,6 +2056,31 @@ class FunctionCallCancelFrame(SystemFrame):
 
 
 @dataclass
+class LLMCancelFunctionCallsFrame(SystemFrame):
+    """Asks the LLM service to cancel some of the function calls it is running.
+
+    The service cancels each listed call it is running, whether or not the call
+    survives interruptions, the way
+    :meth:`~pipecat.services.llm_service.LLMService.cancel_function_call` does:
+    the handler is thrown ``asyncio.CancelledError``, a
+    :class:`FunctionCallCancelFrame` settles the call, and
+    ``on_function_calls_cancelled`` fires. No inference runs for the
+    cancellations. Ids of calls the service isn't running are ignored.
+
+    The context aggregators push it when an :class:`LLMMessagesUpdateFrame` or
+    :class:`LLMMessagesTransformFrame` removes the tool message of a call still
+    in progress.
+
+    Parameters:
+        tool_call_ids: The calls to cancel.
+        reason: What asked for the cancellation, for the logs.
+    """
+
+    tool_call_ids: list[str]
+    reason: str = "cancelled"
+
+
+@dataclass
 class ClientFunctionCallResultFrame(SystemFrame):
     """The client's result for a function call it executes.
 
