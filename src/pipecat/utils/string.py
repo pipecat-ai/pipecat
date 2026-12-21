@@ -113,6 +113,11 @@ _EMPHASIS_CLOSER = re.compile(rf"([*_]+)[{re.escape(''.join(SENTENCE_ENDING_PUNC
 # A run of one emphasis marker: "**_" is the run "**" and then "_".
 _EMPHASIS_RUN = re.compile(r"\*+|_+")
 
+# Opening quotes at the end of a sentence, after its punctuation and a space ('He left. "').
+_TRAILING_OPENING_QUOTES = re.compile(
+    rf"(?<=[{re.escape(''.join(SENTENCE_ENDING_PUNCTUATION))}])\s+[\"'“‘«‹„‟「『]+$"
+)
+
 # Latin punctuation that sentencex handles well — these need sentencex's disambiguation
 # because "." can appear in abbreviations, decimals, etc.
 _LATIN_SENTENCE_ENDING_PUNCTUATION: frozenset[str] = frozenset({".", "!", "?", ";", "…"})
@@ -228,6 +233,14 @@ def match_endofsentence(text: str, *, language: str | None = None) -> int:
 
     if len(sentences) > 1:
         end = len(first_sentence)
+        # Until a quote's closing mark arrives, sentencex puts its opening mark at
+        # the end of the sentence before it ('He left. "', 'Are'). The mark starts
+        # the next sentence, unless it is a spaced straight quote that closes one
+        # this sentence opened ('" Oui. "').
+        if quotes := _TRAILING_OPENING_QUOTES.search(first_sentence):
+            opened = first_sentence[: quotes.start()].count('"') % 2 == 1
+            if not (opened and quotes[0].lstrip() == '"'):
+                end = quotes.start()
         # Sentencex gives a span's closing markers to the next sentence ("**Hi!", "** Next").
         # Keep them here when they close a span this sentence left open.
         closer = _EMPHASIS_CLOSER.match(text, end)
