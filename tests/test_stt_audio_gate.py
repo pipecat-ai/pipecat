@@ -7,10 +7,12 @@
 """Tests for STTAudioGate and how STT services honor it."""
 
 import asyncio
+import io
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 import pytest
+from loguru import logger
 
 from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
@@ -38,6 +40,7 @@ from pipecat.services.gladia.stt import GladiaSTTService, GladiaSTTSettings
 from pipecat.services.settings import STTSettings
 from pipecat.services.soniox.stt import SonioxSTTService, SonioxSTTSettings
 from pipecat.services.stt_service import SegmentedSTTService, STTService
+from pipecat.services.zoom_ai.stt import ZoomAISTTService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 
@@ -686,6 +689,38 @@ def test_gladia_vad_needs_the_silence(enable_vad, gating):
         api_key="test-key", settings=GladiaSTTSettings(enable_vad=enable_vad)
     )
     assert service.audio_gating == gating
+
+
+@pytest.mark.parametrize(
+    "vad_force_turn_endpoint,gating",
+    [(False, STTAudioGating.MUTE), (True, STTAudioGating.FULL)],
+)
+def test_zoom_turn_detection_needs_the_silence(vad_force_turn_endpoint, gating):
+    service = ZoomAISTTService(api_key="test-key", vad_force_turn_endpoint=vad_force_turn_endpoint)
+    assert service.audio_gating == gating
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "gating,warning",
+    [
+        (STTAudioGating.FULL, ""),
+        (STTAudioGating.MUTE, "so its silence is not gated"),
+        (STTAudioGating.NONE, "so its silence and muted audio is not gated"),
+    ],
+)
+async def test_gate_warns_when_the_stt_limits_what_it_gates(gating, warning):
+    sink = io.StringIO()
+    handler_id = logger.add(sink, level="WARNING", format="{message}")
+    try:
+        await _run(STTAudioGate(), _make_stt(gating), _setup_frames())
+    finally:
+        logger.remove(handler_id)
+
+    if warning:
+        assert warning in sink.getvalue()
+    else:
+        assert "is not gated" not in sink.getvalue()
 
 
 def test_negative_preroll_is_rejected():

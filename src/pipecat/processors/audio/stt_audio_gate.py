@@ -258,8 +258,13 @@ class STTAudioGate(FrameProcessor):
             f"{self}: {frame.service_name} allows audio gating '{gating}'; "
             f"gating silence: {self._gating_silence()}, gating muted: {self._gating_muted()}"
         )
-        if self._gate_silence and gating != STTAudioGating.FULL:
+        not_gated = []
+        if self._gate_silence and not gating.allows(STTAudioGating.FULL):
+            not_gated.append("silence")
+        if self._gate_muted and not gating.allows(STTAudioGating.MUTE):
+            not_gated.append("muted audio")
+        if not_gated:
             logger.warning(
-                f"{self}: gate_silence is on, but {frame.service_name} allows audio "
-                f"gating '{gating}', so its silence is not gated"
+                f"{self}: {frame.service_name} allows audio gating '{gating}', so its "
+                f"{' and '.join(not_gated)} is not gated"
             )
