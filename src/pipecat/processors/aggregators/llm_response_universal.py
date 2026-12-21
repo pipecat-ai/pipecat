@@ -2644,20 +2644,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         properties = frame.properties
         is_final = frame.properties.is_final if frame.properties else True
 
-        if not self._has_function_call_placeholder(frame.tool_call_id):
-            # A context edit removed the call, which is being cancelled: the
-            # LLM must not get the result of a call it no longer knows it made.
-            logger.debug(
-                f"{self}: Discarding the result of [{frame.function_name}:{frame.tool_call_id}],"
-                " no longer in the context"
-            )
-            if is_final:
-                del self._function_calls_in_progress[frame.tool_call_id]
-                self._function_calls_image_results.pop(frame.tool_call_id, None)
-            # A context edit queued behind this result may have left its run
-            # for this frame to make.
-            if self._context_push_owed and not self._user_speaking:
-                await self._maybe_push_context()
+        if self._forget_if_removed_from_context(frame.tool_call_id):
             return
 
         if is_final:
@@ -2810,10 +2797,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._cancels_awaiting_in_progress[frame.tool_call_id] = frame
             return
 
-        if not self._has_function_call_placeholder(frame.tool_call_id):
-            # A context edit removed the call, so there is nothing to tell the
-            # LLM about it.
-            del self._function_calls_in_progress[frame.tool_call_id]
+        if self._forget_if_removed_from_context(frame.tool_call_id):
             return
 
         # Update context with the function call cancellation. An async call is
@@ -3162,14 +3146,19 @@ class LLMAssistantAggregator(LLMContextAggregator):
             return True
         return not after_placeholder
 
-    def _has_function_call_placeholder(self, tool_call_id: str) -> bool:
-        """Whether the context still holds the tool message a call settles in."""
-        return any(
-            not isinstance(message, LLMSpecificMessage)
-            and message.get("role") == "tool"
-            and message.get("tool_call_id") == tool_call_id
-            for message in self._context.messages
-        )
+    def _forget_if_removed_from_context(self, tool_call_id: str) -> bool:
+        """Stop tracking a call whose tool message a context edit removed.
+
+        The edit also cancelled the call, so the LLM is told nothing more about it.
+
+        Returns:
+            True when the call was removed and is no longer tracked.
+        """
+        if tool_call_id in self._pending_tool_call_ids():
+            return False
+        logger.debug(f"{self}: Function call [{tool_call_id}] is no longer in the context")
+        del self._function_calls_in_progress[tool_call_id]
+        return True
 
     def _update_function_call_result(self, function_name: str, tool_call_id: str, result: Any):
         for message in self._context.get_messages():
