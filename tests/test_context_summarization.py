@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     LLMContextSummaryResultFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import LLMService
@@ -503,6 +504,47 @@ class TestFunctionCallHandling(unittest.TestCase):
         self.assertEqual(result.messages[0]["content"], "What time is it?")
         self.assertEqual(result.messages[-1]["content"], "It's 10:30 AM")
         self.assertEqual(result.last_summarized_index, 4)
+
+    def _context_with_async_call(self, *after_placeholder) -> LLMContext:
+        context = LLMContext()
+        context.add_message({"role": "system", "content": "System prompt"})
+        context.add_message({"role": "user", "content": "Look it up."})
+        context.add_message(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                    }
+                ],
+            }
+        )
+        context.add_message(async_tool_messages.build_started_message("call_123"))
+        for message in after_placeholder:
+            context.add_message(message)
+        context.add_message({"role": "assistant", "content": "On it."})
+        context.add_message({"role": "user", "content": "Latest message"})
+        return context
+
+    def test_async_function_call_in_progress_not_summarized(self):
+        """A running async call stays in the context so its result has somewhere to go."""
+        context = self._context_with_async_call()
+
+        result = LLMContextSummarizationUtil.get_messages_to_summarize(context, 1)
+
+        self.assertEqual(result.last_summarized_index, 1)
+
+    def test_settled_async_function_call_can_be_summarized(self):
+        context = self._context_with_async_call(
+            async_tool_messages.build_final_result_message("call_123", '{"answer": 42}')
+        )
+
+        result = LLMContextSummarizationUtil.get_messages_to_summarize(context, 1)
+
+        self.assertEqual(result.last_summarized_index, 5)
 
     def test_multiple_function_calls_in_progress(self):
         """Test handling of multiple function calls in progress."""

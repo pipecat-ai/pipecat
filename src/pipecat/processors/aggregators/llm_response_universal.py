@@ -678,19 +678,12 @@ class LLMContextAggregator(FrameProcessor):
 
     def _pending_tool_call_ids(self) -> set[str]:
         """The function calls whose tool message in the context still awaits their result."""
-        tool_call_ids = set()
-        for message in self._context.messages:
-            if isinstance(message, LLMSpecificMessage) or message.get("role") != "tool":
-                continue
-            tool_call_id = message.get("tool_call_id")
-            if not tool_call_id:
-                continue
-            payload = async_tool_messages.parse_message(message)
-            if message.get("content") == "IN_PROGRESS" or (
-                payload is not None and payload.kind == "started"
-            ):
-                tool_call_ids.add(tool_call_id)
-        return tool_call_ids
+        return {
+            message["tool_call_id"]
+            for message in self._context.messages
+            if not isinstance(message, LLMSpecificMessage)
+            and async_tool_messages.is_pending_tool_message(message)
+        }
 
     async def _cancel_function_calls_removed(
         self, pending_before: set[str], direction: FrameDirection
