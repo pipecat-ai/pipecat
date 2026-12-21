@@ -704,12 +704,21 @@ class MCPClient(BaseObject):
                 await self._close_locked()
 
     async def _list_tools_helper(self, session, attach_handlers: bool = False):
-        available_tools = await session.list_tools()
+        tools = []
+        cursor = None
+        while True:
+            available_tools = await session.list_tools(cursor=cursor)
+            tools.extend(available_tools.tools)
+            cursor = getattr(available_tools, "nextCursor", None) or getattr(
+                available_tools, "next_cursor", None
+            )
+            if not cursor:
+                break
         tool_schemas: list[FunctionSchema] = []
 
-        logger.debug(f"Found {len(available_tools.tools)} available tools")
+        logger.debug(f"Found {len(tools)} available tools")
 
-        available_names = {tool.name for tool in available_tools.tools}
+        available_names = {tool.name for tool in tools}
         unknown = [name for name in self._tools_arguments if name not in available_names]
         if unknown:
             logger.warning(
@@ -717,7 +726,7 @@ class MCPClient(BaseObject):
                 f"advertise: {', '.join(unknown)}"
             )
 
-        for tool in available_tools.tools:
+        for tool in tools:
             tool_name = tool.name
 
             # Apply tools filter if configured
