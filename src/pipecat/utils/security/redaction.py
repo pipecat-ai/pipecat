@@ -71,7 +71,7 @@ _VALUE = re.compile(
     r"""|(?P<oq>["']?)(?P<bare>(?:\[REDACTED\]|[^\s,;&"'}\])\[])+)"""
 )
 
-_URL_PASSWORD = re.compile(r"(?P<prefix>\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s/@]+(?=@)", re.I)
+_URL_PASSWORD = re.compile(r"(?P<prefix>\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s/@]+(?=@)", re.I)
 
 # Formats after gitleaks' rules for the same credentials
 # (github.com/gitleaks/gitleaks, config/gitleaks.toml), loosened where a

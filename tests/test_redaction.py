@@ -60,6 +60,12 @@ class TestRedactSecrets(unittest.TestCase):
             "Could not connect to redis://default:[REDACTED]@redis:6379/0",
         )
 
+    def test_masks_url_password_without_a_username(self):
+        self.assertEqual(
+            redact_secrets("Could not connect to redis://:hunter2@redis:6379/0"),
+            "Could not connect to redis://:[REDACTED]@redis:6379/0",
+        )
+
     def test_masks_tokens_recognizable_by_format(self):
         self.assertEqual(
             redact_secrets(
