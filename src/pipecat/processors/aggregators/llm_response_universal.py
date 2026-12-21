@@ -2559,9 +2559,15 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._announced_group_ids[function_call.tool_call_id] = frame.group_id
 
     def _has_pending_siblings(self, group_id: str, tool_call_id: str) -> bool:
-        """Whether another call of the group is still running or not yet in progress."""
+        """Whether another call of the group is still running or not yet in progress.
+
+        A call whose tool message a context edit removed doesn't count: it
+        settles without running inference, so nothing should wait for it.
+        """
+        pending = self._pending_tool_call_ids()
         return any(
             other_id != tool_call_id
+            and (f is None or other_id in pending)
             and (f.group_id if f else self._announced_group_ids.get(other_id)) == group_id
             for other_id, f in self._function_calls_in_progress.items()
         )
@@ -2638,6 +2644,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
         is_final = frame.properties.is_final if frame.properties else True
 
         if self._forget_if_removed_from_context(frame.tool_call_id):
+            # A context push owed to an earlier frame may have waited for this result.
+            await self._push_context_when_its_turn(run_llm=False)
             return
 
         if is_final:

@@ -2419,6 +2419,82 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         assert context.messages == [{"role": "developer", "content": "Fresh start."}]
         assert not aggregator.has_function_calls_in_progress
 
+    async def _settle_after_an_edit_removes_the_sibling(self, late_frame):
+        """Settle call 2 after an edit removed call 1 of its group, then send ``late_frame``."""
+        context = LLMContext()
+        calls = [
+            FunctionCallInProgressFrame(
+                function_name="lookup",
+                tool_call_id=tool_call_id,
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            )
+            for tool_call_id in ("1", "2")
+        ]
+
+        def remove_first_call(messages):
+            return [
+                m
+                for m in messages
+                if m.get("tool_call_id") != "1"
+                and not any(call["id"] == "1" for call in m.get("tool_calls", []))
+            ]
+
+        await run_test(
+            LLMAssistantAggregator(context),
+            frames_to_send=[
+                *calls,
+                SleepFrame(),
+                LLMMessagesTransformFrame(transform=remove_first_call),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="2", arguments={}, result={"answer": 42}
+                ),
+                SleepFrame(),
+                late_frame,
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[LLMCancelFunctionCallsFrame, LLMContextFrame],
+        )
+        assert [m["role"] for m in context.messages] == ["assistant", "tool"]
+
+    async def test_a_removed_call_does_not_hold_its_group_until_its_cancel(self):
+        await self._settle_after_an_edit_removes_the_sibling(
+            FunctionCallCancelFrame(function_name="lookup", tool_call_id="1")
+        )
+
+    async def test_a_removed_call_does_not_hold_its_group_until_its_result(self):
+        await self._settle_after_an_edit_removes_the_sibling(
+            FunctionCallResultFrame(
+                function_name="lookup", tool_call_id="1", arguments={}, result={"answer": 1}
+            )
+        )
+
+    async def test_result_of_a_removed_call_releases_the_run_the_edit_asked_for(self):
+        """The edit's run waits for the queued result, which is then dropped."""
+        context = LLMContext()
+        messages = [{"role": "user", "content": "Fresh start."}]
+        await run_test(
+            LLMAssistantAggregator(context),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="lookup",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                SleepFrame(),
+                LLMMessagesUpdateFrame(messages=messages, run_llm=True),
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="1", arguments={}, result={"answer": 42}
+                ),
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[LLMCancelFunctionCallsFrame, LLMContextFrame],
+        )
+        assert context.messages == messages
+
     async def test_context_edit_keeping_a_call_leaves_it_running(self):
         """A call whose messages survive the edit is not cancelled and settles in place."""
         context = LLMContext()
