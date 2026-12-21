@@ -10,7 +10,9 @@ An :class:`STTAudioGate` sits before the STT service (or before a
 ``ServiceSwitcher`` of STT services). Every audio frame still flows through
 it, so processors after the STT service, such as a VAD in the user
 aggregator, turn analyzers and recorders, keep receiving all the audio. The
-gate only marks the frames the STT service should not transcribe:
+gate tells the STT service, with an
+:class:`~pipecat.frames.frames.STTAudioGatingFrame` ahead of the audio, which
+audio not to transcribe:
 
 - while the user is muted (``UserMuteStartedFrame`` / ``UserMuteStoppedFrame``);
 - while local VAD reports silence (between ``VADUserStoppedSpeakingFrame`` and
@@ -25,11 +27,10 @@ speech starts, so the speech onset is transcribed.
 
 What to gate is the application's choice (``gate_silence``, ``gate_muted``).
 The STT service states how far it can be gated, in the ``audio_gating`` of the
-``STTMetadataFrame`` it broadcasts, and the gate never withholds more: a service
-that decides turns from the silence it hears allows only muted audio to be
-gated. When that limits what the application chose, the gate logs a warning.
-Until both the STT metadata and the VAD parameters are known, the gate passes
-all audio to the STT service.
+``STTMetadataFrame`` it broadcasts, and the gate never withholds more: a
+segmented service, for example, allows only muted audio to be gated. When that
+limits what the application chose, the gate logs a warning. Until the STT
+metadata is known, and while no VAD runs, the gate withholds no silence.
 """
 
 from collections import deque
@@ -42,6 +43,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     SpeechControlParamsFrame,
     STTAudioGating,
+    STTAudioGatingFrame,
     STTMetadataFrame,
     STTMuteFrame,
     STTReleasedAudioFrame,
@@ -51,7 +53,6 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
-    mark_stt_audio_gated,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
@@ -110,19 +111,12 @@ class STTAudioGate(FrameProcessor):
     Place it before the STT service. It follows the VAD the pipeline already
     runs, wherever it is: usually the user aggregator's, which runs by default
     and reports speech from after the STT service, or a ``VADProcessor``
-    before the gate. It needs no VAD of its own. Without VAD parameters the
-    gate never withholds silence.
+    before the gate. It needs no VAD of its own. While no VAD runs, the gate
+    never withholds silence.
 
     The pre-roll released at speech start covers the VAD start delay plus a
     margin: ``VADParams.start_secs + preroll_margin_secs``, following any VAD
     parameter update, unless ``preroll_secs`` fixes it.
-
-    Limits:
-
-    - Place it directly before the STT service, or before a
-      ``ServiceSwitcher``. Not inside one branch of a ``ParallelPipeline``:
-      the gate marks the audio frames themselves, which the other branches
-      share, so their STT services would skip that audio too.
 
     Example::
 
@@ -179,11 +173,16 @@ class STTAudioGate(FrameProcessor):
         self._user_muted = False
         self._stt_muted = False
 
+        # What the STT service was last told it may skip, and whether it must
+        # be told again: a ServiceSwitcher may have made another service active.
+        self._gated: STTAudioGating | None = None
+        self._gated_stale = False
+
         self._preroll = _PrerollBuffer()
         self._preroll.resize(self._preroll_duration())
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
-        """Mark audio the STT service should not transcribe and track gate state.
+        """Tell the STT service which audio not to transcribe, and track gate state.
 
         Args:
             frame: The frame to process.
@@ -192,7 +191,7 @@ class STTAudioGate(FrameProcessor):
         await super().process_frame(frame, direction)
 
         if isinstance(frame, InputAudioRawFrame) and direction == FrameDirection.DOWNSTREAM:
-            self._handle_audio(frame)
+            await self._handle_audio(frame)
         elif isinstance(frame, VADUserStartedSpeakingFrame):
             await self._handle_speech_started()
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
@@ -240,13 +239,22 @@ class STTAudioGate(FrameProcessor):
         start_secs = self._vad_params.start_secs if self._vad_params else 0.0
         return start_secs + self._preroll_margin_secs
 
-    def _handle_audio(self, frame: InputAudioRawFrame):
+    async def _handle_audio(self, frame: InputAudioRawFrame):
+        gated = self._gating_for_audio()
+        if gated == STTAudioGating.FULL and not self._stt_muted:
+            self._preroll.append(frame)
+        if gated != self._gated or self._gated_stale:
+            # Sent ahead of the audio it applies to.
+            self._gated = gated
+            self._gated_stale = False
+            await self.push_frame(STTAudioGatingFrame(gated=gated))
+
+    def _gating_for_audio(self) -> STTAudioGating | None:
         if self._user_muted and self._gating_muted():
-            mark_stt_audio_gated(frame, STTAudioGating.MUTE)
-        elif not self._user_speaking and not self._user_turn_open and self._gating_silence():
-            mark_stt_audio_gated(frame, STTAudioGating.FULL)
-            if not self._stt_muted:
-                self._preroll.append(frame)
+            return STTAudioGating.MUTE
+        if not self._user_speaking and not self._user_turn_open and self._gating_silence():
+            return STTAudioGating.FULL
+        return None
 
     async def _handle_speech_started(self):
         # Several VAD sources may report the same speech; act on the first.
@@ -278,6 +286,7 @@ class STTAudioGate(FrameProcessor):
         changed = not self._stt_known or gating != self._stt_gating
         self._stt_known = True
         self._stt_gating = gating
+        self._gated_stale = True
         if not self._gating_silence():
             # The STT skipped the audio kept so far, and nothing will release it
             # once silence is no longer gated, so release it now: it may hold

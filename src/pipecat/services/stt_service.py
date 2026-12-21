@@ -30,6 +30,7 @@ from pipecat.frames.frames import (
     LLMContextAssistantTurnFrame,
     StartFrame,
     STTAudioGating,
+    STTAudioGatingFrame,
     STTMetadataFrame,
     STTMuteFrame,
     STTReleasedAudioFrame,
@@ -41,7 +42,6 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
-    stt_audio_gating_required,
 )
 from pipecat.metrics.metrics import STTUsage
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -266,6 +266,7 @@ class STTService(AIService):
         self._audio_gap: bool = False
         # Whether an STTAudioGate is withholding the audio arriving now.
         self._gate_withholding: bool = False
+        self._gated_audio: STTAudioGating | None = None
 
         self._register_event_handler("on_connected")
         self._register_event_handler("on_disconnected")
@@ -774,16 +775,16 @@ class STTService(AIService):
 
         await self.process_generator(self.run_stt(audio))
 
-    def _skips_gated_audio(self, frame: InputAudioRawFrame) -> bool:
-        required = stt_audio_gating_required(frame)
-        if required is None:
+    def _skips_gated_audio(self) -> bool:
+        gated = self._gated_audio
+        if gated is None:
             return False
-        # An STTAudioGate keeps the silence it marks and gives it back, in
-        # order, once speech starts or it stops gating silence, so silence is
+        # An STTAudioGate keeps the silence it gates and gives the last of it
+        # back once speech starts or it stops gating silence, so silence is
         # always skipped here. Muted audio is never given back, so the
-        # service's current gating decides: audio marked before the gate heard
+        # service's current gating decides: audio gated before the gate heard
         # of a change in that gating is still transcribed.
-        return required == STTAudioGating.FULL or self.audio_gating.allows(required)
+        return gated == STTAudioGating.FULL or self.audio_gating.allows(gated)
 
     async def _handle_audio_gap(self):
         """Handle audio no longer reaching the service.
@@ -817,7 +818,7 @@ class STTService(AIService):
             # In this service we accumulate audio internally and at the end we
             # push a TextFrame. We also push audio downstream in case someone
             # else needs it.
-            if self._skips_gated_audio(frame):
+            if self._skips_gated_audio():
                 if not self._gate_withholding:
                     self._gate_withholding = True
                     await self._handle_audio_gap()
@@ -826,6 +827,9 @@ class STTService(AIService):
                 await self.process_audio_frame(frame, direction)
             if self._audio_passthrough:
                 await self.push_frame(frame, direction)
+        elif isinstance(frame, STTAudioGatingFrame):
+            # Meant for this service alone, like the audio it releases.
+            self._gated_audio = frame.gated
         elif isinstance(frame, STTReleasedAudioFrame):
             # Silence an STTAudioGate kept and skipped here, given back in order:
             # processors after this one have already received it, so it is

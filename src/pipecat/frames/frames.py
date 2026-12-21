@@ -2127,35 +2127,23 @@ class InputTextRawFrame(SystemFrame, TextFrame, InputFrame):
         return f"{self.name}(pts: {pts}, source: {self.transport_source}, text: [{self.text}])"
 
 
-_STT_AUDIO_GATED_KEY = "stt_audio_gated"
+@dataclass
+class STTAudioGatingFrame(SystemFrame):
+    """Says which input audio an ``STTAudioGate`` gates, from here on.
 
+    Applies to the audio frames that follow it, until the next one. The STT
+    service skips gated silence, since the gate gives back the last of it,
+    which may hold the start of speech, when speech starts. It skips gated
+    muted audio only if its ``audio_gating`` allows it. Every audio frame still
+    flows on to the processors after the STT service.
 
-def mark_stt_audio_gated(frame: InputAudioRawFrame, gating: STTAudioGating):
-    """Mark an input audio frame as one the STT service may skip.
-
-    The frame still flows on to every processor. An STT service skips silence
-    marks, since the gate gives back the last of that audio, which may hold the
-    start of speech, when speech starts. It skips muted audio only if its
-    ``audio_gating`` allows it. Used by ``STTAudioGate``.
-
-    Args:
-        frame: The input audio frame.
-        gating: What the frame is: ``STTAudioGating.FULL`` for silence,
-            ``STTAudioGating.MUTE`` for audio while the user is muted.
+    Parameters:
+        gated: What the following audio is: ``STTAudioGating.FULL`` for
+            silence, ``STTAudioGating.MUTE`` for audio while the user is muted,
+            or None for audio to transcribe.
     """
-    frame.metadata[_STT_AUDIO_GATED_KEY] = gating
 
-
-def stt_audio_gating_required(frame: InputAudioRawFrame) -> STTAudioGating | None:
-    """The gating an STT service must allow to skip the frame, if it is marked.
-
-    Args:
-        frame: The input audio frame.
-
-    Returns:
-        The gating the frame was marked with, or None for an unmarked frame.
-    """
-    return frame.metadata.get(_STT_AUDIO_GATED_KEY)
+    gated: STTAudioGating | None = None
 
 
 @dataclass
