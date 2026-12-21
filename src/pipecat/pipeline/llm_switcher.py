@@ -6,6 +6,8 @@
 
 """LLM switcher for switching between different LLMs at runtime, with different switching strategies."""
 
+from collections import deque
+from dataclasses import replace
 from typing import Any, cast
 
 from loguru import logger
@@ -18,6 +20,7 @@ from pipecat.frames.frames import (
     Frame,
     FunctionCallsStartedFrame,
     InterruptionFrame,
+    LLMCancelFunctionCallsFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMTextFrame,
@@ -86,6 +89,9 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         super().__init__(cast(list[FrameProcessor], llms), strategy_type)
         self._retry_on_failover = retry_on_failover
         self._requests = _ServiceSwitcherRequestTracker(self.strategy)
+        # Ids of the cancel requests handed to inactive LLMs, which go no
+        # further than the switcher.
+        self._inactive_llm_cancels: deque[int] = deque(maxlen=100)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process a frame, syncing context tool handlers on all member LLMs.
@@ -104,6 +110,10 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         A client's answer to a client function call goes to the LLM that made
         the call, which may no longer be the active one if the switcher failed
         over while the call waited for the client.
+
+        A request to cancel function calls also goes to each inactive LLM
+        running one of them, since a call keeps running on the LLM that made it
+        when the switcher moves to another.
 
         Args:
             frame: The frame to process.
@@ -128,6 +138,25 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMContextFrame):
             self._sync_registered_tool_handlers(frame.context.tools)
+        elif isinstance(frame, LLMCancelFunctionCallsFrame):
+            await self._cancel_inactive_function_calls(frame, direction)
+
+    async def _cancel_inactive_function_calls(
+        self, frame: LLMCancelFunctionCallsFrame, direction: FrameDirection
+    ):
+        """Hand a cancel request to the inactive LLMs running the calls it lists.
+
+        The active LLM receives the request through its branch.
+        """
+        for llm in self.llms:
+            if llm is self.active_llm:
+                continue
+            running = {call.tool_call_id for call in llm.running_function_calls()}
+            if running.isdisjoint(frame.tool_call_ids):
+                continue
+            request = replace(frame)
+            self._inactive_llm_cancels.append(request.id)
+            await llm.queue_frame(request, direction)
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         """Push a frame out of the switcher, retrying a failed request when enabled.
@@ -143,6 +172,12 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
             frame: The frame to push.
             direction: The direction of frame flow.
         """
+        if (
+            isinstance(frame, LLMCancelFunctionCallsFrame)
+            and frame.id in self._inactive_llm_cancels
+        ):
+            return
+
         if not self._retry_on_failover:
             await super().push_frame(frame, direction)
             return
