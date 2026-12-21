@@ -2108,4 +2108,5 @@ class SarvamHttpSTTService(SegmentedSTTService):
             )
 
         except Exception as e:
+            await self.stop_processing_metrics()
             yield ErrorFrame(error=f"Sarvam HTTP STT error: {e}", exception=e)

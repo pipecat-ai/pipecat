@@ -411,7 +411,7 @@ class ElevenLabsSTTService(SegmentedSTTService):
         self, transcript: str, is_final: bool, language: str | None = None
     ):
         """Handle a transcription result with tracing."""
-        await self.stop_processing_metrics()
+        pass
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Transcribe an audio segment using ElevenLabs' STT API.
@@ -426,11 +426,12 @@ class ElevenLabsSTTService(SegmentedSTTService):
             The audio is already in WAV format from the SegmentedSTTService.
             Only non-empty transcriptions are yielded.
         """
+        await self.start_processing_metrics()
         try:
-            await self.start_processing_metrics()
-
             # Upload audio and get transcription result directly
             result = await self._transcribe_audio(audio)
+
+            await self.stop_processing_metrics()
 
             # Extract transcription text
             text = result.get("text", "").strip()
@@ -461,6 +462,7 @@ class ElevenLabsSTTService(SegmentedSTTService):
                     )
 
         except Exception as e:
+            await self.stop_processing_metrics()
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
 
 

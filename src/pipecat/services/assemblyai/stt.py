@@ -1853,7 +1853,7 @@ class AssemblyAISyncSTTService(SegmentedSTTService):
         self, transcript: str, is_final: bool, language: str | None = None
     ):
         """Handle a transcription result with tracing."""
-        await self.stop_processing_metrics()
+        pass
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Transcribe an audio segment using the AssemblyAI Sync API.
@@ -1866,10 +1866,11 @@ class AssemblyAISyncSTTService(SegmentedSTTService):
             Frame: A TranscriptionFrame with the transcribed text, or an
             ErrorFrame on failure. Only non-empty transcriptions are yielded.
         """
+        await self.start_processing_metrics()
         try:
-            await self.start_processing_metrics()
-
             result = await self._transcribe(audio)
+
+            await self.stop_processing_metrics()
 
             text = (result.get("text") or "").strip()
             if text:
@@ -1890,6 +1891,7 @@ class AssemblyAISyncSTTService(SegmentedSTTService):
                 # appears in its own context.
                 self._append_context_turn(text)
         except Exception as e:
+            await self.stop_processing_metrics()
             logger.error(f"{self}: error transcribing audio: {e}")
             yield ErrorFrame(error=f"Sync transcription error: {e}", exception=e)
 

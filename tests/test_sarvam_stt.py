@@ -2487,3 +2487,31 @@ async def test_http_segment_pipeline_emits_finalized_transcription(sarvam_sdk):
     ]
     assert len(usage_indexes) == 1
     assert usage_indexes[0] < received_down.index(transcripts[0])
+
+
+@pytest.mark.asyncio
+async def test_http_segment_pipeline_stops_processing_metrics_on_failure(sarvam_sdk):
+    sample_rate = 16000
+    service = _http_service(sample_rate=sample_rate)
+    sarvam_sdk.transcribe.side_effect = RuntimeError("boom")
+
+    pcm = b"\x01\x02" * sample_rate
+    received_down, received_up = await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(),
+            InputAudioRawFrame(audio=pcm, sample_rate=sample_rate, num_channels=1),
+            VADUserStoppedSpeakingFrame(),
+        ],
+        pipeline_params=PipelineParams(enable_metrics=True),
+    )
+
+    assert any(isinstance(f, ErrorFrame) and "boom" in f.error for f in received_up)
+    metrics = [
+        f.data[0]
+        for f in received_down
+        if isinstance(f, MetricsFrame)
+        and len(f.data) == 1
+        and isinstance(f.data[0], ProcessingMetricsData)
+    ]
+    assert len(metrics) == 1
