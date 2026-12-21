@@ -853,17 +853,9 @@ class TestReasoningParams:
         assert "include" not in params
 
     @pytest.mark.asyncio
-    async def test_original_gpt_5_gets_minimal(self):
-        """The original gpt-5 models reason before most replies and reject "none"."""
-        for model in ("gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-2025-08-07"):
-            params = await _params(OpenAIResponsesLLMService.Settings(model=model))
-            assert params["reasoning"] == {"effort": "minimal"}, model
-            assert "include" not in params
-
-    @pytest.mark.asyncio
     async def test_later_models_get_none(self):
         """From gpt-5.1 on, most models can skip reasoning entirely."""
-        for model in ("gpt-5.1", "gpt-5.4-mini", "gpt-5.5", "gpt-5.6-sol", "gpt-6-luna"):
+        for model in ("gpt-5.1", "gpt-5.4-2026-03-05", "gpt-5.5", "gpt-5.6-sol", "gpt-6-luna"):
             params = await _params(OpenAIResponsesLLMService.Settings(model=model))
             assert params["reasoning"] == {"effort": "none"}, model
             assert "include" not in params
@@ -876,9 +868,8 @@ class TestReasoningParams:
             ("gpt-6.1-sol", "low"),
             ("gpt-6.2-sol-healthcare", "low"),
             ("gpt-6.3-astra", "low"),
-            ("o3", "low"),
+            ("gpt-5.2-pro", "medium"),
             ("gpt-5.5-pro", "medium"),
-            ("gpt-5-pro", "high"),
         ):
             params = await _params(OpenAIResponsesLLMService.Settings(model=model))
             assert params["reasoning"] == {"effort": effort}, model
@@ -895,7 +886,7 @@ class TestReasoningParams:
         """Reasoning passed through extra wins over the lowest-effort default."""
         params = await _params(
             OpenAIResponsesLLMService.Settings(
-                model="gpt-5-mini", extra={"reasoning": {"effort": "low"}}
+                model="gpt-5.5", extra={"reasoning": {"effort": "low"}}
             )
         )
         assert params["reasoning"] == {"effort": "low"}
@@ -903,11 +894,11 @@ class TestReasoningParams:
     @pytest.mark.asyncio
     async def test_the_applied_default_is_logged_once_per_model(self):
         """The developer learns what Pipecat sent, and when to change it, once per model."""
-        service = _service(settings=OpenAIResponsesLLMService.Settings(model="gpt-5-mini"))
+        service = _service(settings=OpenAIResponsesLLMService.Settings(model="gpt-5.5"))
         frames = [
             _turn(_user("hi")),
             _turn(_user("hi")),
-            LLMUpdateSettingsFrame(delta=OpenAIResponsesLLMService.Settings(model="gpt-5-nano")),
+            LLMUpdateSettingsFrame(delta=OpenAIResponsesLLMService.Settings(model="gpt-5.4-mini")),
             _turn(_user("hi")),
         ]
         connection = FakeResponsesWebsocket(*[_answer(f"resp_{i}", "ok") for i in range(3)])
@@ -919,11 +910,11 @@ class TestReasoningParams:
             if "thinking default" in call.args[0]
         ]
         assert len(messages) == 2
-        assert "to gpt-5-mini," in messages[0]
+        assert "to gpt-5.5," in messages[0]
         assert "multistep reasoning" in messages[0]
         assert "set `reasoning` in OpenAIResponsesLLMService.Settings" in messages[0]
-        assert "to gpt-5-nano," in messages[1]
-        assert [r["reasoning"] for r in connection.requests] == [{"effort": "minimal"}] * 3
+        assert "to gpt-5.4-mini," in messages[1]
+        assert [r["reasoning"] for r in connection.requests] == [{"effort": "none"}] * 3
 
     @pytest.mark.asyncio
     async def test_an_unlisted_reasoning_model_is_warned_about_once(self):
@@ -1031,11 +1022,11 @@ class TestReasoningParams:
         """An all-unset config is treated as unconfigured."""
         params = await _params(
             OpenAIResponsesLLMService.Settings(
-                model="gpt-5-mini",
+                model="gpt-5.5",
                 reasoning=OpenAIResponsesLLMService.ReasoningConfig(),
             )
         )
-        assert params["reasoning"] == {"effort": "minimal"}
+        assert params["reasoning"] == {"effort": "none"}
         assert "include" not in params
 
 

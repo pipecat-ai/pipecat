@@ -125,7 +125,7 @@ def _openai_responses():
     return OpenAIResponsesLLMService(
         api_key=os.environ["OPENAI_API_KEY"],
         settings=OpenAIResponsesLLMService.Settings(
-            model="gpt-5-mini", reasoning=OpenAIResponsesReasoningConfig(effort="low")
+            model="gpt-6.1-terra", reasoning=OpenAIResponsesReasoningConfig(effort="low")
         ),
     )
 
@@ -139,7 +139,7 @@ def _openai_responses_http():
     return OpenAIResponsesHttpLLMService(
         api_key=os.environ["OPENAI_API_KEY"],
         settings=OpenAIResponsesHttpLLMService.Settings(
-            model="gpt-5-mini", reasoning=OpenAIResponsesReasoningConfig(effort="low")
+            model="gpt-6.1-terra", reasoning=OpenAIResponsesReasoningConfig(effort="low")
         ),
     )
 
