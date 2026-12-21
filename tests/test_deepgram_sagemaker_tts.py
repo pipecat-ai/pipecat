@@ -43,10 +43,15 @@ class _FakeBidiClient:
     """Answers each Speak message with audio and each Flush with Flushed.
 
     Responses take ``response_delay`` seconds each, and closing the session
-    drops the ones still to come.
+    drops the ones still to come. Starting a session takes ``start_delay``
+    seconds, and the first session for a voice in ``unavailable_voices`` fails
+    to start. Like the real client, it refuses to send on a session that isn't
+    active.
     """
 
     response_delay = 0.0
+    start_delay = 0.0
+    unavailable_voices: set[str] = set()
 
     def __init__(self, *, model_query_string: str, **kwargs):
         self.voice = parse_qs(model_query_string)["model"][0]
@@ -55,9 +60,15 @@ class _FakeBidiClient:
         self._responses: asyncio.Queue[ResponseStreamEventPayloadPart] = asyncio.Queue()
 
     async def start_session(self):
+        await asyncio.sleep(self.start_delay)
+        if self.voice in self.unavailable_voices:
+            self.unavailable_voices.remove(self.voice)
+            raise RuntimeError("endpoint unavailable")
         self.is_active = True
 
     async def send_json(self, data: dict):
+        if not self.is_active:
+            raise RuntimeError("BiDi session not active")
         if data["type"] == "Speak":
             self.spoken.append(data["text"].strip())
             self._respond(b"\x00\x01" * 1600)
@@ -282,4 +293,58 @@ async def test_voice_updates_during_and_after_a_reply_reconnect_once(connections
     assert [(c.voice, c.spoken) for c in connections] == [
         ("aura-2-helena-en", ["One is first.", "Two is second."]),
         ("aura-2-luna-en", ["Goodbye."]),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_voice_reconnect_is_retried(connections, monkeypatch):
+    """An interruption while the new session starts doesn't leave the service without one."""
+    monkeypatch.setattr(_FakeBidiClient, "start_delay", 0.3)
+
+    await asyncio.wait_for(
+        run_test(
+            _service(),
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("One is first. "),
+                LLMTextFrame("Two "),
+                WaitUntilFrame(lambda: connections[0].spoken),
+                _update(voice="aura-2-orion-en"),
+                LLMTextFrame("is second."),
+                LLMFullResponseEndFrame(),
+                # The next reply starts the new session, and is interrupted meanwhile.
+                LLMFullResponseStartFrame(),
+                WaitUntilFrame(lambda: len(connections) == 2),
+                InterruptionFrame(),
+                TTSSpeakFrame("Goodbye."),
+            ],
+        ),
+        timeout=8,
+    )
+
+    assert connections[-1].voice == "aura-2-orion-en"
+    assert connections[-1].spoken == ["Goodbye."]
+
+
+@pytest.mark.asyncio
+async def test_failed_voice_reconnect_is_retried(connections, monkeypatch):
+    """A new session that fails to start is tried again for the next speech."""
+    monkeypatch.setattr(_FakeBidiClient, "unavailable_voices", {"aura-2-orion-en"})
+
+    await asyncio.wait_for(
+        run_test(
+            _service(),
+            frames_to_send=[
+                TTSSpeakFrame("Hello."),
+                _update(voice="aura-2-orion-en"),
+                TTSSpeakFrame("Goodbye."),
+            ],
+        ),
+        timeout=5,
+    )
+
+    assert [(c.voice, c.spoken) for c in connections] == [
+        ("aura-2-helena-en", ["Hello."]),
+        ("aura-2-orion-en", []),
+        ("aura-2-orion-en", ["Goodbye."]),
     ]

@@ -224,8 +224,6 @@ class DeepgramSageMakerTTSService(TTSService):
         """
         logger.debug("Connecting to Deepgram TTS on SageMaker...")
 
-        self._reconnect_pending = False
-
         query_string = (
             f"model={self._settings.voice}&encoding={self._encoding}&sample_rate={self.sample_rate}"
         )
@@ -239,6 +237,7 @@ class DeepgramSageMakerTTSService(TTSService):
 
         try:
             await self._client.start_session()
+            self._reconnect_pending = False
 
             self._response_task = self.create_task(self._process_responses())
 
@@ -293,11 +292,12 @@ class DeepgramSageMakerTTSService(TTSService):
             # Deepgram uses voice as the model, so keep them in sync for metrics
             self._settings.model = self._settings.voice
             self._sync_model_name_to_metrics()
+            # Pending until a new session starts, so a reconnect that fails or is
+            # interrupted is tried again when the next reply starts.
+            self._reconnect_pending = True
             # Reconnecting drops audio still to come, so it waits for the speech
             # in progress.
-            if self._turn_context_id or self.get_audio_contexts():
-                self._reconnect_pending = True
-            else:
+            if not (self._turn_context_id or self.get_audio_contexts()):
                 await self._disconnect()
                 await self._connect()
 
