@@ -367,6 +367,9 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         ) as client:
             # Call Bedrock without streaming
             response = await client.converse(**request_params)
+            await self._report_inference_usage(
+                lambda: self._response_token_usage(response.get("usage"))
+            )
 
             # Extract the response text
             if (
@@ -802,26 +805,54 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         cache_read_input_tokens: int,
         cache_creation_input_tokens: int,
     ):
-        if (
+        tokens = self._token_usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+        )
+        if tokens:
+            await self.start_llm_usage_metrics(tokens)
+
+    def _token_usage(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cache_read_input_tokens: int,
+        cache_creation_input_tokens: int,
+    ) -> LLMTokenUsage | None:
+        """Pipecat's token usage for Bedrock's counts, or None when all are zero."""
+        if not (
             prompt_tokens
             or completion_tokens
             or cache_read_input_tokens
             or cache_creation_input_tokens
         ):
-            tokens = LLMTokenUsage(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                # Bedrock reports inputTokens net of the cache, so the cached
-                # tokens are added back. The provider's own totalTokens is unused
-                # because an interrupted turn reports an estimated completion
-                # count, which the total has to agree with.
-                total_tokens=(
-                    prompt_tokens
-                    + cache_creation_input_tokens
-                    + cache_read_input_tokens
-                    + completion_tokens
-                ),
-                cache_read_input_tokens=cache_read_input_tokens,
-                cache_creation_input_tokens=cache_creation_input_tokens,
-            )
-            await self.start_llm_usage_metrics(tokens)
+            return None
+        return LLMTokenUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            # Bedrock reports inputTokens net of the cache, so the cached
+            # tokens are added back. The provider's own totalTokens is unused
+            # because an interrupted turn reports an estimated completion
+            # count, which the total has to agree with.
+            total_tokens=(
+                prompt_tokens
+                + cache_creation_input_tokens
+                + cache_read_input_tokens
+                + completion_tokens
+            ),
+            cache_read_input_tokens=cache_read_input_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+        )
+
+    def _response_token_usage(self, usage: dict[str, Any] | None) -> LLMTokenUsage | None:
+        """Pipecat's token usage for a Converse response's ``usage``, if any."""
+        if not usage:
+            return None
+        return self._token_usage(
+            prompt_tokens=usage.get("inputTokens", 0),
+            completion_tokens=usage.get("outputTokens", 0),
+            cache_read_input_tokens=usage.get("cacheReadInputTokens", 0),
+            cache_creation_input_tokens=usage.get("cacheWriteInputTokens", 0),
+        )

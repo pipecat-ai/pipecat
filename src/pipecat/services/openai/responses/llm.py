@@ -534,8 +534,42 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
             }
 
         response = await self._client.responses.create(**params)
+        await self._report_inference_usage(
+            lambda: self._token_usage(response.usage) if response.usage else None
+        )
 
         return response.output_text
+
+    def _token_usage(self, usage: ResponseUsage) -> LLMTokenUsage:
+        """Convert a response's usage into Pipecat's token usage.
+
+        Used for HTTP responses, both streamed and from :meth:`run_inference`,
+        which always goes over HTTP. Subclasses for servers that report usage
+        fields OpenAI doesn't override this.
+
+        Args:
+            usage: The usage reported with the response.
+
+        Returns:
+            The token usage to report.
+        """
+        # Third-party Responses API servers may omit fields the OpenAI SDK treats
+        # as required. The SDK's lenient streaming decoder leaves anything omitted
+        # as None — at the top level (token counts), as a missing detail
+        # sub-object, or as a missing field inside one. Coalesce each to 0 so a
+        # partial usage payload can't raise or leak None into metrics.
+        input_details = usage.input_tokens_details
+        output_details = usage.output_tokens_details
+        return LLMTokenUsage(
+            prompt_tokens=usage.input_tokens or 0,
+            completion_tokens=usage.output_tokens or 0,
+            total_tokens=usage.total_tokens or 0,
+            cache_read_input_tokens=(input_details.cached_tokens or 0) if input_details else 0,
+            cache_creation_input_tokens=(getattr(input_details, "cache_write_tokens", None) or 0)
+            if input_details
+            else 0,
+            reasoning_tokens=(output_details.reasoning_tokens or 0) if output_details else 0,
+        )
 
     def _process_function_calls(
         self,
@@ -1446,36 +1480,6 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
             # Retry, this time without a timeout so we get a response
             logger.debug(f"{self}: Retrying response creation due to timeout")
             return await self._client.responses.create(**params)
-
-    def _token_usage(self, usage: ResponseUsage) -> LLMTokenUsage:
-        """Convert a response's usage into Pipecat's token usage.
-
-        Subclasses for servers that report usage fields OpenAI doesn't override
-        this.
-
-        Args:
-            usage: The usage reported with the response.
-
-        Returns:
-            The token usage to report.
-        """
-        # Third-party Responses API servers may omit fields the OpenAI SDK treats
-        # as required. The SDK's lenient streaming decoder leaves anything omitted
-        # as None — at the top level (token counts), as a missing detail
-        # sub-object, or as a missing field inside one. Coalesce each to 0 so a
-        # partial usage payload can't raise or leak None into metrics.
-        input_details = usage.input_tokens_details
-        output_details = usage.output_tokens_details
-        return LLMTokenUsage(
-            prompt_tokens=usage.input_tokens or 0,
-            completion_tokens=usage.output_tokens or 0,
-            total_tokens=usage.total_tokens or 0,
-            cache_read_input_tokens=(input_details.cached_tokens or 0) if input_details else 0,
-            cache_creation_input_tokens=(getattr(input_details, "cache_write_tokens", None) or 0)
-            if input_details
-            else 0,
-            reasoning_tokens=(output_details.reasoning_tokens or 0) if output_details else 0,
-        )
 
     @traced_llm
     async def _process_context(self, context: LLMContext):
