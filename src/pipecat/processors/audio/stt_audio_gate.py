@@ -14,7 +14,9 @@ gate only marks the frames the STT service should not transcribe:
 
 - while the user is muted (``UserMuteStartedFrame`` / ``UserMuteStoppedFrame``);
 - while local VAD reports silence (between ``VADUserStoppedSpeakingFrame`` and
-  ``VADUserStartedSpeakingFrame``).
+  ``VADUserStartedSpeakingFrame``) outside a user turn. The silence within a
+  turn, up to its ``UserStoppedSpeakingFrame``, still reaches the STT service,
+  since a service that ends turns itself ends them on that silence.
 
 VAD confirms speech only after ``VADParams.start_secs`` of it, so the gate
 keeps the most recent silent audio as pre-roll and releases it to the STT
@@ -44,6 +46,8 @@ from pipecat.frames.frames import (
     STTReleasedAudioFrame,
     UserMuteStartedFrame,
     UserMuteStoppedFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
     mark_stt_audio_gated,
@@ -146,8 +150,8 @@ class STTAudioGate(FrameProcessor):
         """Initialize the gate.
 
         Args:
-            gate_silence: Whether to withhold audio while VAD reports silence.
-                Defaults to True.
+            gate_silence: Whether to withhold audio while VAD reports silence
+                outside a user turn. Defaults to True.
             gate_muted: Whether to withhold audio while the user is muted.
                 Defaults to True.
             preroll_margin_secs: Seconds of pre-roll on top of the VAD
@@ -173,6 +177,7 @@ class STTAudioGate(FrameProcessor):
         self._vad_params: VADParams | None = None
 
         self._user_speaking = False
+        self._user_turn_open = False
         self._user_muted = False
 
         self._preroll = _PrerollBuffer()
@@ -193,6 +198,10 @@ class STTAudioGate(FrameProcessor):
             await self._handle_speech_started()
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             self._user_speaking = False
+        elif isinstance(frame, UserStartedSpeakingFrame):
+            self._user_turn_open = True
+        elif isinstance(frame, UserStoppedSpeakingFrame):
+            self._user_turn_open = False
         elif isinstance(frame, UserMuteStartedFrame):
             self._user_muted = True
             self._preroll.clear()
@@ -227,7 +236,7 @@ class STTAudioGate(FrameProcessor):
     def _handle_audio(self, frame: InputAudioRawFrame):
         if self._user_muted and self._gating_muted():
             mark_stt_audio_gated(frame, STTAudioGating.MUTE)
-        elif not self._user_speaking and self._gating_silence():
+        elif not self._user_speaking and not self._user_turn_open and self._gating_silence():
             mark_stt_audio_gated(frame, STTAudioGating.FULL)
             self._preroll.append(frame)
 

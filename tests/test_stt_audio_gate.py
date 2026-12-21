@@ -26,6 +26,8 @@ from pipecat.frames.frames import (
     SystemFrame,
     UserMuteStartedFrame,
     UserMuteStoppedFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
     mark_stt_audio_gated,
@@ -173,6 +175,30 @@ async def test_silence_is_withheld_and_speech_onset_released():
     # Every chunk still reaches the processors after the STT service, once.
     assert _audio_tags(down) == [*range(1, 16), 100, 101, 200, 201]
     assert not any(isinstance(f, STTReleasedAudioFrame) for f in down)
+
+
+@pytest.mark.asyncio
+async def test_silence_within_a_user_turn_reaches_the_stt():
+    gate, stt = STTAudioGate(preroll_margin_secs=0.0), _make_stt()
+
+    await _run(
+        gate,
+        stt,
+        [
+            *_setup_frames(),
+            VADUserStartedSpeakingFrame(start_secs=0.2),
+            UserStartedSpeakingFrame(),
+            _chunk(100),
+            VADUserStoppedSpeakingFrame(stop_secs=0.2),
+            # Silence before the turn ends, which a service ending turns itself needs.
+            _chunk(150),
+            _chunk(151),
+            UserStoppedSpeakingFrame(),
+            _chunk(200),
+        ],
+    )
+
+    assert _tags(stt.received) == [100, 150, 151]
 
 
 @pytest.mark.asyncio
