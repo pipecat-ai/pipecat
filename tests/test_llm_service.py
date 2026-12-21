@@ -1279,6 +1279,22 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results[-1].result, {"ok": True})
 
 
+class TestSetSystemInstruction(unittest.IsolatedAsyncioTestCase):
+    """Coverage for `LLMService.set_system_instruction`."""
+
+    def test_replaces_the_prompt_and_keeps_appended_text(self):
+        service = MockLLMService(system_instruction="APP")
+        service.append_system_instruction("GUIDE")
+        service.set_system_instruction("AGENT")
+        self.assertEqual(service.settings.system_instruction, "AGENT\n\nGUIDE")
+
+    async def test_a_settings_frame_replaces_it(self):
+        service = MockLLMService()
+        service.set_system_instruction("AGENT")
+        await _update_settings(service, LLMSettings(system_instruction="NEW"))
+        self.assertEqual(service.settings.system_instruction, "NEW")
+
+
 class TestAppendSystemInstruction(unittest.IsolatedAsyncioTestCase):
     """Coverage for `LLMService.append_system_instruction`."""
 

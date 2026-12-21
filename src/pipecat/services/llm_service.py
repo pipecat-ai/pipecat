@@ -1051,6 +1051,23 @@ class LLMService(AIService, Generic[TAdapter]):
             logger.warning(f"{self}: {warning}")
         self._policy_warning = warning
 
+    def set_system_instruction(self, instruction: str | None) -> None:
+        """Set the user's prompt on a service whose pipeline isn't running yet.
+
+        For code that is handed an LLM service and configures it before frames
+        can reach it. Does the work of an
+        :class:`~pipecat.frames.frames.LLMUpdateSettingsFrame` whose delta sets
+        ``system_instruction``; once the pipeline runs, use that frame. Text
+        from :meth:`append_system_instruction` still composes after the prompt.
+
+        Args:
+            instruction: The prompt, in place of the one the service has, or
+                None for no prompt.
+        """
+        self._settings.system_instruction = instruction
+        self._base_system_instruction = instruction
+        self._compose_system_instruction()
+
     def append_system_instruction(self, instruction: str) -> None:
         """Append durable text to the system instruction, preserving the user's prompt.
 
