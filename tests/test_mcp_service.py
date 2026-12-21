@@ -301,6 +301,15 @@ class MCPClientTestBase(unittest.IsolatedAsyncioTestCase):
         return params.result_callback
 
 
+class TestStructuredContent(MCPClientTestBase):
+    """A tool result that only carries structuredContent."""
+
+    async def test_structured_only_result_is_serialized(self):
+        client, _ = self._make_client([_tool("tool_a")])
+        result = CallToolResult(content=[], structuredContent={"temperature": 21})
+        self.assertEqual(client._results_text("tool_a", result), '{"temperature": 21}')
+
+
 class TestTools(MCPClientTestBase):
     """tools(): JIT start, handler attachment, filtering."""
 
