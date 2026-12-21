@@ -27,10 +27,11 @@ from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
     InputTransportMessageFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     StartFrame,
 )
-from pipecat.processors.frame_processor import FrameProcessorSetup
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.transports.base_input import BaseInputTransport
@@ -406,6 +407,19 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         await super().cleanup()
         await self._session.disconnect()
         await self._transport.cleanup()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Process outgoing frames and forward interruptions to the server.
+
+        Args:
+            frame: The frame to process.
+            direction: The direction of frame flow in the pipeline.
+        """
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, InterruptionFrame):
+            self._next_send_time = 0
+            await self._send_frame(frame)
 
     async def write_frame(self, frame: Frame) -> bool:
         """Write a frame to the WebSocket through the serializer.

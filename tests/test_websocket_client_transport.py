@@ -15,8 +15,16 @@ import pytest
 import websockets
 
 import pipecat.transports.websocket.client as websocket_client
-from pipecat.frames.frames import Frame, OutputAudioRawFrame, TextFrame
+from pipecat.frames.frames import (
+    Frame,
+    InterruptionFrame,
+    OutputAudioRawFrame,
+    StartFrame,
+    TextFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.serializers.base_serializer import FrameSerializer
+from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.transports.websocket.client import (
     WebsocketClientCallbacks,
     WebsocketClientParams,
@@ -187,3 +195,65 @@ async def test_every_payload_of_a_list_is_sent_in_order():
         await output.cleanup()
 
     assert received == ["first", b"second"]
+
+
+@pytest.mark.asyncio
+async def test_interruption_frame_is_serialized_and_sent_to_server():
+    """Tests for issue #7289.
+
+    An InterruptionFrame processed by WebsocketClientOutputTransport must be
+    serialized and sent to the server (e.g. as a protobuf interruption frame).
+    """
+    params = WebsocketClientParams(serializer=ProtobufFrameSerializer())
+
+    async with _server() as (uri, received):
+        output = await _connected_output(uri, params)
+        await output.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await output.cleanup()
+
+    assert len(received) == 1
+    deserialized = await ProtobufFrameSerializer().deserialize(received[0])
+    assert len(deserialized) == 1
+    assert isinstance(deserialized[0], InterruptionFrame)
+
+
+@pytest.mark.asyncio
+async def test_interruption_frame_resets_audio_pacing_clock():
+    params = WebsocketClientParams(serializer=ProtobufFrameSerializer(), audio_out_enabled=True)
+    audio = OutputAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
+
+    async with _server() as (uri, received):
+        output = await _connected_output(uri, params)
+        await output.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        interval = output.audio_chunk_size / (16000 * 2)
+        with PacingClock().patching(CLIENT_MODULE) as clock:
+            assert await output.write_frame(audio)
+            assert await output.write_frame(audio)
+            await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            assert output._next_send_time == 0
+            assert await output.write_frame(audio)
+        await output.cleanup()
+
+    # First audio frame sleeps 0, second waits one interval; after interruption
+    # resets pacing, the next audio frame sends immediately with 0 sleep.
+    assert clock.sleeps == [0, pytest.approx(interval), 0]
+    assert len(received) == 4
+
+
+@pytest.mark.asyncio
+async def test_interruption_frame_is_safe_when_disconnected():
+    params = WebsocketClientParams(serializer=ProtobufFrameSerializer())
+
+    async with _server() as (uri, received):
+        output = await _connected_output(uri, params)
+        await output.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        await output._session.disconnect()
+        assert not output._session.is_connected
+
+        output._next_send_time = 123.0
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        assert output._next_send_time == 0
+        await output.cleanup()
+
+    assert received == []
