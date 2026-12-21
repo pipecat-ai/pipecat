@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     InterruptionFrame,
+    LLMContextFrame,
     OutputTransportMessageUrgentFrame,
     StartFrame,
     StopFrame,
@@ -24,6 +25,7 @@ from pipecat.frames.frames import (
     UserStartedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import (
     FrameDirection,
@@ -791,6 +793,110 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
 
             self.assertEqual(processed, ["StartFrame", "UserStartedSpeakingFrame", "TextFrame"])
+        finally:
+            await processor.cleanup()
+
+    async def test_interruption_overtaking_queued_llm_context_drops_stale_frame(self):
+        """An InterruptionFrame overtaking a queued LLMContextFrame in __input_queue
+        must drop the stale frame instead of letting it run after the interruption."""
+        processed: list[str] = []
+
+        class RecordingProcessor(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, InterruptionFrame):
+                    processed.append("InterruptionFrame")
+                elif isinstance(frame, LLMContextFrame):
+                    processed.append(frame.context.messages[-1]["content"])
+
+        processor = RecordingProcessor()
+        await processor.setup(frame_processor_setup(TaskManager()))
+        try:
+            await processor.queue_frame(StartFrame())
+            await asyncio.sleep(0.05)
+
+            stale_ctx = LLMContextFrame(LLMContext([{"role": "user", "content": "stale"}]))
+            fresh_ctx = LLMContextFrame(LLMContext([{"role": "user", "content": "fresh"}]))
+
+            # Queue stale context, interruption, and fresh context without yielding
+            # so all three sit in __input_queue together and InterruptionFrame
+            # overtakes stale_ctx via priority.
+            await processor.queue_frame(stale_ctx)
+            await processor.queue_frame(InterruptionFrame())
+            await processor.queue_frame(fresh_ctx)
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(processed, ["InterruptionFrame", "fresh"])
+        finally:
+            await processor.cleanup()
+
+    async def test_interruption_overtaking_input_queue_preserves_uninterruptible_and_post_frames(
+        self,
+    ):
+        """Dropping overtaken interruptible frames in __input_queue must preserve
+        uninterruptible frames and frames queued after the interruption (even if
+        constructed earlier)."""
+        processed: list[str] = []
+
+        class RecordingProcessor(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, InterruptionFrame):
+                    processed.append("InterruptionFrame")
+                elif isinstance(frame, TextFrame):
+                    processed.append(frame.text)
+
+        processor = RecordingProcessor()
+        await processor.setup(frame_processor_setup(TaskManager()))
+        try:
+            await processor.queue_frame(StartFrame())
+            await asyncio.sleep(0.05)
+
+            # Construct post_frame before InterruptionFrame to ensure ordering is
+            # based on queue arrival sequence, not frame creation ID.
+            post_frame = TextFrame(text="after")
+            stale_frame = TextFrame(text="stale")
+            kept_frame = TextFrame(text="kept")
+            kept_frame.interruptible = False
+            interruption = InterruptionFrame()
+
+            await processor.queue_frame(stale_frame)
+            await processor.queue_frame(kept_frame)
+            await processor.queue_frame(interruption)
+            await processor.queue_frame(post_frame)
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(processed, ["InterruptionFrame", "kept", "after"])
+        finally:
+            await processor.cleanup()
+
+    async def test_interruption_overtaking_multiple_bursts_in_input_queue(self):
+        """Back-to-back interruptions in __input_queue each discard only the
+        interruptible frames queued ahead of them."""
+        processed: list[str] = []
+
+        class RecordingProcessor(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, InterruptionFrame):
+                    processed.append("InterruptionFrame")
+                elif isinstance(frame, TextFrame):
+                    processed.append(frame.text)
+
+        processor = RecordingProcessor()
+        await processor.setup(frame_processor_setup(TaskManager()))
+        try:
+            await processor.queue_frame(StartFrame())
+            await asyncio.sleep(0.05)
+
+            await processor.queue_frame(TextFrame(text="stale-1"))
+            await processor.queue_frame(InterruptionFrame())
+            await processor.queue_frame(TextFrame(text="stale-2"))
+            await processor.queue_frame(InterruptionFrame())
+            await processor.queue_frame(TextFrame(text="fresh"))
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(processed, ["InterruptionFrame", "InterruptionFrame", "fresh"])
         finally:
             await processor.cleanup()
 

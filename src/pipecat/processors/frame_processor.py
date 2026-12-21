@@ -190,6 +190,47 @@ class FrameProcessorQueue(asyncio.PriorityQueue):
         _, _, item = await super().get()
         return item
 
+    async def get_with_sequence(
+        self,
+    ) -> tuple[int, tuple[Frame, FrameDirection, FrameCallback | None]]:
+        """Retrieve the next item from the queue along with its enqueue sequence.
+
+        Waits until an item is available.
+
+        Returns:
+            A ``(sequence, item)`` tuple where ``sequence`` is the monotonic
+            arrival counter assigned when the item was enqueued.
+
+        """
+        _, seq, item = await super().get()
+        return seq, item
+
+    def discard_interruptible_before(self, seq: int) -> None:
+        """Drop queued interruptible non-system frames enqueued before ``seq``.
+
+        When a higher-priority ``InterruptionFrame`` overtakes a lower-priority
+        data or control frame still waiting in this input queue, flushing only
+        the downstream process queue would leave the overtaken frame behind to
+        be processed after the interruption. Removing interruptible non-system
+        frames whose enqueue sequence precedes ``seq`` closes that window while
+        preserving system frames, uninterruptible frames, and any frames
+        enqueued after the interruption.
+
+        Args:
+            seq: The enqueue sequence number of the ``InterruptionFrame``.
+        """
+        kept = []
+        while not self.empty():
+            entry = super().get_nowait()
+            _, entry_seq, (frame, _, _) = entry
+            if not isinstance(frame, SystemFrame) and frame.interruptible and entry_seq < seq:
+                self.task_done()
+                continue
+            kept.append(entry)
+            self.task_done()
+        for entry in kept:
+            super().put_nowait(entry)
+
 
 # How long a processor holds frames waiting for a readiness condition before
 # giving up and resuming. See pause_processing_all_frames_until().
@@ -277,6 +318,7 @@ class FrameProcessor(BaseObject):
         # frames right away and queues non-system frames for later processing.
         self.__should_block_system_frames = False
         self.__input_queue = FrameProcessorQueue()
+        self.__current_input_seq: int | None = None
         self.__input_event: asyncio.Event | None = None
         self.__input_frame_task: asyncio.Task | None = None
         # Watches the readiness condition passed to
@@ -1161,6 +1203,8 @@ class FrameProcessor(BaseObject):
     async def _start_interruption(self):
         """Start handling an interruption by cancelling current tasks."""
         try:
+            if self.__current_input_seq is not None:
+                self.__input_queue.discard_interruptible_before(self.__current_input_seq)
             current = self.__process_current_frame
             current_is_uninterruptible = current is not None and not current.interruptible
             if current_is_uninterruptible:
@@ -1366,7 +1410,7 @@ class FrameProcessor(BaseObject):
 
         """
         while True:
-            (frame, direction, callback) = await self.__input_queue.get()
+            seq, (frame, direction, callback) = await self.__input_queue.get_with_sequence()
 
             if self.__should_block_system_frames and self.__input_event:
                 logger.trace(f"{self}: system frame processing paused")
@@ -1376,7 +1420,11 @@ class FrameProcessor(BaseObject):
                 logger.trace(f"{self}: system frame processing resumed")
 
             if isinstance(frame, SystemFrame):
-                await self.__process_frame(frame, direction, callback)
+                self.__current_input_seq = seq
+                try:
+                    await self.__process_frame(frame, direction, callback)
+                finally:
+                    self.__current_input_seq = None
             elif self.__process_queue:
                 await self.__process_queue.put((frame, direction, callback))
             else:
