@@ -21,9 +21,11 @@ keeps the most recent silent audio as pre-roll and releases it to the STT
 service in an :class:`~pipecat.frames.frames.STTReleasedAudioFrame` when
 speech starts, so the speech onset is transcribed.
 
-The gate withholds audio only as far as the STT service allows, as stated by
-the ``audio_gating`` of the ``STTMetadataFrame`` it broadcasts. A service that
-does its own server-side turn detection is gated only while the user is muted.
+What to gate is the application's choice (``gate_silence``, ``gate_muted``).
+The STT service states how far it can be gated, in the ``audio_gating`` of the
+``STTMetadataFrame`` it broadcasts, and the gate never withholds more: a service
+that decides turns from the silence it hears allows only muted audio to be
+gated. When that limits what the application chose, the gate logs a warning.
 Until both the STT metadata and the VAD parameters are known, the gate passes
 all audio to the STT service.
 """
@@ -168,7 +170,6 @@ class STTAudioGate(FrameProcessor):
 
         self._stt_gating = STTAudioGating.NONE
         self._stt_known = False
-        self._stt_server_turns = False
         self._vad_params: VADParams | None = None
 
         self._user_speaking = False
@@ -211,7 +212,6 @@ class STTAudioGate(FrameProcessor):
         return (
             self._gate_silence
             and self._stt_gating == STTAudioGating.FULL
-            and not self._stt_server_turns
             and self._vad_params is not None
         )
 
@@ -242,15 +242,9 @@ class STTAudioGate(FrameProcessor):
 
     async def _update_stt_metadata(self, frame: STTMetadataFrame):
         gating = frame.audio_gating
-        server_turns = frame.user_turn_strategies is not None
-        changed = (
-            not self._stt_known
-            or gating != self._stt_gating
-            or server_turns != self._stt_server_turns
-        )
+        changed = not self._stt_known or gating != self._stt_gating
         self._stt_known = True
         self._stt_gating = gating
-        self._stt_server_turns = server_turns
         if not self._gating_silence():
             # The STT skipped the audio kept so far, and nothing will release it
             # once silence is no longer gated, so release it now: it may hold
@@ -258,9 +252,14 @@ class STTAudioGate(FrameProcessor):
             frames = self._preroll.drain()
             if frames:
                 await self.push_frame(STTReleasedAudioFrame(frames=frames))
-        if changed:
-            logger.debug(
-                f"{self}: {frame.service_name} allows audio gating '{gating}'"
-                f"{' with server-side turn detection' if server_turns else ''}; "
-                f"gating silence: {self._gating_silence()}, gating muted: {self._gating_muted()}"
+        if not changed:
+            return
+        logger.debug(
+            f"{self}: {frame.service_name} allows audio gating '{gating}'; "
+            f"gating silence: {self._gating_silence()}, gating muted: {self._gating_muted()}"
+        )
+        if self._gate_silence and gating != STTAudioGating.FULL:
+            logger.warning(
+                f"{self}: gate_silence is on, but {frame.service_name} allows audio "
+                f"gating '{gating}', so its silence is not gated"
             )

@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    STTAudioGating,
     STTMetadataFrame,
     TranslationFrame,
     VADUserStoppedSpeakingFrame,
@@ -440,6 +441,18 @@ class GladiaSTTService(WebsocketSTTService):
             True, indicating this service supports metrics generation.
         """
         return True
+
+    @property
+    def audio_gating(self) -> STTAudioGating:
+        """Only muted audio while Gladia's VAD ends turns, since it needs to hear the silence.
+
+        Returns:
+            ``STTAudioGating.MUTE`` with ``enable_vad``, else the default for a
+            service with keepalive.
+        """
+        if self._settings.enable_vad:
+            return STTAudioGating.MUTE
+        return super().audio_gating
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Request external turn strategies when Gladia's VAD drives endpointing.

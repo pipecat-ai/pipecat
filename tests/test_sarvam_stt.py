@@ -41,6 +41,7 @@ from pipecat.frames.frames import (
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     StartFrame,
+    STTAudioGating,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
@@ -405,6 +406,18 @@ def test_sarvam_vad_signals_recommend_external_strategies():
     )
     strategies = service.service_metadata_frame().user_turn_strategies
     assert isinstance(strategies, ExternalUserTurnStrategies)
+
+
+@pytest.mark.parametrize(
+    "vad_signals,gating", [(True, STTAudioGating.MUTE), (False, STTAudioGating.FULL)]
+)
+def test_sarvam_gating_needs_the_silence_its_vad_signals_hear(vad_signals, gating):
+    service = SarvamSTTService(
+        api_key="test-key",
+        keepalive_timeout=5.0,
+        settings=SarvamSTTService.Settings(model="saaras:v3", vad_signals=vad_signals),
+    )
+    assert service.service_metadata_frame().audio_gating == gating
 
 
 def test_sarvam_without_vad_signals_recommends_no_strategies():

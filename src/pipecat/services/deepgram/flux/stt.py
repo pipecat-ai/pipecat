@@ -18,6 +18,7 @@ from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
+    STTAudioGating,
 )
 from pipecat.services.deepgram._errors import describe_refusal
 from pipecat.services.deepgram.flux.stt_base import (
@@ -292,6 +293,19 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
         ):  # should never happen — caller should gate on _transport_is_active()
             return
         await self._websocket.send(json.dumps(message))
+
+    @property
+    def audio_gating(self) -> STTAudioGating:
+        """Flux can be fully gated.
+
+        The websocket's pings keep a connection open without audio, and when
+        audio stops in the middle of a turn, Flux is sent silence until the
+        turn ends, so its turns still end.
+
+        Returns:
+            ``STTAudioGating.FULL``.
+        """
+        return STTAudioGating.FULL
 
     def _transport_is_active(self) -> bool:
         return self._websocket is not None and self._websocket.state is State.OPEN

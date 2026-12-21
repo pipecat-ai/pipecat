@@ -33,7 +33,10 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.audio.stt_audio_gate import STTAudioGate
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
+from pipecat.services.gladia.stt import GladiaSTTService, GladiaSTTSettings
 from pipecat.services.settings import STTSettings
+from pipecat.services.soniox.stt import SonioxSTTService, SonioxSTTSettings
 from pipecat.services.stt_service import SegmentedSTTService, STTService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
@@ -246,8 +249,12 @@ async def test_mute_only_service_hears_silence_but_not_muted_audio():
 
 
 @pytest.mark.asyncio
-async def test_server_side_turn_detection_gates_only_muted_audio():
-    gate, stt = STTAudioGate(), _make_stt(server_turns=True)
+@pytest.mark.parametrize(
+    "gating,expected",
+    [(STTAudioGating.FULL, []), (STTAudioGating.MUTE, [1])],
+)
+async def test_server_side_turn_detection_is_gated_as_far_as_the_stt_allows(gating, expected):
+    gate, stt = STTAudioGate(), _make_stt(gating, server_turns=True)
 
     await _run(
         gate,
@@ -255,7 +262,7 @@ async def test_server_side_turn_detection_gates_only_muted_audio():
         [*_setup_frames(), _chunk(1), UserMuteStartedFrame(), _chunk(2), UserMuteStoppedFrame()],
     )
 
-    assert _tags(stt.received) == [1]
+    assert _tags(stt.received) == expected
 
 
 @pytest.mark.asyncio
@@ -652,6 +659,33 @@ def test_segmented_services_gate_only_muted_audio():
             yield None
 
     assert _Segmented().audio_gating == STTAudioGating.MUTE
+
+
+def test_flux_can_be_fully_gated():
+    assert DeepgramFluxSTTService(api_key="test-key").audio_gating == STTAudioGating.FULL
+
+
+@pytest.mark.parametrize(
+    "vad_force_turn_endpoint,gating",
+    [(False, STTAudioGating.MUTE), (True, STTAudioGating.FULL)],
+)
+def test_soniox_turn_detection_needs_the_silence(vad_force_turn_endpoint, gating):
+    service = SonioxSTTService(
+        api_key="test-key",
+        vad_force_turn_endpoint=vad_force_turn_endpoint,
+        settings=SonioxSTTSettings(enable_agent_text_input=False),
+    )
+    assert service.audio_gating == gating
+
+
+@pytest.mark.parametrize(
+    "enable_vad,gating", [(True, STTAudioGating.MUTE), (False, STTAudioGating.FULL)]
+)
+def test_gladia_vad_needs_the_silence(enable_vad, gating):
+    service = GladiaSTTService(
+        api_key="test-key", settings=GladiaSTTSettings(enable_vad=enable_vad)
+    )
+    assert service.audio_gating == gating
 
 
 def test_negative_preroll_is_rejected():

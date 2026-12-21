@@ -510,14 +510,21 @@ class SonioxSTTService(WebsocketSTTService):
 
     @property
     def audio_gating(self) -> STTAudioGating:
-        """No gating while agent text is on, since Soniox places it by its position in the audio.
+        """How far Soniox can be gated, which depends on how it is used.
+
+        No gating while agent text is on, since Soniox places it by its
+        position in the audio. Only muted audio in Soniox's turn-detection
+        mode, since its endpoint detection needs to hear the silence.
 
         Returns:
             ``STTAudioGating.NONE`` with agent text input or echo cancellation
-            enabled, else the default for a service with keepalive.
+            enabled, ``STTAudioGating.MUTE`` in turn-detection mode, else the
+            default for a service with keepalive.
         """
         if self._agent_text_input_enabled():
             return STTAudioGating.NONE
+        if not self._vad_force_turn_endpoint:
+            return STTAudioGating.MUTE
         return super().audio_gating
 
     def service_metadata_frame(self) -> STTMetadataFrame:
