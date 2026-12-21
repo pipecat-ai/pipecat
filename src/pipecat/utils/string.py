@@ -117,6 +117,10 @@ _EMPHASIS_RUN = re.compile(r"\*+|_+")
 _TRAILING_OPENING_QUOTES = re.compile(
     rf"(?<=[{re.escape(''.join(SENTENCE_ENDING_PUNCTUATION))}])\s+[\"'“‘«‹„‟「『]+$"
 )
+# The start of the sentence such a quote opens: its first character, after any
+# emphasis markers that open with it ('"Are', '"**Are') and the no-break space
+# French puts inside its quote marks.
+_QUOTED_SENTENCE_START = re.compile(r"[\u00a0\u202f]?[*_]*[^\s*_]")
 
 # Latin punctuation that sentencex handles well — these need sentencex's disambiguation
 # because "." can appear in abbreviations, decimals, etc.
@@ -235,12 +239,13 @@ def match_endofsentence(text: str, *, language: str | None = None) -> int:
         end = len(first_sentence)
         # Until a quote's closing mark arrives, sentencex puts its opening mark at
         # the end of the sentence before it ('He left. "', 'Are'). The mark starts
-        # the next sentence, unless it is a spaced straight quote that closes one
-        # this sentence opened ('" Oui. "').
-        if quotes := _TRAILING_OPENING_QUOTES.search(first_sentence):
-            opened = first_sentence[: quotes.start()].count('"') % 2 == 1
-            if not (opened and quotes[0].lstrip() == '"'):
-                end = quotes.start()
+        # the next sentence when that sentence follows it directly. A mark with a
+        # space on either side can also be one that closes this sentence ('" Oui. "
+        # Non', "'Yes. ' No", '»Ja. « Nein'), and the mark that opened it may be in
+        # text the caller has already consumed, so it stays where sentencex puts it.
+        quotes = _TRAILING_OPENING_QUOTES.search(first_sentence)
+        if quotes and _QUOTED_SENTENCE_START.match(text, end):
+            end = quotes.start()
         # Sentencex gives a span's closing markers to the next sentence ("**Hi!", "** Next").
         # Keep them here when they close a span this sentence left open.
         closer = _EMPHASIS_CLOSER.match(text, end)
