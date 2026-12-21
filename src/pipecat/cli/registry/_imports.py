@@ -60,6 +60,7 @@ IMPORTS = {
     "openai_realtime_stt": ["from pipecat.services.openai.stt import OpenAIRealtimeSTTService"],
     "rime_stt": ["from pipecat.services.rime.stt import RimeSTTService"],
     "sarvam_stt": ["from pipecat.services.sarvam.stt import SarvamSTTService"],
+    "plivo_stt": ["from pipecat.services.plivo.stt import PlivoSTTService"],
     "sarvam_realtime_stt": ["from pipecat.services.sarvam.stt import SarvamRealtimeSTTService"],
     "smallest_stt": ["from pipecat.services.smallest.stt import SmallestSTTService"],
     "soniox_stt": ["from pipecat.services.soniox.stt import SonioxSTTService"],

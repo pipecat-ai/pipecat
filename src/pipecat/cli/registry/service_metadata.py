@@ -479,6 +479,14 @@ class ServiceRegistry:
             include_params=["api_key"],
         ),
         ServiceDefinition(
+            value="plivo_stt",
+            label="Plivo",
+            package="pipecat-ai[plivo]",
+            class_name=["PlivoSTTService"],
+            env_prefix="PLIVO",
+            include_params=["auth_id", "auth_token"],
+        ),
+        ServiceDefinition(
             value="sarvam_realtime_stt",
             label="Sarvam Realtime",
             package="pipecat-ai[sarvam]",
