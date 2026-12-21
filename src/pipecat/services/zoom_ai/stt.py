@@ -464,16 +464,8 @@ class ZoomAISTTService(WebsocketSTTService):
         return self._vad_force_turn_endpoint
 
     @property
-    def audio_gating(self) -> STTAudioGating:
-        """Only muted audio in Scribe turn detection mode, since Scribe ends a turn on the silence it hears.
-
-        Returns:
-            ``STTAudioGating.MUTE`` with ``vad_force_turn_endpoint=False``, else
-            the default for a service with keepalive.
-        """
-        if not self._vad_force_turn_endpoint:
-            return STTAudioGating.MUTE
-        return super().audio_gating
+    def _needs_silence(self) -> bool:
+        return not self._vad_force_turn_endpoint
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Let Scribe's turn detection drive user turns in Scribe turn detection mode.

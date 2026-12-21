@@ -443,16 +443,8 @@ class GladiaSTTService(WebsocketSTTService):
         return True
 
     @property
-    def audio_gating(self) -> STTAudioGating:
-        """Only muted audio while Gladia's VAD ends turns, since it needs to hear the silence.
-
-        Returns:
-            ``STTAudioGating.MUTE`` with ``enable_vad``, else the default for a
-            service with keepalive.
-        """
-        if self._settings.enable_vad:
-            return STTAudioGating.MUTE
-        return super().audio_gating
+    def _needs_silence(self) -> bool:
+        return self._settings.enable_vad is True
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Request external turn strategies when Gladia's VAD drives endpointing.

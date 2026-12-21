@@ -505,16 +505,8 @@ class SarvamSTTService(STTService):
         return True
 
     @property
-    def audio_gating(self) -> STTAudioGating:
-        """Only muted audio while Sarvam's VAD signals end turns, since it needs to hear the silence.
-
-        Returns:
-            ``STTAudioGating.MUTE`` with ``vad_signals``, else the default for a
-            service with keepalive.
-        """
-        if self._settings.vad_signals:
-            return STTAudioGating.MUTE
-        return super().audio_gating
+    def _needs_silence(self) -> bool:
+        return self._settings.vad_signals is True
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Request external turn strategies when Sarvam's VAD signals drive turns.

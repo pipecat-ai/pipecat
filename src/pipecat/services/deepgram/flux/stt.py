@@ -295,17 +295,9 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
         await self._websocket.send(json.dumps(message))
 
     @property
-    def audio_gating(self) -> STTAudioGating:
-        """Flux can be fully gated.
-
-        The websocket's pings keep a connection open without audio, and when
-        audio stops in the middle of a turn, Flux is sent silence until the
-        turn ends, so its turns still end.
-
-        Returns:
-            ``STTAudioGating.FULL``.
-        """
-        return STTAudioGating.FULL
+    def _needs_every_frame(self) -> bool:
+        # The websocket's pings keep the connection open without audio.
+        return False
 
     def _transport_is_active(self) -> bool:
         return self._websocket is not None and self._websocket.state is State.OPEN

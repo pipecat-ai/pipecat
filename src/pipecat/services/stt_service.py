@@ -944,14 +944,34 @@ class STTService(AIService):
     def audio_gating(self) -> STTAudioGating:
         """How far an upstream ``STTAudioGate`` may withhold audio from this service.
 
-        A service with keepalive keeps its connection open without audio, so it
-        can be gated fully; others need every frame. Services override this
-        when the default does not fit them.
+        Follows from :attr:`_needs_every_frame` and :attr:`_needs_silence`,
+        which services override to describe themselves.
 
         Returns:
             The gating this service allows, broadcast in its ``STTMetadataFrame``.
         """
-        return STTAudioGating.FULL if self._keepalive_timeout is not None else STTAudioGating.NONE
+        if self._needs_every_frame:
+            return STTAudioGating.NONE
+        if self._needs_silence:
+            return STTAudioGating.MUTE
+        return STTAudioGating.FULL
+
+    @property
+    def _needs_every_frame(self) -> bool:
+        """Whether the service breaks when audio stops reaching it.
+
+        True unless the service has keepalive, which keeps its connection open
+        without audio.
+        """
+        return self._keepalive_timeout is None
+
+    @property
+    def _needs_silence(self) -> bool:
+        """Whether the service decides where speech ends from the silence it hears.
+
+        False by default.
+        """
+        return False
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Build the STT metadata frame broadcast at start.
@@ -1316,13 +1336,14 @@ class SegmentedSTTService(STTService):
         await self._cancel_segment_task()
 
     @property
-    def audio_gating(self) -> STTAudioGating:
-        """Segments are already cut at VAD boundaries, so only muted audio is gated.
+    def _needs_every_frame(self) -> bool:
+        return False
 
-        Returns:
-            ``STTAudioGating.MUTE``.
-        """
-        return STTAudioGating.MUTE
+    @property
+    def _needs_silence(self) -> bool:
+        # The audio kept from before speech, which opens each segment, comes
+        # from the silence.
+        return True
 
     @property
     def wants_wav_segments(self) -> bool:
