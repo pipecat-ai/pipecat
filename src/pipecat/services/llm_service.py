@@ -1648,15 +1648,14 @@ class LLMService(AIService, Generic[TAdapter]):
         return future is not None and not future.done()
 
     def _handle_client_function_call_result(self, frame: ClientFunctionCallResultFrame):
-        future = self._client_function_calls.get(frame.tool_call_id)
-        if future is None or future.done():
+        if not self._awaits_client_function_result(frame.tool_call_id):
             logger.warning(
                 f"{self} Ignoring client result for function call [{frame.tool_call_id}]: no"
                 " client function call is waiting for it. It may have timed out or been"
                 " cancelled, or it isn't registered with register_client_function()."
             )
             return
-        future.set_result(frame.result)
+        self._client_function_calls[frame.tool_call_id].set_result(frame.result)
 
     @deprecated(
         "`LLMService.register_direct_function` is deprecated since 1.4.0 and will be removed in "
