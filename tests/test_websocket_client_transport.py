@@ -257,3 +257,121 @@ async def test_interruption_frame_is_safe_when_disconnected():
         await output.cleanup()
 
     assert received == []
+
+
+@pytest.mark.asyncio
+async def test_interruption_frame_received_from_server_is_not_echoed_back():
+    """An InterruptionFrame received from the server must not be sent back."""
+    serializer = ProtobufFrameSerializer()
+    params = WebsocketClientParams(serializer=serializer)
+
+    async with _server() as (uri, received):
+        transport = WebsocketClientTransport(uri=uri, params=params)
+        input_transport = transport.input()
+        output = transport.output()
+        setup = frame_processor_setup(TaskManager(), audio_out_sample_rate=16000)
+        await asyncio.gather(input_transport.setup(setup), output.setup(setup))
+        await output.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+
+        pushed: list[Frame] = []
+        input_transport.push_frame = AsyncMock(side_effect=lambda f, *a, **kw: pushed.append(f))
+
+        payloads = await serializer.serialize(InterruptionFrame())
+        assert len(payloads) == 1
+        await input_transport.on_message(None, payloads[0])
+
+        assert len(pushed) == 1
+        assert isinstance(pushed[0], InterruptionFrame)
+
+        output._next_send_time = 42.0
+        await output.process_frame(pushed[0], FrameDirection.DOWNSTREAM)
+        assert output._next_send_time == 0
+
+        # A fresh local interruption is still sent to the server.
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await asyncio.gather(input_transport.cleanup(), output.cleanup())
+
+    assert len(received) == 1
+
+
+@pytest.mark.asyncio
+async def test_interruption_frame_respects_write_timeout(monkeypatch):
+    """A stalled peer must time out interruption sends using write_timeout_secs."""
+    params = WebsocketClientParams(
+        serializer=ProtobufFrameSerializer(),
+        write_timeout_secs=0.05,
+    )
+
+    async with _server() as (uri, received):
+        output = await _connected_output(uri, params)
+        await output.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+
+        send_calls = 0
+
+        async def stalled_send(_message):
+            nonlocal send_calls
+            send_calls += 1
+            await asyncio.sleep(10)
+            return True
+
+        monkeypatch.setattr(output._session, "send", stalled_send)
+
+        orig_push_error = output.push_error
+        push_error_calls: list[dict] = []
+
+        async def spy_push_error(*args, **kwargs):
+            push_error_calls.append(kwargs)
+            await orig_push_error(*args, **kwargs)
+
+        monkeypatch.setattr(output, "push_error", spy_push_error)
+
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        assert send_calls == 1
+        assert len(push_error_calls) == 1
+        assert push_error_calls[0].get("force_treat_as_permanent") is True
+        assert not output.is_usable
+
+        # Once marked unusable, subsequent interruptions skip sending.
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        assert send_calls == 1
+
+        await output.cleanup()
+
+    assert received == []
+
+
+@pytest.mark.asyncio
+async def test_interruption_during_audio_sleep_preserves_clock_reset(monkeypatch):
+    """An interruption arriving during _write_audio_sleep must not be clobbered."""
+    params = WebsocketClientParams(serializer=ProtobufFrameSerializer(), audio_out_enabled=True)
+    audio = OutputAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
+
+    async with _server() as (uri, received):
+        output = await _connected_output(uri, params)
+        await output.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+
+        sleeps: list[float] = []
+        interrupted = False
+
+        async def fake_sleep(duration: float):
+            nonlocal interrupted
+            sleeps.append(duration)
+            if not interrupted:
+                interrupted = True
+                await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+        # Patch only the client module's asyncio reference so unrelated
+        # background tasks (e.g. websockets keepalive) are unaffected.
+        class _ScopedAsyncio:
+            sleep = staticmethod(fake_sleep)
+            wait_for = staticmethod(asyncio.wait_for)
+
+        monkeypatch.setattr(websocket_client, "asyncio", _ScopedAsyncio)
+
+        assert await output.write_frame(audio)
+        assert output._next_send_time == 0
+        assert await output.write_frame(audio)
+        await output.cleanup()
+
+    assert sleeps == [0, 0]
+    assert len(received) == 3
