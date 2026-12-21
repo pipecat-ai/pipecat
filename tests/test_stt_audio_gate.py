@@ -24,7 +24,6 @@ from pipecat.frames.frames import (
     STTAudioGatingFrame,
     STTMetadataFrame,
     STTMuteFrame,
-    STTReleasedAudioFrame,
     STTUpdateSettingsFrame,
     SystemFrame,
     UserMuteStartedFrame,
@@ -128,9 +127,9 @@ def _chunk(tag: int) -> InputAudioRawFrame:
     )
 
 
-def _gated(gating: STTAudioGating | None) -> STTAudioGatingFrame:
+def _gated(gating: STTAudioGating | None, preroll_secs: float = 1.0) -> STTAudioGatingFrame:
     """What an STTAudioGate sends ahead of the audio it gates."""
-    return STTAudioGatingFrame(gated=gating)
+    return STTAudioGatingFrame(gated=gating, preroll_secs=preroll_secs)
 
 
 def _tags(chunks: list[bytes]) -> list[int]:
@@ -177,7 +176,7 @@ async def test_silence_is_withheld_and_speech_onset_released():
     assert _tags(stt.received) == [*range(6, 16), 100, 101]
     # Every chunk still reaches the processors after the STT service, once.
     assert _audio_tags(down) == [*range(1, 16), 100, 101, 200, 201]
-    assert not any(isinstance(f, STTReleasedAudioFrame) for f in down)
+    assert not any(isinstance(f, STTAudioGatingFrame) for f in down)
 
 
 @pytest.mark.asyncio
@@ -251,8 +250,8 @@ async def test_silence_is_not_gated_while_the_vad_is_stopped():
 
 
 @pytest.mark.asyncio
-async def test_new_vad_params_end_the_speech_under_way():
-    # The VAD starts again from silence, without reporting a stop.
+async def test_new_vad_params_keep_the_speech_under_way():
+    # The VAD reports the end of that speech as usual.
     gate, stt = STTAudioGate(preroll_margin_secs=0.0), _make_stt()
 
     await _run(
@@ -267,7 +266,7 @@ async def test_new_vad_params_end_the_speech_under_way():
         ],
     )
 
-    assert _tags(stt.received) == [1]
+    assert _tags(stt.received) == [1, 2]
 
 
 @pytest.mark.asyncio
@@ -346,8 +345,75 @@ async def test_service_switched_to_is_told_what_audio_is_gated():
         pipeline_params=PARAMS,
     )
 
+    # Audio skipped before the switch stays with the service that skipped it.
     assert _tags(first.received) == []
-    assert _tags(second.received) == [1, 2, 3]
+    assert _tags(second.received) == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_service_switched_back_to_gives_back_nothing_from_before():
+    gate, first, second = STTAudioGate(preroll_margin_secs=0.0), _make_stt(), _make_stt()
+    switcher = ServiceSwitcher(services=[first, second])
+
+    await run_test(
+        Pipeline([gate, switcher]),
+        frames_to_send=[
+            *_setup_frames(),
+            _chunk(1),
+            ManuallySwitchServiceFrame(service=second),
+            SleepFrame(sleep=0.05),
+            ManuallySwitchServiceFrame(service=first),
+            SleepFrame(sleep=0.05),
+            VADUserStartedSpeakingFrame(start_secs=0.2),
+            _chunk(2),
+        ],
+        pipeline_params=PARAMS,
+    )
+
+    assert _tags(first.received) == [2]
+
+
+@pytest.mark.asyncio
+async def test_one_service_muted_leaves_the_service_switched_to_gated_as_usual():
+    gate, first, second = STTAudioGate(preroll_margin_secs=0.0), _make_stt(), _make_stt()
+    switcher = ServiceSwitcher(services=[first, second])
+
+    await run_test(
+        Pipeline([gate, switcher]),
+        frames_to_send=[
+            *_setup_frames(),
+            STTMuteFrame(mute=True),
+            ManuallySwitchServiceFrame(service=second),
+            SleepFrame(sleep=0.05),
+            _chunk(1),
+            VADUserStartedSpeakingFrame(start_secs=0.2),
+            _chunk(2),
+        ],
+        pipeline_params=PARAMS,
+    )
+
+    assert _tags(second.received) == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_muted_audio_within_a_user_turn_reaches_the_stt():
+    # A service that ends utterances on silence still hears the turn end.
+    gate, stt = STTAudioGate(), _make_stt(STTAudioGating.MUTE)
+
+    await _run(
+        gate,
+        stt,
+        [
+            *_setup_frames(),
+            UserStartedSpeakingFrame(),
+            UserMuteStartedFrame(),
+            _chunk(1),
+            UserStoppedSpeakingFrame(),
+            _chunk(2),
+        ],
+    )
+
+    assert _tags(stt.received) == [1]
 
 
 @pytest.mark.asyncio
@@ -606,7 +672,6 @@ async def test_silence_marked_before_gating_narrowed_is_transcribed_in_order():
             *kept,
             *_set_model(NEEDS_EVERY_FRAME_MODEL),
             late,
-            STTReleasedAudioFrame(frames=[*kept, late]),
             _gated(None),
             _chunk(4),
         ],
@@ -723,7 +788,8 @@ async def test_audio_withheld_during_a_reconnect_resets_the_resampler_in_order()
             _ReconnectStarted(),
             SleepFrame(sleep=0.05),
             _chunk(2),
-            _gated(STTAudioGating.FULL),
+            # Kept nothing, so nothing is given back.
+            _gated(STTAudioGating.FULL, preroll_secs=0.0),
             _chunk(3),
             _gated(None),
             _chunk(4),
@@ -748,7 +814,8 @@ async def test_a_gap_after_the_audio_held_in_a_reconnect_resets_before_the_next_
             _ReconnectStarted(),
             SleepFrame(sleep=0.05),
             _chunk(2),
-            _gated(STTAudioGating.FULL),
+            # Kept nothing, so nothing is given back.
+            _gated(STTAudioGating.FULL, preroll_secs=0.0),
             _chunk(3),
             _gated(None),
             _ReconnectDone(),
@@ -792,9 +859,10 @@ async def test_audio_withheld_again_after_a_release_is_a_new_gap():
         frames_to_send=[
             _gated(STTAudioGating.FULL),
             first,
-            STTReleasedAudioFrame(frames=[first]),
+            _gated(None),
+            _gated(STTAudioGating.FULL),
             second,
-            STTReleasedAudioFrame(frames=[second]),
+            _gated(None),
         ],
         pipeline_params=PARAMS,
     )
@@ -803,17 +871,15 @@ async def test_audio_withheld_again_after_a_release_is_a_new_gap():
 
 
 @pytest.mark.asyncio
-async def test_released_audio_skipped_before_gating_narrowed_is_transcribed():
+async def test_silence_skipped_before_gating_narrowed_is_transcribed():
     stt = _make_model_gated_stt()
-    onset = _chunk(1)
 
     await run_test(
         Pipeline([stt]),
         frames_to_send=[
             _gated(STTAudioGating.FULL),
-            onset,
+            _chunk(1),
             *_set_model(NEEDS_EVERY_FRAME_MODEL),
-            STTReleasedAudioFrame(frames=[onset]),
         ],
         pipeline_params=PARAMS,
     )

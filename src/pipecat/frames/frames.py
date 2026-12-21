@@ -2205,36 +2205,20 @@ class STTAudioGatingFrame(SystemFrame):
     """Says which input audio an ``STTAudioGate`` gates, from here on.
 
     Applies to the audio frames that follow it, until the next one. The STT
-    service skips gated silence, since the gate gives back the last of it,
-    which may hold the start of speech, when speech starts. It skips gated
-    muted audio only if its ``audio_gating`` allows it. Every audio frame still
-    flows on to the processors after the STT service.
+    service skips gated audio its ``audio_gating`` allows it to skip, and still
+    passes every audio frame on. It keeps the last ``preroll_secs`` of the
+    silence it skips, which may hold the start of speech, and transcribes it
+    when silence is no longer gated.
 
     Parameters:
         gated: What the following audio is: ``STTAudioGating.FULL`` for
             silence, ``STTAudioGating.MUTE`` for audio while the user is muted,
             or None for audio to transcribe.
+        preroll_secs: How much of the latest skipped silence to keep.
     """
 
     gated: STTAudioGating | None = None
-
-
-@dataclass
-class STTReleasedAudioFrame(SystemFrame):
-    """Audio an ``STTAudioGate`` releases to the STT service alone.
-
-    Carries the speech onset the gate held back before VAD confirmed speech.
-    The STT service transcribes it but does not pass it on, because processors
-    after it have already received these frames.
-
-    Parameters:
-        frames: The audio frames to transcribe, oldest first.
-    """
-
-    frames: list[InputAudioRawFrame]
-
-    def __str__(self):
-        return f"{self.name}(frames: {len(self.frames)})"
+    preroll_secs: float = 0.0
 
 
 @dataclass

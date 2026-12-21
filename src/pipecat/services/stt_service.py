@@ -9,6 +9,7 @@
 import asyncio
 import time
 from abc import abstractmethod
+from collections import deque
 from collections.abc import AsyncGenerator
 from enum import StrEnum
 from typing import Any, NamedTuple, TypeVar
@@ -28,12 +29,12 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextAssistantTurnFrame,
+    ServiceSwitcherRequestMetadataFrame,
     StartFrame,
     STTAudioGating,
     STTAudioGatingFrame,
     STTMetadataFrame,
     STTMuteFrame,
-    STTReleasedAudioFrame,
     STTUpdateSettingsFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
@@ -81,6 +82,51 @@ class _BufferedAudio(NamedTuple):
     direction: FrameDirection
     # Whether audio stopped reaching the service just before this frame.
     after_gap: bool
+
+
+class _SkippedAudio:
+    """The latest audio frames skipped, covering at least a given duration."""
+
+    def __init__(self):
+        self._frames: deque[InputAudioRawFrame] = deque()
+        self._duration = 0.0
+        self._limit = 0.0
+
+    def resize(self, secs: float):
+        """Keep at least ``secs`` of audio from now on."""
+        self._limit = secs
+        self._trim()
+
+    def append(self, frame: InputAudioRawFrame):
+        """Add the newest frame, dropping the oldest ones no longer needed."""
+        if not frame.audio or frame.sample_rate <= 0:
+            return
+        self._frames.append(frame)
+        self._duration += frame.num_frames / frame.sample_rate
+        self._trim()
+
+    def drain(self) -> list[InputAudioRawFrame]:
+        """Return the frames, oldest first, and empty the buffer."""
+        frames = list(self._frames)
+        self.clear()
+        return frames
+
+    def clear(self):
+        """Discard all frames."""
+        self._frames.clear()
+        self._duration = 0.0
+
+    def _trim(self):
+        # Drop the oldest frames while the rest still cover the limit, so the
+        # buffer never falls short of it.
+        while self._frames:
+            head = self._frames[0]
+            head_duration = head.num_frames / head.sample_rate
+            # Tolerance for the float sum of chunk durations.
+            if self._duration - head_duration < self._limit - 1e-9:
+                break
+            self._frames.popleft()
+            self._duration -= head_duration
 
 
 class STTService(AIService):
@@ -266,7 +312,11 @@ class STTService(AIService):
         self._audio_gap: bool = False
         # Whether an STTAudioGate is withholding the audio arriving now.
         self._gate_withholding: bool = False
+        # What an STTAudioGate says the arriving audio is, and the latest
+        # silence skipped on its word, given back when silence is no longer
+        # gated: it may hold the start of speech.
         self._gated_audio: STTAudioGating | None = None
+        self._skipped_audio = _SkippedAudio()
 
         self._register_event_handler("on_connected")
         self._register_event_handler("on_disconnected")
@@ -776,15 +826,22 @@ class STTService(AIService):
         await self.process_generator(self.run_stt(audio))
 
     def _skips_gated_audio(self) -> bool:
+        # The service's current gating decides: audio gated before the gate
+        # heard of a change in that gating is still transcribed.
         gated = self._gated_audio
-        if gated is None:
-            return False
-        # An STTAudioGate keeps the silence it gates and gives the last of it
-        # back once speech starts or it stops gating silence, so silence is
-        # always skipped here. Muted audio is never given back, so the
-        # service's current gating decides: audio gated before the gate heard
-        # of a change in that gating is still transcribed.
-        return gated == STTAudioGating.FULL or self.audio_gating.allows(gated)
+        return gated is not None and self.audio_gating.allows(gated)
+
+    async def _settle_skipped_audio(self):
+        """Give back the skipped silence once silence is no longer skipped."""
+        if self._gated_audio == STTAudioGating.MUTE:
+            # The user is muted, so the silence before it is never needed.
+            self._skipped_audio.clear()
+        elif not self._skips_gated_audio():
+            frames = self._skipped_audio.drain()
+            if frames:
+                self._gate_withholding = False
+            for frame in frames:
+                await self.process_audio_frame(frame, FrameDirection.DOWNSTREAM)
 
     async def _handle_audio_gap(self):
         """Handle audio no longer reaching the service.
@@ -799,6 +856,7 @@ class STTService(AIService):
     async def _apply_settings_update(self, delta: STTSettings):
         gating = self.audio_gating
         await self._update_settings(delta)
+        await self._settle_skipped_audio()
         if self.audio_gating != gating:
             # Tell an STTAudioGate how far it may gate this service now. Only
             # the gate needs it, so it goes upstream and the rest of the
@@ -819,6 +877,8 @@ class STTService(AIService):
             # push a TextFrame. We also push audio downstream in case someone
             # else needs it.
             if self._skips_gated_audio():
+                if self._gated_audio == STTAudioGating.FULL and not self._muted:
+                    self._skipped_audio.append(frame)
                 if not self._gate_withholding:
                     self._gate_withholding = True
                     await self._handle_audio_gap()
@@ -828,15 +888,17 @@ class STTService(AIService):
             if self._audio_passthrough:
                 await self.push_frame(frame, direction)
         elif isinstance(frame, STTAudioGatingFrame):
-            # Meant for this service alone, like the audio it releases.
+            # Meant for this service alone.
             self._gated_audio = frame.gated
-        elif isinstance(frame, STTReleasedAudioFrame):
-            # Silence an STTAudioGate kept and skipped here, given back in order:
-            # processors after this one have already received it, so it is
-            # transcribed and not passed on.
-            self._gate_withholding = False
-            for audio_frame in frame.frames:
-                await self.process_audio_frame(audio_frame, direction)
+            self._skipped_audio.resize(frame.preroll_secs)
+            await self._settle_skipped_audio()
+        elif isinstance(frame, ServiceSwitcherRequestMetadataFrame):
+            # Made the active service of a ServiceSwitcher: what it was told and
+            # skipped before belongs to an earlier stretch of the call, and the
+            # gate tells it again once it has this service's metadata.
+            self._gated_audio = None
+            self._skipped_audio.clear()
+            await self.push_frame(frame, direction)
         elif isinstance(frame, VADUserStartedSpeakingFrame):
             await self._handle_vad_user_started_speaking(frame)
             await self.push_frame(frame, direction)
@@ -1081,6 +1143,7 @@ class STTService(AIService):
         self._muted = frame.mute
         logger.debug(f"STT service {'muted' if frame.mute else 'unmuted'}")
         if frame.mute:
+            self._skipped_audio.clear()
             await self._handle_audio_gap()
 
     async def _ttfb_timeout_handler(self):
