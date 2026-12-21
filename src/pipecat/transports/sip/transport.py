@@ -557,6 +557,13 @@ class SIPParams(TransportParams):
     each frame to send is converted from its own channel count. A rate
     change goes through mono, so two channels survive as two only when the
     pipeline and the call share a sample rate.
+
+    The call's sample rate is the negotiated codec's: 8 kHz for G.711 and
+    AMR-NB, 16 kHz for G.722 and AMR-WB, 48 kHz for Opus. The transport
+    resamples between it and ``audio_in_sample_rate`` and
+    ``audio_out_sample_rate``, so a pipeline rate below the call's makes a
+    wideband call narrowband: ``audio_out_sample_rate=8000`` suits a G.711
+    call, not an AMR-WB one.
     """
 
     auto_answer: bool = True
