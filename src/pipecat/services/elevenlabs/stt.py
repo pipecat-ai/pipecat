@@ -29,7 +29,6 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     InterimTranscriptionFrame,
-    STTAudioGating,
     TranscriptionFrame,
     VADUserStoppedSpeakingFrame,
 )

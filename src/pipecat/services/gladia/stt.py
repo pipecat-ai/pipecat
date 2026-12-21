@@ -29,7 +29,6 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
-    STTAudioGating,
     STTMetadataFrame,
     TranslationFrame,
     VADUserStoppedSpeakingFrame,
@@ -441,10 +440,6 @@ class GladiaSTTService(WebsocketSTTService):
             True, indicating this service supports metrics generation.
         """
         return True
-
-    @property
-    def _needs_silence(self) -> bool:
-        return self._settings.enable_vad is True
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Request external turn strategies when Gladia's VAD drives endpointing.

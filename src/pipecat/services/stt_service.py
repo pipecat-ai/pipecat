@@ -414,7 +414,7 @@ class STTService(AIService):
         """
         logger.info(f"Switching STT model to: [{model}]")
         settings_cls = type(self._settings)
-        await self._update_settings(settings_cls(model=model))
+        await self._apply_settings_update(settings_cls(model=model))
 
     @deprecated(
         "`STTService.set_language` is deprecated since 0.0.104 and will be removed in 2.0.0. "
@@ -432,7 +432,7 @@ class STTService(AIService):
         """
         logger.info(f"Switching STT language to: [{language}]")
         settings_cls = type(self._settings)
-        await self._update_settings(settings_cls(language=language))
+        await self._apply_settings_update(settings_cls(language=language))
 
     def language_to_service_language(self, language: Language) -> str | None:
         """Convert a language to the service-specific language format.

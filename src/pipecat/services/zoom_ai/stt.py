@@ -35,7 +35,6 @@ from pipecat.frames.frames import (
     Frame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
-    STTAudioGating,
     STTMetadataFrame,
     TranscriptionSpeaker,
     VADUserStoppedSpeakingFrame,
@@ -462,10 +461,6 @@ class ZoomAISTTService(WebsocketSTTService):
         the local VAD stop, so there is.
         """
         return self._vad_force_turn_endpoint
-
-    @property
-    def _needs_silence(self) -> bool:
-        return not self._vad_force_turn_endpoint
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Let Scribe's turn detection drive user turns in Scribe turn detection mode.

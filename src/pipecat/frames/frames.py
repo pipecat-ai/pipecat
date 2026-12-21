@@ -2134,8 +2134,9 @@ def mark_stt_audio_gated(frame: InputAudioRawFrame, gating: STTAudioGating):
     """Mark an input audio frame as one the STT service may skip.
 
     The frame still flows on to every processor. An STT service skips silence
-    marks, since the gate gives that audio back in order, and skips muted
-    audio only if its ``audio_gating`` allows it. Used by ``STTAudioGate``.
+    marks, since the gate gives back the last of that audio, which may hold the
+    start of speech, when speech starts. It skips muted audio only if its
+    ``audio_gating`` allows it. Used by ``STTAudioGate``.
 
     Args:
         frame: The input audio frame.

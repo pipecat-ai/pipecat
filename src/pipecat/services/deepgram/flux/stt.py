@@ -18,7 +18,6 @@ from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
-    STTAudioGating,
 )
 from pipecat.services.deepgram._errors import describe_refusal
 from pipecat.services.deepgram.flux.stt_base import (

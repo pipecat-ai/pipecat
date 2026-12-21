@@ -27,7 +27,6 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
-    STTAudioGating,
     STTMetadataFrame,
     TTSTextFrame,
     VADUserStartedSpeakingFrame,
@@ -512,10 +511,6 @@ class SonioxSTTService(WebsocketSTTService):
     def _needs_every_frame(self) -> bool:
         # Soniox places agent text by its position in the audio.
         return self._agent_text_input_enabled() or super()._needs_every_frame
-
-    @property
-    def _needs_silence(self) -> bool:
-        return not self._vad_force_turn_endpoint
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Request external turn strategies in Soniox's turn-detection mode.

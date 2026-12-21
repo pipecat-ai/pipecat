@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     SpeechControlParamsFrame,
     STTAudioGating,
     STTMetadataFrame,
+    STTMuteFrame,
     STTReleasedAudioFrame,
     STTUpdateSettingsFrame,
     SystemFrame,
@@ -289,6 +290,27 @@ def test_stt_without_audio_passthrough_allows_no_gating():
     # A VAD after the service would hear no audio.
     service = DeepgramFluxSTTService(api_key="test-key", audio_passthrough=False)
     assert service.audio_gating == STTAudioGating.NONE
+
+
+@pytest.mark.asyncio
+async def test_audio_from_while_the_stt_is_muted_is_not_released():
+    gate, stt = STTAudioGate(preroll_margin_secs=0.0), _make_stt()
+
+    await _run(
+        gate,
+        stt,
+        [
+            *_setup_frames(),
+            STTMuteFrame(mute=True),
+            _chunk(1),
+            STTMuteFrame(mute=False),
+            _chunk(2),
+            VADUserStartedSpeakingFrame(start_secs=0.2),
+            _chunk(3),
+        ],
+    )
+
+    assert _tags(stt.received) == [2, 3]
 
 
 @pytest.mark.asyncio
@@ -785,35 +807,21 @@ def test_flux_can_be_fully_gated():
 
 
 @pytest.mark.parametrize(
-    "vad_force_turn_endpoint,gating",
-    [(False, STTAudioGating.MUTE), (True, STTAudioGating.FULL)],
+    "service",
+    [
+        lambda: SonioxSTTService(
+            api_key="test-key",
+            vad_force_turn_endpoint=False,
+            settings=SonioxSTTSettings(enable_agent_text_input=False),
+        ),
+        lambda: GladiaSTTService(api_key="test-key", settings=GladiaSTTSettings(enable_vad=True)),
+        lambda: ZoomAISTTService(api_key="test-key", vad_force_turn_endpoint=False),
+    ],
+    ids=["soniox", "gladia", "zoom"],
 )
-def test_soniox_turn_detection_needs_the_silence(vad_force_turn_endpoint, gating):
-    service = SonioxSTTService(
-        api_key="test-key",
-        vad_force_turn_endpoint=vad_force_turn_endpoint,
-        settings=SonioxSTTSettings(enable_agent_text_input=False),
-    )
-    assert service.audio_gating == gating
-
-
-@pytest.mark.parametrize(
-    "enable_vad,gating", [(True, STTAudioGating.MUTE), (False, STTAudioGating.FULL)]
-)
-def test_gladia_vad_needs_the_silence(enable_vad, gating):
-    service = GladiaSTTService(
-        api_key="test-key", settings=GladiaSTTSettings(enable_vad=enable_vad)
-    )
-    assert service.audio_gating == gating
-
-
-@pytest.mark.parametrize(
-    "vad_force_turn_endpoint,gating",
-    [(False, STTAudioGating.MUTE), (True, STTAudioGating.FULL)],
-)
-def test_zoom_turn_detection_needs_the_silence(vad_force_turn_endpoint, gating):
-    service = ZoomAISTTService(api_key="test-key", vad_force_turn_endpoint=vad_force_turn_endpoint)
-    assert service.audio_gating == gating
+def test_server_side_turn_detection_can_be_fully_gated(service):
+    # The gate passes on the silence within a user turn, which ends the turn.
+    assert service().audio_gating == STTAudioGating.FULL
 
 
 @pytest.mark.asyncio

@@ -28,7 +28,6 @@ from pipecat.frames.frames import (
     Frame,
     InterimTranscriptionFrame,
     StartFrame,
-    STTAudioGating,
     TranscriptionFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
@@ -491,10 +490,6 @@ class NvidiaSTTService(STTService):
             True - this service supports metrics generation.
         """
         return True
-
-    @property
-    def _needs_every_frame(self) -> bool:
-        return False
 
     @property
     def _needs_silence(self) -> bool:

@@ -43,6 +43,7 @@ from pipecat.frames.frames import (
     SpeechControlParamsFrame,
     STTAudioGating,
     STTMetadataFrame,
+    STTMuteFrame,
     STTReleasedAudioFrame,
     UserMuteStartedFrame,
     UserMuteStoppedFrame,
@@ -122,10 +123,6 @@ class STTAudioGate(FrameProcessor):
       ``ServiceSwitcher``. Not inside one branch of a ``ParallelPipeline``:
       the gate marks the audio frames themselves, which the other branches
       share, so their STT services would skip that audio too.
-    - It follows user mute (``UserMuteStartedFrame`` /
-      ``UserMuteStoppedFrame``), not ``STTMuteFrame``. After an
-      ``STTMuteFrame`` unmute, the pre-roll released at the next speech start
-      can include audio from while the STT service was muted.
 
     Example::
 
@@ -180,6 +177,7 @@ class STTAudioGate(FrameProcessor):
         self._user_speaking = False
         self._user_turn_open = False
         self._user_muted = False
+        self._stt_muted = False
 
         self._preroll = _PrerollBuffer()
         self._preroll.resize(self._preroll_duration())
@@ -211,6 +209,10 @@ class STTAudioGate(FrameProcessor):
             self._preroll.clear()
         elif isinstance(frame, UserMuteStoppedFrame):
             self._user_muted = False
+        elif isinstance(frame, STTMuteFrame):
+            # The STT service drops audio while muted, so none of it is kept.
+            self._stt_muted = frame.mute
+            self._preroll.clear()
         elif isinstance(frame, SpeechControlParamsFrame):
             await self._update_vad(frame)
         elif isinstance(frame, STTMetadataFrame) and direction == FrameDirection.UPSTREAM:
@@ -243,7 +245,8 @@ class STTAudioGate(FrameProcessor):
             mark_stt_audio_gated(frame, STTAudioGating.MUTE)
         elif not self._user_speaking and not self._user_turn_open and self._gating_silence():
             mark_stt_audio_gated(frame, STTAudioGating.FULL)
-            self._preroll.append(frame)
+            if not self._stt_muted:
+                self._preroll.append(frame)
 
     async def _handle_speech_started(self):
         # Several VAD sources may report the same speech; act on the first.

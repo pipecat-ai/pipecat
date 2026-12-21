@@ -40,7 +40,6 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
-    STTAudioGating,
     STTMetadataFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
@@ -503,10 +502,6 @@ class SarvamSTTService(STTService):
             True, as Sarvam service supports metrics generation.
         """
         return True
-
-    @property
-    def _needs_silence(self) -> bool:
-        return self._settings.vad_signals is True
 
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Request external turn strategies when Sarvam's VAD signals drive turns.
