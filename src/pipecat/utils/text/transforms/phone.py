@@ -13,14 +13,15 @@ from pipecat.frames.frames import TextType
 # Matches common phone formats: (123) 456-7890, 123-456-7890, 123.456.7890,
 # +1 800 555 1234, etc.
 _PHONE_RE = re.compile(
-    r"(?<!\d)"  # not preceded by a digit (no partial match inside a longer number)
+    r"(?<!\w)"  # not preceded by a word character (digit, letter, or underscore)
     r"(?<!\d\.)"  # not the fraction of a decimal ("3.1415926535")
     r"(?<![$€£¥₹])"  # not a currency amount ("$2500000000")
     r"(\+?1[\s.\-]?)?"  # optional country code
-    r"(\(?\d{3}\)?[\s.\-]?)"  # area code
+    r"((?:\(\d{3}\)|\d{3})[\s.\-]?)"  # area code (balanced parentheses or bare digits)
     r"(\d{3}[\s.\-]?)"  # exchange
     r"(\d{4})"  # subscriber
-    r"(?!\d)"  # not followed by a digit
+    r"(?!\w)"  # not followed by a word character (digit, letter, or unit suffix)
+    r"(?!\.\d)"  # not the integer part of a decimal ("1234567890.5")
 )
 
 
