@@ -856,7 +856,12 @@ class STTService(AIService):
     async def _apply_settings_update(self, delta: STTSettings):
         gating = self.audio_gating
         await self._update_settings(delta)
-        await self._settle_skipped_audio()
+        if not self._skips_gated_audio():
+            # The silence kept so far is dropped, not sent: a settings update
+            # runs beside the incoming audio, so it would arrive after newer
+            # audio, and it may reach a service a ServiceSwitcher no longer
+            # feeds.
+            self._skipped_audio.clear()
         if self.audio_gating != gating:
             # Tell an STTAudioGate how far it may gate this service now. Only
             # the gate needs it, so it goes upstream and the rest of the

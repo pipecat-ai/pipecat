@@ -619,9 +619,8 @@ async def test_gating_narrowed_mid_call_stops_the_gate():
         ],
     )
 
-    # The STT skipped 1-3, so the gate hands them back once it stops gating
-    # silence: they may hold the start of speech.
-    assert _tags(stt.received) == [1, 2, 3, 4, 5, 6]
+    # The STT drops the silence it skipped, 1-3, and transcribes from then on.
+    assert _tags(stt.received) == [4, 5, 6]
     # The change goes only to the gate; downstream keeps the metadata from start.
     assert sum(isinstance(f, STTMetadataFrame) for f in down) == 1
 
@@ -659,9 +658,9 @@ async def test_stt_service_skips_muted_audio_only_if_its_gating_allows(gating, e
 
 
 @pytest.mark.asyncio
-async def test_silence_marked_before_gating_narrowed_is_transcribed_in_order():
+async def test_audio_gated_after_gating_narrowed_is_transcribed():
     stt = _make_model_gated_stt()
-    kept = [_chunk(i) for i in (1, 2)]
+    skipped = [_chunk(i) for i in (1, 2)]
     # Gated by a gate that has not yet heard the gating narrowed.
     late = _chunk(3)
 
@@ -669,7 +668,7 @@ async def test_silence_marked_before_gating_narrowed_is_transcribed_in_order():
         Pipeline([stt]),
         frames_to_send=[
             _gated(STTAudioGating.FULL),
-            *kept,
+            *skipped,
             *_set_model(NEEDS_EVERY_FRAME_MODEL),
             late,
             _gated(None),
@@ -678,7 +677,7 @@ async def test_silence_marked_before_gating_narrowed_is_transcribed_in_order():
         pipeline_params=PARAMS,
     )
 
-    assert _tags(stt.received) == [1, 2, 3, 4]
+    assert _tags(stt.received) == [3, 4]
 
 
 def _make_segmented_stt() -> SegmentedSTTService:
@@ -871,7 +870,9 @@ async def test_audio_withheld_again_after_a_release_is_a_new_gap():
 
 
 @pytest.mark.asyncio
-async def test_silence_skipped_before_gating_narrowed_is_transcribed():
+async def test_silence_skipped_before_gating_narrowed_is_dropped():
+    # A settings update runs beside the incoming audio, so the silence would
+    # reach the service after newer audio.
     stt = _make_model_gated_stt()
 
     await run_test(
@@ -884,7 +885,32 @@ async def test_silence_skipped_before_gating_narrowed_is_transcribed():
         pipeline_params=PARAMS,
     )
 
-    assert _tags(stt.received) == [1]
+    assert _tags(stt.received) == []
+
+
+@pytest.mark.asyncio
+async def test_settings_update_to_an_inactive_service_sends_nothing_it_kept():
+    gate, first, second = (
+        STTAudioGate(preroll_margin_secs=0.0),
+        _make_model_gated_stt(),
+        _make_model_gated_stt(),
+    )
+    switcher = ServiceSwitcher(services=[first, second])
+
+    await run_test(
+        Pipeline([gate, switcher]),
+        frames_to_send=[
+            *_setup_frames(),
+            _chunk(1),
+            ManuallySwitchServiceFrame(service=second),
+            SleepFrame(sleep=0.05),
+            STTUpdateSettingsFrame(delta=STTSettings(model=NEEDS_EVERY_FRAME_MODEL), service=first),
+            SleepFrame(sleep=0.05),
+        ],
+        pipeline_params=PARAMS,
+    )
+
+    assert _tags(first.received) == []
 
 
 def test_default_gating_follows_keepalive():
