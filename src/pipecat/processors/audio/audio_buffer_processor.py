@@ -132,6 +132,7 @@ class AudioBufferProcessor(FrameProcessor):
         sample_rate: int | None = None,
         num_channels: int = 1,
         buffer_size: int = 0,
+        continuous_streams: bool = False,
         enable_turn_audio: bool = False,
         auto_start_recording: bool = False,
         storage: BaseRecordingStorage | None = None,
@@ -144,6 +145,11 @@ class AudioBufferProcessor(FrameProcessor):
             num_channels: Number of channels (1 for mono, 2 for stereo). Defaults to 1.
             buffer_size: Size of buffer before triggering events. 0 for no buffering,
                 or 30 seconds of audio when ``storage`` is set.
+            continuous_streams: Set when both tracks include silence and share a clock.
+                The first frame arrivals set their relative offset. Subsequent audio
+                advances by sample count. Each track retains unmatched audio until
+                the other catches up or recording stops, so a stalled stream can
+                cause unbounded buffering. Chunk sizes must be even bytes per track.
             enable_turn_audio: Whether turn audio event handlers should be triggered.
             auto_start_recording: Whether to start recording automatically when
                 the pipeline starts, without requiring a call to
@@ -156,6 +162,9 @@ class AudioBufferProcessor(FrameProcessor):
         self._sample_rate = 0
         self._audio_buffer_size_1s = 0
         self._num_channels = num_channels
+        if continuous_streams and (buffer_size < 0 or buffer_size % 2):
+            raise ValueError("Continuous streams require a non-negative, even buffer_size")
+        self._continuous_streams = continuous_streams
         self._buffer_size = buffer_size
         self._enable_turn_audio = enable_turn_audio
         self._auto_start_recording = auto_start_recording
@@ -248,14 +257,14 @@ class AudioBufferProcessor(FrameProcessor):
         Returns:
             Mixed audio data as bytes.
         """
+        return self._merge_tracks(bytes(self._user_audio_buffer), bytes(self._bot_audio_buffer))
+
+    def _merge_tracks(self, user: bytes, bot: bytes) -> bytes:
         if self._num_channels == 1:
-            return mix_audio(bytes(self._user_audio_buffer), bytes(self._bot_audio_buffer))
+            return mix_audio(user, bot)
         elif self._num_channels == 2:
-            return interleave_stereo_audio(
-                bytes(self._user_audio_buffer), bytes(self._bot_audio_buffer)
-            )
-        else:
-            return b""
+            return interleave_stereo_audio(user, bot)
+        return b""
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the processor.
@@ -360,18 +369,24 @@ class AudioBufferProcessor(FrameProcessor):
             self._bot_speaking = True
             # No bot audio arrives between replies, so each reply starts the
             # resampler clean instead of with the end of the previous one.
-            await self._output_resampler.reset()
+            if not self._continuous_streams:
+                await self._output_resampler.reset()
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
-        elif isinstance(frame, UserMuteStoppedFrame):
+        elif isinstance(frame, UserMuteStoppedFrame) and not self._continuous_streams:
             # Likewise for user audio, which doesn't arrive while the user is muted.
             await self._input_resampler.reset()
 
         resampled = None
         if isinstance(frame, InputAudioRawFrame):
             resampled = await self._resample_input_audio(frame)
-            # Ignoring in case we don't have audio
-            if len(resampled) > 0:
+            if resampled and self._continuous_streams:
+                if self._last_user_buffer_update_time is None:
+                    self._last_user_buffer_update_time = self._start_track(
+                        self._user_audio_buffer, self._last_bot_buffer_update_time
+                    )
+                self._user_audio_buffer.extend(resampled)
+            elif resampled:
                 now = time.monotonic()
                 # Insert silence for any wall-clock gap since the user buffer was
                 # last written (covers muted microphone and other silent periods).
@@ -406,8 +421,13 @@ class AudioBufferProcessor(FrameProcessor):
                 self._user_audio_buffer.extend(resampled)
         elif isinstance(frame, OutputAudioRawFrame):
             resampled = await self._resample_output_audio(frame)
-            # Ignoring in case we don't have audio
-            if len(resampled) > 0:
+            if resampled and self._continuous_streams:
+                if self._last_bot_buffer_update_time is None:
+                    self._last_bot_buffer_update_time = self._start_track(
+                        self._bot_audio_buffer, self._last_user_buffer_update_time
+                    )
+                self._bot_audio_buffer.extend(resampled)
+            elif resampled:
                 now = time.monotonic()
                 # Insert silence for any wall-clock gap since the bot buffer was
                 # last written (covers idle periods between bot utterances, e.g.
@@ -431,7 +451,15 @@ class AudioBufferProcessor(FrameProcessor):
                 # Add bot audio.
                 self._bot_audio_buffer.extend(resampled)
 
-        if self._buffer_size > 0 and (
+        if self._continuous_streams:
+            size = self._buffer_size
+            while size and min(len(self._user_audio_buffer), len(self._bot_audio_buffer)) >= size:
+                user = bytes(self._user_audio_buffer[:size])
+                bot = bytes(self._bot_audio_buffer[:size])
+                del self._user_audio_buffer[:size]
+                del self._bot_audio_buffer[:size]
+                await self._emit_audio(user, bot)
+        elif self._buffer_size > 0 and (
             len(self._user_audio_buffer) >= self._buffer_size
             or len(self._bot_audio_buffer) >= self._buffer_size
         ):
@@ -441,6 +469,14 @@ class AudioBufferProcessor(FrameProcessor):
         # Process turn recording with preprocessed data.
         if self._enable_turn_audio:
             await self._process_turn_recording(frame, resampled)
+
+    def _start_track(self, buffer: bytearray, other_start: float | None) -> float:
+        """Align the first samples by their relative arrival times."""
+        now = time.monotonic()
+        if other_start is not None:
+            offset = round((now - other_start) * self._sample_rate)
+            buffer.extend(bytes(offset * 2))
+        return now
 
     def _sync_buffer_to_position(self, buffer: bytearray, target_position: int):
         """Pad buffer with silence if it's behind the target position.
@@ -595,19 +631,21 @@ class AudioBufferProcessor(FrameProcessor):
         # Final alignment before we send the audio
         self._align_track_buffers()
 
-        # Call original handler with merged audio
-        merged_audio = self.merge_audio_buffers()
+        await self._emit_audio(bytes(self._user_audio_buffer), bytes(self._bot_audio_buffer))
+
+    async def _emit_audio(self, user: bytes, bot: bytes):
+        """Send aligned tracks to storage and event handlers."""
+        merged_audio = self._merge_tracks(user, bot)
         if self._storage:
             await self._storage.write_audio(merged_audio)
         await self._call_event_handler(
             "on_audio_data", merged_audio, self._sample_rate, self._num_channels
         )
 
-        # Call new handler with separate tracks
         await self._call_event_handler(
             "on_track_audio_data",
-            bytes(self._user_audio_buffer),
-            bytes(self._bot_audio_buffer),
+            user,
+            bot,
             self._sample_rate,
             self._num_channels,
         )
