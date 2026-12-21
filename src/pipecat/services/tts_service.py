@@ -27,6 +27,7 @@ from pipecat.expressive.formatter import (
     EXPRESSION_TAGS,
     ExpressionFormatter,
     Segment,
+    split_segments,
 )
 from pipecat.expressive.spoken import SpokenExpression
 from pipecat.frames.frames import (
@@ -74,7 +75,11 @@ from pipecat.utils.context.word_timestamp_tracker import (
 )
 from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.errors import ErrorCategory
-from pipecat.utils.string import resolve_sentence_tokenizer_language
+from pipecat.utils.string import (
+    longest_trailing_partial_match,
+    parse_start_end_tags,
+    resolve_sentence_tokenizer_language,
+)
 from pipecat.utils.text.base_text_aggregator import Aggregation
 from pipecat.utils.text.base_text_filter import BaseTextFilter
 from pipecat.utils.text.pattern_pair_aggregator import PatternMatch
@@ -157,6 +162,41 @@ class _AudioContextPlayback:
 # The text types an LLM writes its replies in, where expressive conversation
 # reads expression tags. Other text, such as a pattern's match, is spoken as is.
 _EXPRESSIVE_TEXT_TYPES = (TextType.SENTENCE, TextType.TOKEN)
+
+# Where each source's text ends in a unit, and its text_metadata_keys entries:
+# (end offset, metadata) for each source, in order.
+_TextSources = list[tuple[int, dict[str, Any]]]
+
+
+def _kept_length(text: str) -> int:
+    """How many of text's characters an aggregator keeps: all but spaces, which it may trim."""
+    return len(text) - text.count(" ")
+
+
+def _sources_within(sources: _TextSources | None, start: int, length: int) -> _TextSources | None:
+    """The sources of ``length`` characters of a unit from ``start``, their ends from there."""
+    if not sources:
+        return None
+    within: _TextSources = []
+    for end, metadata in sources:
+        end = min(max(end - start, 0), length)
+        if end > (within[-1][0] if within else 0):
+            within.append((end, metadata))
+    if within and within[-1][0] < length:
+        within[-1] = (length, within[-1][1])
+    return within or None
+
+
+@dataclass
+class _HeldTextSource:
+    """The text_metadata_keys entries of text the aggregator holds, and how much of it.
+
+    ``length`` counts the text's characters other than spaces, which are all
+    the aggregator keeps of it in the aggregations it yields.
+    """
+
+    metadata: dict[str, Any]
+    length: int = 0
 
 
 class TTSService(AIService):
@@ -322,11 +362,13 @@ class TTSService(AIService):
                 ``AggregatedTextProgressFrame`` frames that report it as spoken. Lets an
                 application tie spoken text back to its source, such as a message ID.
                 Text whose values for these keys differ never shares a sentence: the
-                sentence being aggregated ends where they change. Values are shared,
-                not copied, so a mutable value (a dict or a list) changed later is
-                seen changed by every frame already carrying it: use immutable
-                values, or don't mutate them while the frames are in use. None of
-                the metadata is carried by default.
+                sentence being aggregated ends where they change. With expressive
+                conversation on, an expression tag open where they change is still
+                read whole, and the words on each side keep their own values.
+                Values are shared, not copied, so a mutable value (a dict or a
+                list) changed later is seen changed by every frame already
+                carrying it: use immutable values, or don't mutate them while the
+                frames are in use. None of the metadata is carried by default.
             **kwargs: Additional arguments passed to the parent AIService.
         """
         super().__init__(
@@ -425,6 +467,13 @@ class TTSService(AIService):
         # when it holds none.
         self._text_metadata: dict[str, Any] | None = None
         self._skipped_text_metadata: dict[str, Any] | None = None
+        # The sources of the text the aggregator holds, oldest first, while an
+        # expression tag held open across a change of source keeps them in one
+        # aggregation. Empty otherwise.
+        self._held_text_sources: list[_HeldTextSource] = []
+        # The text_metadata_keys entries of the text run_tts is called with, for
+        # a service that builds frames for that text itself.
+        self._synthesized_text_metadata: dict[str, Any] = {}
 
         # Ordered sequence of every AggregatedTextFrame slot that passes through
         # _handle_aggregated_text (both spoken and skipped). Skipped frames are held here
@@ -1515,11 +1564,15 @@ class TTSService(AIService):
         # Flush any remaining text (including text waiting for lookahead)
         remaining = await self._text_aggregator.flush()
         metadata = self._text_metadata
+        sources = self._take_text_sources(remaining.text) if remaining else None
         self._text_metadata = None
+        self._held_text_sources = []
         # Stop the aggregation metric (no-op if already stopped on first sentence).
         await self.stop_text_aggregation_metrics()
         if remaining:
-            await self._handle_aggregated_text(self._aggregated_text_frame(remaining, metadata))
+            await self._handle_aggregated_text(
+                self._aggregated_text_frame(remaining, metadata), sources=sources
+            )
         if self._expression_formatter:
             self._expression_formatter.reset()
 
@@ -1616,7 +1669,7 @@ class TTSService(AIService):
         if self._expression_formatter and frame.text_type in _EXPRESSIVE_TEXT_TYPES:
             # Text of its own, apart from any response it is spoken in the middle of.
             self._expression_formatter.restate_delivery()
-            for part in self._speaker_parts(text_frame, speak_context_id):
+            for part, _ in self._speaker_parts(text_frame, speak_context_id):
                 await self._speak_expression(part, speak_context_id, whole=True)
             self._expression_formatter.restate_delivery()
         else:
@@ -1667,6 +1720,7 @@ class TTSService(AIService):
         await self._skipped_text_aggregator.handle_interruption()
         self._text_metadata = None
         self._skipped_text_metadata = None
+        self._held_text_sources = []
         if self._expression_formatter:
             self._expression_formatter.reset()
         for filter in self._text_filters:
@@ -1820,13 +1874,28 @@ class TTSService(AIService):
     async def _handle_text(self, frame: TextFrame):
         """Aggregate LLM text and speak each aggregation."""
         metadata = self._selected_metadata(frame)
-        if self._text_metadata is not None and metadata != self._text_metadata:
-            # Text from another source ends the text aggregated so far, so each
-            # aggregation carries the metadata of a single source.
-            remaining = await self._text_aggregator.flush()
-            if remaining:
-                await self._speak_aggregation(remaining, self._text_metadata)
+        if self._held_text_sources:
+            if metadata != self._held_text_sources[-1].metadata:
+                self._held_text_sources.append(_HeldTextSource(metadata))
+        elif self._text_metadata is not None and metadata != self._text_metadata:
+            held = self._text_aggregator.text.text
+            if self._holds_open_expression_tag(held):
+                # Ending the aggregation here would cut the tag in two, and the
+                # formatter reads only whole tags. The aggregation goes on, and
+                # is split where the source changes once it is parsed.
+                self._held_text_sources = [
+                    _HeldTextSource(self._text_metadata, _kept_length(held)),
+                    _HeldTextSource(metadata),
+                ]
+            else:
+                # Text from another source ends the text aggregated so far, so
+                # each aggregation carries the metadata of a single source.
+                remaining = await self._text_aggregator.flush()
+                if remaining:
+                    await self._speak_aggregation(remaining, self._text_metadata)
         self._text_metadata = metadata
+        if self._held_text_sources:
+            self._held_text_sources[-1].length += _kept_length(frame.text)
         self._aggregating_llm_provider_item_id = frame.llm_provider_item_id
         async for aggregate in self._text_aggregator.aggregate(frame.text):
             await self._speak_aggregation(aggregate, metadata)
@@ -1836,7 +1905,51 @@ class TTSService(AIService):
         if aggregation.type != TextType.TOKEN:
             # Stop the aggregation metric on the first sentence only.
             await self.stop_text_aggregation_metrics()
-        await self._handle_aggregated_text(self._aggregated_text_frame(aggregation, metadata))
+        sources = self._take_text_sources(aggregation.text)
+        if sources and len(sources) == 1:
+            metadata, sources = sources[0][1], None
+        await self._handle_aggregated_text(
+            self._aggregated_text_frame(aggregation, metadata), sources=sources
+        )
+
+    def _holds_open_expression_tag(self, text: str) -> bool:
+        """Whether text the aggregator holds ends inside an expression tag, or in part of one."""
+        aggregator = self._text_aggregator
+        if not self._expression_formatter or not isinstance(aggregator, SkipTagsAggregator):
+            return False
+        open_tag, _ = parse_start_end_tags(text, aggregator.tags, None, 0)
+        starts = [start for start, _ in aggregator.tags]
+        return open_tag is not None or longest_trailing_partial_match(text, starts) > 0
+
+    def _take_text_sources(self, text: str) -> _TextSources | None:
+        """Where each source's text ends in an aggregation, taken from the held sources.
+
+        Returns None when the aggregator's text has a single source. Once the
+        aggregations have taken the text of every source but the latest, the
+        text goes on as that source's alone.
+        """
+        held = self._held_text_sources
+        if not held:
+            return None
+        sources: _TextSources = []
+        position = 0
+        for i, source in enumerate(held):
+            while position < len(text) and source.length:
+                source.length -= text[position] != " "
+                position += 1
+            last = i == len(held) - 1 or position >= len(text)
+            end = len(text) if last else position
+            if sources and sources[-1][1] == source.metadata:
+                sources[-1] = (end, source.metadata)
+            elif end > (sources[-1][0] if sources else 0):
+                sources.append((end, source.metadata))
+            if last:
+                break
+        while len(held) > 1 and not held[0].length:
+            held.pop(0)
+        if len(held) == 1:
+            self._held_text_sources = []
+        return sources or None
 
     def _aggregated_text_frame(
         self, aggregation: Aggregation, metadata: Mapping[str, Any] | None = None
@@ -1858,18 +1971,60 @@ class TTSService(AIService):
         }
 
     async def _handle_aggregated_text(
-        self, src_frame: AggregatedTextFrame, context_id: str | None = None
+        self,
+        src_frame: AggregatedTextFrame,
+        context_id: str | None = None,
+        *,
+        sources: _TextSources | None = None,
     ):
-        """Speak aggregated text in ``context_id`` or a new context, or push it on if skipped."""
+        """Speak aggregated text in ``context_id`` or a new context, or push it on if skipped.
+
+        ``sources`` says where the text of each source ends in it, when it holds
+        text from several. Each source's text is spoken and reported apart,
+        with its own metadata.
+        """
         context_id = context_id or self.create_context_id()
         if src_frame.text_type in self._skip_text_types:
-            await self._push_skipped_text(src_frame, context_id)
+            for frame in self._source_parts(src_frame, sources):
+                await self._push_skipped_text(frame, context_id)
             return
-        for frame in self._speaker_parts(src_frame, context_id):
+        for frame, offset in self._speaker_parts(src_frame, context_id):
+            part_sources = _sources_within(sources, offset, len(frame.text))
             if self._expression_formatter and frame.text_type in _EXPRESSIVE_TEXT_TYPES:
-                await self._speak_expression(frame, context_id)
-            elif (text := self._trim_text(frame.text)) is not None:
-                await self._speak_text(frame, text, context_id)
+                await self._speak_expression(frame, context_id, sources=part_sources)
+                continue
+            for part in self._source_parts(frame, part_sources):
+                if (text := self._trim_text(part.text)) is not None:
+                    await self._speak_text(part, text, context_id)
+
+    def _source_parts(
+        self, src_frame: AggregatedTextFrame, sources: _TextSources | None
+    ) -> list[AggregatedTextFrame]:
+        """Split text at the ends of its sources' text, into a frame for each source."""
+        if not sources:
+            return [src_frame]
+        parts = []
+        start = 0
+        for end, metadata in sources:
+            text = src_frame.text[start:end]
+            parts.append(self._source_part(src_frame, text, metadata, raw_text=text))
+            start = end
+        return parts
+
+    def _source_part(
+        self,
+        src_frame: AggregatedTextFrame,
+        text: str,
+        metadata: Mapping[str, Any],
+        raw_text: str | None = None,
+    ) -> AggregatedTextFrame:
+        """A frame for one source's part of a unit."""
+        frame = AggregatedTextFrame(text, src_frame.text_type, raw_text=raw_text)
+        frame.interruptible = src_frame.interruptible
+        frame.llm_provider_item_id = src_frame.llm_provider_item_id
+        frame.speaker = src_frame.speaker
+        frame.metadata.update(metadata)
+        return frame
 
     def _tts_context_for(self, src_frame: AggregatedTextFrame, context_id: str) -> TTSContext:
         """Get a context's ``TTSContext``, starting it from the text when it has none yet."""
@@ -1883,29 +2038,32 @@ class TTSService(AIService):
 
     def _speaker_parts(
         self, src_frame: AggregatedTextFrame, context_id: str
-    ) -> Iterator[AggregatedTextFrame]:
+    ) -> Iterator[tuple[AggregatedTextFrame, int]]:
         """Split a unit at its speaker tags into a frame for each speaker's part.
 
         Each part is spoken and shown without the tag, and carries its speaker,
         which is the context's current speaker while the part is spoken. A unit
         with no tag goes on in the speaker before it. A service with a single
-        voice gets the unit as it is.
+        voice gets the unit as it is. Each part comes with where its text
+        starts in the unit's.
         """
         speakers = self.speakers
         if not speakers:
-            yield src_frame
+            yield src_frame, 0
             return
         context = self._tts_context_for(src_frame, context_id)
         speaker = context.speaker or tts_speaker(speakers, 0)
         text = src_frame.text
         if not SPEAKER_TAG.search(text):
             context.speaker = src_frame.speaker = speaker
-            yield src_frame
+            yield src_frame, 0
             return
         position = 0
         for tag in [*SPEAKER_TAG.finditer(text), None]:
             part = text[position : tag.start() if tag else len(text)]
+            offset = position
             if src_frame.text_type != TextType.TOKEN:
+                offset += len(part) - len(part.lstrip())
                 part = part.strip()
             if part.strip():
                 frame = AggregatedTextFrame(part, src_frame.text_type)
@@ -1913,7 +2071,7 @@ class TTSService(AIService):
                 frame.llm_provider_item_id = src_frame.llm_provider_item_id
                 frame.metadata.update(self._selected_metadata(src_frame))
                 context.speaker = frame.speaker = speaker
-                yield frame
+                yield frame, offset
             if tag:
                 position = tag.end()
                 if not tag.group(1):
@@ -1928,36 +2086,51 @@ class TTSService(AIService):
         return tts_speaker(speakers, index)
 
     async def _speak_expression(
-        self, src_frame: AggregatedTextFrame, context_id: str, *, whole: bool = False
+        self,
+        src_frame: AggregatedTextFrame,
+        context_id: str,
+        *,
+        whole: bool = False,
+        sources: _TextSources | None = None,
     ):
         """Speak a unit of text with expression tags in it.
 
         The unit stays one frame: its words without the tags, for clients, and
         its text as the LLM wrote it, for the context. The request is built
-        from its segments.
+        from its segments. A unit with text from several sources is parsed
+        whole, so a tag split between them is still read, and then spoken as a
+        frame for each source.
 
         Args:
             src_frame: The unit.
             context_id: The context to speak it in.
             whole: Whether the text stands on its own, apart from the response,
                 such as a ``TTSSpeakFrame``'s.
+            sources: Where each source's text ends in the unit, when it has
+                text from several.
         """
         if not self._expression_formatter:
             return
         text = src_frame.text
         if src_frame.text_type != TextType.TOKEN:
-            text = text.strip()
+            stripped = text.strip()
+            sources = _sources_within(sources, len(text) - len(text.lstrip()), len(stripped))
+            text = stripped
         segments = self._expression_formatter.parse(text, whole=whole)
-        frame = AggregatedTextFrame(
-            ExpressionFormatter.shown_text(segments, src_frame.text_type),
-            src_frame.text_type,
-            raw_text=text,
-        )
-        frame.interruptible = src_frame.interruptible
-        frame.llm_provider_item_id = src_frame.llm_provider_item_id
-        frame.speaker = src_frame.speaker
-        frame.metadata.update(self._selected_metadata(src_frame))
-        await self._speak_text(frame, self._trim_text(frame.text) or "", context_id, segments)
+        if sources:
+            offsets = [end for end, _ in sources[:-1]]
+            split = split_segments(
+                text, segments, offsets, strip=src_frame.text_type != TextType.TOKEN
+            )
+            parts = [(part, m) for part, (_, m) in zip(split, sources) if part[0]]
+        else:
+            parts = [((text, segments), self._selected_metadata(src_frame))]
+        for (raw_text, part_segments), metadata in parts:
+            shown = ExpressionFormatter.shown_text(part_segments, src_frame.text_type)
+            frame = self._source_part(src_frame, shown, metadata, raw_text)
+            await self._speak_text(
+                frame, self._trim_text(frame.text) or "", context_id, part_segments
+            )
 
     async def _push_skipped_text(self, frame: AggregatedTextFrame, context_id: str):
         """Push text that isn't spoken, in order with the spoken text around it."""
@@ -2019,6 +2192,7 @@ class TTSService(AIService):
             await self._call_event_handler("on_tts_request", context_id, prepared_text)
             await self._start_audio_context(context_id)
             await self._register_spoken_text(src_frame, prepared_text, context_id)
+            self._synthesized_text_metadata = self._selected_metadata(src_frame)
             await self._synthesize_text(prepared_text, context_id)
             await self._push_spoken_text(src_frame, text, context_id, context.append_to_context)
         elif spans is not None and src_frame.raw_text and src_frame.raw_text.strip():

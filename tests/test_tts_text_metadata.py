@@ -6,10 +6,13 @@
 
 """Tests for carrying text metadata through a TTS service (``text_metadata_keys``)."""
 
+import re
 from collections.abc import AsyncGenerator
 
 import pytest
 
+from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
+from pipecat.expressive.expression import ExpressionCapabilities, ExpressionTerm
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     AggregatedTextProgressFrame,
@@ -21,6 +24,11 @@ from pipecat.frames.frames import (
     TTSSpeakFrame,
     TTSTextFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.tts_service import TextAggregationMode, TTSService
 from pipecat.tests.utils import run_test
 from pipecat.utils.context.aggregated_frame_sequencer import AggregatedFrameSequencer
@@ -105,6 +113,10 @@ def _sentences(frames: list[Frame]) -> list[tuple[str, dict]]:
 
 def _words(frames: list[Frame]) -> list[tuple[str, dict]]:
     return [(f.text, f.metadata) for f in frames if isinstance(f, TTSTextFrame)]
+
+
+def _deliveries(frames: list[Frame]) -> list[list[str]]:
+    return [f.delivery or [] for f in frames if isinstance(f, TTSTextFrame)]
 
 
 M1 = {"source": {"message_id": "m1"}}
@@ -324,3 +336,149 @@ async def test_each_speakers_part_carries_the_source_metadata():
 
     assert _sentences(down) == [("Hi.", M1), ("Hello there.", M1)]
     assert _words(down) == [("Hi.", M1), ("Hello", M1), ("there.", M1)]
+
+
+# ---------------------------------------------------------------------------
+# Expressive conversation
+# ---------------------------------------------------------------------------
+
+EXPRESSIVE = PipelineParams(enable_expressive_conversation=True)
+
+
+class _BracketAdapter(BaseExpressionAdapter):
+    """Formats delivery as <delivery> where it changes."""
+
+    def capabilities(self):
+        return ExpressionCapabilities(
+            delivery=[ExpressionTerm("slow"), ExpressionTerm("calm")], emphasis=True
+        )
+
+    def format_text(self, text, delivery, previous_delivery):
+        changed = delivery != (previous_delivery or [])
+        return f"<{','.join(delivery)}> {text}" if changed and delivery else text
+
+
+class _ExpressiveTTSService(_WordTimestampTTSService):
+    """Reports timestamps for the words it speaks, not for its markup."""
+
+    expression_adapter_class = _BracketAdapter
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.requests: list[str] = []
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        self.requests.append(text)
+        async for frame in super().run_tts(re.sub(r"<[^>]*>", " ", text), context_id):
+            yield frame
+
+
+class _Recorder(FrameProcessor):
+    """Records the frames passing downstream through it."""
+
+    def __init__(self):
+        super().__init__()
+        self.frames: list[Frame] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            self.frames.append(frame)
+        await self.push_frame(frame, direction)
+
+
+async def _speak_expressive(tts: TTSService, *chunks: tuple[str, dict]) -> tuple[list, str]:
+    """Speak a response with expressive conversation on: the TTS output and the context."""
+    context = LLMContext()
+    recorder = _Recorder()
+    await run_test(
+        Pipeline([tts, recorder, LLMAssistantAggregator(context)]),
+        frames_to_send=_response(*chunks),
+        pipeline_params=EXPRESSIVE,
+    )
+    return recorder.frames, context.messages[-1]["content"]
+
+
+_MODES = pytest.mark.parametrize(
+    "mode", [TextAggregationMode.SENTENCE, TextAggregationMode.TOKEN], ids=["sentence", "token"]
+)
+
+
+@pytest.mark.asyncio
+@_MODES
+async def test_a_span_split_between_sources_keeps_its_words_and_delivery(mode):
+    tts = _ExpressiveTTSService(text_aggregation_mode=mode, text_metadata_keys=["source"])
+    chunks = (("<<slow: Hello ", M1), ("world>> again.", M2))
+    down, context = await _speak_expressive(tts, *chunks)
+
+    assert _words(down) == [("Hello", M1), ("world", M2), ("again.", M2)]
+    # The words on both sides of the boundary are spoken slowly, and only those.
+    assert _deliveries(down) == [["slow"], ["slow"], []]
+    assert "<slow> Hello" in tts.requests[0]
+    assert context == "<<slow: Hello world>> again."
+
+
+@pytest.mark.asyncio
+@_MODES
+async def test_an_emphasis_split_between_sources_keeps_its_words(mode):
+    tts = _ExpressiveTTSService(text_aggregation_mode=mode, text_metadata_keys=["source"])
+    chunks = (("Say ^^Hello ", M1), ("world^^ now.", M2))
+    down, context = await _speak_expressive(tts, *chunks)
+
+    assert _words(down) == [("Say", M1), ("Hello", M1), ("world", M2), ("now.", M2)]
+    assert _deliveries(down) == [[], ["emphasis"], ["emphasis"], []]
+    assert context == "Say ^^Hello world^^ now."
+
+
+@pytest.mark.asyncio
+@_MODES
+async def test_a_delivery_tag_split_between_sources_still_sets_the_delivery(mode):
+    tts = _ExpressiveTTSService(text_aggregation_mode=mode, text_metadata_keys=["source"])
+    chunks = (("Hi. <<sl", M1), ("ow>> Bye.", M2))
+    down, context = await _speak_expressive(tts, *chunks)
+
+    assert _words(down) == [("Hi.", M1), ("Bye.", M2)]
+    assert _deliveries(down) == [[], ["slow"]]
+    assert context == "Hi. <<slow>> Bye."
+
+
+@pytest.mark.asyncio
+@_MODES
+async def test_a_span_holding_three_sources_gives_each_its_words(mode):
+    m3 = {"source": {"message_id": "m3"}}
+    tts = _ExpressiveTTSService(text_aggregation_mode=mode, text_metadata_keys=["source"])
+    chunks = (("<<slow: One ", M1), ("two ", M2), ("three>> four.", m3))
+    down, context = await _speak_expressive(tts, *chunks)
+
+    assert _words(down) == [("One", M1), ("two", M2), ("three", m3), ("four.", m3)]
+    assert _deliveries(down) == [["slow"], ["slow"], ["slow"], []]
+    assert context == "<<slow: One two three>> four."
+
+
+@pytest.mark.asyncio
+async def test_after_a_split_tag_closes_a_change_of_source_ends_the_sentence_again():
+    tts = _ExpressiveTTSService(text_metadata_keys=["source"])
+    chunks = (("<<slow: Hello ", M1), ("world>> and", M2), (" more.", M1))
+    down, context = await _speak_expressive(tts, *chunks)
+
+    assert _sentences(down) == [("Hello", M1), ("world and", M2), ("more.", M1)]
+    assert _words(down) == [("Hello", M1), ("world", M2), ("and", M2), ("more.", M1)]
+    assert context == "<<slow: Hello world>> and more."
+
+
+class _ExpressiveTwoVoiceTTSService(_ExpressiveTTSService):
+    @property
+    def speakers(self) -> list[str] | None:
+        return ["Ana", "Bo"]
+
+
+@pytest.mark.asyncio
+async def test_a_split_tag_before_a_speaker_tag_keeps_each_words_source():
+    tts = _ExpressiveTwoVoiceTTSService(text_metadata_keys=["source"])
+    chunks = (("<<slow: Hello ", M1), ("world>><s1> again.", M2))
+    down, _ = await _speak_expressive(tts, *chunks)
+
+    assert _words(down) == [("Hello", M1), ("world", M2), ("again.", M2)]
+    assert _deliveries(down) == [["slow"], ["slow"], []]
+    speakers = [f.speaker.label for f in down if isinstance(f, TTSTextFrame)]
+    assert speakers == ["Ana", "Ana", "Bo"]
