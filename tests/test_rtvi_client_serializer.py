@@ -98,6 +98,8 @@ class TestRTVIClientDeserialize(unittest.IsolatedAsyncioTestCase):
             await self.s.deserialize(json.dumps({"type": "bot-llm-text"})), []
         )  # no label
         self.assertEqual(await self.s.deserialize("not json"), [])
+        # Bytes that aren't UTF-8, such as a protobuf frame, are dropped too.
+        self.assertEqual(await self.s.deserialize(b"\x08\xe1\xff"), [])
 
 
 class TestRTVIClientSerialize(unittest.IsolatedAsyncioTestCase):

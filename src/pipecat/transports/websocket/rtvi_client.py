@@ -150,7 +150,8 @@ class RTVIClientTransport(WebsocketClientTransport):
         """Return True if ``message`` is an RTVI ``bot-ready`` message."""
         try:
             data = json.loads(message)
-        except (json.JSONDecodeError, TypeError):
+        # ValueError also covers bytes that aren't UTF-8 (UnicodeDecodeError).
+        except (ValueError, TypeError):
             return False
         return (
             isinstance(data, dict)
