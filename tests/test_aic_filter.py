@@ -344,15 +344,18 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.block_size for c in self.sdk.configs], [160, 240, 480])
 
     async def test_concurrent_filter_calls(self):
-        """Concurrent calls each enhance their own blocks, in the order they arrive."""
+        """Concurrent calls keep the blocks in order, also when a call holds several blocks."""
         audio_filter = await self.start_filter()
-        audios = [samples(BLOCK, start=i * BLOCK) for i in range(20)]
+        # 1.5 blocks per call, so some calls hold two blocks.
+        audio = samples(30 * BLOCK)
+        chunks = np.split(audio, 20)
 
-        results = await asyncio.gather(*(audio_filter.filter(a.tobytes()) for a in audios))
+        results = await asyncio.gather(*(audio_filter.filter(c.tobytes()) for c in chunks))
 
-        self.assertEqual(results, [enhanced(a) for a in audios])
-        for block, audio in zip(self.sdk.enhancer.blocks, audios, strict=True):
-            np.testing.assert_array_equal(block, normalized(audio))
+        self.assertEqual(b"".join(results), enhanced(audio))
+        blocks = np.split(audio, 30)
+        for processed, block in zip(self.sdk.enhancer.blocks, blocks, strict=True):
+            np.testing.assert_array_equal(processed, normalized(block))
         await audio_filter.stop()
 
     async def test_enhancer_runs_off_the_event_loop(self):

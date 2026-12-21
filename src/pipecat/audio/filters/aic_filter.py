@@ -481,25 +481,30 @@ class AICFilter(BaseAudioFilter):
         blocks_f32 /= self._scale
         blocks_f32 = blocks_f32.reshape(num_blocks, self._frames_per_block)
 
-        loop = asyncio.get_running_loop()
-        filtered_chunks: list[bytes] = []
-
-        for block_f32 in blocks_f32:
-            if self._pre_process_tap is not None:
+        if self._pre_process_tap is not None:
+            for block_f32 in blocks_f32:
                 self._pre_process_tap(block_f32, self._sample_rate)
 
-            try:
-                out_f32 = await loop.run_in_executor(executor, enhancer.process, block_f32)
-            except Exception:
-                # e.g. ProcessingNotAllowedError on a license check. The caller
-                # reports the error; later audio passes through.
-                self._aic_ready = False
-                self._audio_buffer.clear()
-                raise
+        # One job for all blocks of the call, submitted before the first await.
+        # The single worker runs the jobs in the order of the calls, so the
+        # blocks of concurrent calls keep their order.
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                executor, self._enhance_blocks, enhancer, blocks_f32
+            )
+        except Exception:
+            # e.g. ProcessingNotAllowedError on a license check. The caller
+            # reports the error; later audio passes through.
+            self._aic_ready = False
+            self._audio_buffer.clear()
+            raise
 
-            # Convert float32 output back to int16. process() returns a new array.
+    def _enhance_blocks(self, enhancer: Enhancer, blocks_f32: np.ndarray) -> bytes:
+        filtered_chunks: list[bytes] = []
+        for block_f32 in blocks_f32:
+            # process() returns a new array, so the conversion can work in place.
+            out_f32 = enhancer.process(block_f32)
             out_f32 *= self._scale
             np.clip(out_f32, -self._scale, self._scale - 1, out=out_f32)
             filtered_chunks.append(out_f32.astype(self._dtype).tobytes())
-
         return b"".join(filtered_chunks)
