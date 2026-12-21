@@ -26,12 +26,14 @@ from pipecat.frames.frames import (
     Frame,
     InterimTranscriptionFrame,
     TranscriptionFrame,
+    UserAudioRawFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import PLIVO_TTFS_P99
 from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
+from pipecat.services.websocket_service import ReportErrorCallback
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.errors import classify_http_status_code
 from pipecat.utils.time import time_now_iso8601
@@ -207,6 +209,9 @@ class PlivoSTTService(WebsocketSTTService):
         self._url = f"{base_url}/v1/Account/{auth_id}/STT/Realtime/"
         self._headers = {"Authorization": aiohttp.encode_basic_auth(auth_id, auth_token)}
         self._receive_task = None
+        self._connected_settings = self._settings
+        # Buffered audio length at the last VAD stop while reconnecting.
+        self._finalize_at: int | None = None
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate metrics."""
@@ -225,9 +230,12 @@ class PlivoSTTService(WebsocketSTTService):
         """Process a frame, finalizing when the VAD stops."""
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, VADUserStoppedSpeakingFrame) and self._is_open():
-            self.request_finalize()
-            await self._send(json.dumps({"type": "Finalize"}))
+        if isinstance(frame, VADUserStoppedSpeakingFrame):
+            if self._reconnecting:
+                self._finalize_at = len(self._reconnect_audio_buffer)
+            elif self._is_open():
+                self.request_finalize()
+                await self._send(json.dumps({"type": "Finalize"}))
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send audio to the API; transcripts arrive on the receive task.
@@ -269,6 +277,41 @@ class PlivoSTTService(WebsocketSTTService):
         except ConnectionClosed:
             pass
 
+    async def _try_reconnect(
+        self, max_retries: int = 3, report_error: ReportErrorCallback | None = None
+    ) -> bool:
+        """Reconnect, then send the audio and Finalizes that came while it was down, in order."""
+        # The base buffers audio meanwhile, in a new list: a settings reconnect may
+        # still be replaying the old one.
+        self._reconnect_audio_buffer = []
+        self._reconnecting = True
+        self._finalize_at = None
+        try:
+            reconnected = await super()._try_reconnect(max_retries, report_error)
+            # Sent here, not through process_audio_frame, so what comes meanwhile is
+            # buffered behind it.
+            sent = 0
+            buffer = self._reconnect_audio_buffer
+            while reconnected and (sent < len(buffer) or self._finalize_at is not None):
+                if sent >= len(buffer) or self._finalize_at == sent:
+                    self._finalize_at = None
+                    self.request_finalize()
+                    await self._send(json.dumps({"type": "Finalize"}))
+                    continue
+                frame, _ = buffer[sent]
+                sent += 1
+                self._user_id = frame.user_id if isinstance(frame, UserAudioRawFrame) else ""
+                if frame.audio and not self.is_muted:
+                    audio = await self._resample_audio_frame(frame)
+                    self._record_stt_audio_usage(audio)
+                    await self._send(audio)
+        finally:
+            # A disconnect cancels this task; a settings reconnect then holds the flag.
+            if not self._disconnecting:
+                self._reconnecting = False
+                self._reconnect_audio_buffer.clear()
+        return reconnected
+
     async def _send_keepalive(self, silence: bytes):
         await self._send(json.dumps({"type": "KeepAlive"}))
 
@@ -296,15 +339,14 @@ class PlivoSTTService(WebsocketSTTService):
             if self._is_open():
                 return
             logger.debug("Connecting to Plivo STT")
+            self._connected_settings = copy.copy(self._settings)
             params = {
-                **_query(self._settings),
+                **_query(self._connected_settings),
                 "encoding": "linear16",
                 "sample_rate": self.sample_rate,
                 "interim_results": "true",
-                "vad_events": "true",
-                "utterance_end_ms": 1000,
-                "endpointing": self._settings.endpointing,
-                "punct_hold": self._settings.punct_hold,
+                "endpointing": self._connected_settings.endpointing,
+                "punct_hold": self._connected_settings.punct_hold,
             }
             query = urlencode({k: v for k, v in params.items() if v is not None})
             self._websocket = await self._websocket_connect(
@@ -333,9 +375,8 @@ class PlivoSTTService(WebsocketSTTService):
             if self._is_open():
                 logger.debug(f"{self}: Disconnecting from Plivo")
                 await self._send(json.dumps({"type": "CloseStream"}))
-                # The server sends its last transcripts, then closes. A reconnect, which
-                # runs in the receive task, does not wait.
-                if self._disconnecting and self._receive_task:
+                # The server sends its last transcripts, then closes. A reconnect does not wait.
+                if self._disconnecting and not self._reconnecting and self._receive_task:
                     await asyncio.wait({self._receive_task}, timeout=1.0)
             if self._websocket:
                 await self._websocket.close()
@@ -377,7 +418,7 @@ class PlivoSTTService(WebsocketSTTService):
         alternatives = (data.get("channel") or {}).get("alternatives") or [{}]
         transcript = _transcript(alternatives[0])
         matched = ((alternatives[0] or {}).get("languages") or [None])[0]
-        language = _transcript_language(self._settings, matched)
+        language = _transcript_language(self._connected_settings, matched)
 
         if not data.get("is_final"):
             if transcript:
@@ -479,7 +520,8 @@ class PlivoHttpSTTService(SegmentedSTTService):
         Yields:
             Frame: A TranscriptionFrame, or an ErrorFrame if the request fails.
         """
-        params = _query(self._settings)
+        settings = copy.copy(self._settings)  # an update may come during the request
+        params = _query(settings)
         try:
             await self.start_processing_metrics()
             async with self._session.post(
@@ -507,7 +549,7 @@ class PlivoHttpSTTService(SegmentedSTTService):
             return
         transcript = _transcript((result.get("channels") or [None])[0])
         if transcript:
-            language = _transcript_language(self._settings, result.get("language"))
+            language = _transcript_language(settings, result.get("language"))
             await self._handle_transcription(transcript, True, language)
             yield TranscriptionFrame(
                 transcript, self._user_id, time_now_iso8601(), language, result=result

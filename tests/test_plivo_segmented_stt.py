@@ -161,3 +161,28 @@ async def test_a_bad_language_update_is_refused_and_the_old_settings_stay():
 
     assert (frame.text, session.requests[0][1]["language"]) == ("hi", "en")
     assert "up to 4" in pushed[0].error
+
+
+@pytest.mark.asyncio
+async def test_an_update_during_a_request_does_not_relabel_its_transcript():
+    class _UpdatedMidRequest(_FakeSession):
+        async def json(self, content_type=None):
+            delta = PlivoHttpSTTService.Settings(language=Language.HI)
+            await service.process_frame(
+                STTUpdateSettingsFrame(delta=delta), FrameDirection.DOWNSTREAM
+            )
+            return await super().json(content_type)
+
+    session = _UpdatedMidRequest(body=json.dumps({"channels": [{"transcript": "hello"}]}))
+    service = _service(session)
+
+    async def drop(frame, direction=None):
+        pass
+
+    service.push_frame = drop
+
+    (first,) = [frame async for frame in service.run_stt(b"RIFF")]
+    (second,) = [frame async for frame in service.run_stt(b"RIFF")]
+
+    assert (first.language, session.requests[0][1]["language"]) == (Language.EN, "en")
+    assert (second.language, session.requests[1][1]["language"]) == (Language.HI, "hi")
