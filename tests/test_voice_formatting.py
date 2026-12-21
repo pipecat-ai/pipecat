@@ -545,6 +545,18 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
             await expand_units("5°C-10°C", "*"), "5 degrees Celsius to 10 degrees Celsius"
         )
         self.assertEqual(await expand_units("5-10 m/s", "*"), "5 to 10 meters per second")
+        # Mixed-case and uppercase unambiguous units/rates match case-insensitively.
+        self.assertEqual(await expand_units("5-10GB", "*"), "5 to 10 gigabytes")
+        self.assertEqual(await expand_units("2.4-5GHz", "*"), "2.4 to 5 gigahertz")
+        self.assertEqual(await expand_units("10-20 MB/s", "*"), "10 to 20 megabytes per second")
+        self.assertEqual(await expand_units("100-200 KM/H", "*"), "100 to 200 kilometers per hour")
+        self.assertEqual(await expand_units("5GB-10GB", "*"), "5 gigabytes to 10 gigabytes")
+        self.assertEqual(await expand_units("500mL-1L", "*"), "500 milliliters to 1 liter")
+        # Ambiguous uppercase single-letter units and all-caps time acronyms stay unchanged.
+        self.assertEqual(await expand_units("4-5G", "*"), "4-5G")
+        self.assertEqual(await expand_units("1-5M", "*"), "1-5M")
+        self.assertEqual(await expand_units("2-3 HRS", "*"), "2-3 HRS")
+        self.assertEqual(await expand_units("2024-2025 SEC filing", "*"), "2024-2025 SEC filing")
 
     async def test_range_lookalikes_unchanged(self):
         # A dash that is not a range between two standalone unit quantities is left alone.
@@ -576,6 +588,15 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("-5m", "*"), "minus 5 meters")
         self.assertEqual(await expand_units("-9.8 m/s", "*"), "minus 9.8 meters per second")
         self.assertEqual(await expand_units("-100 km/h", "*"), "minus 100 kilometers per hour")
+        # Mixed-case and uppercase units also speak leading minus signs and missing leading zeros.
+        self.assertEqual(await expand_units("-5GB", "*"), "minus 5 gigabytes")
+        self.assertEqual(await expand_units("-10 MB/s", "*"), "minus 10 megabytes per second")
+        self.assertEqual(await expand_units(".5GB", "*"), "0.5 gigabytes")
+        self.assertEqual(await expand_units(".5 MB/s", "*"), "0.5 megabytes per second")
+        self.assertEqual(await expand_units(".5mL", "*"), "0.5 milliliters")
+        self.assertEqual(await expand_units("-5G", "*"), "-5G")
+        self.assertEqual(await expand_units("-10 MINS", "*"), "-10 MINS")
+        self.assertEqual(await expand_units(".5 MINS", "*"), ".5 MINS")
         # A +/- tolerance is not a minus sign, matching expand_percentages.
         self.assertEqual(await expand_units("+/-0.5°C", "*"), "+/-0.5 degrees Celsius")
         # Negative ranges speak both signs and still read the dash as "to".

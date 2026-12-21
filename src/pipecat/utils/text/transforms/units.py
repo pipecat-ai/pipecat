@@ -111,10 +111,13 @@ _DEGREE_SCALES = {"C": " Celsius", "F": " Fahrenheit"}
 
 # What follows the number of a quantity that expand_units will rewrite: a degree,
 # a rate, an unambiguous unit, or an ambiguous unit written tight against the number.
+# Rates and unambiguous units match case-insensitively (skipping all-caps time
+# acronyms), while ambiguous single-letter units stay case-sensitive so "4-5G"
+# and "1-5M" are not treated as grams or meters.
 _ATTACHED_UNIT = (
     rf"(?:\s*{_degree_tail('[CFcf]')}"
-    rf"|\s*(?:{_ALL_UNITS})\s*/\s*(?:{_PER_UNITS})\b"
-    rf"|\s*(?:{_UNAMBIGUOUS_UNITS})\b"
+    rf"|\s*{_NOT_ACRONYM_UNIT}(?i:(?:{_ALL_UNITS})\s*/\s*(?:{_PER_UNITS}))\b"
+    rf"|\s*{_NOT_ACRONYM_UNIT}(?i:{_UNAMBIGUOUS_UNITS})\b"
     rf"|(?:{_AMBIGUOUS_UNIT_ALT})\b)"
 )
 _UNIT_QUANTITY = r"\d[\d,]*(?:\.\d+)?" + _ATTACHED_UNIT
