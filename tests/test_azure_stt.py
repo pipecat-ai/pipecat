@@ -8,7 +8,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from azure.cognitiveservices.speech import ProfanityOption, ResultReason
 
@@ -56,6 +56,29 @@ class TestAzureSTTProfanitySetting(unittest.TestCase):
                 region="eastus",
                 settings=AzureSTTService.Settings(profanity="nope"),  # type: ignore[arg-type]
             )
+
+
+class TestAzureSTTModelSetting(unittest.TestCase):
+    """The inherited ``model`` setting names the Azure speech model the
+    recognizer runs, such as ``azure-transcribe-streaming``, through
+    ``SpeechConfig.model``."""
+
+    def _model_values(self, **kwargs):
+        with patch(
+            "pipecat.services.azure.stt.SpeechConfig.model", new_callable=PropertyMock
+        ) as mock_model:
+            AzureSTTService(api_key="fake", region="eastus", **kwargs)
+        return [call.args[0] for call in mock_model.call_args_list if call.args]
+
+    def test_model_sets_speech_config_model(self):
+        values = self._model_values(
+            settings=AzureSTTService.Settings(model="azure-transcribe-streaming")
+        )
+        self.assertEqual(values, ["azure-transcribe-streaming"])
+
+    def test_model_omitted_is_no_op(self):
+        # Omitted keeps Azure's standard real-time model.
+        self.assertEqual(self._model_values(), [])
 
 
 class TestAzureSTTSegmentationSilenceTimeout(unittest.TestCase):

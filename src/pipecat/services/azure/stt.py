@@ -83,7 +83,12 @@ class AzureSTTSettings(STTSettings):
     """Settings for AzureSTTService.
 
     ``model`` and ``language`` are inherited from ``STTSettings`` /
-    ``ServiceSettings``.
+    ``ServiceSettings``. ``model`` names the Azure speech model the recognizer
+    runs, such as ``"azure-transcribe-streaming"``; ``None`` (the default)
+    keeps Azure's standard real-time model. A named model needs Speech SDK
+    1.52.0 or later and has to be served from the resource's region. See
+    `Azure Transcribe Streaming
+    <https://learn.microsoft.com/en-us/azure/ai-services/speech-service/azure-transcribe-streaming-speech-sdk>`_.
 
     Parameters:
         profanity: How Azure handles profanity in transcripts. One of
@@ -222,6 +227,7 @@ class AzureSTTService(STTService):
         if endpoint_id:
             self._speech_config.endpoint_id = endpoint_id
 
+        self._apply_model()
         self._apply_profanity()
         self._apply_segmentation_silence_timeout()
         self._apply_post_processing_option()
@@ -247,6 +253,12 @@ class AzureSTTService(STTService):
             The Azure-specific language identifier, or None if not supported.
         """
         return language_to_azure_language(language)
+
+    def _apply_model(self):
+        """Apply the current ``model`` setting to the speech config."""
+        model = assert_given(self._settings.model)
+        if model is not None:
+            self._speech_config.model = model
 
     def _apply_profanity(self):
         """Apply the current ``profanity`` setting to the speech config.
@@ -292,6 +304,9 @@ class AzureSTTService(STTService):
                 self._settings.language
             ) or language_to_azure_language(Language.EN_US)
 
+        if "model" in changed:
+            self._apply_model()
+
         if "profanity" in changed:
             self._apply_profanity()
 
@@ -306,6 +321,7 @@ class AzureSTTService(STTService):
         if (
             changed.keys()
             & {
+                "model",
                 "language",
                 "profanity",
                 "segmentation_silence_timeout_ms",

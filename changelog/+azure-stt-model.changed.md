@@ -1,0 +1,1 @@
+- `AzureSTTService` now applies the `model` setting, so `AzureSTTService.Settings(model="azure-transcribe-streaming")` selects Azure's multilingual streaming model instead of being ignored.
