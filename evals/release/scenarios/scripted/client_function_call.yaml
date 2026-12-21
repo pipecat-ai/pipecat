@@ -2,7 +2,8 @@ name: client_function_call
 
 # Text, end to end: a function the bot's client runs (registered with
 # `register_client_function()`). The harness plays the client: it answers the
-# bot's call with a time the LLM can't guess, so a reply that says it shows the
+# bot's call with a time the LLM can't guess. The call's stopped event shows the
+# bot settled it with that answer, and a reply that says the time shows the
 # answer reached the LLM. Without an answer, the call times out and the bot has
 # to say it couldn't get the time. Needs a bot whose client runs
 # `get_local_time` (see function-calling-client.py), with a short timeout.
@@ -29,7 +30,9 @@ scenarios:
           - event: function_call_stopped
             calls:
               - name: get_local_time
-                args: {cancelled: false}
+                args:
+                  cancelled: false
+                  result: {time: "4:17 PM", timezone: "Europe/Lisbon"}
           - event: response
             eval: "says the local time is 4:17 PM"
 

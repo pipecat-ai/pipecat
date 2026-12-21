@@ -3138,6 +3138,56 @@ class TestEvalsHarnessIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.passed)
         self.assertEqual(result.failures[0].kind, "function_args_mismatch")
 
+    async def _run_stopped_with_result(self, reported: dict, expected: dict):
+        self.server.on_text(
+            "what time is it?",
+            _rtvi(
+                "llm-function-call-stopped",
+                {
+                    "function_name": "get_local_time",
+                    "tool_call_id": "call_time",
+                    "cancelled": False,
+                    "result": reported,
+                },
+            ),
+        )
+        scenario = EvalScriptScenario(
+            name="stopped_result",
+            turns=[
+                EvalScriptTurn(
+                    user="what time is it?",
+                    expect=[
+                        EvalExpectation(
+                            event="function_call_stopped",
+                            within_ms=1500,
+                            calls=[
+                                EvalFunctionCall(
+                                    name="get_local_time",
+                                    args={"cancelled": False, "result": expected},
+                                )
+                            ],
+                        ),
+                    ],
+                )
+            ],
+        )
+        return await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+    async def test_a_stopped_calls_result_matches(self):
+        result = await self._run_stopped_with_result(
+            reported={"time": "4:17 PM", "timezone": "Europe/Lisbon"},
+            expected={"time": "4:17 PM", "timezone": "Europe/Lisbon"},
+        )
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+
+    async def test_a_stopped_calls_different_result_fails(self):
+        result = await self._run_stopped_with_result(
+            reported={"time": "9:00 AM", "timezone": "Europe/Lisbon"},
+            expected={"time": "4:17 PM", "timezone": "Europe/Lisbon"},
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual(result.failures[0].kind, "function_args_mismatch")
+
     async def test_started_and_stopped_events_do_not_claim_each_other(self):
         # Both carry a name and a tool_call_id, so an expectation for one must
         # not be satisfied by the other.

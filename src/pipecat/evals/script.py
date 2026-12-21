@@ -205,6 +205,14 @@ Supported expectation fields (per event):
             - name: write_report
               args: { cancelled: true }
 
+    A call that finished also carries its ``result``, which must equal the
+    one given in full::
+
+        - event: function_call_stopped
+          calls:
+            - name: get_local_time
+              args: { cancelled: false, result: { time: "4:17 PM" } }
+
 ``eval: <str>``
     natural-language criterion the event's text content must satisfy, evaluated
     by the judge (see :mod:`pipecat.evals.judge`).
@@ -213,8 +221,8 @@ Supported expectation fields (per event):
     ``calls:`` (or the ``name:``/``args:`` shorthand) matches is put to the
     judge by name and arguments, over the conversation so far, which is how a
     scenario checks what ``args:`` cannot match verbatim. A
-    ``function_call_stopped`` carries no arguments, only how the call ended,
-    so it takes no ``eval:``::
+    ``function_call_stopped`` carries no arguments, only how the call ended
+    and its result, so it takes no ``eval:``::
 
         - event: function_call
           calls:
@@ -336,8 +344,9 @@ Top-level optional fields:
     client, and waits for the client's answer. Each one the scenario names is
     answered with its ``result:`` (a mapping or a string), after an optional
     ``delay_ms:``; a call to a function not named goes unanswered, so the bot's
-    own timeout cancels it. Give a result the bot can't guess, and the reply
-    shows whether the answer reached its LLM::
+    own timeout cancels it. The ``function_call_stopped`` that settles the call
+    carries the result the bot took from the answer, and with a result the bot
+    can't guess, the reply shows whether the answer reached its LLM::
 
         client_functions:
           get_local_time:
@@ -350,6 +359,12 @@ Top-level optional fields:
               - event: function_call
                 calls:
                   - name: get_local_time
+              - event: function_call_stopped
+                calls:
+                  - name: get_local_time
+                    args:
+                      cancelled: false
+                      result: {time: "4:17 PM", timezone: "Europe/Lisbon"}
               - event: response
                 text_contains: "4:17"
 

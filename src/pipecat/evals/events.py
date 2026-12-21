@@ -39,7 +39,8 @@ scenario ``event:``             RTVI server message(s)
 ``function_call_stopped``       ``llm-function-call-stopped``; its ``args`` carry
                                 ``tool_call_id`` and ``cancelled``, so a scenario
                                 can tell work that was stopped from work that
-                                finished on its own
+                                finished on its own, and ``result``, what the
+                                call returned, when the bot reports it
 ``image``                       ``eval-bot-image``: an image the bot output, with
                                 its ``width``, ``height``, and ``format``; sent
                                 only on request
@@ -91,7 +92,9 @@ rest depends on the type:
                                 reports it, or ``None``; ``args``, its
                                 arguments as reported, or ``{}``
 ``function_call_stopped``       ``name``, as above; ``args``, holding
-                                ``tool_call_id`` and ``cancelled``
+                                ``tool_call_id`` and ``cancelled``, plus ``result``
+                                when the bot reports it (``full`` report level,
+                                and not for a cancelled call)
 ``llm_marker``                  ``text``, the marker's text, which may be empty;
                                 ``kind``, as the bot reports it, or ``None``;
                                 ``raw``, the response's raw text; and
@@ -655,16 +658,20 @@ class EvalEventStream:
                 "args": dict(data.get("arguments") or {}),
             }
         elif msg_type == "llm-function-call-stopped":
-            # How the call ended is the assertable part, so `cancelled` sits in
-            # `args` alongside the id: a scenario matches both through the same
-            # `calls:`/`args:` check a function_call uses.
+            # How the call ended is the assertable part, so `cancelled` and the
+            # result sit in `args` alongside the id: a scenario matches them
+            # through the same `calls:`/`args:` check a function_call uses.
+            args = {
+                "tool_call_id": data.get("tool_call_id", ""),
+                "cancelled": bool(data.get("cancelled")),
+            }
+            # The bot sends the result only at the `full` report level.
+            if data.get("result") is not None:
+                args["result"] = data["result"]
             return {
                 "type": "function_call_stopped",
                 "name": data.get("function_name") or None,
-                "args": {
-                    "tool_call_id": data.get("tool_call_id", ""),
-                    "cancelled": bool(data.get("cancelled")),
-                },
+                "args": args,
             }
         elif msg_type == "user-started-speaking":
             return {"type": "user_started_speaking"}
