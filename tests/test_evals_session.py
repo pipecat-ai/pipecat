@@ -50,6 +50,7 @@ from pipecat.evals.matcher import ExpectationMatcher
 from pipecat.evals.persona import EvalPersona
 from pipecat.evals.results import EvalAssertionFailure, EvalScriptResult, EvalTrace
 from pipecat.evals.scenario import (
+    EvalClientFunction,
     EvalExpectation,
     EvalFunctionCall,
     EvalScriptScenario,
@@ -2744,6 +2745,8 @@ class _FakeRTVIServer:
         # After replying to this send-text content, close the connection, like a
         # bot that ends the call.
         self.close_after: str | None = None
+        # What the bot sends when its client answers a function call, given the answer.
+        self.on_call_result: Callable[[dict], list[str]] | None = None
         self._server: websockets.WebSocketServer | None = None
 
     def on_text(self, content: str, *messages: str):
@@ -2766,6 +2769,9 @@ class _FakeRTVIServer:
                     if msg["data"]["content"] == self.close_after:
                         await ws.close()
                         return
+                case "llm-function-call-result":
+                    for out in self.on_call_result(msg) if self.on_call_result else []:
+                        await ws.send(out)
                 case "raw-audio":
                     # The harness streams the user's side continuously (silence
                     # around each utterance). A real bot transcribes the audio and
@@ -3129,6 +3135,56 @@ class TestEvalsHarnessIntegration(unittest.IsolatedAsyncioTestCase):
         # The distinction the event exists for: work that finished on its own
         # stops too, and a scenario asserting cancellation must not accept it.
         result = await self._run_stopped(reported_cancelled=False, expect_cancelled=True)
+        self.assertFalse(result.passed)
+        self.assertEqual(result.failures[0].kind, "function_args_mismatch")
+
+    async def _run_stopped_with_result(self, reported: dict, expected: dict):
+        self.server.on_text(
+            "what time is it?",
+            _rtvi(
+                "llm-function-call-stopped",
+                {
+                    "function_name": "get_local_time",
+                    "tool_call_id": "call_time",
+                    "cancelled": False,
+                    "result": reported,
+                },
+            ),
+        )
+        scenario = EvalScriptScenario(
+            name="stopped_result",
+            turns=[
+                EvalScriptTurn(
+                    user="what time is it?",
+                    expect=[
+                        EvalExpectation(
+                            event="function_call_stopped",
+                            within_ms=1500,
+                            calls=[
+                                EvalFunctionCall(
+                                    name="get_local_time",
+                                    args={"cancelled": False, "result": expected},
+                                )
+                            ],
+                        ),
+                    ],
+                )
+            ],
+        )
+        return await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+    async def test_a_stopped_calls_result_matches(self):
+        result = await self._run_stopped_with_result(
+            reported={"time": "4:17 PM", "timezone": "Europe/Lisbon"},
+            expected={"time": "4:17 PM", "timezone": "Europe/Lisbon"},
+        )
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+
+    async def test_a_stopped_calls_different_result_fails(self):
+        result = await self._run_stopped_with_result(
+            reported={"time": "9:00 AM", "timezone": "Europe/Lisbon"},
+            expected={"time": "4:17 PM", "timezone": "Europe/Lisbon"},
+        )
         self.assertFalse(result.passed)
         self.assertEqual(result.failures[0].kind, "function_args_mismatch")
 
@@ -3627,6 +3683,129 @@ class TestEvalsHarnessIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context_messages, [])
 
 
+def _client_call(tool_call_id: str, name: str, arguments: dict) -> str:
+    """The bot sending a client function call to its client."""
+    return _rtvi(
+        "llm-function-call-in-progress",
+        {"tool_call_id": tool_call_id, "function_name": name, "arguments": arguments},
+    )
+
+
+def _reply(text: str) -> list[str]:
+    """A bot reply, as its LLM's messages."""
+    return [
+        _rtvi("bot-llm-started"),
+        _rtvi("bot-llm-text", {"text": text}),
+        _rtvi("bot-llm-stopped"),
+    ]
+
+
+class TestClientFunctions(unittest.IsolatedAsyncioTestCase):
+    """The harness answers the bot's calls to the scenario's client functions, as a client would."""
+
+    async def asyncSetUp(self):
+        self.server = _FakeRTVIServer(_free_port())
+        await self.server.start()
+        # The bot reads the time its client answered with back to the user.
+        self.server.on_call_result = lambda msg: _reply(f"It's {msg['data']['result']['time']}.")
+
+    async def asyncTearDown(self):
+        await self.server.stop()
+
+    def _results_sent(self) -> list[dict]:
+        return [m["data"] for m in self.server.received if m["type"] == "llm-function-call-result"]
+
+    def _scenario(self, *, within_ms: int = 2000, **kwargs) -> EvalScriptScenario:
+        return EvalScriptScenario(
+            name="client_functions",
+            turns=[
+                EvalScriptTurn(
+                    user="What time is it?",
+                    expect=[
+                        EvalExpectation(event="function_call", within_ms=within_ms),
+                        EvalExpectation(
+                            event="llm_response", within_ms=within_ms, text_contains="4:17"
+                        ),
+                    ],
+                )
+            ],
+            **kwargs,
+        )
+
+    async def test_a_listed_function_is_answered_with_its_result(self):
+        self.server.on_text(
+            "What time is it?", _client_call("call_1", "get_local_time", {"city": "Lisbon"})
+        )
+        scenario = self._scenario(
+            client_functions={"get_local_time": EvalClientFunction(result={"time": "4:17"})}
+        )
+
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        self.assertEqual(
+            self._results_sent(),
+            [
+                {
+                    "function_name": "get_local_time",
+                    "tool_call_id": "call_1",
+                    "arguments": {"city": "Lisbon"},
+                    "result": {"time": "4:17"},
+                }
+            ],
+        )
+        answers = [e for e in result.events_seen if e["type"] == "client_function_result"]
+        self.assertEqual(
+            [{k: v for k, v in e.items() if k != "at"} for e in answers],
+            [
+                {
+                    "type": "client_function_result",
+                    "name": "get_local_time",
+                    "tool_call_id": "call_1",
+                    "result": {"time": "4:17"},
+                }
+            ],
+        )
+
+    async def test_a_function_the_scenario_does_not_list_goes_unanswered(self):
+        self.server.on_text("What time is it?", _client_call("call_1", "get_local_time", {}))
+        scenario = self._scenario(
+            within_ms=500,
+            client_functions={"get_weather": EvalClientFunction(result={"sky": "clear"})},
+        )
+
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+        self.assertFalse(result.passed)
+        self.assertEqual(self._results_sent(), [])
+
+    async def test_the_answer_waits_out_the_functions_delay(self):
+        self.server.on_text("What time is it?", _client_call("call_1", "get_local_time", {}))
+        scenario = self._scenario(
+            client_functions={
+                "get_local_time": EvalClientFunction(result={"time": "4:17"}, delay_ms=300)
+            }
+        )
+
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        at = {e["type"]: e["at"] for e in result.events_seen}
+        self.assertGreaterEqual(at["client_function_result"] - at["function_call"], 0.3)
+
+    async def test_a_string_result_is_sent_as_is(self):
+        self.server.on_call_result = lambda msg: _reply(msg["data"]["result"])
+        self.server.on_text("What time is it?", _client_call("call_1", "get_local_time", {}))
+        scenario = self._scenario(
+            client_functions={"get_local_time": EvalClientFunction(result="It is 4:17.")}
+        )
+
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        self.assertEqual([r["result"] for r in self._results_sent()], ["It is 4:17."])
+
+
 class TestBotUnavailableBeforeReady(unittest.IsolatedAsyncioTestCase):
     """A bot that refuses the run, or never answers, before ``bot-ready``."""
 
@@ -3950,6 +4129,43 @@ class TestSimulationIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.server.stop()
+
+    async def test_the_harness_answers_the_bots_client_calls_for_the_persona(self):
+        self.server.greeting = _reply("Hello! How can I help?")
+        self.server.on_text("What time is it here?", _client_call("call_1", "get_local_time", {}))
+        # The bot settles the call with the client's answer, then reads it out.
+        self.server.on_call_result = lambda msg: [
+            _rtvi("llm-function-call-stopped", {"tool_call_id": "call_1", "cancelled": False}),
+            *_reply(f"It's {msg['data']['result']['time']}."),
+        ]
+        persona = _ScriptedPersonaLLM(
+            {
+                "Hello! How can I help?": "What time is it here?",
+                "It's 4:17.": ("end_call", {"success": True, "reason": "I got the time"}),
+            }
+        )
+        simulation = EvalSimulationScenario(
+            name="time",
+            persona="A traveler.",
+            goal="Find out the local time.",
+            simulator={"service": "scripted"},
+            success="the bot said it is 4:17",
+            client_functions={"get_local_time": EvalClientFunction(result={"time": "4:17"})},
+            max_turns=5,
+            max_duration_s=10.0,
+        )
+
+        result = await EvalSimulationSession(
+            simulation, self.server.url, persona_llm=persona, judge=_YesJudge()
+        ).run()
+
+        self.assertIsNone(result.error, result.debug_log)
+        self.assertEqual(result.ended_by, "end_call")
+        self.assertEqual(persona.seen, ["Hello! How can I help?", "It's 4:17."])
+        answers = [
+            m["data"] for m in self.server.received if m["type"] == "llm-function-call-result"
+        ]
+        self.assertEqual([a["result"] for a in answers], [{"time": "4:17"}])
 
     async def test_text_simulation_runs_to_end_call(self):
         self.server.greeting = [
