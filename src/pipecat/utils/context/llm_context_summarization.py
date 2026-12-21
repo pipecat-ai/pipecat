@@ -496,7 +496,9 @@ class LLMContextSummarizationUtil:
             # placeholder of a call in progress, which must not be summarized
             # away before its result arrives.
             if role == "tool" and not async_tool_messages.is_pending_tool_message(msg):
-                pending_tool_calls.pop(msg.get("tool_call_id"), None)
+                tool_call_id = msg.get("tool_call_id")
+                if tool_call_id:
+                    pending_tool_calls.pop(tool_call_id, None)
 
             # An async call's final message resolves it.
             payload = async_tool_messages.parse_message(msg)

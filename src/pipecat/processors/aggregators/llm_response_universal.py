@@ -679,7 +679,7 @@ class LLMContextAggregator(FrameProcessor):
     def _pending_tool_call_ids(self) -> set[str]:
         """The function calls whose tool message in the context still awaits their result."""
         return {
-            message["tool_call_id"]
+            cast(dict[str, Any], message)["tool_call_id"]
             for message in self._context.messages
             if not isinstance(message, LLMSpecificMessage)
             and async_tool_messages.is_pending_tool_message(message)
