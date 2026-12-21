@@ -27,6 +27,7 @@ from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
+from pipecat.utils.types import NotGiven, is_given
 
 
 def language_to_fal_language(language: Language) -> str:
@@ -143,6 +144,18 @@ def language_to_fal_language(language: Language) -> str:
     }
 
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
+
+
+def _to_frame_language(language: Language | str | NotGiven | None) -> Language | None:
+    """Convert a configured STT language setting to a Language enum when valid."""
+    if not is_given(language) or language is None:
+        return None
+    if isinstance(language, Language):
+        return language
+    try:
+        return Language(language)
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -296,10 +309,10 @@ class FalSTTService(SegmentedSTTService):
 
     @traced_stt
     async def _handle_transcription(
-        self, transcript: str, is_final: bool, language: str | None = None
+        self, transcript: str, is_final: bool, language: Language | str | None = None
     ):
         """Handle a transcription result with tracing."""
-        await self.stop_processing_metrics()
+        pass
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Transcribes an audio segment using Fal's Wizper API.
@@ -314,16 +327,16 @@ class FalSTTService(SegmentedSTTService):
             The audio is already in WAV format from the SegmentedSTTService.
             Only non-empty transcriptions are yielded.
         """
+        await self.start_processing_metrics()
         try:
-            await self.start_processing_metrics()
-
             if not self._session:
                 self._session = aiohttp.ClientSession()
 
+            language = self._settings.language if is_given(self._settings.language) else None
             data_uri = f"data:audio/x-wav;base64,{base64.b64encode(audio).decode()}"
             payload: dict = {"audio_url": data_uri}
-            if self._settings.language is not None:
-                payload["language"] = self._settings.language
+            if language is not None:
+                payload["language"] = language
             if self._task is not None:
                 payload["task"] = self._task
             if self._chunk_level is not None:
@@ -342,22 +355,26 @@ class FalSTTService(SegmentedSTTService):
             ) as resp:
                 if resp.status != 200:
                     error_text = await resp.text()
+                    await self.stop_processing_metrics()
                     yield ErrorFrame(error=f"Fal API error ({resp.status}): {error_text}")
                     return
                 response = await resp.json()
 
+            await self.stop_processing_metrics()
+
             if response and "text" in response:
                 text = response["text"].strip()
                 if text:  # Only yield non-empty text
-                    await self._handle_transcription(text, True, self._settings.language)
+                    await self._handle_transcription(text, True, language)
                     logger.debug(f"Transcription: [{text}]")
                     yield TranscriptionFrame(
                         text,
                         self._user_id,
                         time_now_iso8601(),
-                        Language(self._settings.language),
+                        _to_frame_language(language),
                         result=response,
                     )
 
         except Exception as e:
+            await self.stop_processing_metrics()
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
