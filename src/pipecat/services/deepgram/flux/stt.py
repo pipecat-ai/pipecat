@@ -57,6 +57,10 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
     detect-then-lock flow). ``TranscriptionFrame.language`` reflects whichever
     language Flux detected for each turn.
 
+    A bare model name (``flux-general-en``, ``flux-general-multi``) gets the
+    version Deepgram currently serves for it; a versioned name such as
+    ``flux-general-multi-v1.5`` pins one.
+
     Event handlers available (in addition to base events):
 
     - on_start_of_turn(service, transcript): Deepgram detected start of speech

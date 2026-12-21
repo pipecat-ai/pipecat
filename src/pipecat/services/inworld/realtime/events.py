@@ -491,6 +491,18 @@ class ConversationItemCreateEvent(ClientEvent):
     item: ConversationItem
 
 
+class ConversationItemDeleteEvent(ClientEvent):
+    """Event to delete a conversation item.
+
+    Parameters:
+        type: Event type, always "conversation.item.delete".
+        item_id: ID of the item to delete.
+    """
+
+    type: Literal["conversation.item.delete"] = "conversation.item.delete"
+    item_id: str
+
+
 class ResponseCreateEvent(ClientEvent):
     """Event to create a new assistant response.
 

@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMRunFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     TranscriptionFrame,
     TTSTextFrame,
@@ -288,7 +289,9 @@ class TestEmptyUserTurnRealtime(unittest.IsolatedAsyncioTestCase):
         await run_test(
             Pipeline([user, assistant]),
             frames_to_send=[
-                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True)
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                )
             ],
         )
         self.assertIsNone(params.empty_user_turn)

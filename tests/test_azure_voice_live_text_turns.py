@@ -6,18 +6,27 @@
 
 """Tests for text-injected user turns in AzureVoiceLiveLLMService.
 
-These tests push context frames to a service on a fake connection and assert
-on the client events it sends. An audio turn reaches Voice Live as audio and
-gets a response for it; a turn that only appears in the context has to be sent.
+These tests push append and context frames to a service on a fake connection
+and assert on the client events it sends. An audio turn reaches Voice Live as
+audio and gets a response for it. A text turn arrives as an
+``LLMMessagesAppendFrame``, which the service sends, and is answered when the
+assistant aggregator asks.
 """
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import pytest
 
-from pipecat.frames.frames import LLMContextFrame, UserStoppedSpeakingFrame
+from pipecat.frames.frames import (
+    FunctionCallResultFrame,
+    LLMContextFrame,
+    LLMMessagesAppendFrame,
+    UserStoppedSpeakingFrame,
+)
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.azure.voice_live import events
 from tests.azure_voice_live_helpers import (
     VoiceLive,
@@ -39,8 +48,23 @@ async def _started(
         yield live
 
 
-async def _push(live: VoiceLive, context: LLMContext):
-    await live.send(LLMContextFrame(context=context))
+async def _push(
+    live: VoiceLive, context: LLMContext, direction: FrameDirection = FrameDirection.DOWNSTREAM
+):
+    await live.send(LLMContextFrame(context=context), direction)
+
+
+async def _append_text_turn(
+    live: VoiceLive, context: LLMContext, content: Any, *, run_llm: bool = True
+):
+    """Append a user message, as typed input does, and have the assistant aggregator record it."""
+    frame = LLMMessagesAppendFrame(messages=[{"role": "user", "content": content}], run_llm=run_llm)
+    await live.send(frame)
+    assert frame.realtime_patch is not None
+    context.apply_realtime_patch(frame.realtime_patch)
+    if run_llm:
+        # The assistant aggregator asks for a response.
+        await _push(live, context, FrameDirection.UPSTREAM)
 
 
 async def _transcription_completed(live: VoiceLive, transcript: str):
@@ -56,11 +80,20 @@ async def test_a_text_user_turn_is_sent_and_answered():
     """Nothing else carries the turn to the service when there is no audio."""
     context = _context()
     async with _started(context) as live:
-        context.add_message({"role": "user", "content": "What is the capital of France?"})
-        await _push(live, context)
+        await _append_text_turn(live, context, "What is the capital of France?")
 
         assert live.socket.user_texts() == ["What is the capital of France?"]
-        assert "response.create" in live.socket.kinds()
+        assert live.socket.kinds() == ["conversation.item.create", "response.create"]
+
+
+@pytest.mark.asyncio
+async def test_an_appended_message_that_does_not_ask_to_run_gets_no_response():
+    context = _context()
+    async with _started(context) as live:
+        await _append_text_turn(live, context, "The caller is in Lisbon.", run_llm=False)
+
+        assert live.socket.user_texts() == ["The caller is in Lisbon."]
+        assert "response.create" not in live.socket.kinds()
 
 
 @pytest.mark.asyncio
@@ -70,8 +103,7 @@ async def test_a_text_turn_during_a_response_is_answered_when_it_finishes():
     async with _started(context) as live:
         await live.socket.feed(response_created())
 
-        context.add_message({"role": "user", "content": "What is the capital of Japan?"})
-        await _push(live, context)
+        await _append_text_turn(live, context, "What is the capital of Japan?")
 
         assert live.socket.user_texts() == ["What is the capital of Japan?"]
         assert "response.create" not in live.socket.kinds()
@@ -95,13 +127,21 @@ async def test_a_server_vad_turn_is_not_sent_again():
 
 
 @pytest.mark.asyncio
-async def test_a_tool_result_landing_first_does_not_release_the_server_vad_turn():
+async def test_a_tool_result_landing_first_leaves_the_server_vad_turn_unsent():
     """The transcript is written after the response starts, so a tool result can land first."""
     context = _context()
     async with _started(context) as live:
         await _transcription_completed(live, "What's the weather?")
 
         # The spoken turn's tool call completes before its transcript is written.
+        await live.service.push_frame(
+            FunctionCallResultFrame(
+                function_name="get_current_weather",
+                tool_call_id="call_1",
+                arguments={},
+                result={"temp": 75},
+            )
+        )
         context.add_message(
             {
                 "role": "assistant",
@@ -115,18 +155,16 @@ async def test_a_tool_result_landing_first_does_not_release_the_server_vad_turn(
             }
         )
         context.add_message({"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 75}'})
-        await _push(live, context)
+        await _push(live, context, FrameDirection.UPSTREAM)
         await live.socket.feed(response_created(), response_done())
 
         live.socket.sent.clear()
         context.add_message({"role": "user", "content": "What's the weather?"})
-        await _push(live, context)
+        await _push(live, context, FrameDirection.UPSTREAM)
 
-        assert live.socket.user_texts() == []
-        assert "response.create" not in live.socket.kinds()
+        assert live.socket.kinds() == []
 
-        context.add_message({"role": "user", "content": "typed turn"})
-        await _push(live, context)
+        await _append_text_turn(live, context, "typed turn")
 
         assert live.socket.user_texts() == ["typed turn"]
 
@@ -164,79 +202,13 @@ async def test_an_assistant_message_does_not_create_a_turn():
 
 
 @pytest.mark.asyncio
-async def test_an_empty_repeat_transcription_does_not_release_the_claim():
-    """Voice Live reports an empty transcript for an item again once the next audio commits."""
-    context = _context()
-    async with _started(context) as live:
-        await _transcription_completed(live, "What is the capital of France?")
-        await _transcription_completed(live, "")
-
-        context.add_message({"role": "user", "content": "What is the capital of France?"})
-        await _push(live, context)
-
-        assert live.socket.user_texts() == []
-        assert "response.create" not in live.socket.kinds()
-
-
-def _shorten(context: LLMContext, replace_object: bool) -> LLMContext:
-    """Replace a long history with a short one, in place or with a new context."""
-    short = [{"role": "developer", "content": "Be brief."}]
-    if replace_object:
-        return LLMContext(short)
-    context.set_messages(short)
-    return context
-
-
-@pytest.mark.parametrize("replace_object", [False, True], ids=["set-messages", "new-context"])
-@pytest.mark.asyncio
-async def test_a_text_turn_after_the_context_shrinks_is_sent(replace_object):
-    """New messages are counted from a shorter context's length, not the old one's."""
-    context = _context()
-    async with _started(context) as live:
-        for i in range(5):
-            context.add_message({"role": "user", "content": f"Question {i}"})
-            context.add_message({"role": "assistant", "content": f"Answer {i}"})
-        await _push(live, context)
-
-        context = _shorten(context, replace_object)
-        await _push(live, context)
-        live.socket.sent.clear()
-
-        context.add_message({"role": "user", "content": "What is the capital of Spain?"})
-        await _push(live, context)
-
-        assert live.socket.user_texts() == ["What is the capital of Spain?"]
-        assert "response.create" in live.socket.kinds()
-
-
-@pytest.mark.asyncio
-async def test_a_transcript_awaited_across_a_shrink_does_not_swallow_a_text_turn():
-    context = _context()
-    async with _started(context) as live:
-        # The caller's transcript is pushed, but the context is replaced before it lands.
-        await _transcription_completed(live, "What is the capital of France?")
-        context.set_messages([])
-        await _push(live, context)
-
-        context.add_message({"role": "user", "content": "What is the capital of Spain?"})
-        await _push(live, context)
-
-        assert live.socket.user_texts() == ["What is the capital of Spain?"]
-
-
-@pytest.mark.asyncio
 async def test_list_content_is_flattened_to_text():
     context = _context()
     async with _started(context) as live:
-        context.add_message(
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "What is"},
-                    {"type": "text", "text": "the time?"},
-                ],
-            }
+        await _append_text_turn(
+            live,
+            context,
+            [{"type": "text", "text": "What is"}, {"type": "text", "text": "the time?"}],
         )
-        await _push(live, context)
 
         assert live.socket.user_texts() == ["What is the time?"]

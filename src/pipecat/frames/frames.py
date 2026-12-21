@@ -25,8 +25,8 @@ import asyncio
 import time
 import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from enum import StrEnum
+from dataclasses import InitVar, dataclass, field
+from enum import Enum, StrEnum
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from pipecat.adapters.llm.schemas.direct_function import DirectFunction
     from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
     from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage, NotGiven
+    from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
     from pipecat.processors.frame_processor import FrameProcessor
     from pipecat.turns.user_turn_strategies import UserTurnStrategies
     from pipecat.utils.context.llm_context_summarization import LLMContextSummaryConfig
@@ -375,6 +376,14 @@ class TextFrame(DataFrame):
             included in the text.
         append_to_context: Whether this text should be appended to the LLM context.
             Defaults to True.
+        llm_provider_item_id: The id of the item, in the LLM provider's
+            conversation, that this text is from. Set by an LLM service whose
+            provider keeps the conversation as items with ids, on the user
+            transcripts and the reply text it pushes. None otherwise. A
+            processor that builds new text frames from this text, as a TTS
+            service does, carries it across.
+            :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
+            explains what it is for.
     """
 
     text: str
@@ -388,12 +397,14 @@ class TextFrame(DataFrame):
     includes_inter_frame_spaces: bool = field(init=False)
     # Whether this text frame should be appended to the LLM context.
     append_to_context: bool = field(init=False)
+    llm_provider_item_id: str | None = field(init=False)
 
     def __post_init__(self):
         super().__post_init__()
         self.skip_tts = None
         self.includes_inter_frame_spaces = False
         self.append_to_context = True
+        self.llm_provider_item_id = None
 
     def __str__(self):
         pts = format_pts(self.pts)
@@ -917,6 +928,53 @@ class LLMContextFrame(Frame):
 
 
 @dataclass
+class LLMContextRealtimeAttachFrame(SystemFrame):
+    """Attaches the context to a realtime LLM service, leaving its session as it is.
+
+    A realtime LLM service starts its session when its first
+    ``LLMContextFrame`` arrives: it sets up its provider's conversation from
+    the context and asks for a response. A context edit, such as an
+    ``LLMMessagesUpdateFrame``, can reach the service before then, and the
+    service needs the context to work out what the edit changes. This frame
+    gives the service the context ahead of time and starts nothing.
+
+    The LLM user aggregator pushes this frame each time a realtime LLM
+    service announces itself with an ``LLMServiceMetadataFrame``.
+
+    Parameters:
+        context: The LLM context.
+    """
+
+    context: LLMContext
+
+
+@dataclass
+class LLMContextRealtimeMessageWrittenFrame(SystemFrame):
+    """A message written to the context from what a realtime LLM service heard or said.
+
+    A realtime LLM service's provider keeps the conversation as a list of
+    items, each with an id. The LLM aggregators write what the user and the
+    bot said to the context later, from the transcripts and the text the
+    service pushes. This frame tells the service which of its provider's items
+    a message was written from, so the service can find them when an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` removes the
+    message or inserts after it.
+
+    An LLM aggregator pushes this frame towards the service each time it
+    writes a message from text that carries a
+    ``TextFrame.llm_provider_item_id``.
+
+    Parameters:
+        message: The message, the same object the context holds.
+        provider_item_ids: The ids of the provider's items the message was
+            written from, in the order their text arrived.
+    """
+
+    message: LLMContextMessage
+    provider_item_ids: list[str]
+
+
+@dataclass
 class LLMThoughtStartFrame(ControlFrame):
     """Frame indicating the start of an LLM thought.
 
@@ -1006,10 +1064,15 @@ class LLMMessagesAppendFrame(DataFrame):
     Parameters:
         messages: List of context messages to append.
         run_llm: Whether the context update should be sent to the LLM.
+        realtime_patch: The frame's change as a realtime LLM service handled
+            it, which the assistant aggregator applies to the context. The
+            service sets it as the frame passes through. None for a frame no
+            realtime service handled.
     """
 
     messages: list[LLMContextMessage]
     run_llm: bool | None = None
+    realtime_patch: LLMContextRealtimePatch | None = field(default=None, init=False)
 
 
 @dataclass
@@ -1022,10 +1085,15 @@ class LLMMessagesUpdateFrame(DataFrame):
     Parameters:
         messages: List of context messages to replace current context.
         run_llm: Whether the context update should be sent to the LLM.
+        realtime_patch: The frame's change as a realtime LLM service handled
+            it, which the assistant aggregator applies to the context. The
+            service sets it as the frame passes through. None for a frame no
+            realtime service handled.
     """
 
     messages: list[LLMContextMessage]
     run_llm: bool | None = None
+    realtime_patch: LLMContextRealtimePatch | None = field(default=None, init=False)
 
 
 @dataclass
@@ -1039,10 +1107,15 @@ class LLMMessagesTransformFrame(DataFrame):
         transform: A function that takes a list of messages and returns a
             modified list.
         run_llm: Whether the context update should be sent to the LLM.
+        realtime_patch: The frame's change as a realtime LLM service handled
+            it, which the assistant aggregator applies to the context. The
+            service sets it as the frame passes through. None for a frame no
+            realtime service handled.
     """
 
     transform: Callable[[list[LLMContextMessage]], list[LLMContextMessage]]
     run_llm: bool | None = None
+    realtime_patch: LLMContextRealtimePatch | None = field(default=None, init=False)
 
 
 @dataclass
@@ -2409,16 +2482,125 @@ class STTMetadataFrame(ServiceMetadataFrame):
     audio_gating: STTAudioGating = STTAudioGating.NONE
 
 
+class LLMServiceKind(Enum):
+    """The kind of an LLM service, which says how it takes part in a conversation.
+
+    The properties say what a kind implies, and code acts on those.
+
+    ``CASCADE`` is a text LLM. It answers when the user aggregator pushes the
+    ``LLMContext`` at the end of the user's turn, and reads the whole
+    conversation from it. (Example: ``OpenAILLMService``)
+
+    ``AUDIO_INPUT`` hears the user's audio itself, in place of an STT service,
+    and is otherwise a cascade LLM. Each time it runs, it reads the
+    conversation so far from the ``LLMContext`` and adds the user's current
+    turn as audio it buffered. It transcribes that turn in the same request
+    that answers it, so the transcript reaches the ``LLMContext`` after the
+    turn has ended. The ``LLMContext`` then holds every turn but the one being
+    answered, which the service holds itself. It answers in text. (Example:
+    ``NvidiaOmniLLMService`` in audio input mode)
+
+    ``REALTIME`` is a speech-to-speech service. Its provider hears the user's
+    audio, answers in audio, and keeps its own copy of the conversation, which
+    starts from the ``LLMContext``. (Example: ``OpenAIRealtimeLLMService``)
+    """
+
+    CASCADE = "cascade"
+    AUDIO_INPUT = "audio_input"
+    REALTIME = "realtime"
+
+    @property
+    def answers_user_turns_on_its_own(self) -> bool:
+        """Whether a service of this kind answers the user's spoken turns on its own.
+
+        Such a service hears the user's audio itself and starts its answer
+        from it. Other services answer a turn when the user aggregator pushes
+        the ``LLMContext`` at the turn's end.
+        """
+        return self in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
+
+    @property
+    def user_transcript_can_arrive_after_turn_end(self) -> bool:
+        """Whether the user's transcript can arrive after the user's turn has ended.
+
+        The transcript then comes from the LLM service. This is a fact of its
+        own, apart from :attr:`answers_user_turns_on_its_own`: a service can
+        answer from the audio and have the transcript complete when the turn
+        ends.
+        """
+        return self in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
+
+    @property
+    def keeps_own_conversation_history(self) -> bool:
+        """Whether the provider of a service of this kind keeps its own copy of the conversation.
+
+        Such a service starts its session from the ``LLMContext`` and the
+        provider keeps the conversation from there. Other services read the
+        ``LLMContext`` each time they run.
+        """
+        return self is LLMServiceKind.REALTIME
+
+    @property
+    def answers_in_audio(self) -> bool:
+        """Whether a service of this kind answers in audio, where other services answer in text."""
+        return self is LLMServiceKind.REALTIME
+
+
 @dataclass
 class LLMServiceMetadataFrame(ServiceMetadataFrame):
     """Metadata broadcast by an LLM service at pipeline start.
 
+    An LLM service says which kind it is with ``kind``. What a kind implies
+    is in :class:`LLMServiceKind`'s properties.
+
     Parameters:
         is_realtime_service: Whether the broadcasting service is a realtime
             (speech-to-speech) LLM service.
+
+            .. deprecated:: 1.20.0
+                Use ``kind`` instead: a realtime service has
+                ``LLMServiceKind.REALTIME``. To act on one thing a kind
+                implies, read the kind's property for it, such as
+                :attr:`LLMServiceKind.keeps_own_conversation_history`. Will be
+                removed in 2.0.0.
+
+        kind: The kind of the broadcasting service.
     """
 
-    is_realtime_service: bool = False
+    # An init-only argument, so that code that copies a frame field by field,
+    # as FrameProcessor.broadcast_frame_instance() does, neither reads it nor
+    # passes it on. __getattribute__ answers a read of it from ``kind``.
+    is_realtime_service: InitVar[bool] = False
+    kind: LLMServiceKind = field(default=LLMServiceKind.CASCADE, kw_only=True)
+
+    def __post_init__(self, is_realtime_service: bool):
+        super().__post_init__()
+        if not is_realtime_service:
+            return
+        if self.kind is LLMServiceKind.AUDIO_INPUT:
+            raise ValueError(
+                "is_realtime_service=True contradicts kind=LLMServiceKind.AUDIO_INPUT: "
+                "an LLM service has one kind"
+            )
+        warn_deprecated(
+            "`LLMServiceMetadataFrame(is_realtime_service=True)` is deprecated since 1.20.0 "
+            "and will be removed in 2.0.0. Use `kind=LLMServiceKind.REALTIME` instead.",
+            # The caller of the generated __init__ that calls __post_init__.
+            stacklevel=3,
+        )
+        self.kind = LLMServiceKind.REALTIME
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "is_realtime_service":
+            warn_deprecated(
+                "`LLMServiceMetadataFrame.is_realtime_service` is deprecated since 1.20.0 "
+                "and will be removed in 2.0.0. Use `LLMServiceMetadataFrame.kind` instead. "
+                "To act on one thing a kind implies, read the kind's property for it, such "
+                "as `kind.keeps_own_conversation_history`.",
+                stacklevel=2,
+            )
+            return object.__getattribute__(self, "kind") is LLMServiceKind.REALTIME
+        return object.__getattribute__(self, name)
 
 
 @dataclass

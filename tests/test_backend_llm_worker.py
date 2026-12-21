@@ -28,6 +28,7 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMServiceKind,
     LLMTextFrame,
     LLMThoughtEndFrame,
     LLMThoughtStartFrame,
@@ -297,7 +298,7 @@ class _Frontend(BackendConnector):
 
     def __init__(self):
         super().__init__()
-        self.bind(ConnectorContext(backend_name="backend", frontend_is_realtime=False))
+        self.bind(ConnectorContext(backend_name="backend", frontend_kind=LLMServiceKind.CASCADE))
         self._events: asyncio.Queue[BackendEvent | None] = asyncio.Queue()
 
     @property

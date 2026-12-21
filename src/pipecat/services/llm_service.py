@@ -660,7 +660,7 @@ class LLMService(AIService, Generic[TAdapter]):
             True if this service reports TTFAT.
         """
         if self._reports_ttfat is None:
-            self._reports_ttfat = not self.service_metadata_frame().is_realtime_service
+            self._reports_ttfat = not self.service_metadata_frame().kind.answers_in_audio
         return self._reports_ttfat
 
     @property
@@ -755,14 +755,13 @@ class LLMService(AIService, Generic[TAdapter]):
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """The metadata frame this LLM service broadcasts at start.
 
-        The base returns a plain (non-realtime) frame; realtime
+        The base returns a plain frame, for a cascade LLM. Realtime
         (speech-to-speech) subclasses override this to set
-        ``is_realtime_service=True`` and, when their turns are provider-driven,
-        recommend ``ExternalUserTurnStrategies`` via ``user_turn_strategies``.
-
-        Mostly here for conceptual consistency — today only realtime services
-        need to override it — but it's a natural placeholder for future
-        LLM-service metadata.
+        ``kind=LLMServiceKind.REALTIME`` and, when their turns are
+        provider-driven, recommend ``ExternalUserTurnStrategies`` via
+        ``user_turn_strategies``. A subclass that hears the user's audio
+        itself and is otherwise a cascade LLM sets
+        ``kind=LLMServiceKind.AUDIO_INPUT``.
         """
         return LLMServiceMetadataFrame(service_name=self.name)
 
@@ -1642,16 +1641,20 @@ class LLMService(AIService, Generic[TAdapter]):
         )
         self._functions[function_name].client_function = True
 
+    def _awaits_client_function_result(self, tool_call_id: str) -> bool:
+        """Whether a client function call with this id is waiting for the client's answer."""
+        future = self._client_function_calls.get(tool_call_id)
+        return future is not None and not future.done()
+
     def _handle_client_function_call_result(self, frame: ClientFunctionCallResultFrame):
-        future = self._client_function_calls.get(frame.tool_call_id)
-        if future is None or future.done():
+        if not self._awaits_client_function_result(frame.tool_call_id):
             logger.warning(
                 f"{self} Ignoring client result for function call [{frame.tool_call_id}]: no"
                 " client function call is waiting for it. It may have timed out or been"
                 " cancelled, or it isn't registered with register_client_function()."
             )
             return
-        future.set_result(frame.result)
+        self._client_function_calls[frame.tool_call_id].set_result(frame.result)
 
     @deprecated(
         "`LLMService.register_direct_function` is deprecated since 1.4.0 and will be removed in "
