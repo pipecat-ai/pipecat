@@ -11,7 +11,6 @@ context when token limits are reached, enabling efficient long-running conversat
 """
 
 import base64
-import json
 import struct
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
@@ -21,6 +20,7 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
@@ -442,35 +442,6 @@ class LLMContextSummarizationUtil:
         return 0
 
     @staticmethod
-    def _is_tool_message_pending(content: str) -> bool:
-        """Return True if a tool message content represents an unresolved call.
-
-        A tool message is considered pending (unresolved) when its content is
-        the synchronous ``"IN_PROGRESS"`` sentinel or the async
-        ``{"type": "async_tool", "status": "started"}`` marker — both indicate
-        that the actual result has not yet been written back to the context.
-
-        Args:
-            content: The ``content`` field of a tool-role context message.
-
-        Returns:
-            True if the tool call should be treated as still in progress.
-        """
-        if content == "IN_PROGRESS":
-            return True
-        try:
-            parsed = json.loads(content)
-            if (
-                isinstance(parsed, dict)
-                and parsed.get("type") == "async_tool"
-                and parsed.get("status") == "started"
-            ):
-                return True
-        except (json.JSONDecodeError, ValueError):
-            pass
-        return False
-
-    @staticmethod
     def _get_earliest_function_call_not_resolved_in_range(
         messages: list[LLMContextMessage], start_idx: int, summary_end: int
     ) -> int:
@@ -521,37 +492,18 @@ class LLMContextSummarizationUtil:
                             if tool_call_id:
                                 pending_tool_calls[tool_call_id] = i
 
-            # Check for tool results — treat IN_PROGRESS and async "started"
-            # messages as still pending so they are not summarized away before
-            # their results arrive.
-            if role == "tool":
+            # A tool result resolves its call, unless it is still the
+            # placeholder of a call in progress, which must not be summarized
+            # away before its result arrives.
+            if role == "tool" and not async_tool_messages.is_pending_tool_message(msg):
                 tool_call_id = msg.get("tool_call_id")
-                if tool_call_id and tool_call_id in pending_tool_calls:
-                    content = msg.get("content", "")
-                    if not isinstance(content, str):
-                        content = ""
-                    if not LLMContextSummarizationUtil._is_tool_message_pending(content):
-                        pending_tool_calls.pop(tool_call_id)
+                if tool_call_id:
+                    pending_tool_calls.pop(tool_call_id, None)
 
-            # Check for async tool completion — a developer message with
-            # {"type": "async_tool", "status": "finished"} signals that the
-            # async result has arrived and the call is now resolved.
-            if role == "developer":
-                try:
-                    content = msg.get("content", "")
-                    if not isinstance(content, str):
-                        continue
-                    parsed = json.loads(content)
-                    if (
-                        isinstance(parsed, dict)
-                        and parsed.get("type") == "async_tool"
-                        and parsed.get("status") == "finished"
-                    ):
-                        tool_call_id = parsed.get("tool_call_id")
-                        if tool_call_id and tool_call_id in pending_tool_calls:
-                            pending_tool_calls.pop(tool_call_id)
-                except (json.JSONDecodeError, ValueError):
-                    pass
+            # An async call's final message resolves it.
+            payload = async_tool_messages.parse_message(msg)
+            if payload is not None and payload.kind == "final":
+                pending_tool_calls.pop(payload.tool_call_id, None)
 
         # If we have pending tool calls, return the earliest index
         if pending_tool_calls:

@@ -13,8 +13,10 @@ from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.frames.frames import (
     ClientFunctionCallResultFrame,
     Frame,
+    FunctionCallCancelFrame,
     FunctionCallResultFrame,
     InterruptionFrame,
+    LLMCancelFunctionCallsFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -469,6 +471,26 @@ class TestLLMSwitcherClientFunctions(unittest.IsolatedAsyncioTestCase):
         switcher, results = await self._answer(primary, backup)
         self.assertIs(switcher.active_llm, backup)
         self.assertEqual(results, [{"city": "Lisbon"}])
+
+    async def test_a_cancel_request_reaches_the_llm_that_failed_over(self):
+        primary = _ClientCallingLLM("primary", fail=True)
+        backup = _ClientCallingLLM("backup")
+        switcher = LLMSwitcher(
+            llms=[primary, backup], strategy_type=ServiceSwitcherStrategyFailover
+        )
+        context = LLMContext(messages=[{"role": "user", "content": "Where am I?"}])
+        down, _ = await run_test(
+            switcher,
+            frames_to_send=[
+                LLMContextFrame(context=context),
+                SleepFrame(sleep=0.1),
+                LLMCancelFunctionCallsFrame(tool_call_ids=["call_1"]),
+                SleepFrame(sleep=0.1),
+            ],
+        )
+        self.assertIs(switcher.active_llm, backup)
+        cancelled = [f.tool_call_id for f in down if isinstance(f, FunctionCallCancelFrame)]
+        self.assertEqual(cancelled, ["call_1"])
 
 
 if __name__ == "__main__":

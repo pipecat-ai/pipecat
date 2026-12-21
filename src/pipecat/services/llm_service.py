@@ -53,6 +53,7 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     InterruptionFrame,
+    LLMCancelFunctionCallsFrame,
     LLMConfigureOutputFrame,
     LLMContextFrame,
     LLMContextSummaryRequestFrame,
@@ -1216,6 +1217,11 @@ class LLMService(AIService, Generic[TAdapter]):
             await self._handle_summary_request(frame)
         elif isinstance(frame, ClientFunctionCallResultFrame):
             self._handle_client_function_call_result(frame)
+        elif isinstance(frame, LLMCancelFunctionCallsFrame):
+            tool_call_ids = set(frame.tool_call_ids)
+            await self._cancel_function_call_tasks(
+                lambda item: item.tool_call_id in tool_call_ids, reason=frame.reason
+            )
         elif isinstance(frame, TTSMetadataFrame):
             self._handle_tts_metadata(frame)
         elif isinstance(frame, PerceptionMetadataFrame) and self._expressive:
@@ -2772,6 +2778,9 @@ class LLMService(AIService, Generic[TAdapter]):
 
         Its handler is thrown ``asyncio.CancelledError``, the call is settled
         downstream as cancelled, and ``on_function_calls_cancelled`` fires.
+
+        Does the work of :class:`~pipecat.frames.frames.LLMCancelFunctionCallsFrame`,
+        for code that holds the service.
 
         Args:
             tool_call_id: The call to cancel.

@@ -1082,6 +1082,10 @@ class LLMMessagesUpdateFrame(DataFrame):
     A frame containing a list of new LLM messages to replace the current
     context LLM messages.
 
+    A function call still in progress whose tool message the new messages
+    don't include is cancelled. To keep a call running, keep its
+    ``tool_calls`` message and its tool message.
+
     Parameters:
         messages: List of context messages to replace current context.
         run_llm: Whether the context update should be sent to the LLM.
@@ -1102,6 +1106,9 @@ class LLMMessagesTransformFrame(DataFrame):
 
     A frame containing a transform function that takes the context's current list
     of LLM messages and returns a modified list.
+
+    A function call still in progress whose tool message the transform removes
+    is cancelled, as with :class:`LLMMessagesUpdateFrame`.
 
     Parameters:
         transform: A function that takes a list of messages and returns a
@@ -2053,6 +2060,31 @@ class FunctionCallCancelFrame(SystemFrame):
     function_name: str
     tool_call_id: str
     run_llm: bool = False
+
+
+@dataclass
+class LLMCancelFunctionCallsFrame(SystemFrame):
+    """Asks the LLM service to cancel some of the function calls it is running.
+
+    The service cancels each listed call it is running, whether or not the call
+    survives interruptions, the way
+    :meth:`~pipecat.services.llm_service.LLMService.cancel_function_call` does:
+    the handler is thrown ``asyncio.CancelledError``, a
+    :class:`FunctionCallCancelFrame` settles the call, and
+    ``on_function_calls_cancelled`` fires. No inference runs for the
+    cancellations. Ids of calls the service isn't running are ignored.
+
+    The context aggregators push it when an :class:`LLMMessagesUpdateFrame` or
+    :class:`LLMMessagesTransformFrame` removes the tool message of a call still
+    in progress.
+
+    Parameters:
+        tool_call_ids: The calls to cancel.
+        reason: What asked for the cancellation, for the logs.
+    """
+
+    tool_call_ids: list[str]
+    reason: str = "cancelled"
 
 
 @dataclass

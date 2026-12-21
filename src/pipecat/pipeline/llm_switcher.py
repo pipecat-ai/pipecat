@@ -6,6 +6,7 @@
 
 """LLM switcher for switching between different LLMs at runtime, with different switching strategies."""
 
+from dataclasses import replace
 from typing import Any, cast
 
 from loguru import logger
@@ -18,6 +19,7 @@ from pipecat.frames.frames import (
     Frame,
     FunctionCallsStartedFrame,
     InterruptionFrame,
+    LLMCancelFunctionCallsFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMTextFrame,
@@ -105,6 +107,10 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         the call, which may no longer be the active one if the switcher failed
         over while the call waited for the client.
 
+        A request to cancel function calls also goes to each inactive LLM
+        running one of them, since a call keeps running on the LLM that made it
+        when the switcher moves to another.
+
         Args:
             frame: The frame to process.
             direction: The direction of frame flow.
@@ -128,6 +134,23 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMContextFrame):
             self._sync_registered_tool_handlers(frame.context.tools)
+        elif isinstance(frame, LLMCancelFunctionCallsFrame):
+            await self._cancel_inactive_function_calls(frame, direction)
+
+    async def _cancel_inactive_function_calls(
+        self, frame: LLMCancelFunctionCallsFrame, direction: FrameDirection
+    ):
+        """Hand a cancel request to the inactive LLMs running the calls it lists.
+
+        The active LLM receives the request through its branch.
+        """
+        for llm in self.llms:
+            if llm is self.active_llm:
+                continue
+            running = {call.tool_call_id for call in llm.running_function_calls()}
+            if running.isdisjoint(frame.tool_call_ids):
+                continue
+            await llm.queue_frame(replace(frame), direction)
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         """Push a frame out of the switcher, retrying a failed request when enabled.

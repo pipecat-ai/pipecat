@@ -48,6 +48,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMAssistantPushAggregationFrame,
+    LLMCancelFunctionCallsFrame,
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
@@ -674,6 +675,37 @@ class LLMContextAggregator(FrameProcessor):
                 ),
                 direction,
             )
+
+    def _pending_tool_call_ids(self) -> set[str]:
+        """The function calls whose tool message in the context still awaits their result."""
+        return {
+            cast(dict[str, Any], message)["tool_call_id"]
+            for message in self._context.messages
+            if not isinstance(message, LLMSpecificMessage)
+            and async_tool_messages.is_pending_tool_message(message)
+        }
+
+    async def _cancel_function_calls_removed(
+        self, pending_before: set[str], direction: FrameDirection
+    ):
+        """Cancel the calls in progress whose tool message a context edit removed.
+
+        Replacing the context leaves such a call's result nowhere to go: the
+        LLM would get the result of a call it never made, about a conversation
+        the app chose to drop. A call whose messages the edit keeps runs on.
+
+        Args:
+            pending_before: :meth:`_pending_tool_call_ids` before the edit.
+            direction: The direction the LLM service is in.
+        """
+        removed = pending_before - self._pending_tool_call_ids()
+        if not removed:
+            return
+        logger.debug(f"{self}: Context edit removed function calls in progress {sorted(removed)}")
+        await self.push_frame(
+            LLMCancelFunctionCallsFrame(tool_call_ids=sorted(removed), reason="context replaced"),
+            direction,
+        )
 
     @abstractmethod
     async def push_aggregation(self) -> str:
@@ -1580,7 +1612,9 @@ class LLMUserAggregator(LLMContextAggregator):
         if self._llm_kind.keeps_own_conversation_history:
             await self._realtime_handle_context_edit(frame)
             return
+        pending_before = self._pending_tool_call_ids()
         self.set_messages(frame.messages)
+        await self._cancel_function_calls_removed(pending_before, FrameDirection.DOWNSTREAM)
         if frame.run_llm:
             await self.push_context_frame()
 
@@ -1588,7 +1622,9 @@ class LLMUserAggregator(LLMContextAggregator):
         if self._llm_kind.keeps_own_conversation_history:
             await self._realtime_handle_context_edit(frame)
             return
+        pending_before = self._pending_tool_call_ids()
         self.transform_messages(frame.transform)
+        await self._cancel_function_calls_removed(pending_before, FrameDirection.DOWNSTREAM)
         if frame.run_llm:
             await self.push_context_frame()
 
@@ -2408,14 +2444,17 @@ class LLMAssistantAggregator(LLMContextAggregator):
         await self._push_context_when_its_turn(frame.run_llm)
 
     async def _handle_llm_messages_update(self, frame: LLMMessagesUpdateFrame):
+        pending_before = self._pending_tool_call_ids()
         if frame.realtime_patch is not None:
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
             self._warn_if_no_patch_from_realtime_service(frame)
             self.set_messages(frame.messages)
+        await self._cancel_function_calls_removed(pending_before, FrameDirection.UPSTREAM)
         await self._push_context_when_its_turn(frame.run_llm)
 
     async def _handle_llm_messages_transform(self, frame: LLMMessagesTransformFrame):
+        pending_before = self._pending_tool_call_ids()
         if frame.realtime_patch is not None:
             self._context.apply_realtime_patch(frame.realtime_patch)
         else:
@@ -2430,6 +2469,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 # That run still has to go out.
                 await self._push_context_when_its_turn(run_llm=False)
                 raise
+        await self._cancel_function_calls_removed(pending_before, FrameDirection.UPSTREAM)
         await self._push_context_when_its_turn(frame.run_llm)
 
     def _warn_if_no_patch_from_realtime_service(
@@ -2519,9 +2559,15 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._announced_group_ids[function_call.tool_call_id] = frame.group_id
 
     def _has_pending_siblings(self, group_id: str, tool_call_id: str) -> bool:
-        """Whether another call of the group is still running or not yet in progress."""
+        """Whether another call of the group is still running or not yet in progress.
+
+        A call whose tool message a context edit removed doesn't count: it
+        settles without running inference, so nothing should wait for it.
+        """
+        pending = self._pending_tool_call_ids()
         return any(
             other_id != tool_call_id
+            and (f is None or other_id in pending)
             and (f.group_id if f else self._announced_group_ids.get(other_id)) == group_id
             for other_id, f in self._function_calls_in_progress.items()
         )
@@ -2596,6 +2642,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
         group_id = in_progress_frame.group_id
         properties = frame.properties
         is_final = frame.properties.is_final if frame.properties else True
+
+        if self._forget_if_removed_from_context(frame.tool_call_id):
+            # A context push owed to an earlier frame may have waited for this result.
+            await self._push_context_when_its_turn(run_llm=False)
+            return
 
         if is_final:
             await self._handle_function_call_finished(frame, in_progress_frame)
@@ -2745,6 +2796,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
             # uninterruptible and always lands; the cancel is settled then, so
             # the call's group keeps waiting for it meanwhile.
             self._cancels_awaiting_in_progress[frame.tool_call_id] = frame
+            return
+
+        if self._forget_if_removed_from_context(frame.tool_call_id):
             return
 
         # Update context with the function call cancellation. An async call is
@@ -3062,9 +3116,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         The same holds for text the model wrote after seeing the placeholder
         with no user turn in between, as when an ungrouped sibling's result
         runs inference; the result still settles in place. Other calls'
-        placeholders, results, and deferred messages are ignored too. A
-        placeholder that is no longer in the context, because the context was
-        rebuilt while the call ran, also defers.
+        placeholders, results, and deferred messages are ignored too.
 
         Args:
             in_progress_frame: The call's in-progress frame.
@@ -3094,6 +3146,20 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 continue
             return True
         return not after_placeholder
+
+    def _forget_if_removed_from_context(self, tool_call_id: str) -> bool:
+        """Stop tracking a call whose tool message a context edit removed.
+
+        The edit also cancelled the call, so the LLM is told nothing more about it.
+
+        Returns:
+            True when the call was removed and is no longer tracked.
+        """
+        if tool_call_id in self._pending_tool_call_ids():
+            return False
+        logger.debug(f"{self}: Function call [{tool_call_id}] is no longer in the context")
+        del self._function_calls_in_progress[tool_call_id]
+        return True
 
     def _update_function_call_result(self, function_name: str, tool_call_id: str, result: Any):
         for message in self._context.get_messages():
