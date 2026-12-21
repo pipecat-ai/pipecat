@@ -21,6 +21,7 @@ from websockets.frames import Close
 from websockets.http11 import Response
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
@@ -166,6 +167,7 @@ async def test_connect_sends_the_settings_and_basic_auth(connects):
         "punct_hold": ["0"],
     }
     assert headers["Authorization"].startswith("Basic ")
+    assert headers["User-Agent"] == f"pipecat/{pipecat_version()}"
 
 
 @pytest.mark.parametrize(

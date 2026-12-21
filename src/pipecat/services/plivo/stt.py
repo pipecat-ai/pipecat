@@ -20,6 +20,7 @@ from loguru import logger
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError, InvalidStatus
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     CancelFrame,
     ErrorFrame,
@@ -39,6 +40,8 @@ from pipecat.utils.errors import classify_http_status_code
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
+
+USER_AGENT = f"pipecat/{pipecat_version()}"
 
 
 def language_to_plivo_language(language: Language) -> str:
@@ -207,7 +210,10 @@ class PlivoSTTService(WebsocketSTTService):
         )
 
         self._url = f"{base_url}/v1/Account/{auth_id}/STT/Realtime/"
-        self._headers = {"Authorization": aiohttp.encode_basic_auth(auth_id, auth_token)}
+        self._headers = {
+            "Authorization": aiohttp.encode_basic_auth(auth_id, auth_token),
+            "User-Agent": USER_AGENT,
+        }
         self._receive_task = None
         self._connected_settings = self._settings
         # Buffered audio length at the last VAD stop while reconnecting.
@@ -492,6 +498,7 @@ class PlivoHttpSTTService(SegmentedSTTService):
         self._url = f"{base_url}/v1/Account/{auth_id}/STT/"
         self._headers = {
             "Authorization": aiohttp.encode_basic_auth(auth_id, auth_token),
+            "User-Agent": USER_AGENT,
             "Content-Type": "audio/wav",
         }
         self._session = aiohttp_session

@@ -10,6 +10,7 @@ import json
 
 import pytest
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import ErrorFrame, STTUpdateSettingsFrame
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.plivo.stt import PlivoHttpSTTService
@@ -67,6 +68,7 @@ async def test_batch_posts_the_segment_and_reads_the_transcript():
     assert params == {"model": "mayna-v1", "language": "en"}
     assert data == b"RIFF"
     assert headers["Content-Type"] == "audio/wav"
+    assert headers["User-Agent"] == f"pipecat/{pipecat_version()}"
     assert headers["Authorization"].startswith("Basic ")
 
 
