@@ -32,7 +32,7 @@ try:
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared.exceptions import MCPError
-    from mcp.types import CONNECTION_CLOSED, TextContent
+    from mcp.types import CONNECTION_CLOSED, PaginatedRequestParams, TextContent
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use an MCP client, you need to `uv add "pipecat-ai[mcp]"`.')
@@ -707,10 +707,15 @@ class MCPClient(BaseObject):
         tools = []
         cursor = None
         while True:
-            available_tools = await session.list_tools(cursor=cursor)
+            if cursor is None:
+                available_tools = await session.list_tools()
+            else:
+                available_tools = await session.list_tools(
+                    params=PaginatedRequestParams(cursor=cursor)
+                )
             tools.extend(available_tools.tools)
-            cursor = getattr(available_tools, "nextCursor", None) or getattr(
-                available_tools, "next_cursor", None
+            cursor = getattr(available_tools, "next_cursor", None) or getattr(
+                available_tools, "nextCursor", None
             )
             if not cursor:
                 break
