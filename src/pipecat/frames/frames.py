@@ -1165,9 +1165,15 @@ class LLMConfigureOutputFrame(DataFrame):
     can tell the LLM to generate tokens that should be added to the context but
     not spoken by the TTS service (if one is present in the pipeline).
 
+    This frame is uninterruptible so an interruption does not drop a queued
+    output configuration change (for example, the restore frame pushed after a
+    response-scoped ``skip_tts`` override by RTVI).
+
     Parameters:
         skip_tts: Whether LLM tokens should skip the TTS service (if any).
     """
+
+    interruptible: bool = field(default=False, init=False)
 
     skip_tts: bool
 

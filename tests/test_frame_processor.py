@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     InterruptionFrame,
+    LLMConfigureOutputFrame,
     LLMContextFrame,
     OutputTransportMessageUrgentFrame,
     StartFrame,
@@ -897,6 +898,39 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
 
             self.assertEqual(processed, ["InterruptionFrame", "InterruptionFrame", "fresh"])
+        finally:
+            await processor.cleanup()
+
+    async def test_interruption_overtaking_input_queue_preserves_llm_configure_output_frame(
+        self,
+    ):
+        """A queued LLMConfigureOutputFrame (e.g. a restore frame after a
+        response-scoped skip_tts override) must survive an InterruptionFrame
+        overtaking it in __input_queue."""
+        processed: list[str] = []
+
+        class RecordingProcessor(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, InterruptionFrame):
+                    processed.append("InterruptionFrame")
+                elif isinstance(frame, LLMConfigureOutputFrame):
+                    processed.append(f"skip_tts={frame.skip_tts}")
+                elif isinstance(frame, TextFrame):
+                    processed.append(frame.text)
+
+        processor = RecordingProcessor()
+        await processor.setup(frame_processor_setup(TaskManager()))
+        try:
+            await processor.queue_frame(StartFrame())
+            await asyncio.sleep(0.05)
+
+            await processor.queue_frame(TextFrame(text="stale"))
+            await processor.queue_frame(LLMConfigureOutputFrame(skip_tts=False))
+            await processor.queue_frame(InterruptionFrame())
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(processed, ["InterruptionFrame", "skip_tts=False"])
         finally:
             await processor.cleanup()
 
