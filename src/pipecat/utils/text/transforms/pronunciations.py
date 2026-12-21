@@ -12,7 +12,9 @@ classmethod, which supplies the service's own formatter.
 """
 
 import re
+import unicodedata
 from collections.abc import Callable, Mapping
+from functools import cache
 
 from loguru import logger
 
@@ -51,6 +53,22 @@ class PronunciationTransform:
             The text with each matched word replaced.
         """
         return self._pattern.sub(self._replace, text) if self._pattern else text
+
+
+@cache
+def _word_character_class() -> str:
+    """Return a regex class of the characters that make a match part of a longer word.
+
+    ``re`` doesn't count combining marks as word characters, but they write the
+    vowels of scripts such as Devanagari and Tamil. Variation selectors are marks
+    too, but only change how a character is drawn.
+    """
+    marks = "".join(
+        char
+        for char in map(chr, range(0x300, 0x20000))
+        if unicodedata.category(char) in ("Mn", "Mc") and not "\ufe00" <= char <= "\ufe0f"
+    )
+    return rf"[\w{marks}-]"
 
 
 def pronunciation_transform(
@@ -105,8 +123,9 @@ def pronunciation_transform(
             group = f"word_{index}"
             alternatives.append(f"(?P<{group}>{re.escape(word)})")
             ipa_by_group[group] = phonemes[word]
+        word_character = _word_character_class()
         pattern = re.compile(
-            r"(?<![\w-])(?:" + "|".join(alternatives) + r")(?![\w-])",
+            rf"(?<!{word_character})(?:" + "|".join(alternatives) + rf")(?!{word_character})",
             re.IGNORECASE,
         )
 

@@ -258,6 +258,25 @@ class TestPronunciationTransforms(unittest.IsolatedAsyncioTestCase):
         text = "Metformins and glyburide-metformin and metformin-ER"
         self.assertEqual(await transform(text, "*"), text)
 
+    async def test_leaves_longer_words_joined_by_a_vowel_sign(self):
+        for word, longer in (
+            ("राम", "रामायण"),  # Hindi "Ram", "Ramayana"
+            ("राम", "सीताराम"),  # Hindi "Ram", "Sitaram"
+            ("ਕਰ", "ਕਰੋ"),  # Punjabi "do", "please do"
+            ("வர", "வரி"),  # Tamil "to come", "tax"
+        ):
+            with self.subTest(word=word, longer=longer):
+                transform = CartesiaTTSService.pronunciation_transform_ipa({word: "ɹɑm"})
+                self.assertEqual(await transform(longer, "*"), longer)
+
+    async def test_replaces_whole_words_with_vowel_signs(self):
+        transform = ElevenLabsDialogueTTSService.pronunciation_transform_ipa(
+            {"दिल्ली": "dɪlliː", "राम": "raːm"}
+        )
+        self.assertEqual(await transform("राम, दिल्ली।", "*"), "/raːm/, /dɪlliː/।")
+        # The heart ends in a variation selector, which isn't part of a word.
+        self.assertEqual(await transform("\u2764\ufe0fराम", "*"), "\u2764\ufe0f/raːm/")
+
     async def test_longest_first(self):
         transform = ElevenLabsDialogueTTSService.pronunciation_transform_ipa(
             {"metformin": "mɛtˈfɔɹmɪn", "glyburide metformin": "ˈɡlaɪbjəˌraɪd mɛtˈfɔɹmɪn"}
