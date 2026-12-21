@@ -12,7 +12,13 @@ from datetime import datetime
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.frames.frames import LLMRunFrame, UserImageRequestFrame
+from pipecat.frames.frames import (
+    FunctionCallResultProperties,
+    LLMMessagesUpdateFrame,
+    LLMRunFrame,
+    TTSSpeakFrame,
+    UserImageRequestFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -118,15 +124,24 @@ async def load_conversation(params: FunctionCallParams, filename: str):
     logger.debug(f"loading conversation from {filename}")
     try:
         with open(filename) as file:
-            params.context.set_messages(json.load(file))
-        await params.result_callback(
-            {
-                "success": True,
-                "message": "The most recent conversation has been loaded. Awaiting further instructions.",
-            }
-        )
+            messages = json.load(file)
     except Exception as e:
         await params.result_callback({"success": False, "error": str(e)})
+        return
+
+    async def replace_context():
+        await params.pipeline_worker.queue_frames(
+            [
+                LLMMessagesUpdateFrame(messages=messages),
+                TTSSpeakFrame("Ok, I've loaded that conversation."),
+            ]
+        )
+
+    # This call belongs to the conversation being replaced, so let it finish first.
+    await params.result_callback(
+        {"success": True},
+        properties=FunctionCallResultProperties(run_llm=False, on_context_updated=replace_context),
+    )
 
 
 system_instruction = """You are a helpful assistant in a voice conversation. Your goal is to demonstrate your
