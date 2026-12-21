@@ -2341,10 +2341,14 @@ class SpeechControlParamsFrame(SystemFrame):
     Parameters:
         vad_params: Current VAD parameters.
         turn_params: Current turn-taking analysis parameters.
+        vad_active: Whether the VAD is analyzing audio, when the sender says
+            so: False once it stops, True once it starts again. None leaves it
+            unstated, which a frame with ``vad_params`` means as running.
     """
 
     vad_params: VADParams | None = None
     turn_params: BaseTurnParams | None = None
+    vad_active: bool | None = None
 
 
 @dataclass

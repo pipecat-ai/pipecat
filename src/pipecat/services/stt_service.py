@@ -945,12 +945,15 @@ class STTService(AIService):
         """How far an upstream ``STTAudioGate`` may withhold audio from this service.
 
         Follows from :attr:`_needs_every_frame` and :attr:`_needs_silence`,
-        which services override to describe themselves.
+        which services override to describe themselves. None without audio
+        passthrough.
 
         Returns:
             The gating this service allows, broadcast in its ``STTMetadataFrame``.
         """
-        if self._needs_every_frame:
+        # Without audio passthrough, a VAD after the service hears no audio,
+        # so nothing would report the speech that ends the gating.
+        if self._needs_every_frame or not self._audio_passthrough:
             return STTAudioGating.NONE
         if self._needs_silence:
             return STTAudioGating.MUTE

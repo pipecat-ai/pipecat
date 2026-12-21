@@ -175,6 +175,7 @@ class STTAudioGate(FrameProcessor):
         self._stt_gating = STTAudioGating.NONE
         self._stt_known = False
         self._vad_params: VADParams | None = None
+        self._vad_active = False
 
         self._user_speaking = False
         self._user_turn_open = False
@@ -200,6 +201,9 @@ class STTAudioGate(FrameProcessor):
             self._user_speaking = False
         elif isinstance(frame, UserStartedSpeakingFrame):
             self._user_turn_open = True
+            # The turn's audio goes to the STT service from here on, so audio
+            # kept from before it goes first.
+            await self._release_preroll()
         elif isinstance(frame, UserStoppedSpeakingFrame):
             self._user_turn_open = False
         elif isinstance(frame, UserMuteStartedFrame):
@@ -207,9 +211,8 @@ class STTAudioGate(FrameProcessor):
             self._preroll.clear()
         elif isinstance(frame, UserMuteStoppedFrame):
             self._user_muted = False
-        elif isinstance(frame, SpeechControlParamsFrame) and frame.vad_params is not None:
-            self._vad_params = frame.vad_params
-            self._preroll.resize(self._preroll_duration())
+        elif isinstance(frame, SpeechControlParamsFrame):
+            await self._update_vad(frame)
         elif isinstance(frame, STTMetadataFrame) and direction == FrameDirection.UPSTREAM:
             # Only the metadata of an STT service after the gate describes the
             # service whose audio the gate decides.
@@ -221,7 +224,9 @@ class STTAudioGate(FrameProcessor):
         return (
             self._gate_silence
             and self._stt_gating == STTAudioGating.FULL
-            and self._vad_params is not None
+            # Speech is only noticed through VAD frames, so silence is gated
+            # only while a VAD runs.
+            and self._vad_active
         )
 
     def _gating_muted(self) -> bool:
@@ -245,9 +250,25 @@ class STTAudioGate(FrameProcessor):
         if self._user_speaking:
             return
         self._user_speaking = True
+        await self._release_preroll()
+
+    async def _release_preroll(self):
         frames = self._preroll.drain()
         if frames and not (self._user_muted and self._gating_muted()):
             await self.push_frame(STTReleasedAudioFrame(frames=frames))
+
+    async def _update_vad(self, frame: SpeechControlParamsFrame):
+        if frame.vad_params is None and frame.vad_active is None:
+            return  # Only turn analysis parameters.
+        if frame.vad_params is not None:
+            self._vad_params = frame.vad_params
+            self._preroll.resize(self._preroll_duration())
+        self._vad_active = frame.vad_active is not False
+        # A VAD that stops, or takes new parameters, starts again from silence
+        # without reporting the end of any speech under way.
+        self._user_speaking = False
+        if not self._gating_silence():
+            await self._release_preroll()
 
     async def _update_stt_metadata(self, frame: STTMetadataFrame):
         gating = frame.audio_gating
@@ -258,9 +279,7 @@ class STTAudioGate(FrameProcessor):
             # The STT skipped the audio kept so far, and nothing will release it
             # once silence is no longer gated, so release it now: it may hold
             # the start of speech.
-            frames = self._preroll.drain()
-            if frames:
-                await self.push_frame(STTReleasedAudioFrame(frames=frames))
+            await self._release_preroll()
         if not changed:
             return
         logger.debug(

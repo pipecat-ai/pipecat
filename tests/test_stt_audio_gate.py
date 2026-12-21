@@ -35,6 +35,8 @@ from pipecat.frames.frames import (
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregator
 from pipecat.processors.audio.stt_audio_gate import STTAudioGate
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
@@ -199,6 +201,94 @@ async def test_silence_within_a_user_turn_reaches_the_stt():
     )
 
     assert _tags(stt.received) == [100, 150, 151]
+
+
+@pytest.mark.asyncio
+async def test_audio_kept_before_a_turn_opens_reaches_the_stt_first():
+    # A turn can open without a VAD start, e.g. on a transcript.
+    gate, stt = STTAudioGate(preroll_margin_secs=0.0), _make_stt()
+
+    await _run(
+        gate,
+        stt,
+        [
+            *_setup_frames(),
+            VADUserStartedSpeakingFrame(start_secs=0.2),
+            _chunk(10),
+            VADUserStoppedSpeakingFrame(stop_secs=0.2),
+            _chunk(20),
+            _chunk(21),
+            UserStartedSpeakingFrame(),
+            _chunk(30),
+            VADUserStartedSpeakingFrame(start_secs=0.2),
+            _chunk(40),
+        ],
+    )
+
+    assert _tags(stt.received) == [10, 20, 21, 30, 40]
+
+
+@pytest.mark.asyncio
+async def test_silence_is_not_gated_while_the_vad_is_stopped():
+    gate, stt = STTAudioGate(preroll_margin_secs=0.0), _make_stt()
+
+    await _run(
+        gate,
+        stt,
+        [
+            *_setup_frames(),
+            _chunk(1),
+            # Nothing would report the next speech, so the kept audio goes first.
+            SpeechControlParamsFrame(vad_params=VAD, vad_active=False),
+            _chunk(2),
+            SpeechControlParamsFrame(vad_params=VAD, vad_active=True),
+            _chunk(3),
+        ],
+    )
+
+    assert _tags(stt.received) == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_new_vad_params_end_the_speech_under_way():
+    # The VAD starts again from silence, without reporting a stop.
+    gate, stt = STTAudioGate(preroll_margin_secs=0.0), _make_stt()
+
+    await _run(
+        gate,
+        stt,
+        [
+            *_setup_frames(),
+            VADUserStartedSpeakingFrame(start_secs=0.2),
+            _chunk(1),
+            SpeechControlParamsFrame(vad_params=VAD),
+            _chunk(2),
+        ],
+    )
+
+    assert _tags(stt.received) == [1]
+
+
+@pytest.mark.asyncio
+async def test_stt_hears_speech_when_its_turn_strategies_stop_the_default_vad():
+    # Recommending external turn strategies stops the aggregator's default VAD,
+    # which has already announced its parameters, so no VAD frame will come.
+    gate, stt = STTAudioGate(), _make_stt(server_turns=True)
+    aggregator = LLMUserAggregator(LLMContext())
+
+    await run_test(
+        Pipeline([gate, stt, aggregator]),
+        frames_to_send=[SleepFrame(sleep=0.3), _chunk(1), _chunk(2)],
+        pipeline_params=PARAMS,
+    )
+
+    assert _tags(stt.received) == [1, 2]
+
+
+def test_stt_without_audio_passthrough_allows_no_gating():
+    # A VAD after the service would hear no audio.
+    service = DeepgramFluxSTTService(api_key="test-key", audio_passthrough=False)
+    assert service.audio_gating == STTAudioGating.NONE
 
 
 @pytest.mark.asyncio
