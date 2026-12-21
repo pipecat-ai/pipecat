@@ -1261,6 +1261,18 @@ class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
         us = "Due 13/45/2023 now"
         self.assertEqual(await normalize_dates(us, "*"), us)
 
+    async def test_mixed_separators_and_embedded_sequences_unchanged(self):
+        for text in (
+            "05/10-2023",
+            "05-10/2023",
+            "Build 2023-05-10-01",
+            "ID 01-2023-05-10",
+            "Ticket 123-05-10-2023",
+            "Path /logs/2023-05-10/app.log",
+            "Ratio 10/05/10/2023",
+        ):
+            self.assertEqual(await normalize_dates(text, "*"), text, text)
+
     async def test_ordinal_teens_use_th(self):
         # 11/12/13 take the "th" suffix, not st/nd/rd.
         self.assertIn("11th", await normalize_dates("2023-05-11", "*"))

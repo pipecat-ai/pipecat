@@ -13,10 +13,10 @@ from num2words import num2words
 
 from pipecat.frames.frames import TextType
 
-# ISO dates: 2023-05-10
-_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
-# US dates: 05/10/2023 or 05-10-2023 (not matched by ISO because ISO has 4-digit year first)
-_US_DATE_RE = re.compile(r"\b(\d{1,2})[/\-](\d{1,2})[/\-](\d{4})\b")
+# ISO dates: 2023-05-10 (not embedded in a longer dashed/slashed token or path)
+_ISO_DATE_RE = re.compile(r"(?<![\w\-/])(\d{4})-(\d{2})-(\d{2})(?![\w\-/])")
+# US dates: 05/10/2023 or 05-10-2023 with matching separators (not embedded in longer tokens)
+_US_DATE_RE = re.compile(r"(?<![\w\-/])(\d{1,2})([/\-])(\d{1,2})\2(\d{4})(?![\w\-/])")
 
 _ORDINAL_SUFFIXES = {1: "st", 2: "nd", 3: "rd"}
 
@@ -63,7 +63,7 @@ def _iso_replace(match: re.Match) -> str:
 
 def _us_replace(match: re.Match) -> str:
     try:
-        dt = datetime(int(match.group(3)), int(match.group(1)), int(match.group(2)))
+        dt = datetime(int(match.group(4)), int(match.group(1)), int(match.group(3)))
         return _date_to_spoken(dt)
     except ValueError:
         return match.group(0)
