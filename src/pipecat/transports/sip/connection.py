@@ -748,9 +748,9 @@ class SIPConnection(BaseObject):
                 — see the trunk-mode notes in
                 :mod:`pipecat.transports.sip.transport`.
             audio_codecs: Codec preference order by stack name; None uses
-                the binding's default (PCMU, PCMA, G.722 and Opus). AMR-NB
-                (``"amr"``) and AMR-WB (``"amr-wb"``) are offered only when
-                named here: ``("amr-wb", "pcmu")``.
+                the binding's default, PCMU and PCMA. AMR-NB (``"amr"``) and
+                AMR-WB (``"amr-wb"``) are offered only when named here:
+                ``("amr-wb", "pcmu")``.
             dtmf_mode: How DTMF is sent: "rtpevent", "info", or "auto".
             media_encryption: Whether call media is encrypted, a
                 :class:`~pipecat.transports.sip.media_encryption.SIPMediaEncryption`.
