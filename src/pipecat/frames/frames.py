@@ -1082,6 +1082,10 @@ class LLMMessagesUpdateFrame(DataFrame):
     A frame containing a list of new LLM messages to replace the current
     context LLM messages.
 
+    A function call still in progress whose tool message the new messages
+    don't include is cancelled. To keep a call running, keep its
+    ``tool_calls`` message and its tool message.
+
     Parameters:
         messages: List of context messages to replace current context.
         run_llm: Whether the context update should be sent to the LLM.
@@ -1102,6 +1106,9 @@ class LLMMessagesTransformFrame(DataFrame):
 
     A frame containing a transform function that takes the context's current list
     of LLM messages and returns a modified list.
+
+    A function call still in progress whose tool message the transform removes
+    is cancelled, as with :class:`LLMMessagesUpdateFrame`.
 
     Parameters:
         transform: A function that takes a list of messages and returns a
