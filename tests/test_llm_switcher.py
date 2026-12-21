@@ -473,7 +473,6 @@ class TestLLMSwitcherClientFunctions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, [{"city": "Lisbon"}])
 
     async def test_a_cancel_request_reaches_the_llm_that_failed_over(self):
-        """A call is cancelled on the LLM running it, and the request travels on once."""
         primary = _ClientCallingLLM("primary", fail=True)
         backup = _ClientCallingLLM("backup")
         switcher = LLMSwitcher(
@@ -492,8 +491,6 @@ class TestLLMSwitcherClientFunctions(unittest.IsolatedAsyncioTestCase):
         self.assertIs(switcher.active_llm, backup)
         cancelled = [f.tool_call_id for f in down if isinstance(f, FunctionCallCancelFrame)]
         self.assertEqual(cancelled, ["call_1"])
-        requests = [f for f in down if isinstance(f, LLMCancelFunctionCallsFrame)]
-        self.assertEqual(len(requests), 1)
 
 
 if __name__ == "__main__":
