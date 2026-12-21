@@ -122,7 +122,7 @@ class _FakeSession:
             raise RuntimeError("connect failed")
         server.initializes += 1
 
-    async def list_tools(self):
+    async def list_tools(self, cursor=None):
         return SimpleNamespace(tools=self._server.tools)
 
     async def call_tool(self, name, arguments=None):
@@ -299,6 +299,28 @@ class MCPClientTestBase(unittest.IsolatedAsyncioTestCase):
         )
         await schema.handler(params)
         return params.result_callback
+
+
+class TestListToolsPagination(MCPClientTestBase):
+    """tools/list pages are followed through next_cursor."""
+
+    async def test_list_tools_follows_next_cursor(self):
+        client, _ = self._make_client([_tool("unused")])
+
+        class _PagedSession:
+            async def list_tools(self, cursor=None):
+                if cursor is None:
+                    return SimpleNamespace(
+                        tools=[_tool("tool_a"), _tool("tool_b")], nextCursor="page-2"
+                    )
+                if cursor == "page-2":
+                    return SimpleNamespace(tools=[_tool("tool_c")], nextCursor=None)
+                raise AssertionError(f"unexpected cursor {cursor!r}")
+
+        schema = await client._list_tools_helper(_PagedSession())
+        self.assertEqual(
+            [tool.name for tool in schema.standard_tools], ["tool_a", "tool_b", "tool_c"]
+        )
 
 
 class TestTools(MCPClientTestBase):
