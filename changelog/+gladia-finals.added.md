@@ -1,0 +1,1 @@
+- Added `finals` to `GladiaSTTService.Settings`, Gladia's choice of what closes a final transcript: the end of the speaker's turn, the end of a sentence, either of the two, or the endpointing silence alone.

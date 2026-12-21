@@ -214,6 +214,11 @@ class GladiaSTTSettings(STTSettings):
         custom_metadata: Additional metadata to include with requests.
         endpointing: Silence duration in seconds to mark end of speech.
         maximum_duration_without_endpointing: Maximum utterance duration without silence.
+        finals: What closes a final transcript: ``"end_of_turn"`` (the end of the
+            speaker's turn), ``"sentence"`` (the end of a sentence),
+            ``"sentence_or_end_of_turn"`` (the first of the two) or
+            ``"endpointing"`` (the ``endpointing`` silence alone). ``None``
+            leaves Gladia's own behavior, which closes finals on the silence.
         pre_processing: Audio pre-processing options.
         realtime_processing: Real-time processing features.
         messages_config: WebSocket message filtering options.
@@ -238,6 +243,11 @@ class GladiaSTTSettings(STTSettings):
     maximum_duration_without_endpointing: int | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+    finals: (
+        Literal["end_of_turn", "sentence_or_end_of_turn", "sentence", "endpointing"]
+        | None
+        | NotGiven
+    ) = field(default_factory=lambda: NOT_GIVEN)
     pre_processing: PreProcessingConfig | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     realtime_processing: RealtimeProcessingConfig | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
@@ -343,6 +353,7 @@ class GladiaSTTService(WebsocketSTTService):
             custom_metadata=None,
             endpointing=None,
             maximum_duration_without_endpointing=5,
+            finals=None,
             pre_processing=None,
             realtime_processing=None,
             messages_config=None,
@@ -493,6 +504,8 @@ class GladiaSTTService(WebsocketSTTService):
             settings["maximum_duration_without_endpointing"] = (
                 s.maximum_duration_without_endpointing
             )
+        if s.finals:
+            settings["finals"] = s.finals
 
         # Add language configuration
         language_config = assert_given(s.language_config)
