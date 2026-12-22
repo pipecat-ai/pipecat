@@ -415,6 +415,14 @@ class ServiceRegistry:
             include_params=["api_key"],
         ),
         ServiceDefinition(
+            value="inworld_stt",
+            label="Inworld",
+            package="pipecat-ai[inworld]",
+            class_name=["InworldSTTService"],
+            env_prefix="INWORLD",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
             value="meta_stt",
             label="Meta",
             package="pipecat-ai[meta]",

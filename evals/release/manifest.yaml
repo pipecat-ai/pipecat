@@ -502,6 +502,11 @@ suite:
       data: {stt: deepgram}
     scenarios: [scripted/speaker_diarization]
   - bot: features/features-speaker-diarization.py
+    name: speaker-diarization/inworld
+    runner_body:
+      data: {stt: inworld}
+    scenarios: [scripted/speaker_diarization]
+  - bot: features/features-speaker-diarization.py
     name: speaker-diarization/meta
     runner_body:
       data: {stt: meta}
