@@ -253,7 +253,8 @@ class WebsocketService(ABC):
         # True while the receive loop runs. The loop owns the connection then:
         # a dropped one is the loop's to reopen.
         self._receive_loop_active: bool = False
-        # Set when the receive loop finishes a reconnect or exits.
+        # Set when the receive loop finishes a reconnect or exits, and when the
+        # connection is replaced.
         self._receive_loop_settled = asyncio.Event()
         self._disconnecting: bool = False
         # Rapid failure detection: when a server accepts the WebSocket handshake
