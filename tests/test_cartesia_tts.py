@@ -19,6 +19,7 @@ from pipecat.expressive.expression import DeliveryScope
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     AggregatedTextProgressFrame,
+    ErrorFrame,
     Frame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -61,10 +62,13 @@ class FakeCartesiaWebsocket:
     in ``flushes``, then ``done``.
     """
 
-    def __init__(self, requests: list[dict], flushes: list[list[dict]]):
+    def __init__(
+        self, requests: list[dict], flushes: list[list[dict]], connection_error: dict | None = None
+    ):
         self.state = State.OPEN
         self._requests = requests
         self._flushes = flushes
+        self._connection_error = connection_error
         self._incoming: asyncio.Queue[str] = asyncio.Queue()
 
     def _feed(self, message: dict):
@@ -75,6 +79,9 @@ class FakeCartesiaWebsocket:
         self._requests.append(message)
         context_id = message["context_id"]
         if message.get("transcript"):
+            if self._connection_error is not None:
+                self._feed(self._connection_error)
+                return
             audio = base64.b64encode(AUDIO).decode()
             self._feed({"type": "chunk", "context_id": context_id, "data": audio})
         elif message.get("continue") is False:
@@ -95,13 +102,19 @@ class FakeCartesiaWebsocket:
 class FakeCartesia:
     """Stands in for Cartesia's websocket API and records the requests."""
 
-    def __init__(self, monkeypatch, flushes: list[list[dict]] | None = None):
+    def __init__(
+        self,
+        monkeypatch,
+        flushes: list[list[dict]] | None = None,
+        connection_error: dict | None = None,
+    ):
         self.requests: list[dict] = []
         self._flushes = list(flushes or [])
+        self._connection_error = connection_error
         monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", self.connect)
 
     async def connect(self, uri: str, **kwargs):
-        return FakeCartesiaWebsocket(self.requests, self._flushes)
+        return FakeCartesiaWebsocket(self.requests, self._flushes, self._connection_error)
 
     @property
     def transcripts(self) -> list[dict]:
@@ -198,6 +211,22 @@ async def _request_payload(
 )
 def test_language_to_cartesia_language_keeps_supported_locales(language, expected):
     assert language_to_cartesia_language(language) == expected
+
+
+@pytest.mark.asyncio
+async def test_connection_error_without_context_id_pushes_an_error_frame(monkeypatch):
+    FakeCartesia(
+        monkeypatch,
+        connection_error={"type": "error", "status_code": 401, "error": "Invalid API key"},
+    )
+    service = CartesiaTTSService(
+        api_key="test",
+        sample_rate=24000,
+        settings=CartesiaTTSService.Settings(voice="voice", language="en"),
+    )
+    _, up = await _run(service, [*_reply("Hello"), SleepFrame(sleep=0.3)])
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert any("Invalid API key" in e.error for e in errors)
 
 
 @pytest.mark.asyncio

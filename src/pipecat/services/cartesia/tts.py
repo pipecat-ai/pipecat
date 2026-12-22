@@ -773,9 +773,20 @@ class CartesiaTTSService(WebsocketTTSService):
     async def _process_messages(self):
         async for message in self._get_websocket():
             msg = json.loads(message)
-            if not msg or not self.audio_context_available(msg["context_id"]):
+            if not msg:
                 continue
-            ctx_id = msg["context_id"]
+            ctx_id = msg.get("context_id")
+            if msg.get("type") == "error":
+                # Connection-level errors (auth, rate limit) carry no
+                # context_id; report them instead of dropping or crashing.
+                if ctx_id and self.audio_context_available(ctx_id):
+                    await self.push_frame(TTSStoppedFrame(context_id=ctx_id))
+                await self.stop_all_metrics()
+                await self.push_error(error_msg=f"Error: {msg}")
+                self.reset_active_audio_context()
+                continue
+            if not ctx_id or not self.audio_context_available(ctx_id):
+                continue
             if msg["type"] == "done":
                 await self.stop_ttfb_metrics()
                 await self.append_to_audio_context(ctx_id, TTSStoppedFrame(context_id=ctx_id))
@@ -806,11 +817,6 @@ class CartesiaTTSService(WebsocketTTSService):
                     context_id=ctx_id,
                 )
                 await self.append_to_audio_context(ctx_id, frame)
-            elif msg["type"] == "error":
-                await self.push_frame(TTSStoppedFrame(context_id=ctx_id))
-                await self.stop_all_metrics()
-                await self.push_error(error_msg=f"Error: {msg}")
-                self.reset_active_audio_context()
             elif msg["type"] == "flush_done":
                 # Cartesia emits flush_done as a per-transcript boundary marker
                 # within a context (e.g. when max_buffer_delay_ms=0 causes the
