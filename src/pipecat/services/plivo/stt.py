@@ -7,12 +7,11 @@
 """Plivo speech-to-text services, for Mayna, Plivo's STT model."""
 
 import asyncio
-import copy
 import json
 import re
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 from urllib.parse import urlencode
 
 import aiohttp
@@ -37,7 +36,7 @@ from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
-from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 USER_AGENT = f"pipecat/{pipecat_version()}"
 
@@ -128,25 +127,39 @@ def _frame_language(code: Language | str | None) -> Language | None:
         return None
 
 
+def _language_codes(languages: list[Language]) -> list[str]:
+    """Return the Plivo codes of a language list, each once.
+
+    A string that is not a Language is sent as it is. Raises ValueError for more codes than
+    the API takes.
+    """
+    codes = []
+    for language in languages:
+        try:
+            code = language_to_plivo_language(Language(language))
+        except ValueError:
+            code = str(language)
+        if code not in codes:  # EN and EN_US are both "en"
+            codes.append(code)
+    if len(codes) > 4:
+        raise ValueError(f"Plivo takes up to 4 languages, not {len(codes)}: {codes}")
+    return codes
+
+
 def _language_params(settings: PlivoSTTSettings) -> dict[str, str | None]:
     languages = assert_given(settings.languages)
     if not languages:
         return {"language": assert_given(settings.language)}
-    # EN and EN_US are both "en"
-    codes = list(dict.fromkeys(language_to_plivo_language(Language(code)) for code in languages))
-    if len(codes) > 4:
-        raise ValueError(f"Plivo takes up to 4 languages, not {len(codes)}: {codes}")
-    return {"language": "multi", "languages": ",".join(codes)}
+    return {"language": "multi", "languages": ",".join(_language_codes(languages))}
 
 
-def _bad_update(settings: PlivoSTTSettings, delta: STTSettings) -> ValueError | None:
+def _bad_update(delta: STTSettings) -> ValueError | None:
     """Return the error of a delta with a language list the API refuses."""
-    trial = copy.deepcopy(settings)
-    trial.apply_update(cast(PlivoSTTSettings, delta))
-    try:
-        _language_params(trial)
-    except ValueError as e:
-        return e
+    if isinstance(delta, PlivoSTTSettings) and is_given(delta.languages) and delta.languages:
+        try:
+            _language_codes(delta.languages)
+        except ValueError as e:
+            return e
     return None
 
 
@@ -258,7 +271,7 @@ class PlivoSTTService(WebsocketSTTService):
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta. Every setting is in the connection, so it reconnects."""
-        if error := _bad_update(self._settings, delta):
+        if error := _bad_update(delta):
             await self.push_error(error_msg=f"Plivo settings not applied: {error}", exception=error)
             return {}
         changed = await super()._update_settings(delta)
@@ -459,7 +472,7 @@ class PlivoHttpSTTService(SegmentedSTTService):
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta, unless the API refuses its language list."""
-        if error := _bad_update(self._settings, delta):
+        if error := _bad_update(delta):
             await self.push_error(error_msg=f"Plivo settings not applied: {error}", exception=error)
             return {}
         return await super()._update_settings(delta)

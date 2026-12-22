@@ -433,6 +433,13 @@ async def test_a_language_list_sends_each_code_once_and_up_to_four(connects):
 
 
 @pytest.mark.asyncio
+async def test_a_language_pipecat_does_not_know_is_sent_as_it_is(connects):
+    await _run(_service(settings=PlivoSTTService.Settings(languages=[Language.EN, "new-code"])))
+
+    assert _query(connects)["languages"] == ["en,new-code"]
+
+
+@pytest.mark.asyncio
 async def test_a_bad_language_update_is_refused_and_the_old_settings_stay(connects):
     delta = PlivoSTTService.Settings(language=Language.HI, languages=FIVE_LANGUAGES)
 
