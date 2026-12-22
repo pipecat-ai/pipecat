@@ -97,7 +97,7 @@ class TwilioFrameSerializer(FrameSerializer):
         twilio_sample_rate: int | None = None
         sample_rate: int | None = None
         auto_hang_up: bool = True
-        hang_up_timeout_secs: float = Field(default=10.0, gt=0)
+        hang_up_timeout_secs: float = Field(default=10.0, gt=0, allow_inf_nan=False)
 
         @model_validator(mode="before")
         @classmethod

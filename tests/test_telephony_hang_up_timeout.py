@@ -129,8 +129,8 @@ def test_hang_up_is_bounded_by_default(serializer):
 @pytest.mark.parametrize(
     "serializer", [TwilioFrameSerializer, TelnyxFrameSerializer, PlivoFrameSerializer]
 )
-@pytest.mark.parametrize("timeout", [0, -1])
-def test_hang_up_timeout_cannot_be_turned_off(serializer, timeout):
-    """aiohttp reads a total of zero or less as no limit at all."""
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
+def test_hang_up_timeout_must_be_a_positive_number(serializer, timeout):
+    """aiohttp reads zero or less as no limit, and raises on an infinite one."""
     with pytest.raises(ValidationError):
         serializer.InputParams(hang_up_timeout_secs=timeout)

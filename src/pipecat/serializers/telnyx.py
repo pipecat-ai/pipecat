@@ -74,7 +74,7 @@ class TelnyxFrameSerializer(FrameSerializer):
         inbound_encoding: str = "PCMU"
         outbound_encoding: str = "PCMU"
         auto_hang_up: bool = True
-        hang_up_timeout_secs: float = Field(default=10.0, gt=0)
+        hang_up_timeout_secs: float = Field(default=10.0, gt=0, allow_inf_nan=False)
 
         @model_validator(mode="before")
         @classmethod
