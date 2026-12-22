@@ -369,6 +369,18 @@ async def test_a_bad_message_does_not_end_the_connection(connects):
 
 
 @pytest.mark.asyncio
+async def test_a_message_that_cannot_be_handled_is_reported_and_keeps_the_connection(connects):
+    malformed = {"type": "Results", "is_final": True, "channel": "not an object"}
+    connects.outcomes = [_FakeSocket(malformed, _results("after"))]
+
+    down, up = await _run(_service())
+
+    assert [f.text for f in _types(down, TranscriptionFrame)] == ["after"]
+    assert "Error handling message" in _errors(down + up)[0]
+    assert len(connects) == 1
+
+
+@pytest.mark.asyncio
 async def test_server_error_is_reported(connects):
     error = {"type": "error", "code": "invalid_request", "message": "bad audio"}
     connects.outcomes = [_FakeSocket(error)]

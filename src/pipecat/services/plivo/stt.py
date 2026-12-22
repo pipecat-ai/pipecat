@@ -351,8 +351,12 @@ class PlivoSTTService(WebsocketSTTService):
                 except ValueError:
                     logger.warning(f"{self}: Plivo sent a message that is not JSON")
                     continue
-                if isinstance(data, dict):
+                if not isinstance(data, dict):
+                    continue
+                try:
                     await self._handle_message(data)
+                except Exception as e:
+                    await self.push_error(error_msg=f"Error handling message: {e}", exception=e)
         except ConnectionClosedError as e:
             # 1008 refuses the request: a new connection is refused too.
             if e.rcvd and e.rcvd.code == 1008:
