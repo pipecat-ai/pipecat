@@ -1919,6 +1919,7 @@ def test_error_message_handling():
     "code,category",
     [
         (1008, ErrorCategory.AUTHENTICATION),
+        (1011, ErrorCategory.SERVER),
         (3006, ErrorCategory.INVALID_REQUEST),
         (3007, ErrorCategory.INVALID_REQUEST),
         (3009, ErrorCategory.RATE_LIMIT),
@@ -1932,6 +1933,45 @@ def test_error_message_category(code, category):
     assert len(errors) == 1
     assert errors[0].error.endswith(f"AssemblyAI STT error [{code}]: x")
     assert errors[0].category == category
+
+
+def test_1008_rate_limit_error_is_retryable():
+    """AssemblyAI reuses 1008 for per-minute session-start rate limits."""
+    service = AssemblyAISTTService(api_key="test-key")
+
+    errors = _errors(
+        service,
+        {
+            "type": "Error",
+            "error_code": 1008,
+            "error": "Unauthorized Connection: Too many concurrent sessions",
+        },
+    )
+
+    assert len(errors) == 1
+    assert errors[0].error.endswith(
+        "AssemblyAI STT error [1008]: Unauthorized Connection: Too many concurrent sessions"
+    )
+    assert errors[0].category == ErrorCategory.RATE_LIMIT
+    assert service.is_usable
+
+
+def test_1008_auth_error_marks_service_unusable():
+    """Credential and account 1008 errors remain permanent authentication failures."""
+    service = AssemblyAISTTService(api_key="test-key")
+
+    errors = _errors(
+        service,
+        {
+            "type": "Error",
+            "error_code": 1008,
+            "error": "Unauthorized Connection: Invalid API key",
+        },
+    )
+
+    assert len(errors) == 1
+    assert errors[0].category == ErrorCategory.AUTHENTICATION
+    assert not service.is_usable
 
 
 def test_error_message_without_error_code():
