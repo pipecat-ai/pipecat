@@ -19,6 +19,7 @@ import shutil
 import sys
 import time
 import traceback
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -31,6 +32,17 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
+from pipecat.evals import authoring as eval_authoring
+from pipecat.evals.authoring import (
+    KINDS,
+    DraftError,
+    config_blocks,
+    conversation_turns,
+    draft_scenario_file,
+    drafting_llm,
+    load_conversation,
+    repro_path,
+)
 from pipecat.evals.results import (
     EvalProgress,
     EvalScriptResult,
@@ -534,6 +546,157 @@ def run(
         runs, Path(logs_dir).resolve(), time.monotonic() - started, dashboard_shown
     )
     raise typer.Exit(code=exit_code)
+
+
+#
+# `pipecat eval convert` — draft a scenario file from a conversation recording.
+#
+
+
+def _convert_conversation_json(
+    conversation: Path,
+    output: Path,
+    *,
+    kinds: Sequence[str] = ("scripted",),
+    focus: str | None = None,
+    judge_config: Path | None = None,
+    check: bool = True,
+    conversation_hint: str = "CONVERSATION",
+) -> None:
+    """Draft ``output`` from a conversation recording, validate it, and print follow-up commands.
+
+    Exits 1 when drafting fails or the draft does not load; drafting failure
+    writes no file.
+    """
+    if any(kind not in KINDS for kind in kinds):
+        raise typer.BadParameter(f"each must be one of {', '.join(KINDS)}", param_hint="--kind")
+    try:
+        conversation_turns(load_conversation(conversation))
+    except (ValueError, OSError) as e:
+        raise typer.BadParameter(str(e), param_hint=conversation_hint)
+    try:
+        llm = drafting_llm(judge_config)
+        blocks = config_blocks(judge_config)
+    except (ValueError, OSError, ImportError, AttributeError) as e:
+        raise typer.BadParameter(str(e), param_hint="--judge-config")
+
+    try:
+        written = asyncio.run(
+            draft_scenario_file(
+                conversation,
+                output,
+                kinds=kinds,
+                focus=focus,
+                llm=llm,
+                judge=blocks.get("judge"),
+                check_recording=check,
+                blocks=blocks,
+            )
+        )
+    except DraftError as e:
+        print(f"Drafting failed, no file written: {e}")
+        raise typer.Exit(code=1)
+
+    try:
+        loaded = EvalScenarioFile.load(written)
+    except ValueError as e:
+        print(f"Wrote {written}, but it does not load: {e}")
+        raise typer.Exit(code=1)
+    print(f"Wrote {written}: {', '.join(scenario.name for scenario in loaded)}")
+    review = [
+        line.removeprefix("# REVIEW: ")
+        for line in written.read_text(encoding="utf-8").splitlines()
+        if line.startswith("# REVIEW: ")
+    ]
+    if review:
+        print("\nThe draft still fails these checks (noted at the top of the file):")
+        for note in review:
+            print(f"  - {note}")
+    print()
+    print("Review every drafted assertion, then run a bot against it:")
+    print(f"  $EDITOR {written}")
+    print(f"  pipecat eval run {written} --bot-url ws://localhost:7860/ws")
+
+
+@eval_app.command("convert")
+def convert_cmd(
+    conversation: Path = typer.Argument(
+        ...,
+        help="Conversation recording to draft from: a run's <stem>.conversation.json, or the "
+        "same format saved from a real call.",
+    ),
+    output: Path = typer.Option(
+        None,
+        "-o",
+        "--output",
+        help="Scenario YAML file to write (default: <stem>.repro.yaml beside the recording).",
+    ),
+    kind: list[str] = typer.Option(
+        None,
+        "--kind",
+        help="Scenario kind to draft: scripted (replay the user's turns) or simulation "
+        "(persona, goal, success). Repeat the flag to draft both into one file "
+        "(default: scripted).",
+    ),
+    focus: str = typer.Option(
+        None, "--focus", help="What went wrong in the conversation; steers the drafted assertions."
+    ),
+    judge_config: Path = typer.Option(
+        None,
+        "--judge-config",
+        help="Scenario file whose judge.eval block (its explainer, when set) drafts the "
+        "assertions and whose judge checks them; its judge:, user: and simulator: blocks "
+        "go into the drafted file, so it runs with them (default: the default judge's "
+        "local Ollama model, reasoning on, and no blocks).",
+    ),
+    no_check: bool = typer.Option(
+        False,
+        "--no-check",
+        help="Skip judging the recording against a simulation draft (with --focus the "
+        "recording must fail the drafted success; without, pass it), which redrafts one "
+        "that doesn't. Saves the judge calls.",
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help="Show drafting detail from the start: the LLM's raw answers and warnings. "
+        "Retried attempts show it regardless.",
+    ),
+) -> None:
+    """Convert a conversation recording into a scenario file.
+
+    A scripted draft replays the user's turns verbatim, expects each call the
+    bot made, and carries an LLM-drafted ``eval:`` criterion per bot reply. A
+    simulation draft gets an LLM-drafted persona, goal, success and metrics,
+    checked before it's written: the persona must carry every detail the
+    caller gave that the bot used, and the recording is judged against it (with
+    --judge-config's judge) and must fail it with --focus, pass it without. A
+    draft failing a check is redrafted with the reason; one still failing is
+    written with the problem noted at its top. Review every drafted assertion
+    before first run. Exits 1 when drafting fails, writing no file.
+    """
+    if output is None:
+        output = repro_path(conversation)
+        if output.exists():
+            raise typer.BadParameter(
+                f"{output} already exists; draft to another path with -o <path>.",
+                param_hint="-o",
+            )
+    logger.remove()
+    if verbose:
+        logger.add(sys.stderr, level="DEBUG")
+    else:
+        # Retried draft attempts run loud: first failure turns debug logging on.
+        eval_authoring.on_first_retry = lambda: logger.add(sys.stderr, level="DEBUG")
+    _convert_conversation_json(
+        conversation,
+        output,
+        kinds=tuple(dict.fromkeys(kind)) if kind else ("scripted",),
+        focus=focus,
+        judge_config=judge_config,
+        check=not no_check,
+    )
 
 
 #
