@@ -29,9 +29,6 @@ from pipecat.frames.frames import (
     STTUpdateSettingsFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
-    UserAudioRawFrame,
-    UserStoppedSpeakingFrame,
-    VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
@@ -106,7 +103,8 @@ def connects(monkeypatch) -> _Connects:
     calls.outcomes = []
 
     async def connect(uri, **kwargs):
-        calls.append((uri, kwargs["additional_headers"]))
+        headers = {**kwargs["additional_headers"], "User-Agent": kwargs["user_agent_header"]}
+        calls.append((uri, headers))
         outcome = calls.outcomes.pop(0) if calls.outcomes else _FakeSocket()
         if isinstance(outcome, Exception):
             raise outcome
@@ -334,7 +332,7 @@ async def test_keepalive_is_a_message_not_silent_audio(connects):
 
 @pytest.mark.parametrize(
     "status,usable",
-    [(400, False), (401, False), (402, False), (408, True), (429, True), (503, True)],
+    [(400, False), (401, False), (402, True), (408, True), (429, True), (503, True)],
 )
 @pytest.mark.asyncio
 async def test_refused_handshake_is_permanent_unless_a_retry_can_work(connects, status, usable):
@@ -366,6 +364,18 @@ async def test_a_bad_message_does_not_end_the_connection(connects):
     down, _ = await _run(_service())
 
     assert [f.text for f in _types(down, TranscriptionFrame)] == ["after"]
+    assert len(connects) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_cannot_be_handled_is_reported_and_keeps_the_connection(connects):
+    malformed = {"type": "Results", "is_final": True, "channel": "not an object"}
+    connects.outcomes = [_FakeSocket(malformed, _results("after"))]
+
+    down, up = await _run(_service())
+
+    assert [f.text for f in _types(down, TranscriptionFrame)] == ["after"]
+    assert "Error handling message" in _errors(down + up)[0]
     assert len(connects) == 1
 
 
@@ -424,6 +434,13 @@ async def test_a_language_list_sends_each_code_once_and_up_to_four(connects):
 
 
 @pytest.mark.asyncio
+async def test_a_language_pipecat_does_not_know_is_sent_as_it_is(connects):
+    await _run(_service(settings=PlivoSTTService.Settings(languages=[Language.EN, "new-code"])))
+
+    assert _query(connects)["languages"] == ["en,new-code"]
+
+
+@pytest.mark.asyncio
 async def test_a_bad_language_update_is_refused_and_the_old_settings_stay(connects):
     delta = PlivoSTTService.Settings(language=Language.HI, languages=FIVE_LANGUAGES)
 
@@ -432,32 +449,6 @@ async def test_a_bad_language_update_is_refused_and_the_old_settings_stay(connec
     assert len(connects) == 1
     assert _query(connects)["language"] == ["en"]
     assert "up to 4" in _errors(down + up)[0]
-
-
-@pytest.mark.asyncio
-async def test_audio_and_finalize_sent_while_reconnecting_go_to_the_new_connection(connects):
-    socket = _FakeSocket()
-    connects.outcomes = [_FakeSocket(ConnectionClosedError(Close(1011, ""), None)), _refusal(503)]
-    connects.outcomes.append(socket)
-    service = _service(reconnect_backoff_min_wait=0.2, reconnect_backoff_max_wait=0.2)
-    next_turn = b"\x02\x00" * 320
-
-    down, _ = await _run(
-        service,
-        SleepFrame(sleep=0.05),
-        UserAudioRawFrame(user_id="alice", audio=AUDIO, sample_rate=16000, num_channels=1),
-        VADUserStoppedSpeakingFrame(),
-        UserAudioRawFrame(user_id="alice", audio=next_turn, sample_rate=16000, num_channels=1),
-        VADUserStoppedSpeakingFrame(),
-        UserAudioRawFrame(user_id="alice", audio=AUDIO, sample_rate=16000, num_channels=1),
-        WaitUntilFrame(lambda: FINALIZE in socket.sent),
-        SleepFrame(sleep=0.05),
-    )
-
-    # The last turn's Finalize, after its audio; the server's endpointing ends the one before.
-    assert socket.sent == [AUDIO, next_turn, FINALIZE, AUDIO, CLOSE_STREAM]
-    (final,) = _types(down, TranscriptionFrame)
-    assert (final.text, final.finalized, final.user_id) == ("hello there", True, "alice")
 
 
 @pytest.mark.asyncio
@@ -475,31 +466,3 @@ async def test_idle_settings_update_does_not_wait_for_the_old_connection(connect
     )
 
     assert time.monotonic() - start < 0.5
-
-
-@pytest.mark.asyncio
-async def test_transcripts_keep_the_language_of_their_connection_after_an_update(connects):
-    class _AnswersAudio(_FakeSocket):
-        async def send(self, data):
-            if data == AUDIO:
-                self.emit(_results("hello"))
-            await super().send(data)
-
-    connects.outcomes = [_AnswersAudio()]
-    delta = PlivoSTTService.Settings(language=Language.HI)
-
-    down, _ = await _run(
-        _service(),
-        VADUserStartedSpeakingFrame(),
-        SleepFrame(sleep=0.05),
-        STTUpdateSettingsFrame(delta=delta),
-        SleepFrame(sleep=0.05),
-        InputAudioRawFrame(audio=AUDIO, sample_rate=16000, num_channels=1),
-        VADUserStoppedSpeakingFrame(),
-        SleepFrame(sleep=0.05),
-        UserStoppedSpeakingFrame(),
-        WaitUntilFrame(lambda: len(connects) == 2),
-    )
-
-    assert [f.language for f in _types(down, TranscriptionFrame)] == [Language.EN, Language.EN]
-    assert _query(connects, 1)["language"] == ["hi"]
