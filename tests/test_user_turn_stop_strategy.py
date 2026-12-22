@@ -612,6 +612,47 @@ class TestSpeechTimeoutUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
         self.assertTrue(should_start)
 
+    async def test_late_final_from_before_pause_does_not_short_circuit_stt_wait(self):
+        """A pre-pause final arriving after VAD start must not skip the STT wait.
+
+        The user pauses and resumes speaking; the final of the pre-pause
+        words arrives while VAD reports the resumed speech in progress. It
+        cannot cover the resumed speech, so at the next VAD stop the STT
+        safety net runs its full course instead of being short-circuited.
+        The turn ends when the resumed speech's own final arrives.
+        """
+        strategy = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=AGGREGATION_TIMEOUT)
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="test", ttfs_p99_latency=0.5))
+
+        should_start = None
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal should_start
+            should_start = True
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(
+            TranscriptionFrame(text="Hello!", user_id="cat", timestamp="", finalized=True)
+        )
+        await asyncio.sleep(0.1)
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+
+        # user_speech_timeout elapses, but the STT wait has not: the stale
+        # final must not have short-circuited it.
+        await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
+        self.assertIsNone(should_start)
+
+        # The resumed speech's own final releases the turn.
+        await strategy.process_frame(
+            TranscriptionFrame(text="Again!", user_id="cat", timestamp="", finalized=True)
+        )
+        self.assertTrue(should_start)
+
     async def test_non_finalized_waits_full_stt_timeout(self):
         """Non-finalized transcript does not short-circuit stt_timeout.
 

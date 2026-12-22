@@ -85,6 +85,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._vad_user_speaking = False
         self._vad_stopped: bool = False  # Whether VAD reported a stop this turn
         self._transcript_finalized = False
+        self._finalized_while_speaking_at: float | None = None
         self._timeout_task: asyncio.Task | None = None
         self._timeout_expired: bool = False
 
@@ -141,6 +142,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._text = ""
         self._turn_complete = False
         self._transcript_finalized = False
+        self._finalized_while_speaking_at = None
         self._timeout_expired = False
         self._vad_stopped = False
         if self._timeout_task:
@@ -246,6 +248,18 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         # wait for transcriptions.
         self._turn_complete = state == EndOfTurnState.COMPLETE
 
+        # A final that arrived while VAD reported speech, before the moment
+        # the user actually stopped, belongs to speech the user had already
+        # produced by then — it cannot cover speech that followed it. Demote
+        # it so it does not release the turn at this stop; its text stays, so
+        # the STT safety-net timer can still release the turn if no newer
+        # transcript arrives.
+        if (
+            self._finalized_while_speaking_at is not None
+            and self._finalized_while_speaking_at < frame.timestamp - frame.stop_secs
+        ):
+            self._transcript_finalized = False
+
         timeout = max(0, stt_deadline - time.time())
 
         if not self._stop_secs_warned:
@@ -312,6 +326,8 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         The confirmation arrives on the last transcript or, when the text came
         before it, as a ``TranscriptionFinalizedFrame`` of its own.
         """
+        if self._vad_user_speaking:
+            self._finalized_while_speaking_at = time.time()
         self._transcript_finalized = True
         # Trigger immediately if the turn is complete.
         await self._maybe_report_user_turn_stopped()
