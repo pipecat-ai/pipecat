@@ -40,6 +40,7 @@ from pipecat.services.llm_service import (
     FunctionCallParams,
     LLMService,
 )
+from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_mute.function_call_user_mute_strategy import FunctionCallUserMuteStrategy
 from pipecat.turns.user_stop.llm_turn_completion.llm_extension import LLMTurnCompletionLLMExtension
@@ -1293,6 +1294,17 @@ class TestSetSystemInstruction(unittest.IsolatedAsyncioTestCase):
         service.set_system_instruction("AGENT")
         await _update_settings(service, LLMSettings(system_instruction="NEW"))
         self.assertEqual(service.settings.system_instruction, "NEW")
+
+    def test_reaches_the_session_properties_of_a_realtime_service(self):
+        for instruction in ("AGENT", None):
+            with self.subTest(instruction=instruction):
+                service = OpenAIRealtimeLLMService(
+                    api_key="test",
+                    settings=OpenAIRealtimeLLMService.Settings(system_instruction="APP"),
+                )
+                service.set_system_instruction(instruction)
+                self.assertEqual(service.settings.system_instruction, instruction)
+                self.assertEqual(service.settings.session_properties.instructions, instruction)
 
 
 class TestAppendSystemInstruction(unittest.IsolatedAsyncioTestCase):

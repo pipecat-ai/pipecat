@@ -1064,7 +1064,9 @@ class LLMService(AIService, Generic[TAdapter]):
             instruction: The prompt, in place of the one the service has, or
                 None for no prompt.
         """
-        self._settings.system_instruction = instruction
+        # apply_update() also reaches settings that keep their own copy of the
+        # prompt, such as a realtime service's session properties.
+        self._settings.apply_update(type(self._settings)(system_instruction=instruction))
         self._base_system_instruction = instruction
         self._compose_system_instruction()
 
