@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 
 import aiohttp
 from loguru import logger
-from websockets.exceptions import ConnectionClosed, ConnectionClosedError, InvalidStatus
+from websockets.exceptions import ConnectionClosedError, InvalidStatus
 from websockets.protocol import State
 
 from pipecat import version as pipecat_version
@@ -283,12 +283,12 @@ class PlivoSTTService(WebsocketSTTService):
         return self._websocket is not None and self._websocket.state is State.OPEN
 
     async def _send(self, message: str | bytes):
-        """Send on the connection. The receive loop handles a lost one."""
-        try:
-            if self._websocket:
+        """Send on the connection if it is open. The receive loop reconnects a lost one."""
+        if self._websocket and self._is_open():
+            try:
                 await self._websocket.send(message)
-        except ConnectionClosed:
-            pass
+            except Exception as e:
+                logger.warning(f"{self}: send failed: {e}")
 
     async def _send_keepalive(self, silence: bytes):
         await self._send(json.dumps({"type": "KeepAlive"}))
@@ -339,12 +339,17 @@ class PlivoSTTService(WebsocketSTTService):
             await self._call_event_handler("on_connection_error", error)
 
     async def _disconnect_websocket(self):
+        websocket = self._websocket
         try:
-            if self._websocket:
+            if websocket:
                 logger.debug(f"{self}: Disconnecting from Plivo")
-                await self._websocket.close()
+                await websocket.close()
+        except Exception as e:
+            await self.push_error(error_msg=f"Error closing websocket: {e}", exception=e)
         finally:
-            self._websocket = None
+            # Only clear if no concurrent _connect has already replaced it.
+            if self._websocket is websocket:
+                self._websocket = None
             await self._call_event_handler("on_disconnected")
 
     async def _receive_messages(self):
