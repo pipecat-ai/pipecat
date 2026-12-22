@@ -105,9 +105,8 @@ async def save_conversation(params: FunctionCallParams):
     )
     try:
         with open(filename, "w") as file:
-            messages = params.context.get_messages()
-            # remove the last message (the instruction to save the context)
-            messages.pop()
+            # Leave out the last message, which is the request to save.
+            messages = params.context.get_messages()[:-1]
             json.dump(messages, file, indent=2)
         await params.result_callback({"success": True})
     except Exception as e:

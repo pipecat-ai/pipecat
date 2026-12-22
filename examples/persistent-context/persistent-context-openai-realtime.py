@@ -25,7 +25,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.realtime.events import (
     AudioConfiguration,
@@ -82,9 +81,11 @@ async def save_conversation(params: FunctionCallParams):
     )
     try:
         with open(filename, "w") as file:
-            messages = params.context.get_messages()
-            # remove the last message, which is the instruction we just gave to save the conversation
-            messages.pop()
+            messages = list(params.context.get_messages())
+            # Leave out the user's request to save. It may not be in the context yet, in
+            # which case the last message is the bot's previous reply, which we keep.
+            if messages and messages[-1]["role"] == "user":
+                messages.pop()
             json.dump(messages, file, indent=2)
         await params.result_callback({"success": True})
     except Exception as e:
@@ -119,8 +120,6 @@ async def load_conversation(params: FunctionCallParams, filename: str):
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
-
-    stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
 
     llm = OpenAIRealtimeLLMService(
         api_key=os.environ["OPENAI_API_KEY"],
@@ -171,7 +170,6 @@ Remember, your responses should be short. Just one or two sentences, usually."""
     pipeline = Pipeline(
         [
             transport.input(),  # Transport user input
-            stt,  # STT
             user_aggregator,
             llm,  # LLM
             transport.output(),  # Transport bot output

@@ -82,9 +82,11 @@ async def save_conversation(params: FunctionCallParams):
     )
     try:
         with open(filename, "w") as file:
-            messages = params.context.get_messages()
-            # Remove the last message (the save instruction)
-            messages.pop()
+            messages = list(params.context.get_messages())
+            # Leave out the user's request to save. It may not be in the context yet, in
+            # which case the last message is the bot's previous reply, which we keep.
+            if messages and messages[-1]["role"] == "user":
+                messages.pop()
             json.dump(messages, file, indent=2)
         await params.result_callback({"success": True})
     except Exception as e:
