@@ -216,10 +216,7 @@ class PlivoSTTService(WebsocketSTTService):
         )
 
         self._url = f"{base_url}/v1/Account/{auth_id}/STT/Realtime/"
-        self._headers = {
-            "Authorization": aiohttp.encode_basic_auth(auth_id, auth_token),
-            "User-Agent": USER_AGENT,
-        }
+        self._headers = {"Authorization": aiohttp.encode_basic_auth(auth_id, auth_token)}
         self._receive_task = None
 
     def can_generate_metrics(self) -> bool:
@@ -326,7 +323,9 @@ class PlivoSTTService(WebsocketSTTService):
             }
             query = urlencode({k: v for k, v in params.items() if v is not None})
             self._websocket = await self._websocket_connect(
-                f"{self._url}?{query}", additional_headers=self._headers
+                f"{self._url}?{query}",
+                additional_headers=self._headers,
+                user_agent_header=USER_AGENT,
             )
             await self._call_event_handler("on_connected")
         except Exception as e:

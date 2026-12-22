@@ -103,7 +103,8 @@ def connects(monkeypatch) -> _Connects:
     calls.outcomes = []
 
     async def connect(uri, **kwargs):
-        calls.append((uri, kwargs["additional_headers"]))
+        headers = {**kwargs["additional_headers"], "User-Agent": kwargs["user_agent_header"]}
+        calls.append((uri, headers))
         outcome = calls.outcomes.pop(0) if calls.outcomes else _FakeSocket()
         if isinstance(outcome, Exception):
             raise outcome
