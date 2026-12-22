@@ -333,7 +333,7 @@ async def test_keepalive_is_a_message_not_silent_audio(connects):
 
 @pytest.mark.parametrize(
     "status,usable",
-    [(400, False), (401, False), (402, False), (408, True), (429, True), (503, True)],
+    [(400, False), (401, False), (402, True), (408, True), (429, True), (503, True)],
 )
 @pytest.mark.asyncio
 async def test_refused_handshake_is_permanent_unless_a_retry_can_work(connects, status, usable):

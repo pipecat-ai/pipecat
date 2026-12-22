@@ -34,7 +34,7 @@ from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import PLIVO_TTFS_P99
 from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
-from pipecat.utils.errors import classify_http_status_code
+from pipecat.utils.errors import ErrorCategory, classify_http_status_code
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
@@ -326,18 +326,10 @@ class PlivoSTTService(WebsocketSTTService):
         except Exception as e:
             self._websocket = None
             error = f"{e}"
-            refused = False
-            if isinstance(e, InvalidStatus):
-                status = e.response.status_code
-                if e.response.body:
-                    error += f": {e.response.body.decode(errors='replace')}"
-                # A refused request is refused again, but not a timeout or rate limit.
-                refused = 400 <= status < 500 and status not in (408, 429)
-            await self.push_error(
-                error_msg=f"Error connecting to Plivo: {error}",
-                exception=e,
-                force_treat_as_permanent=refused,
-            )
+            # A refused handshake carries its reason in its body.
+            if isinstance(e, InvalidStatus) and e.response.body:
+                error += f": {e.response.body.decode(errors='replace')}"
+            await self.push_error(error_msg=f"Error connecting to Plivo: {error}", exception=e)
             await self._call_event_handler("on_connection_error", error)
 
     async def _disconnect_websocket(self):
@@ -367,7 +359,7 @@ class PlivoSTTService(WebsocketSTTService):
                 await self.push_error(
                     error_msg=f"Plivo closed the connection: {e}",
                     exception=e,
-                    force_treat_as_permanent=True,
+                    category=ErrorCategory.INVALID_REQUEST,
                 )
             raise
 
