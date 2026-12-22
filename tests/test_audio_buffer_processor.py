@@ -35,7 +35,11 @@ from pipecat.utils.asyncio.task_manager import TaskManager
 
 
 async def _make_processor(
-    *, buffer_size: int = 0, start: bool = True, auto_start: bool = False
+    *,
+    buffer_size: int = 0,
+    start: bool = True,
+    auto_start: bool = False,
+    continuous_streams: bool = False,
 ) -> AudioBufferProcessor:
     """Create a processor ready to record.
 
@@ -51,6 +55,7 @@ async def _make_processor(
         num_channels=2,
         buffer_size=buffer_size,
         auto_start_recording=auto_start,
+        continuous_streams=continuous_streams,
     )
 
     task_manager = TaskManager()
@@ -418,6 +423,45 @@ class _GapTestCase(unittest.IsolatedAsyncioTestCase):
     async def _send_at(self, mock_time, at: float, send, *args):
         mock_time.monotonic.return_value = at
         await send(*args)
+
+
+class TestContinuousStreams(_GapTestCase):
+    async def test_bursts_preserve_only_initial_offset(self):
+        p = await _make_processor(continuous_streams=True)
+        self.addAsyncCleanup(p.cleanup)
+        with patch("pipecat.processors.audio.audio_buffer_processor.time") as clock:
+            await self._send_at(clock, 1, self._send_bot_frame, p)
+            await self._send_at(clock, 1 + 1 / 16000, self._send_user_frame, p)
+            await self._send_at(clock, 3, self._send_user_frame, p)
+            await self._send_at(clock, 4, self._send_bot_frame, p)
+            user, bot = await _capture_track_audio(p)
+        self.assertEqual(len(user), 10)
+        self.assertEqual(user, bytes(2) + self.USER_AUDIO * 2)
+        self.assertEqual(bot, self.BOT_AUDIO * 2 + bytes(2))
+
+    async def test_chunks_retain_pending_samples_and_pad_only_at_stop(self):
+        p = await _make_processor(buffer_size=4, continuous_streams=True)
+        chunks = []
+
+        async def capture(_, user, bot, rate, channels):
+            chunks.append((user, bot))
+
+        p.add_event_handler("on_track_audio_data", capture)
+        with patch("pipecat.processors.audio.audio_buffer_processor.time") as clock:
+            clock.monotonic.return_value = 1
+            await self._send_user_frame(p, self.USER_AUDIO * 2 + b"ab")
+            self.assertTrue(p.has_audio())
+            await self._send_bot_frame(p, self.BOT_AUDIO[:2])
+            clock.monotonic.return_value = 2
+            await self._send_bot_frame(p, self.BOT_AUDIO[2:] + self.BOT_AUDIO)
+            self.assertTrue(p.has_audio())
+            await p.stop_recording()
+        await p.cleanup()
+        self.assertEqual(chunks, [(self.USER_AUDIO, self.BOT_AUDIO)] * 2 + [(b"ab", bytes(2))])
+
+    def test_chunk_size_requires_whole_samples(self):
+        with self.assertRaises(ValueError):
+            AudioBufferProcessor(continuous_streams=True, buffer_size=3)
 
 
 class TestMuteGapSilenceInsertion(_GapTestCase):
