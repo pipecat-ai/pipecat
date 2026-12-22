@@ -340,7 +340,11 @@ class SyncParallelPipeline(BasePipeline):
             if isinstance(frame, EndFrame):
                 sentinel = EndFrame
             else:
-                await processor.process_frame(SyncFrame(), direction)
+                # An interruption doesn't stop the wait for an uninterruptible
+                # frame, so it must not drop the SyncFrame that ends it.
+                sync_frame = SyncFrame()
+                sync_frame.interruptible = frame.interruptible
+                await processor.process_frame(sync_frame, direction)
                 sentinel = SyncFrame
 
             new_frame = await queue.get()

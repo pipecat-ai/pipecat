@@ -83,6 +83,17 @@ class SpeakProcessor(FrameProcessor):
             await self.push_frame(frame, direction)
 
 
+class DelayProcessor(FrameProcessor):
+    """Passes a TextFrame on after a delay, like a service waiting for a response."""
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, TextFrame):
+            await asyncio.sleep(0.2)
+        await self.push_frame(frame, direction)
+
+
 async def end_pipeline(pipeline: SyncParallelPipeline, frames: list[Frame]) -> list[Frame]:
     """Send frames and an EndFrame through the pipeline and return what came out.
 
@@ -213,6 +224,29 @@ class TestSyncParallelPipeline(unittest.IsolatedAsyncioTestCase):
             spoken = [f.tag for f in frames if isinstance(f, TaggedFrame)]
             texts = [f.text for f in frames if isinstance(f, TextFrame)]
             assert (spoken, texts) == (["next"], ["next"]), (frame_order, direction)
+
+    async def test_interruption_keeps_waiting_for_uninterruptible_frame(self):
+        """An interruption doesn't stall the pipeline while an uninterruptible frame is processed."""
+        for frame_order, direction in product(FrameOrder, FrameDirection):
+            uninterruptible = TextFrame(text="uninterruptible")
+            uninterruptible.interruptible = False
+            pipeline = SyncParallelPipeline(
+                [DelayProcessor()], [IdentityFilter()], frame_order=frame_order
+            )
+            down_frames, up_frames = await run_test(
+                pipeline,
+                frames_to_send=[
+                    uninterruptible,
+                    SleepFrame(sleep=0.1),
+                    InterruptionFrame(),
+                    TextFrame(text="next"),
+                ],
+                frames_to_send_direction=direction,
+            )
+            frames = down_frames if direction == FrameDirection.DOWNSTREAM else up_frames
+
+            texts = [f.text for f in frames if isinstance(f, TextFrame)]
+            assert texts == ["uninterruptible", "next"], (frame_order, direction)
 
     async def test_system_frame_pushed_once(self):
         """A system frame comes out once, even though every pipeline passes it on."""
