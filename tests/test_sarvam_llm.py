@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import json
 import platform
 import uuid
 from types import SimpleNamespace
@@ -1009,3 +1010,67 @@ def test_sarvam_llm_session_affinity_keeps_the_callers_extra_headers():
     )
     assert params["extra_headers"] == {"X-Custom": "kept", "x-session-affinity": "conversation"}
     assert extra == {"extra_headers": {"X-Custom": "kept"}}
+
+
+async def _sent_sampling_fields(
+    settings: SarvamLLMService.Settings, *updates: SarvamLLMService.Settings
+) -> list[dict]:
+    """The sampling fields in each request body a service puts on the wire.
+
+    Sends one request, then one more after each settings update.
+    """
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        chunk = (
+            '{"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m",'
+            ' "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop"}]}'
+        )
+        return http.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {chunk}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    with answered_by("pipecat.services.openai.base_llm", handler):
+        service = SarvamLLMService(api_key="test-key", settings=settings)
+
+    frames = [LLMContextFrame(_hello())]
+    for update in updates:
+        frames += [LLMUpdateSettingsFrame(delta=update), LLMContextFrame(_hello())]
+    await run_test(service, frames_to_send=frames)
+
+    assert len(bodies) == len(updates) + 1
+    fields = ("top_k", "repetition_penalty")
+    return [{name: body[name] for name in fields if name in body} for body in bodies]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gemma4", "sarvam-105b-conversations"])
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ({"top_k": 20, "repetition_penalty": 1.1}, {"top_k": 20, "repetition_penalty": 1.1}),
+        ({"top_k": 20, "extra": {"extra_body": {"top_k": 5}}}, {"top_k": 5}),
+        ({}, {}),
+        ({"top_k": None, "repetition_penalty": None}, {}),
+    ],
+)
+async def test_sarvam_llm_sampling_fields_are_sent(model, settings, expected):
+    sent = await _sent_sampling_fields(SarvamLLMService.Settings(model=model, **settings))
+    assert sent == [expected]
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_sampling_fields_change_at_runtime():
+    sent = await _sent_sampling_fields(
+        SarvamLLMService.Settings(model="gemma4", top_k=20),
+        SarvamLLMService.Settings(top_k=5, repetition_penalty=1.1),
+        SarvamLLMService.Settings(top_k=None),
+    )
+    assert sent == [
+        {"top_k": 20},
+        {"top_k": 5, "repetition_penalty": 1.1},
+        {"repetition_penalty": 1.1},
+    ]

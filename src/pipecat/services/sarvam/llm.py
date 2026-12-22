@@ -47,6 +47,10 @@ class SarvamLLMSettings(OpenAILLMSettings):
             conversation. Defaults to a random ID per service instance, or to
             the header in ``default_headers`` when that sets one. ``None``
             turns the default off.
+        repetition_penalty: Penalty for repeating tokens. Values above 1
+            discourage repetition. Sarvam's ``/v1`` API, which serves
+            ``sarvam-105b-conversations``, accepts it and ``top_k`` but applies
+            neither.
     """
 
     wiki_grounding: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -54,6 +58,7 @@ class SarvamLLMSettings(OpenAILLMSettings):
         default_factory=lambda: NOT_GIVEN
     )
     session_affinity: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    repetition_penalty: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 # The lowest reasoning setting each model takes on Sarvam's /v2 API, sent when
@@ -151,6 +156,7 @@ class SarvamLLMService(OpenAILLMService):
             session_affinity=None
             if _SESSION_AFFINITY_HEADER in default_headers
             else str(uuid.uuid4()),
+            repetition_penalty=None,
         )
 
         # Apply settings delta (canonical API, always wins)
@@ -285,6 +291,14 @@ class SarvamLLMService(OpenAILLMService):
         max_completion_tokens = params.pop("max_completion_tokens", None)
         if isinstance(max_completion_tokens, int) and not isinstance(params.get("max_tokens"), int):
             params["max_tokens"] = max_completion_tokens
+
+        self._merge_extra_body(
+            params,
+            {
+                "top_k": self._settings.top_k,
+                "repetition_penalty": self._settings.repetition_penalty,
+            },
+        )
 
         model = self._settings.model
 
