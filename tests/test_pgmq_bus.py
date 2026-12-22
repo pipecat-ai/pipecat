@@ -24,6 +24,7 @@ from pipecat.frames.frames import TextFrame
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.workers.base_worker import BaseWorker
+from pipecat.workers.runner import WorkerRunner
 
 try:
     from pipecat.bus.network.pgmq import PgmqBus
@@ -326,6 +327,44 @@ class TestPgmqBusBroadcast(unittest.IsolatedAsyncioTestCase):
 
         # bus_b still received the message
         self.assertEqual(len(received_b), 1)
+
+
+class TestPgmqBusPeerDiscovery(unittest.IsolatedAsyncioTestCase):
+    async def test_runner_joining_during_traffic_discovers_workers(self):
+        """A runner that joins while another one is publishing learns its workers."""
+        pgmq = FakePgmq()
+
+        def create_runner(name: str) -> WorkerRunner:
+            bus = PgmqBus(pgmq=pgmq, channel="discovery", poll_interval_ms=10, max_poll_seconds=1)
+            return WorkerRunner(name=name, bus=bus, handle_sigint=False)
+
+        async def wait_for_worker(runner: WorkerRunner, worker_name: str):
+            ready = asyncio.Event()
+
+            async def on_ready(data):
+                ready.set()
+
+            await runner.registry.watch(worker_name, on_ready)
+            await asyncio.wait_for(ready.wait(), timeout=2)
+
+        runner_a = create_runner("runner_a")
+        runner_b = create_runner("runner_b")
+        await runner_a.add_workers(BaseWorker("worker_a"))
+        await runner_b.add_workers(BaseWorker("worker_b"))
+
+        tasks = [asyncio.create_task(runner_a.run(auto_end=False))]
+        try:
+            await wait_for_worker(runner_a, "worker_a")
+            # Runner A caches the peer list just before runner B creates its queue.
+            await runner_a.bus.send(BusDataMessage(source="worker_a"))
+
+            tasks.append(asyncio.create_task(runner_b.run(auto_end=False)))
+            await wait_for_worker(runner_a, "worker_b")
+            await wait_for_worker(runner_b, "worker_a")
+        finally:
+            await runner_a.cancel()
+            await runner_b.cancel()
+            await asyncio.gather(*tasks)
 
 
 async def only_queue(pgmq: FakePgmq) -> str:

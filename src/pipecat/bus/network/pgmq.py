@@ -12,7 +12,7 @@ import json
 from loguru import logger
 
 from pipecat.bus.bus import WorkerBus
-from pipecat.bus.messages import BusMessage
+from pipecat.bus.messages import BusMessage, BusWorkerRegistryMessage
 from pipecat.bus.network.pgmq_backends import (
     DirectPgmqBackend,
     PgmqBackend,
@@ -203,6 +203,12 @@ class PgmqBus(WorkerBus):
                     raw = json.dumps(msg.message).encode("utf-8")
                     bus_message = self._serializer.deserialize(raw)
                     if bus_message:
+                        # The sender may be a runner that just joined, whose queue
+                        # is missing from the cached peers. Replies must reach it.
+                        if isinstance(bus_message, BusWorkerRegistryMessage) and isinstance(
+                            self._backend, DirectPgmqBackend
+                        ):
+                            self._backend.invalidate_peers(self._channel)
                         self.on_message_received(bus_message)
                 except Exception:
                     logger.exception(f"{self}: failed to deserialize message {msg.msg_id}")

@@ -141,7 +141,8 @@ class DirectPgmqBackend:
 
     - Queue names are constructed client-side as ``{safe_channel}_{uuid12}``.
     - Peer discovery uses ``pgmq.list_queues()`` filtered by channel prefix,
-      cached for :data:`_PEER_LIST_TTL_S` seconds.
+      cached for :data:`_PEER_LIST_TTL_S` seconds or until
+      :meth:`invalidate_peers` is called.
     - Per-peer ``send`` failures are caught; the cache is invalidated and the
       fanout continues. The publish does not raise.
 
@@ -207,6 +208,14 @@ class DirectPgmqBackend:
     async def leave(self, queue: str, *, channel: str) -> None:
         """Drop the queue and invalidate the cached peer list for ``channel``."""
         await self._pgmq.drop_queue(queue)
+        self._peer_cache.pop(channel, None)
+
+    def invalidate_peers(self, channel: str) -> None:
+        """Drop the cached peer list so the next publish lists the queues again.
+
+        Args:
+            channel: The channel whose peers may have changed.
+        """
         self._peer_cache.pop(channel, None)
 
     async def _peers(self, channel: str) -> list[str]:
