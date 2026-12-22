@@ -6,6 +6,8 @@
 
 """Configurable voice formatting bundle for TTS preprocessing."""
 
+from functools import partial
+
 from pipecat.frames.frames import TextType
 
 
@@ -44,6 +46,7 @@ class VoiceFormatter:
         expand_units: bool = True,
         email_to_speech: bool = True,
         normalize_dates: bool = True,
+        day_first_dates: bool = False,
         custom_replacements: list[tuple[str, str]] | None = None,
     ):
         """Initialize the voice formatter.
@@ -79,6 +82,9 @@ class VoiceFormatter:
                 default.
             normalize_dates: Expand date expressions to spoken form. Requires
                 ``num2words``.
+            day_first_dates: Read numeric dates as day-first (``DD/MM/YYYY``) instead
+                of month-first (``MM/DD/YYYY``). Defaults to ``False``. Only used when
+                ``normalize_dates=True``.
             custom_replacements: List of ``(regex_pattern, replacement)`` pairs applied
                 after all other transforms.
         """
@@ -107,7 +113,7 @@ class VoiceFormatter:
         if normalize_dates:
             from pipecat.utils.text.transforms.dates import normalize_dates as _normalize_dates
 
-            self._transforms.append(_normalize_dates)
+            self._transforms.append(partial(_normalize_dates, day_first=day_first_dates))
 
         if expand_currency:
             from pipecat.utils.text.transforms.currency import expand_currency as _expand_currency
