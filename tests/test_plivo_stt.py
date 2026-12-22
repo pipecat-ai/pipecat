@@ -29,7 +29,6 @@ from pipecat.frames.frames import (
     STTUpdateSettingsFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
-    UserAudioRawFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -432,32 +431,6 @@ async def test_a_bad_language_update_is_refused_and_the_old_settings_stay(connec
     assert len(connects) == 1
     assert _query(connects)["language"] == ["en"]
     assert "up to 4" in _errors(down + up)[0]
-
-
-@pytest.mark.asyncio
-async def test_audio_and_finalize_sent_while_reconnecting_go_to_the_new_connection(connects):
-    socket = _FakeSocket()
-    connects.outcomes = [_FakeSocket(ConnectionClosedError(Close(1011, ""), None)), _refusal(503)]
-    connects.outcomes.append(socket)
-    service = _service(reconnect_backoff_min_wait=0.2, reconnect_backoff_max_wait=0.2)
-    next_turn = b"\x02\x00" * 320
-
-    down, _ = await _run(
-        service,
-        SleepFrame(sleep=0.05),
-        UserAudioRawFrame(user_id="alice", audio=AUDIO, sample_rate=16000, num_channels=1),
-        VADUserStoppedSpeakingFrame(),
-        UserAudioRawFrame(user_id="alice", audio=next_turn, sample_rate=16000, num_channels=1),
-        VADUserStoppedSpeakingFrame(),
-        UserAudioRawFrame(user_id="alice", audio=AUDIO, sample_rate=16000, num_channels=1),
-        WaitUntilFrame(lambda: FINALIZE in socket.sent),
-        SleepFrame(sleep=0.05),
-    )
-
-    # The last turn's Finalize, after its audio; the server's endpointing ends the one before.
-    assert socket.sent == [AUDIO, next_turn, FINALIZE, AUDIO, CLOSE_STREAM]
-    (final,) = _types(down, TranscriptionFrame)
-    assert (final.text, final.finalized, final.user_id) == ("hello there", True, "alice")
 
 
 @pytest.mark.asyncio

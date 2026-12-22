@@ -27,14 +27,12 @@ from pipecat.frames.frames import (
     Frame,
     InterimTranscriptionFrame,
     TranscriptionFrame,
-    UserAudioRawFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import PLIVO_TTFS_P99
 from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
-from pipecat.services.websocket_service import ReportErrorCallback
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.errors import classify_http_status_code
 from pipecat.utils.time import time_now_iso8601
@@ -216,8 +214,6 @@ class PlivoSTTService(WebsocketSTTService):
         }
         self._receive_task = None
         self._connected_settings = self._settings
-        # Buffered audio length at the last VAD stop while reconnecting.
-        self._finalize_at: int | None = None
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate metrics."""
@@ -236,12 +232,9 @@ class PlivoSTTService(WebsocketSTTService):
         """Process a frame, finalizing when the VAD stops."""
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, VADUserStoppedSpeakingFrame):
-            if self._reconnecting:
-                self._finalize_at = len(self._reconnect_audio_buffer)
-            elif self._is_open():
-                self.request_finalize()
-                await self._send(json.dumps({"type": "Finalize"}))
+        if isinstance(frame, VADUserStoppedSpeakingFrame) and self._is_open():
+            self.request_finalize()
+            await self._send(json.dumps({"type": "Finalize"}))
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send audio to the API; transcripts arrive on the receive task.
@@ -282,41 +275,6 @@ class PlivoSTTService(WebsocketSTTService):
                 await self._websocket.send(message)
         except ConnectionClosed:
             pass
-
-    async def _try_reconnect(
-        self, max_retries: int = 3, report_error: ReportErrorCallback | None = None
-    ) -> bool:
-        """Reconnect, then send the audio and Finalizes that came while it was down, in order."""
-        # The base buffers audio meanwhile, in a new list: a settings reconnect may
-        # still be replaying the old one.
-        self._reconnect_audio_buffer = []
-        self._reconnecting = True
-        self._finalize_at = None
-        try:
-            reconnected = await super()._try_reconnect(max_retries, report_error)
-            # Sent here, not through process_audio_frame, so what comes meanwhile is
-            # buffered behind it.
-            sent = 0
-            buffer = self._reconnect_audio_buffer
-            while reconnected and (sent < len(buffer) or self._finalize_at is not None):
-                if sent >= len(buffer) or self._finalize_at == sent:
-                    self._finalize_at = None
-                    self.request_finalize()
-                    await self._send(json.dumps({"type": "Finalize"}))
-                    continue
-                frame, _ = buffer[sent]
-                sent += 1
-                self._user_id = frame.user_id if isinstance(frame, UserAudioRawFrame) else ""
-                if frame.audio and not self.is_muted:
-                    audio = await self._resample_audio_frame(frame)
-                    self._record_stt_audio_usage(audio)
-                    await self._send(audio)
-        finally:
-            # A disconnect cancels this task; a settings reconnect then holds the flag.
-            if not self._disconnecting:
-                self._reconnecting = False
-                self._reconnect_audio_buffer.clear()
-        return reconnected
 
     async def _send_keepalive(self, silence: bytes):
         await self._send(json.dumps({"type": "KeepAlive"}))
