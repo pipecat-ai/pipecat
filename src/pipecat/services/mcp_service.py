@@ -11,11 +11,11 @@ import json
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Literal, TypeAlias
 
 from loguru import logger
+from pydantic import BaseModel, ConfigDict
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
@@ -42,8 +42,7 @@ except ModuleNotFoundError as e:
 ServerParameters: TypeAlias = StdioServerParameters | SseServerParameters | StreamableHttpParameters
 
 
-@dataclass(frozen=True)
-class MCPElicitationRequest:
+class MCPElicitationRequest(BaseModel):
     """A server-initiated elicitation request received during an MCP tool call.
 
     Parameters:
@@ -56,6 +55,8 @@ class MCPElicitationRequest:
         elicitation_id: Server-assigned identifier when ``mode == "url"``.
     """
 
+    model_config = ConfigDict(frozen=True)
+
     message: str
     requested_schema: dict[str, Any] | None = None
     mode: Literal["form", "url"] = "form"
@@ -63,8 +64,7 @@ class MCPElicitationRequest:
     elicitation_id: str | None = None
 
 
-@dataclass(frozen=True)
-class MCPElicitationResponse:
+class MCPElicitationResponse(BaseModel):
     """The application's response to an MCP server elicitation request.
 
     Parameters:
@@ -74,15 +74,10 @@ class MCPElicitationResponse:
             ``"cancel"``, or URL-mode elicitation.
     """
 
+    model_config = ConfigDict(frozen=True)
+
     action: Literal["accept", "decline", "cancel"]
     content: dict[str, Any] | None = None
-
-    def __post_init__(self) -> None:
-        if self.action not in ("accept", "decline", "cancel"):
-            raise ValueError(
-                f"Invalid elicitation action {self.action!r}; "
-                "expected 'accept', 'decline', or 'cancel'."
-            )
 
 
 ElicitationHandler: TypeAlias = Callable[
