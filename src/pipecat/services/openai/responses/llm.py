@@ -183,13 +183,9 @@ def _is_o_series(model: str) -> bool:
 
 # The lowest reasoning effort OpenAI documents for each model, sent when the
 # caller doesn't configure ``reasoning``, keyed by model name. The pro models
-# accept nothing below "medium", and gpt-5-pro only "high". A healthcare
-# configuration accepts the same efforts as the model it pairs with.
+# accept nothing below "medium". A healthcare configuration accepts the same
+# efforts as the model it pairs with.
 _THINKING_DEFAULTS: dict[str, str] = {
-    "gpt-5": "minimal",
-    "gpt-5-mini": "minimal",
-    "gpt-5-nano": "minimal",
-    "gpt-5-pro": "high",
     "gpt-5.1": "none",
     "gpt-5.2": "none",
     "gpt-5.2-pro": "medium",
@@ -205,23 +201,25 @@ _THINKING_DEFAULTS: dict[str, str] = {
     "gpt-6-astra": "low",
     "gpt-6-astra-healthcare": "low",
     "gpt-6-luna": "none",
+    "gpt-6-luna-healthcare": "none",
     "gpt-6-sol": "none",
     "gpt-6.1-sol": "low",
     "gpt-6.1-sol-healthcare": "low",
     "gpt-6.1-terra": "none",
+    "gpt-6.1-terra-healthcare": "none",
     "gpt-6.2-astra": "low",
     "gpt-6.2-astra-healthcare": "low",
     "gpt-6.2-sol": "low",
     "gpt-6.2-sol-healthcare": "low",
-    "o3": "low",
-    "o3-pro": "low",
+    "gpt-6.3-astra": "low",
+    "gpt-6.3-astra-healthcare": "low",
 }
 
 
 def _model_name(model: str) -> str:
     """The name a model id refers to, the key it's looked up by in ``_THINKING_DEFAULTS``.
 
-    A dated snapshot (``gpt-5-2025-08-07``) gets its model's entry.
+    A dated snapshot (``gpt-5.4-2026-03-05``) gets its model's entry.
     """
     return re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model.lower())
 
