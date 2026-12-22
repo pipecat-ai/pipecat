@@ -366,6 +366,35 @@ class TestPgmqBusPeerDiscovery(unittest.IsolatedAsyncioTestCase):
             await runner_b.cancel()
             await asyncio.gather(*tasks)
 
+    async def test_lookup_started_before_invalidation_is_not_cached(self):
+        """A queue lookup that ends after ``invalidate_peers`` doesn't bring back old peers."""
+        pgmq = FakePgmq()
+        backend = DirectPgmqBackend(pgmq)
+        queue_a = await backend.join("discovery")
+
+        listed = asyncio.Event()
+        release = asyncio.Event()
+        list_queues = pgmq.list_queues
+
+        async def slow_list_queues() -> list[str]:
+            names = await list_queues()
+            listed.set()
+            await release.wait()
+            return names
+
+        pgmq.list_queues = slow_list_queues
+        publish = asyncio.create_task(backend.publish("discovery", queue_a, {"n": 1}))
+        await listed.wait()
+
+        # The lookup already has its result when another runner joins.
+        queue_b = await DirectPgmqBackend(pgmq).join("discovery")
+        backend.invalidate_peers("discovery")
+        release.set()
+        await publish
+
+        await backend.publish("discovery", queue_a, {"n": 2})
+        self.assertIn((queue_b, {"n": 2}), pgmq.sent)
+
 
 async def only_queue(pgmq: FakePgmq) -> str:
     """The one queue in ``pgmq``: the queue a single started bus reads."""

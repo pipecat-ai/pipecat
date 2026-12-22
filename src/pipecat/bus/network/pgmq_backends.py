@@ -159,6 +159,8 @@ class DirectPgmqBackend:
         self._pgmq = pgmq
         # channel -> (cached_at, peer_queue_names)
         self._peer_cache: dict[str, tuple[float, list[str]]] = {}
+        # channel -> number of invalidate_peers() calls
+        self._peer_generation: dict[str, int] = {}
 
     async def join(self, channel: str) -> str:
         """Create a queue named ``{safe_channel}_{uuid12}`` for this bus."""
@@ -217,16 +219,20 @@ class DirectPgmqBackend:
             channel: The channel whose peers may have changed.
         """
         self._peer_cache.pop(channel, None)
+        self._peer_generation[channel] = self._peer_generation.get(channel, 0) + 1
 
     async def _peers(self, channel: str) -> list[str]:
         now = time.monotonic()
         cached = self._peer_cache.get(channel)
         if cached and now - cached[0] < _PEER_LIST_TTL_S:
             return cached[1]
+        generation = self._peer_generation.get(channel, 0)
         names = await self._pgmq.list_queues()
         prefix = f"{_sanitize_channel(channel)}_"
         peers = [n for n in names if n.startswith(prefix)]
-        self._peer_cache[channel] = (now, peers)
+        # If the peers were invalidated during the lookup, the list may be out of date.
+        if self._peer_generation.get(channel, 0) == generation:
+            self._peer_cache[channel] = (now, peers)
         return peers
 
 
