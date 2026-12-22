@@ -375,6 +375,7 @@ async def test_a_setting_changed_mid_turn_reconnects_after_the_user_stops():
 
     assert server.configs[1]["transcribeConfig"]["inworldSttV1Config"] == {"maxTurnSilence": 900}
 
+
 @pytest.mark.asyncio
 async def test_audio_arriving_during_settings_replay_keeps_its_wire_order(monkeypatch):
     from websockets.asyncio.client import ClientConnection
@@ -427,4 +428,3 @@ async def test_audio_arriving_during_settings_replay_keeps_its_wire_order(monkey
 
     assert [chunk[0] for chunk in received] == [1, 2, 3]
     assert received == [a, b, c]
-
