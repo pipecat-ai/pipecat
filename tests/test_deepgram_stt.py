@@ -4,10 +4,17 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+"""Deepgram STT service tests against a local stand-in for Deepgram's WebSocket API."""
+
 import asyncio
 import io
+import itertools
 import json
-from unittest.mock import AsyncMock, MagicMock
+import time
+from collections.abc import Callable
+from contextlib import asynccontextmanager, contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import parse_qsl, urlsplit
 
 import pytest
@@ -16,68 +23,218 @@ from websockets.asyncio.server import serve
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
+    Frame,
     InputAudioRawFrame,
+    InterimTranscriptionFrame,
+    MetricsFrame,
+    StartFrame,
+    STTUpdateSettingsFrame,
+    TranscriptionFinalizedFrame,
     TranscriptionFrame,
     TranscriptionSpeaker,
+    UserAudioRawFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.services.deepgram.stt import USER_AGENT, DeepgramSTTService, _websocket_base_url
+from pipecat.metrics.metrics import STTUsageMetricsData
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.deepgram.stt import USER_AGENT, DeepgramSTTService
 from pipecat.services.whisper.utils import extract_deepgram_probability
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
 
-@pytest.mark.parametrize(
-    "base_url,expected",
-    [
-        ("wss://mydeepgram.com", "wss://mydeepgram.com"),
-        ("https://mydeepgram.com", "wss://mydeepgram.com"),
-        ("ws://mydeepgram.com", "ws://mydeepgram.com"),
-        ("http://mydeepgram.com", "ws://mydeepgram.com"),
-        ("mydeepgram.com", "wss://mydeepgram.com"),
-        ("http://localhost:8080/", "ws://localhost:8080"),
-        ("https://proxy.example.com/deepgram", "wss://proxy.example.com/deepgram"),
-    ],
-)
-def test_websocket_base_url(base_url, expected):
-    assert _websocket_base_url(base_url) == expected
+class Capture(FrameProcessor):
+    """Records the frames that reach it, in either direction, and passes them on."""
+
+    def __init__(self):
+        super().__init__(enable_direct_mode=True)
+        self.frames: list[Frame] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        self.frames.append(frame)
+        await self.push_frame(frame, direction)
+
+    def of(self, *types: type) -> list:
+        return [f for f in self.frames if isinstance(f, types)]
+
+    async def wait_for(self, cls: type, count: int = 1) -> list:
+        await eventually(lambda: len(self.of(cls)) >= count)
+        return self.of(cls)
 
 
-def test_websocket_base_url_unknown_scheme_warns():
+async def eventually(condition: Callable[[], object], timeout: float = 2.0):
+    """Wait until the condition holds."""
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+@asynccontextmanager
+async def started(service: FrameProcessor, **setup_kwargs):
+    """Set the service up between two captures and start it.
+
+    Yields the capture before the service, which receives the frames it pushes
+    upstream, and the one after it, which receives those it pushes downstream.
+    """
+    manager = TaskManager()
+    setup = frame_processor_setup(manager, **setup_kwargs)
+    upstream, downstream = Capture(), Capture()
+    upstream.link(service)
+    service.link(downstream)
+    processors = [upstream, service, downstream]
+    try:
+        for processor in processors:
+            await processor.setup(setup)
+        await upstream.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        await downstream.wait_for(StartFrame)
+        yield upstream, downstream
+    finally:
+        for processor in processors:
+            await processor.cleanup()
+        for task in list(manager.current_tasks()):
+            await manager.cancel_task(task)
+
+
+async def send(service: FrameProcessor, *frames: Frame):
+    for frame in frames:
+        await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+
+def audio(seconds: float = 0.01, user_id: str = "") -> UserAudioRawFrame:
+    samples = int(16000 * seconds)
+    return UserAudioRawFrame(
+        audio=b"\x01\x00" * samples, sample_rate=16000, num_channels=1, user_id=user_id
+    )
+
+
+@contextmanager
+def captured_logs():
     sink = io.StringIO()
     handler_id = logger.add(sink, format="{message}")
     try:
-        assert _websocket_base_url("ftp://mydeepgram.com") == "wss://mydeepgram.com"
-        assert "Unrecognized scheme" in sink.getvalue()
+        yield sink
     finally:
         logger.remove(handler_id)
 
 
-def test_service_connects_to_listen_under_base_url():
-    assert DeepgramSTTService(api_key="k")._url == "wss://api.deepgram.com/v1/listen"
-    service = DeepgramSTTService(api_key="k", base_url="http://localhost:8080")
-    assert service._url == "ws://localhost:8080/v1/listen"
+class FakeDeepgram:
+    """A local stand-in for Deepgram's ``/v1/listen`` WebSocket API.
+
+    Records each connection's request and what the service sends on it, and
+    sends the service the messages the test gives it.
+    """
+
+    def __init__(self):
+        self.url = ""
+        self.paths: list[str] = []
+        self.headers: list = []
+        self.connections: list = []
+        self.control: list[dict] = []
+        self.audio_chunks = 0
+
+    @property
+    def queries(self) -> list[dict]:
+        """Each connection's query parameters."""
+        return [dict(parse_qsl(urlsplit(path).query)) for path in self.paths]
+
+    @asynccontextmanager
+    async def serving(self):
+        async with serve(self.handle, "127.0.0.1", 0, process_request=self.record) as server:
+            self.url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            yield self
+
+    def record(self, connection, request):
+        self.paths.append(request.path)
+        self.headers.append(request.headers)
+
+    async def handle(self, websocket):
+        self.connections.append(websocket)
+        async for message in websocket:
+            if isinstance(message, bytes):
+                self.audio_chunks += 1
+                await self.on_audio(websocket)
+                continue
+            data = json.loads(message)
+            self.control.append(data)
+            await self.on_control(websocket, data)
+
+    async def on_audio(self, websocket):
+        """Called for each audio chunk the service sends."""
+
+    async def on_control(self, websocket, data: dict):
+        """Called for each control message the service sends."""
+
+    async def send(self, message: dict):
+        """Send a message to the service on its latest connection."""
+        await eventually(lambda: self.connections)
+        await self.connections[-1].send(json.dumps(message))
 
 
-def test_query_params_encode_settings_for_deepgram():
-    service = DeepgramSTTService(
-        api_key="k",
-        sample_rate=16000,
-        tag="billing",
-        mip_opt_out=True,
-        addons={"vad_events": True},
-        settings=DeepgramSTTService.Settings(
-            keyterm=["Pipecat", "Deepgram"],
-            endpointing=False,
-            utterance_end_ms=1000,
-            extra={"filler_words": True},
-        ),
-    )
-    service._sample_rate = 16000
+def service(server: FakeDeepgram, **kwargs) -> DeepgramSTTService:
+    return DeepgramSTTService(api_key="test-key", sample_rate=16000, base_url=server.url, **kwargs)
 
-    params = service._query_params()
 
+async def connected_url(base_url: str) -> str:
+    """Run a service with ``base_url`` and return the URL it connects to, without the query."""
+    uris = []
+
+    async def refuse(uri, **kwargs):
+        uris.append(uri)
+        raise ConnectionRefusedError("nothing is listening")
+
+    with patch("pipecat.services.websocket_service.websocket_connect", refuse):
+        stt = DeepgramSTTService(api_key="k", sample_rate=16000, base_url=base_url)
+        await run_test(stt, frames_to_send=[], expected_up_frames=None)
+    return uris[0].split("?")[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "base_url,expected",
+    [
+        ("", "wss://api.deepgram.com/v1/listen"),
+        ("wss://mydeepgram.com", "wss://mydeepgram.com/v1/listen"),
+        ("https://mydeepgram.com", "wss://mydeepgram.com/v1/listen"),
+        ("ws://mydeepgram.com", "ws://mydeepgram.com/v1/listen"),
+        ("http://mydeepgram.com", "ws://mydeepgram.com/v1/listen"),
+        ("mydeepgram.com", "wss://mydeepgram.com/v1/listen"),
+        ("http://localhost:8080/", "ws://localhost:8080/v1/listen"),
+        ("https://proxy.example.com/deepgram", "wss://proxy.example.com/deepgram/v1/listen"),
+    ],
+)
+async def test_connects_to_listen_under_the_base_url(base_url, expected):
+    assert await connected_url(base_url) == expected
+
+
+@pytest.mark.asyncio
+async def test_base_url_with_an_unknown_scheme_warns_and_uses_wss():
+    with captured_logs() as logs:
+        url = await connected_url("ftp://mydeepgram.com")
+
+    assert url == "wss://mydeepgram.com/v1/listen"
+    assert "Unrecognized scheme" in logs.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_connects_with_the_settings_as_query_parameters():
+    async with FakeDeepgram().serving() as server:
+        stt = service(
+            server,
+            tag="billing",
+            mip_opt_out=True,
+            addons={"vad_events": True},
+            settings=DeepgramSTTService.Settings(
+                keyterm=["Pipecat", "Deepgram"],
+                endpointing=False,
+                utterance_end_ms=1000,
+                extra={"filler_words": True},
+            ),
+        )
+        await run_test(stt, frames_to_send=[])
+
+    params = parse_qsl(urlsplit(server.paths[0]).query)
     assert params.count(("keyterm", "Pipecat")) == 1
     assert params.count(("keyterm", "Deepgram")) == 1
     query = dict(params)
@@ -107,64 +264,70 @@ async def test_run_stt_skips_send_when_not_connected():
         assert frame is None
 
 
+class _SocketThatCannotSend:
+    """An open connection whose sends fail."""
+
+    state = State.OPEN
+    response = None
+
+    async def send(self, message):
+        raise ConnectionError("websocket closed")
+
+    async def close(self):
+        pass
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await asyncio.Event().wait()
+
+
 @pytest.mark.asyncio
-async def test_run_stt_send_failure_is_logged_not_raised():
-    service = DeepgramSTTService(api_key="k")
-    websocket = MagicMock(state=State.OPEN)
-    websocket.send = AsyncMock(side_effect=Exception("websocket closed"))
-    service._websocket = websocket
+async def test_a_failed_audio_send_is_logged_not_raised():
+    async def connect(uri, **kwargs):
+        return _SocketThatCannotSend()
 
-    sink = io.StringIO()
-    handler_id = logger.add(sink, format="{message}")
-    try:
-        async for _ in service.run_stt(b"\x00" * 160):
-            pass
-        assert "send failed" in sink.getvalue()
-    finally:
-        logger.remove(handler_id)
+    with (
+        patch("pipecat.services.websocket_service.websocket_connect", connect),
+        captured_logs() as logs,
+    ):
+        stt = DeepgramSTTService(api_key="k", sample_rate=16000)
+        await run_test(stt, frames_to_send=[audio()], expected_up_frames=None)
+
+    assert "send failed" in logs.getvalue()
 
 
 @pytest.mark.asyncio
-async def test_keepalive_sends_deepgram_keepalive_message():
-    service = DeepgramSTTService(api_key="k")
-    websocket = MagicMock(state=State.OPEN)
-    websocket.send = AsyncMock()
-    service._websocket = websocket
+async def test_an_idle_connection_gets_deepgram_keepalive_messages(monkeypatch):
+    # Each reading of the keepalive clock is 10 s after the one before, so the
+    # connection is idle at the first check.
+    clock = SimpleNamespace(monotonic=itertools.count(0, 10).__next__, time=time.time)
+    monkeypatch.setattr("pipecat.services.stt_service.time", clock)
 
-    await service._send_keepalive(b"\x00" * 3200)
+    async with FakeDeepgram().serving() as server, started(service(server)):
+        await eventually(lambda: {"type": "KeepAlive"} in server.control, timeout=3)
 
-    websocket.send.assert_awaited_once_with(json.dumps({"type": "KeepAlive"}))
+    # The KeepAlive message takes the place of silent audio, which would be billed.
+    assert server.audio_chunks == 0
 
 
-class _FakeDeepgram:
-    """A local stand-in for Deepgram's ``/v1/listen`` WebSocket API."""
+class _TranscribingDeepgram(FakeDeepgram):
+    """Transcribes the fifth audio chunk, and answers a Finalize with the rest."""
 
-    def __init__(self):
-        self.paths: list[str] = []
-        self.headers: list = []
-        self.control: list[dict] = []
-        self.audio_chunks = 0
+    async def on_audio(self, websocket):
+        if self.audio_chunks == 5:
+            await websocket.send(json.dumps(_results_message("hello", is_final=True)))
 
-    async def handle(self, websocket):
-        self.paths.append(websocket.request.path)
-        self.headers.append(websocket.request.headers)
-        async for message in websocket:
-            if isinstance(message, bytes):
-                self.audio_chunks += 1
-                if self.audio_chunks == 5:
-                    await websocket.send(json.dumps(_results_message("hello", is_final=True)))
-                continue
-            data = json.loads(message)
-            self.control.append(data)
-            if data["type"] == "Finalize":
-                await websocket.send(
-                    json.dumps(_results_message("world", is_final=True, from_finalize=True))
-                )
+    async def on_control(self, websocket, data: dict):
+        if data["type"] == "Finalize":
+            await websocket.send(
+                json.dumps(_results_message("world", is_final=True, from_finalize=True))
+            )
 
 
 @pytest.mark.asyncio
 async def test_transcribes_against_a_deepgram_websocket():
-    server = _FakeDeepgram()
     frames = []
     for i in range(10):
         frames.append(
@@ -174,10 +337,8 @@ async def test_transcribes_against_a_deepgram_websocket():
     frames.append(VADUserStoppedSpeakingFrame())
     frames.append(SleepFrame(sleep=0.2))
 
-    async with serve(server.handle, "127.0.0.1", 0) as s:
-        service = DeepgramSTTService(
-            api_key="test-key", base_url=f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"
-        )
+    async with _TranscribingDeepgram().serving() as server:
+        service = DeepgramSTTService(api_key="test-key", base_url=server.url)
         down, _ = await run_test(service, frames_to_send=frames)
         await asyncio.sleep(0.1)
 
@@ -264,37 +425,30 @@ def _results_message(
 
 
 @pytest.mark.asyncio
-async def test_final_transcript_emits_usage_before_transcription_frame(monkeypatch):
-    from pipecat.frames.frames import InterimTranscriptionFrame, MetricsFrame, TranscriptionFrame
-    from pipecat.metrics.metrics import STTUsageMetricsData
+async def test_final_transcript_emits_usage_before_transcription_frame():
+    async with FakeDeepgram().serving() as server:
+        stt = service(server)
+        async with started(stt, enable_usage_metrics=True) as (_, downstream):
+            await send(stt, audio(seconds=1.25))
+            # Interim results don't emit usage.
+            await server.send(_results_message("hello", is_final=False))
+            # A final transcript emits usage before the TranscriptionFrame so
+            # tracing can attach it to the span the frame closes.
+            await server.send(_results_message("hello world", is_final=True))
+            # The usage was reported, so the next final has none to report.
+            await server.send(_results_message("again", is_final=True))
+            await downstream.wait_for(TranscriptionFrame, count=2)
 
-    service = DeepgramSTTService(api_key="test-key")
-    service._setup = frame_processor_setup(TaskManager(), enable_usage_metrics=True)
-    pushed_frames = []
-
-    async def fake_push_frame(frame, direction=None):
-        pushed_frames.append(frame)
-
-    monkeypatch.setattr(service, "push_frame", fake_push_frame)
-
-    # Simulate audio previously submitted to the service.
-    service._stt_usage_pending_seconds = 1.25
-
-    # Interim results must not emit usage.
-    await service._on_message(_results_message("hello", is_final=False))
-    assert [type(f) for f in pushed_frames] == [InterimTranscriptionFrame]
-
-    # A final transcript emits usage before the TranscriptionFrame so tracing
-    # can attach it to the span the frame closes.
-    await service._on_message(_results_message("hello world", is_final=True))
-
-    frame_types = [type(f) for f in pushed_frames]
-    assert frame_types == [InterimTranscriptionFrame, MetricsFrame, TranscriptionFrame]
-
-    data = pushed_frames[1].data[0]
+    frames = downstream.of(InterimTranscriptionFrame, MetricsFrame, TranscriptionFrame)
+    assert [type(f) for f in frames] == [
+        InterimTranscriptionFrame,
+        MetricsFrame,
+        TranscriptionFrame,
+        TranscriptionFrame,
+    ]
+    data = frames[1].data[0]
     assert isinstance(data, STTUsageMetricsData)
     assert data.value.audio_seconds == 1.25
-    assert service._stt_usage_pending_seconds == 0.0
 
 
 def _word(word: str, speaker: int, punctuated: str | None = None) -> dict:
@@ -308,33 +462,27 @@ def _word(word: str, speaker: int, punctuated: str | None = None) -> dict:
     }
 
 
-async def _final_transcription_frames(service: DeepgramSTTService, message) -> list:
-    from pipecat.frames.frames import TranscriptionFrame
-
-    pushed = []
-
-    async def fake_push_frame(frame, direction=None):
-        pushed.append(frame)
-
-    service.push_frame = fake_push_frame
-    await service._on_message(message)
-    return [f for f in pushed if isinstance(f, TranscriptionFrame)]
-
-
 @pytest.mark.asyncio
 async def test_diarized_final_result_emits_one_frame_per_speaker_run():
-    service = DeepgramSTTService(
-        api_key="test-key",
-        settings=DeepgramSTTService.Settings(diarize=True, speaker_format="{speaker}: {text}"),
-    )
-    service._user_id = "session-user"
-    message = _results_message(
-        "Hi there. Hello.",
-        is_final=True,
-        words=[_word("hi", 0, "Hi"), _word("there", 0, "there."), _word("hello", 1, "Hello.")],
-    )
-
-    frames = await _final_transcription_frames(service, message)
+    async with FakeDeepgram().serving() as server:
+        stt = service(
+            server,
+            settings=DeepgramSTTService.Settings(diarize=True, speaker_format="{speaker}: {text}"),
+        )
+        async with started(stt) as (_, downstream):
+            await send(stt, audio(user_id="session-user"))
+            await server.send(
+                _results_message(
+                    "Hi there. Hello.",
+                    is_final=True,
+                    words=[
+                        _word("hi", 0, "Hi"),
+                        _word("there", 0, "there."),
+                        _word("hello", 1, "Hello."),
+                    ],
+                )
+            )
+            frames = await downstream.wait_for(TranscriptionFrame, count=2)
 
     assert [(f.speaker, f.text) for f in frames] == [
         (TranscriptionSpeaker("0", 1), "0: Hi there."),
@@ -343,98 +491,111 @@ async def test_diarized_final_result_emits_one_frame_per_speaker_run():
     assert all(f.user_id == "session-user" for f in frames)
 
 
-async def _frames_pushed_below_the_stt_service(monkeypatch) -> list:
-    """Capture frames below STTService.push_frame, so its finalize handling still runs."""
-    from pipecat.services.ai_service import AIService
-
-    pushed: list = []
-
-    async def fake_push_frame(self, frame, direction=None):
-        pushed.append(frame)
-
-    monkeypatch.setattr(AIService, "push_frame", fake_push_frame)
-    return pushed
-
-
 @pytest.mark.asyncio
-async def test_empty_finalize_response_finalizes_the_transcript_before_it(monkeypatch):
+async def test_empty_finalize_response_finalizes_the_transcript_before_it():
     """Deepgram's endpointing can send the transcript before it is asked to finalize.
 
     The finalize response then has no text. The transcript already pushed
     cannot be marked finalized any more, so the confirmation is pushed as a
     frame of its own.
     """
-    from pipecat.frames.frames import TranscriptionFinalizedFrame
+    async with FakeDeepgram().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await send(stt, audio(user_id="session-user"))
+            await server.send(_results_message("Hello there.", is_final=True))
+            await downstream.wait_for(TranscriptionFrame)
+            # The VAD stop asks Deepgram to finalize.
+            await send(stt, VADUserStoppedSpeakingFrame())
+            await eventually(lambda: {"type": "Finalize"} in server.control)
+            await server.send(_results_message("", is_final=True, from_finalize=True))
+            await downstream.wait_for(TranscriptionFinalizedFrame)
 
-    pushed = await _frames_pushed_below_the_stt_service(monkeypatch)
-    service = DeepgramSTTService(api_key="test-key")
-    service._user_id = "session-user"
-
-    await service._on_message(_results_message("Hello there.", is_final=True))
-    # The VAD stop asks Deepgram to finalize.
-    service.request_finalize()
-    await service._on_message(_results_message("", is_final=True, from_finalize=True))
-
-    transcript, confirmation = pushed
+    transcript, confirmation = downstream.of(TranscriptionFrame, TranscriptionFinalizedFrame)
+    assert isinstance(transcript, TranscriptionFrame)
     assert (transcript.text, transcript.finalized) == ("Hello there.", False)
     assert isinstance(confirmation, TranscriptionFinalizedFrame)
     assert confirmation.user_id == "session-user"
 
 
 @pytest.mark.asyncio
-async def test_finalize_response_with_text_finalizes_its_own_transcript(monkeypatch):
-    from pipecat.frames.frames import TranscriptionFrame
+async def test_finalize_response_with_text_finalizes_its_own_transcript():
+    async with FakeDeepgram().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await send(stt, VADUserStoppedSpeakingFrame())
+            await eventually(lambda: {"type": "Finalize"} in server.control)
+            await server.send(_results_message("Hello there.", is_final=True, from_finalize=True))
+            await downstream.wait_for(TranscriptionFrame)
 
-    pushed = await _frames_pushed_below_the_stt_service(monkeypatch)
-    service = DeepgramSTTService(api_key="test-key")
-
-    service.request_finalize()
-    await service._on_message(_results_message("Hello there.", is_final=True, from_finalize=True))
-
-    assert [(type(f), f.text, f.finalized) for f in pushed] == [
+    frames = downstream.of(TranscriptionFrame, TranscriptionFinalizedFrame)
+    assert [(type(f), f.text, f.finalized) for f in frames] == [
         (TranscriptionFrame, "Hello there.", True)
     ]
 
 
 @pytest.mark.asyncio
-async def test_empty_finalize_response_nobody_asked_for_finalizes_nothing(monkeypatch):
+async def test_empty_finalize_response_nobody_asked_for_finalizes_nothing():
     """A confirmation that arrives after the user spoke again belongs to no utterance."""
-    pushed = await _frames_pushed_below_the_stt_service(monkeypatch)
-    service = DeepgramSTTService(api_key="test-key")
+    async with FakeDeepgram().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await server.send(_results_message("", is_final=True, from_finalize=True))
+            # A later transcript, so the confirmation has been handled by the time it arrives.
+            await server.send(_results_message("Later.", is_final=True))
+            await downstream.wait_for(TranscriptionFrame)
 
-    await service._on_message(_results_message("", is_final=True, from_finalize=True))
-
-    assert pushed == []
+    frames = downstream.of(TranscriptionFrame, TranscriptionFinalizedFrame)
+    assert [(type(f), f.text, f.finalized) for f in frames] == [
+        (TranscriptionFrame, "Later.", False)
+    ]
 
 
 @pytest.mark.asyncio
 async def test_final_result_is_not_split_without_diarization():
-    service = DeepgramSTTService(api_key="test-key")
-    message = _results_message(
-        "Hi. Hello.", is_final=True, words=[_word("hi", 0, "Hi."), _word("hello", 1, "Hello.")]
-    )
-
-    frames = await _final_transcription_frames(service, message)
+    async with FakeDeepgram().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await server.send(
+                _results_message(
+                    "Hi. Hello.",
+                    is_final=True,
+                    words=[_word("hi", 0, "Hi."), _word("hello", 1, "Hello.")],
+                )
+            )
+            frames = await downstream.wait_for(TranscriptionFrame)
 
     assert [(f.speaker, f.text) for f in frames] == [(None, "Hi. Hello.")]
 
 
-def test_speaker_format_is_not_sent_to_deepgram():
-    service = DeepgramSTTService(
-        api_key="test-key", settings=DeepgramSTTService.Settings(speaker_format="{speaker}: {text}")
-    )
+@pytest.mark.asyncio
+async def test_speaker_format_is_not_sent_to_deepgram():
+    async with FakeDeepgram().serving() as server:
+        stt = service(
+            server, settings=DeepgramSTTService.Settings(speaker_format="{speaker}: {text}")
+        )
+        await run_test(stt, frames_to_send=[])
 
-    assert "speaker_format" not in dict(service._query_params())
+    assert server.queries[0]["model"] == "nova-3-general"
+    assert "speaker_format" not in server.queries[0]
 
 
 @pytest.mark.asyncio
 async def test_speaker_format_update_does_not_reconnect():
-    service = DeepgramSTTService(api_key="test-key")
-    service._request_reconnect = AsyncMock()
+    Settings = DeepgramSTTService.Settings
 
-    changed = await service._update_settings(
-        DeepgramSTTService.Settings(speaker_format="{speaker}: {text}")
-    )
+    async with FakeDeepgram().serving() as server:
+        stt = service(server)
+        async with started(stt):
+            await send(
+                stt, STTUpdateSettingsFrame(delta=Settings(speaker_format="{speaker}: {text}"))
+            )
+            assert stt.settings.speaker_format == "{speaker}: {text}"
 
-    assert "speaker_format" in changed
-    service._request_reconnect.assert_not_awaited()
+            # A connection setting reconnects, and is the only reconnect.
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(language="es")))
+            await eventually(lambda: len(server.paths) >= 2)
+            await asyncio.sleep(0.1)
+
+    assert len(server.queries) == 2
+    assert server.queries[1]["language"] == "es"

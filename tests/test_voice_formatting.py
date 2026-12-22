@@ -478,9 +478,6 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_percentages()("0.25%", "*"), "zero point two five percent")
 
     async def test_deprecated_direct_call_keeps_default_output(self):
-        from pipecat.utils import deprecation
-
-        deprecation._warned_sites.clear()
         with self.assertWarnsRegex(DeprecationWarning, r"Use `expand_percentages\(\)` instead"):
             result = await expand_percentages("Up 1.0% and 1.10%", "*")
         self.assertEqual(result, "Up one percent and one point one percent")

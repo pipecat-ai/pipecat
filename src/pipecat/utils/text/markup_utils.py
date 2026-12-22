@@ -7,10 +7,10 @@
 """Shared XML/SSML markup utilities for text matching and cursor advancement.
 
 What counts as a tag is decided in one place, :func:`markup_end`, by the
-character right after the ``'<'``: a tag opens with a letter, ``'/'``, ``'!'``
-or ``'?'`` (``<break/>``, ``</spell>``, ``<!-- -->``), or is a single
-digit- or ``'#'``-led word such as Rime's ``<500.0>``, ``<400ms>`` or MiniMax's
-``<#0.5#>``. Any other ``'<'`` is content, so comparisons like
+text after the ``'<'``: a tag opens with a letter, ``'/'``, ``'!'`` or ``'?'``
+(``<break/>``, ``</spell>``, ``<!-- -->``), or is a single word with no spaces,
+such as Rime's ``<500.0>``, MiniMax's ``<#0.5#>`` or Gradium's ``<[happy]>``.
+Any other ``'<'`` is content, so comparisons like
 ``"3 < 5 and 7 > 2"`` or ``"a <= b"`` are left alone.
 
 Two views of markup are built on that rule, and they differ on a single point
@@ -64,9 +64,10 @@ def strip_markup(text: str) -> str:
     return "".join(ch for _, ch in _iter_clean_chars(text))
 
 
-_TAG_BODY = r"(?:[A-Za-z/!?][^>]*|[\d#][^>\s]*)"
+_TAG_BODY = r"(?:[A-Za-z/!?][^>]*|[^\s<=>][^>\s]*)"
 """What may follow a tag's ``'<'``: a letter, ``'/'``, ``'!'`` or ``'?'`` and
-then anything up to the ``'>'``, or a digit- or ``'#'``-led word with no spaces."""
+then anything up to the ``'>'``, or a single word with no spaces that doesn't
+open with ``'<'``, ``'='`` or ``'>'``."""
 
 _COMPLETE_MARKUP_RE = re.compile(rf"<{_TAG_BODY}>")
 """A complete tag, from its ``'<'`` to its ``'>'``."""

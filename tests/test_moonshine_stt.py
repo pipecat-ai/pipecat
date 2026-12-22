@@ -13,13 +13,15 @@ import types
 import pytest
 
 from pipecat.frames.frames import (
+    ErrorFrame,
     InputAudioRawFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.worker import PipelineParams
-from pipecat.tests.utils import run_test
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
 
 # Architectures published per language, best first. English has the widest range;
@@ -93,8 +95,8 @@ def test_defaults_load_the_english_streaming_model(moonshine_module):
 
     service = stt.MoonshineSTTService()
 
-    assert service._settings.model == "small-streaming"
-    assert service._settings.language == "en"
+    assert service.settings.model == "small-streaming"
+    assert service.settings.language == "en"
     assert fake_transcriber.instances[-1].model_path == "/models/en-small-streaming"
     assert fake_transcriber.instances[-1].model_arch == "small-streaming"
 
@@ -106,7 +108,7 @@ def test_regional_variants_resolve_to_the_base_code(moonshine_module):
         settings=stt.MoonshineSTTService.Settings(language=Language.EN_GB)
     )
 
-    assert service._settings.language == "en"
+    assert service.settings.language == "en"
     assert fake_transcriber.instances[-1].model_path == "/models/en-small-streaming"
 
 
@@ -117,8 +119,8 @@ def test_unavailable_architecture_falls_back_to_the_language_default(moonshine_m
         settings=stt.MoonshineSTTService.Settings(language=Language.UK_UA)
     )
 
-    assert service._settings.language == "uk"
-    assert service._settings.model == "base"
+    assert service.settings.language == "uk"
+    assert service.settings.model == "base"
     assert fake_transcriber.instances[-1].model_path == "/models/uk-base"
 
 
@@ -132,7 +134,7 @@ def test_requested_architecture_is_kept_when_available(moonshine_module):
         )
     )
 
-    assert service._settings.model == "tiny"
+    assert service.settings.model == "tiny"
     assert fake_transcriber.instances[-1].model_path == "/models/ja-tiny"
 
 
@@ -231,40 +233,60 @@ async def test_8khz_input_reaches_the_model_at_16khz(moonshine_module):
     assert len(fake_transcriber.instances[-1].audio) == stt.MOONSHINE_SAMPLE_RATE
 
 
+def _speech():
+    # The speech frames are system frames, so the settings update ahead of them
+    # gets time to apply first.
+    return [
+        SleepFrame(sleep=0.1),
+        VADUserStartedSpeakingFrame(),
+        InputAudioRawFrame(audio=b"\x00\x00" * 1600, sample_rate=16000, num_channels=1),
+        VADUserStoppedSpeakingFrame(),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_language_update_reloads_the_model(moonshine_module):
     stt, fake_transcriber = moonshine_module
-    service = stt.MoonshineSTTService()
+    service = stt.MoonshineSTTService(trailing_silence_secs=0)
+    loaded = fake_transcriber.instances[-1]
 
-    await service._update_settings(stt.MoonshineSTTService.Settings(language=Language.UK))
+    await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(delta=stt.MoonshineSTTService.Settings(language=Language.UK)),
+            *_speech(),
+        ],
+    )
 
-    assert service._settings.language == "uk"
-    assert service._settings.model == "base"
-    assert service._transcriber is fake_transcriber.instances[-1]
-    assert service._transcriber.model_path == "/models/uk-base"
+    assert service.settings.language == "uk"
+    assert service.settings.model == "base"
+    reloaded = fake_transcriber.instances[-1]
+    assert reloaded is not loaded
+    assert reloaded.model_path == "/models/uk-base"
+    assert hasattr(reloaded, "audio") and not hasattr(loaded, "audio")
 
 
 @pytest.mark.asyncio
-async def test_failed_reload_keeps_the_loaded_model(moonshine_module):
-    stt, _ = moonshine_module
-    service = stt.MoonshineSTTService()
-    loaded = service._transcriber
-
-    errors = []
-
-    async def push_error(error_msg, exception=None, fatal=False):
-        errors.append(error_msg)
-
-    service.push_error = push_error
+async def test_failed_reload_keeps_the_loaded_model(moonshine_module, monkeypatch):
+    stt, fake_transcriber = moonshine_module
+    service = stt.MoonshineSTTService(trailing_silence_secs=0)
+    loaded = fake_transcriber.instances[-1]
 
     def failing_transcriber(model_path, model_arch, options=None):
         raise RuntimeError("boom")
 
-    stt.Transcriber = failing_transcriber
+    monkeypatch.setattr(stt, "Transcriber", failing_transcriber)
 
-    await service._update_settings(stt.MoonshineSTTService.Settings(language=Language.JA))
+    _, up_frames = await run_test(
+        service,
+        frames_to_send=[
+            STTUpdateSettingsFrame(delta=stt.MoonshineSTTService.Settings(language=Language.JA)),
+            *_speech(),
+        ],
+    )
 
-    assert service._transcriber is loaded
+    assert hasattr(loaded, "audio")
+    errors = [frame.error for frame in up_frames if isinstance(frame, ErrorFrame)]
     assert errors == ["Moonshine model load error: boom"]
 
 

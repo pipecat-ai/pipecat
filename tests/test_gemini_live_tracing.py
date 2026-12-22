@@ -38,8 +38,9 @@ class _StubSettings:
 class _StubGeminiLiveService:
     """Minimal stand-in exposing only what ``traced_gemini_live`` reads."""
 
-    def __init__(self, tools=None, system_instruction=None):
-        self._tracing_enabled = True
+    def __init__(self, tools=None, system_instruction=None, tracing_enabled=True):
+        # The decorator reads these, as it does on a service.
+        self._tracing_enabled = tracing_enabled
         self._tracing_context = None
         self._settings = None
         self.settings = _StubSettings(system_instruction)
@@ -48,7 +49,7 @@ class _StubGeminiLiveService:
         self._context = None
 
     @traced_gemini_live(operation="llm_setup")
-    async def _setup(self):
+    async def handle_session_ready(self):
         return None
 
 
@@ -87,7 +88,7 @@ class TestGeminiLiveSetupTracing(unittest.IsolatedAsyncioTestCase):
         )
         service = _StubGeminiLiveService(tools=tools, system_instruction="Be brief.")
 
-        await service._setup()
+        await service.handle_session_ready()
 
         attrs = self._setup_span().attributes
         self.assertEqual(attrs["gen_ai.operation.name"], "llm_setup")
@@ -96,9 +97,8 @@ class TestGeminiLiveSetupTracing(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attrs["gen_ai.system_instructions"], "Be brief.")
 
     async def test_tracing_disabled_records_nothing(self):
-        service = _StubGeminiLiveService()
-        service._tracing_enabled = False
+        service = _StubGeminiLiveService(tracing_enabled=False)
 
-        await service._setup()
+        await service.handle_session_ready()
 
         self.assertEqual(self._exporter.get_finished_spans(), ())

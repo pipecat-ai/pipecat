@@ -7,268 +7,257 @@
 """Tests for WebsocketService reconnection and lifecycle behavior."""
 
 import asyncio
-import base64
-import hashlib
-import io
 import time
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import Mock, patch
 
 import pytest
-import pytest_asyncio
-from loguru import logger
 from websockets.asyncio.client import ClientConnection
-from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
-from websockets.frames import Close
 from websockets.protocol import State
 
-from pipecat.frames.frames import ErrorFrame
-from pipecat.services.websocket_service import (
-    WS_CLOSE_TIMEOUT,
-    WS_SEND_TIMEOUT,
-    WebsocketService,
-    _BoundedConnection,
+from pipecat.frames.frames import InputAudioRawFrame, STTUpdateSettingsFrame
+from pipecat.services.settings import STTSettings
+from pipecat.services.websocket_service import WS_CLOSE_TIMEOUT, WS_SEND_TIMEOUT
+from tests.websocket_service_helpers import (
+    FAIL_PREFIX,
+    START,
+    ConnectRecorder,
+    EchoSTTService,
+    FakeClock,
+    LogRecorder,
+    PeerConnection,
+    Refusal,
+    WebsocketServer,
+    audio,
+    running,
+    wait_until,
 )
 
-# Magic value RFC 6455 requires when deriving the handshake accept header.
-_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+REFUSED_503 = "server rejected WebSocket connection: HTTP 503"
 
-# The _no_sleep fixture below stubs out asyncio.sleep for the whole module, so
-# tests that need real elapsed time use this reference instead.
-_real_sleep = asyncio.sleep
+DROPPED = "no close frame received or sent"
 
-
-class ConcreteWebsocketService(WebsocketService):
-    """Minimal concrete implementation for testing."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._receive_messages_impl: AsyncMock | None = None
-
-    async def _connect_websocket(self):
-        pass
-
-    async def _disconnect_websocket(self):
-        pass
-
-    async def _receive_messages(self):
-        if self._receive_messages_impl:
-            await self._receive_messages_impl()
+ABORTING = "dropping a websocket connection that is still open, aborting it"
 
 
 @pytest.fixture
-def service():
-    return ConcreteWebsocketService()
+def logs():
+    with LogRecorder().installed() as recorder:
+        yield recorder
 
 
 @pytest.fixture
-def report_error():
-    return AsyncMock()
+def clock():
+    return FakeClock()
 
 
-@pytest.fixture(autouse=True)
-def _no_sleep():
-    """Patch asyncio.sleep globally to avoid real backoff waits."""
-    with patch("pipecat.services.websocket_service.asyncio.sleep", new_callable=AsyncMock):
-        yield
+@pytest.fixture
+def server(clock):
+    return WebsocketServer(clock.monotonic)
 
 
 # ---------------------------------------------------------------------------
-# Receive loop — how each exception type is handled
+# Receive loop: how each way a connection ends is handled
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_connection_closed_ok_exits_cleanly(service, report_error):
-    """ConnectionClosedOK exits the loop with no error and no reconnection."""
-    service._receive_messages_impl = AsyncMock(
-        side_effect=ConnectionClosedOK(Close(1000, "Normal closure"), None)
-    )
-    service._try_reconnect = AsyncMock()
+async def test_a_normal_close_ends_the_receive_loop(logs, clock, server):
+    """A server's normal close, raised by ``recv()``, ends the loop without reconnecting."""
+    async with running(server, lambda uri: EchoSTTService(uri, read_with_recv=True), clock) as run:
+        await (await server.connection(0)).close(1000)
 
-    await service._receive_task_handler(report_error)
+        await logs.wait_for(f"{run.service} connection closed normally")
 
-    report_error.assert_not_called()
-    service._try_reconnect.assert_not_called()
+        assert len(server.handshakes) == 1
+        assert run.errors == []
+        assert run.connection_errors == []
 
 
-@pytest.mark.asyncio
-async def test_connection_closed_error_triggers_reconnect(service, report_error):
-    """ConnectionClosedError triggers reconnection; loop continues after success."""
-    call_count = 0
+async def _drop(connection: PeerConnection):
+    connection.drop()
 
-    async def fail_then_exit():
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            raise ConnectionClosedError(Close(1006, "Abnormal closure"), None)
-        service._disconnecting = True
 
-    service._receive_messages_impl = AsyncMock(side_effect=fail_then_exit)
-    service._try_reconnect = AsyncMock(return_value=True)
+async def _close_with_error(connection: PeerConnection):
+    await connection.close(1011, "overloaded")
 
-    await service._receive_task_handler(report_error)
 
-    assert call_count == 2
-    service._try_reconnect.assert_called_once()
+async def _close_normally(connection: PeerConnection):
+    await connection.close(1000)
+
+
+async def _send_a_message_the_service_fails_on(connection: PeerConnection):
+    await connection.send(f"{FAIL_PREFIX}something broke")
 
 
 @pytest.mark.asyncio
-async def test_graceful_server_close_triggers_reconnect(service, report_error):
-    """Normal return from _receive_messages (server close frame) triggers reconnection."""
-    call_count = 0
+@pytest.mark.parametrize(
+    "end, warning",
+    [
+        (_drop, f"connection closed, but with an error: {DROPPED}"),
+        (
+            _close_with_error,
+            "connection closed, but with an error: received 1011 (internal error) "
+            "overloaded; then sent 1011 (internal error) overloaded",
+        ),
+        (_close_normally, "connection closed by server"),
+        (_send_a_message_the_service_fails_on, "error receiving messages: something broke"),
+    ],
+    ids=["dropped", "closed with an error", "closed normally", "failed on a message"],
+)
+async def test_a_connection_that_ends_is_reconnected(logs, clock, server, end, warning):
+    """However the connection ends, the loop reconnects and reads the new connection."""
+    async with running(server, EchoSTTService, clock) as run:
+        await end(await server.connection(0))
 
-    async def return_then_exit():
-        nonlocal call_count
-        call_count += 1
-        if call_count > 1:
-            service._disconnecting = True
+        await (await server.connection(1)).send("hello")
+        await run.wait_transcripts(1)
 
-    service._receive_messages_impl = AsyncMock(side_effect=return_then_exit)
-    service._try_reconnect = AsyncMock(return_value=True)
-
-    await service._receive_task_handler(report_error)
-
-    assert call_count == 2
-    service._try_reconnect.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_general_exception_triggers_reconnect(service, report_error):
-    """A general exception in _receive_messages triggers reconnection."""
-    call_count = 0
-
-    async def fail_then_exit():
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            raise RuntimeError("something broke")
-        service._disconnecting = True
-
-    service._receive_messages_impl = AsyncMock(side_effect=fail_then_exit)
-    service._try_reconnect = AsyncMock(return_value=True)
-
-    await service._receive_task_handler(report_error)
-
-    assert call_count == 2
-    service._try_reconnect.assert_called_once()
+        assert run.transcripts() == [("final", "hello")]
+        assert len(server.handshakes) == 2
+        assert logs.matching(warning) == [f"{run.service} {warning}"]
+        assert run.errors == []
+        assert run.connection_errors == []
 
 
 # ---------------------------------------------------------------------------
-# Exponential backoff — server unreachable
+# Exponential backoff: the server refuses to reconnect
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_reconnect_succeeds_on_later_attempt(service, report_error):
-    """_try_reconnect retries and succeeds on a later attempt."""
-    service._reconnect_websocket = AsyncMock(
-        side_effect=[ConnectionError("fail"), ConnectionError("fail"), True]
-    )
+async def test_reconnecting_succeeds_on_a_later_attempt(clock, server):
+    """Refused reconnects are retried after a growing backoff until one succeeds."""
+    make = lambda uri: EchoSTTService(uri, reconnect_backoff_min_wait=1.0)
+    async with running(server, make, clock) as run:
+        first = await server.connection(0)
+        server.refuse(Refusal(503), Refusal(503))
+        first.drop()
 
-    result = await service._try_reconnect(report_error=report_error)
+        await clock.run_until(lambda: len(server.connections) == 2, "the reconnect")
+        await server.connections[1].send("hello")
+        await run.wait_transcripts(1)
 
-    assert result is True
-    assert service._reconnect_websocket.call_count == 3
-
-
-@pytest.mark.asyncio
-async def test_reconnect_exhausted_emits_error(service, report_error):
-    """Exhausting all retries returns False and emits an ErrorFrame."""
-    service._reconnect_websocket = AsyncMock(side_effect=ConnectionError("Connection refused"))
-
-    result = await service._try_reconnect(report_error=report_error)
-
-    assert result is False
-    assert service._reconnect_websocket.call_count == 3
-    final_error = report_error.call_args_list[-1][0][0]
-    assert isinstance(final_error, ErrorFrame)
-    assert "Connection refused" in final_error.error
-
-
-@pytest.mark.asyncio
-async def test_reconnect_exhausted_when_connect_does_not_raise(service, report_error):
-    """A non-raising failed connect is treated as a failed reconnect attempt."""
-    result = await service._try_reconnect(report_error=report_error)
-
-    assert result is False
-    assert report_error.call_count == 4
-    final_error = report_error.call_args_list[-1][0][0]
-    assert isinstance(final_error, ErrorFrame)
-    assert "websocket reconnection failed verification" in final_error.error
-
-
-# ---------------------------------------------------------------------------
-# Quick failure detection — accept then immediately close
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_quick_failures_emit_error(service, report_error):
-    """Connections failing immediately after establishment emit error after 3 cycles."""
-    call_count = 0
-
-    async def fail_immediately():
-        nonlocal call_count
-        call_count += 1
-        raise ConnectionClosedError(Close(1008, "Invalid API key"), None)
-
-    service._receive_messages_impl = AsyncMock(side_effect=fail_immediately)
-    service._try_reconnect = AsyncMock(return_value=True)
-
-    await service._receive_task_handler(report_error)
-
-    assert call_count == service._quick_failure_tracker.max_consecutive_failures
-    report_error.assert_called_once()
-    error_frame = report_error.call_args[0][0]
-    assert isinstance(error_frame, ErrorFrame)
-    assert "failed 3 times immediately after connecting" in error_frame.error
-
-
-@pytest.mark.asyncio
-async def test_stable_connection_resets_quick_failure_counter(service, report_error):
-    """A stable connection resets the quick failure counter; needs 3 new failures to trigger."""
-    call_count = 0
-
-    async def always_fail():
-        nonlocal call_count
-        call_count += 1
-        raise ConnectionClosedError(Close(1006, "Abnormal closure"), None)
-
-    service._receive_messages_impl = AsyncMock(side_effect=always_fail)
-    service._try_reconnect = AsyncMock(return_value=True)
-
-    base_time = 1000.0
-    time_values = iter(
-        [
-            # Call 1: set _last_connect_time, check in _maybe_try_reconnect (quick) -> count=1
-            base_time,
-            base_time,
-            # Call 2: quick -> count=2
-            base_time + 1.0,
-            base_time + 1.0,
-            # Call 3: stable (10s elapsed) -> count=0
-            base_time + 2.0,
-            base_time + 12.0,
-            # Call 4: quick -> count=1
-            base_time + 13.0,
-            base_time + 13.0,
-            # Call 5: quick -> count=2
-            base_time + 14.0,
-            base_time + 14.0,
-            # Call 6: quick -> count=3 -> error emitted, loop stops
-            base_time + 15.0,
-            base_time + 15.0,
+        service = run.service
+        assert server.handshake_times == [START, START, START + 1, START + 3]
+        assert clock.sleeps == [1.0, 2.0]
+        assert [(e.message, e.usable) for e in run.errors] == [
+            (f"{service} reconnection attempt 1 failed: {REFUSED_503}", True),
+            (f"{service} reconnection attempt 2 failed: {REFUSED_503}", True),
         ]
+        assert run.connection_errors == run.error_messages
+        assert run.transcripts() == [("final", "hello")]
+
+
+@pytest.mark.asyncio
+async def test_a_connect_that_reports_its_own_error_fails_verification(clock, server):
+    """A failed connect that doesn't raise leaves nothing to verify, which fails the attempt."""
+    make = lambda uri: EchoSTTService(
+        uri, raise_connect_errors=False, reconnect_backoff_min_wait=1.0
     )
+    async with running(server, make, clock) as run:
+        first = await server.connection(0)
+        server.refuse_every = Refusal(503)
+        first.drop()
 
-    with patch("pipecat.services.websocket_service.time") as mock_time:
-        mock_time.monotonic = lambda: next(time_values)
-        await service._receive_task_handler(report_error)
+        await clock.run_until(lambda: len(run.connection_errors) == 4, "giving up")
 
-    assert call_count == 6
-    report_error.assert_called_once()
-    assert isinstance(report_error.call_args[0][0], ErrorFrame)
+        service = run.service
+        unverified = f"{service} websocket reconnection failed verification"
+        unable = f"Unable to connect: {REFUSED_503}"
+        assert run.connection_errors == [
+            f"{service} reconnection attempt 1 failed: {unverified}",
+            f"{service} reconnection attempt 2 failed: {unverified}",
+            f"{service} reconnection attempt 3 failed: {unverified}",
+            f"{service} failed to reconnect after 3 attempts: {unverified}",
+        ]
+        assert [(e.message, e.usable) for e in run.errors] == [
+            (unable, True),
+            (run.connection_errors[0], True),
+            (unable, True),
+            (run.connection_errors[1], True),
+            (unable, True),
+            (run.connection_errors[2], True),
+            (run.connection_errors[3], False),
+        ]
+        assert len(server.handshakes) == 4
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_already_in_progress_is_not_started_again(logs, clock, server):
+    """A send that fails while the receive loop reconnects leaves reconnecting to the loop."""
+    make = lambda uri: EchoSTTService(uri, reconnect_backoff_min_wait=1.0, send_with_retry=True)
+    async with running(server, make, clock) as run:
+        first = await server.connection(0)
+        server.refuse(Refusal(503))
+        first.drop()
+        await clock.wait_for("sleep")
+
+        with pytest.warns(DeprecationWarning, match="send_with_retry"):
+            await run.send(audio())
+
+        service = run.service
+        assert logs.matching("already in progress") == [
+            f"{service} reconnect attempt aborted: already in progress"
+        ]
+        assert logs.matching("unable to reconnect") == [
+            f"{service} send failed; unable to reconnect"
+        ]
+        assert len(server.handshakes) == 2
+
+        clock.advance(1)
+        await server.connection(1)
+        assert server.handshake_times == [START, START, START + 1]
+
+
+# ---------------------------------------------------------------------------
+# Quick failures: the server accepts and then closes at once
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_connections_that_fail_at_once_give_up_after_three(clock, server):
+    """A server that closes every connection right away is given up on after three."""
+    async with running(server, EchoSTTService, clock) as run:
+        for index in range(3):
+            connection = await server.connection(index)
+            await connection.send(f"message {index}")
+            await run.wait_transcripts(index + 1)
+            await connection.close(1008, "Invalid API key")
+
+        await run.wait_connection_errors(1)
+
+        service = run.service
+        message = f"{service} connection failed 3 times immediately after connecting"
+        assert run.connection_errors == [message]
+        assert [(e.message, e.usable) for e in run.errors] == [(message, False)]
+        assert run.usable_changes == [False]
+        assert len(server.handshakes) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_stable_connection_starts_the_quick_failure_count_over(logs, clock, server):
+    """A connection that lasted counts as stable, so three new quick failures are needed."""
+    async with running(server, EchoSTTService, clock) as run:
+        for index in range(6):
+            connection = await server.connection(index)
+            await connection.send(f"message {index}")
+            await run.wait_transcripts(index + 1)
+            if index == 2:
+                clock.advance(10)
+            connection.drop()
+
+        await run.wait_connection_errors(1)
+
+        service = run.service
+        assert run.connection_errors == [
+            f"{service} connection failed 3 times immediately after connecting"
+        ]
+        assert len(server.handshakes) == 6
+        assert logs.matching("consecutive quick failures") == [
+            f"{service} connection lasted only 0.0s ({count}/3 consecutive quick failures)"
+            for count in (1, 2, 1, 2, 3)
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -276,512 +265,417 @@ async def test_stable_connection_resets_quick_failure_counter(service, report_er
 # ---------------------------------------------------------------------------
 
 
-async def _messages(*items: str, then_hang: bool = False):
-    for item in items:
-        yield item
-    if then_hang:
-        await asyncio.Event().wait()
+@pytest.mark.asyncio
+async def test_messages_up_to_the_confirmation_are_handled_before_it(clock, server):
+    """The messages up to the confirmation are handled while waiting, the rest after."""
+    server.greeting = ["hello", "connected", "after"]
+    make = lambda uri: EchoSTTService(uri, confirmation="connected")
+    async with running(server, make, clock) as run:
+        await run.wait_transcripts(3)
+        await wait_until(lambda: run.connected == 1, "the confirmation")
 
-
-def _confirm_on(confirmation: str, confirmed: asyncio.Event, handled: list[str]):
-    async def handle(message):
-        handled.append(message)
-        if message == confirmation:
-            confirmed.set()
-
-    return handle
+        assert run.transcripts() == [
+            ("interim", "hello"),
+            ("interim", "connected"),
+            ("final", "after"),
+        ]
 
 
 @pytest.mark.asyncio
-async def test_receive_until_confirmed_stops_after_confirmation(service):
-    """Messages up to the confirmation are handled; the rest are left for the caller."""
-    confirmed = asyncio.Event()
-    handled = []
-    messages = _messages("hello", "connected", "after")
+async def test_a_connection_closed_before_confirming_is_reconnected(logs, clock, server):
+    """A connection that closes before confirming isn't confirmed, and is reconnected."""
 
-    result = await service._receive_until_confirmed(
-        messages, confirmed, _confirm_on("connected", confirmed, handled), timeout=1.0
-    )
+    async def close_the_first(connection: PeerConnection):
+        if len(server.connections) == 1:
+            await connection.close()
+        else:
+            await connection.send("connected")
+            await connection.send("after")
 
-    assert result is True
-    assert handled == ["hello", "connected"]
-    assert [m async for m in messages] == ["after"]
+    server.greeting = ["hello"]
+    server.on_connect = close_the_first
+    make = lambda uri: EchoSTTService(uri, confirmation="connected")
+    async with running(server, make, clock) as run:
+        await run.wait_transcripts(4)
+        await wait_until(lambda: run.connected == 1, "the confirmation")
 
-
-@pytest.mark.asyncio
-async def test_receive_until_confirmed_returns_false_when_closed_first(service):
-    """A connection that closes before confirming returns False."""
-    confirmed = asyncio.Event()
-    handled = []
-
-    result = await service._receive_until_confirmed(
-        _messages("hello"), confirmed, _confirm_on("connected", confirmed, handled), timeout=1.0
-    )
-
-    assert result is False
-    assert handled == ["hello"]
-
-
-@pytest.mark.asyncio
-async def test_receive_until_confirmed_times_out_as_a_quick_failure(service):
-    """A missing confirmation raises ConnectionError and restarts the connection's lifetime."""
-    confirmed = asyncio.Event()
-    service._last_connect_time = 0.0
-
-    with pytest.raises(ConnectionError, match="did not confirm the connection"):
-        await service._receive_until_confirmed(
-            _messages("hello", then_hang=True),
-            confirmed,
-            _confirm_on("connected", confirmed, []),
-            timeout=0.05,
-        )
-
-    assert time.monotonic() - service._last_connect_time < 1.0
+        assert run.transcripts() == [
+            ("interim", "hello"),
+            ("interim", "hello"),
+            ("interim", "connected"),
+            ("final", "after"),
+        ]
+        assert logs.matching("connection closed by server") == [
+            f"{run.service} connection closed by server"
+        ]
+        assert len(server.handshakes) == 2
 
 
 @pytest.mark.asyncio
-async def test_receive_until_confirmed_propagates_handler_errors(service):
-    """An error raised while handling a message reaches the caller."""
+async def test_a_missing_confirmation_counts_as_a_quick_failure(logs, clock, server):
+    """A connection never confirmed fails as soon as the wait ends, so three give up."""
+    server.greeting = ["hello"]
+    make = lambda uri: EchoSTTService(uri, confirmation="connected")
+    async with running(server, make, clock) as run:
+        for index in range(3):
+            await server.connection(index)
+            timer = await clock.wait_for("timeout")
+            assert timer.delay == 10.0
+            clock.advance(10)
 
-    async def reject(message):
-        raise ValueError("rejected")
+        await run.wait_connection_errors(1)
 
-    with pytest.raises(ValueError, match="rejected"):
-        await service._receive_until_confirmed(
-            _messages("error"), asyncio.Event(), reject, timeout=1.0
-        )
+        service = run.service
+        unconfirmed = f"{service} did not confirm the connection within 10.0s"
+        assert run.connection_errors == [
+            f"{service} connection failed 3 times immediately after connecting"
+        ]
+        assert logs.matching(unconfirmed) == [
+            f"{service} error receiving messages: {unconfirmed}",
+            f"{service} error receiving messages: {unconfirmed}",
+        ]
+        assert len(server.handshakes) == 3
+
+
+@pytest.mark.asyncio
+async def test_an_error_handling_a_message_before_the_confirmation_reconnects(logs, clock, server):
+    """An error raised handling a message while waiting ends the connection."""
+
+    async def greet(connection: PeerConnection):
+        first = len(server.connections) == 1
+        await connection.send(f"{FAIL_PREFIX}rejected" if first else "connected")
+
+    server.on_connect = greet
+    make = lambda uri: EchoSTTService(uri, confirmation="connected")
+    async with running(server, make, clock) as run:
+        await wait_until(lambda: run.connected == 1, "the confirmation")
+        await run.wait_transcripts(1)
+
+        assert logs.matching("rejected") == [f"{run.service} error receiving messages: rejected"]
+        assert run.transcripts() == [("interim", "connected")]
+        assert run.connection_errors == []
+        assert len(server.handshakes) == 2
 
 
 # ---------------------------------------------------------------------------
-# Lifecycle and guards
+# Disconnecting and reconnecting
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_disconnect_prevents_reconnection(service, report_error):
-    """After _disconnect(), errors exit the loop without reconnecting or emitting errors."""
-    await service._disconnect()
+async def test_a_disconnect_closes_cleanly_without_reconnecting(logs, clock, server):
+    """Ending the pipeline closes the connection, and the loop ends without reconnecting."""
+    async with running(server, EchoSTTService, clock) as run:
+        connection = await server.connection(0)
+        await run.end()
 
-    service._receive_messages_impl = AsyncMock(
-        side_effect=ConnectionClosedError(Close(1006, "Abnormal closure"), None)
-    )
-    service._try_reconnect = AsyncMock()
-
-    await service._receive_task_handler(report_error)
-
-    report_error.assert_not_called()
-    service._try_reconnect.assert_not_called()
+        assert await connection.wait_ended() == 1000
+        assert logs.matching("receive loop ended during disconnect") == [
+            f"{run.service} receive loop ended during disconnect"
+        ]
+        assert logs.matching("did not acknowledge the websocket close") == []
+        assert logs.matching(ABORTING) == []
+        assert len(server.handshakes) == 1
+        assert run.errors == []
 
 
 @pytest.mark.asyncio
-async def test_connect_resets_state(service):
-    """_connect() resets _disconnecting and the quick-failure tracker."""
-    service._disconnecting = True
-    service._quick_failure_tracker.count = 5
+async def test_connecting_again_starts_the_reconnect_state_over(clock, server):
+    """Connecting again after a disconnect reconnects drops, with a new quick-failure count."""
+    async with running(server, EchoSTTService, clock) as run:
+        for index in range(2):
+            connection = await server.connection(index)
+            await connection.send(f"message {index}")
+            await run.wait_transcripts(index + 1)
+            connection.drop()
 
-    await service._connect()
+        replaced = await server.connection(2)
+        await replaced.send("message 2")
+        await run.wait_transcripts(3)
+        await run.send(STTUpdateSettingsFrame(delta=STTSettings(model="other")))
+        assert await replaced.wait_ended() == 1000
 
-    assert service._disconnecting is False
-    assert service._quick_failure_tracker.count == 0
+        for index in range(3, 6):
+            connection = await server.connection(index)
+            await connection.send(f"message {index}")
+            await run.wait_transcripts(index + 1)
+            connection.drop()
+
+        await run.wait_connection_errors(1)
+
+        assert run.connection_errors == [
+            f"{run.service} connection failed 3 times immediately after connecting"
+        ]
+        assert len(server.handshakes) == 6
 
 
 # ---------------------------------------------------------------------------
-# Close timeout — bounding the closing handshake
+# Connect arguments
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def connect_mock():
-    """Patch the underlying websockets connect() and capture its kwargs."""
-    with patch(
-        "pipecat.services.websocket_service.websocket_connect", new_callable=AsyncMock
-    ) as mock:
-        yield mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_kwargs, close_timeout",
+    [
+        ({}, WS_CLOSE_TIMEOUT),
+        ({"ws_close_timeout": 7.5}, 7.5),
+        ({"ws_close_timeout": 7.5, "connect_kwargs": {"close_timeout": 0}}, 0),
+    ],
+    ids=["default", "constructor", "per connect"],
+)
+async def test_connections_get_the_close_timeout(server, service_kwargs, close_timeout):
+    """The close timeout comes from the constructor unless a connect passes its own."""
+    with ConnectRecorder().patching() as connects:
+        async with running(server, lambda uri: EchoSTTService(uri, **service_kwargs)):
+            await server.connection(0)
+
+    assert [kwargs["close_timeout"] for _, kwargs in connects.calls] == [close_timeout]
 
 
 @pytest.mark.asyncio
-async def test_websocket_connect_applies_default_close_timeout(service, connect_mock):
-    """Connections get the default close timeout without the caller asking."""
-    await service._websocket_connect("wss://example.test")
-
-    assert connect_mock.await_args.kwargs["close_timeout"] == WS_CLOSE_TIMEOUT
-
-
-@pytest.mark.asyncio
-async def test_websocket_connect_honors_constructor_override(connect_mock):
-    """ws_close_timeout passed at construction reaches the connection."""
-    service = ConcreteWebsocketService(ws_close_timeout=7.5)
-
-    await service._websocket_connect("wss://example.test")
-
-    assert connect_mock.await_args.kwargs["close_timeout"] == 7.5
-
-
-@pytest.mark.asyncio
-async def test_websocket_connect_honors_per_call_override(service, connect_mock):
-    """An explicit close_timeout wins over the service default.
-
-    Used by services whose peer never acknowledges the closing handshake.
-    """
-    await service._websocket_connect("wss://example.test", close_timeout=0)
-
-    assert connect_mock.await_args.kwargs["close_timeout"] == 0
-
-
-@pytest.mark.asyncio
-async def test_websocket_connect_forwards_arguments(service, connect_mock):
-    """The URI and caller kwargs are passed through untouched."""
+async def test_connections_carry_the_uri_and_the_connect_arguments(server):
+    """The URI and the connect's arguments reach the server."""
     headers = {"Authorization": "Bearer token"}
+    make = lambda uri: EchoSTTService(uri, connect_kwargs={"additional_headers": headers})
+    async with running(server, make):
+        await server.connection(0)
 
-    await service._websocket_connect("wss://example.test", additional_headers=headers)
-
-    assert connect_mock.await_args.args == ("wss://example.test",)
-    assert connect_mock.await_args.kwargs["additional_headers"] is headers
-
-
-@pytest.mark.asyncio
-async def test_websocket_connect_installs_bounded_close_connection(service, connect_mock):
-    """Connections are created as the class that reports an overrunning close."""
-    await service._websocket_connect("wss://example.test")
-
-    assert connect_mock.await_args.kwargs["create_connection"] is _BoundedConnection
+    (handshake,) = server.handshakes
+    assert handshake.path == "/listen"
+    assert handshake.headers["Authorization"] == "Bearer token"
 
 
-@pytest.fixture
-def log_sink():
-    """Capture loguru output for the duration of a test."""
-    sink = io.StringIO()
-    handler_id = logger.add(sink, level="DEBUG", format="{message}")
-    try:
-        yield sink
-    finally:
-        logger.remove(handler_id)
+# ---------------------------------------------------------------------------
+# Close timeout: a peer that never acknowledges the close
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_bounded_close_logs_when_handshake_overruns(log_sink):
-    """An unacknowledged close is logged so a silent teardown cost leaves a trace."""
-    conn = _BoundedConnection.__new__(_BoundedConnection)
-    conn.close_timeout = 0.05
-
-    async def slow_close(self, code=1000, reason=""):
-        await _real_sleep(0.1)
-
-    with patch.object(ClientConnection, "close", slow_close):
-        await conn.close()
-
-    assert "did not acknowledge the websocket close" in log_sink.getvalue()
-
-
-@pytest.mark.asyncio
-async def test_bounded_close_silent_when_handshake_completes(log_sink):
-    """A clean close logs nothing."""
-    conn = _BoundedConnection.__new__(_BoundedConnection)
-    conn.close_timeout = 5.0
-
-    async def fast_close(self, code=1000, reason=""):
-        return None
-
-    with patch.object(ClientConnection, "close", fast_close):
-        await conn.close()
-
-    assert "did not acknowledge the websocket close" not in log_sink.getvalue()
-
-
-@pytest.mark.asyncio
-async def test_bounded_close_against_unresponsive_peer(log_sink):
-    """End to end: a peer that never acknowledges the close is bounded and logged.
-
-    Serves a raw WebSocket handshake and then goes silent, which is the condition
-    that makes the closing handshake overrun.
-    """
-    handshake_done = asyncio.Event()
-
-    async def deaf_peer(reader, writer):
-        request = await reader.readuntil(b"\r\n\r\n")
-        key = next(
-            line.split(":", 1)[1].strip()
-            for line in request.decode().split("\r\n")
-            if line.lower().startswith("sec-websocket-key:")
-        )
-        accept = base64.b64encode(
-            hashlib.sha1((key + _WS_GUID).encode()).digest()  # noqa: S324 - required by RFC 6455
-        ).decode()
-        writer.write(
-            b"HTTP/1.1 101 Switching Protocols\r\n"
-            b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-            b"Sec-WebSocket-Accept: " + accept.encode() + b"\r\n\r\n"
-        )
-        await writer.drain()
-        await handshake_done.wait()
-
-    server = await asyncio.start_server(deaf_peer, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    service = ConcreteWebsocketService(ws_close_timeout=0.3)
-    try:
-        websocket = await service._websocket_connect(f"ws://127.0.0.1:{port}", ping_interval=None)
-        assert isinstance(websocket, _BoundedConnection)
+async def test_a_close_the_peer_never_acknowledges_is_bounded_and_logged(logs):
+    """The close gives up after ``ws_close_timeout``, logs it, and the loop doesn't reconnect."""
+    server = WebsocketServer()
+    make = lambda uri: EchoSTTService(uri, ws_close_timeout=0.3)
+    async with running(server, make) as run:
+        connection = await server.connection(0)
+        connection.stop_reading()
 
         started = time.monotonic()
-        await websocket.close()
+        await run.end()
         elapsed = time.monotonic() - started
 
-        # Bounded by ws_close_timeout rather than the websockets default of 10s,
-        # and 1006 confirms the peer never sent its close frame.
+        # Bounded by ws_close_timeout rather than the websockets default of 10s.
         assert 0.3 <= elapsed < 3.0
-        assert websocket.close_code == 1006
-        assert "did not acknowledge the websocket close" in log_sink.getvalue()
-    finally:
-        handshake_done.set()
-        server.close()
+        assert logs.matching("did not acknowledge the websocket close") == [
+            "Peer did not acknowledge the websocket close within 0.3s; connection dropped"
+        ]
+        assert logs.matching("error during disconnect") == [
+            f"{run.service} error during disconnect: sent 1000 (OK); no close frame received"
+        ]
+        assert len(server.handshakes) == 1
 
 
 # ---------------------------------------------------------------------------
-# Send timeout — bounding a send to a peer that has stopped reading
+# Send timeout: a peer that has stopped reading
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_websocket_connect_applies_default_send_timeout(service, connect_mock):
-    """Connections get the default send timeout without the caller asking."""
-    connect_mock.return_value = _BoundedConnection.__new__(_BoundedConnection)
+@pytest.mark.parametrize(
+    "service_kwargs, send_timeout",
+    [({}, WS_SEND_TIMEOUT), ({"ws_send_timeout": 3.5}, 3.5)],
+    ids=["default", "constructor"],
+)
+async def test_a_stalled_send_drops_the_connection(
+    logs, clock, server, service_kwargs, send_timeout
+):
+    """A send that outlasts the send timeout drops the connection, which is reconnected.
 
-    websocket = await service._websocket_connect("wss://example.test")
-
-    assert websocket.send_timeout == WS_SEND_TIMEOUT
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("timeout", [3.5, None])
-async def test_websocket_connect_honors_send_timeout_override(connect_mock, timeout):
-    """ws_send_timeout passed at construction reaches the connection."""
-    service = ConcreteWebsocketService(ws_send_timeout=timeout)
-    connect_mock.return_value = _BoundedConnection.__new__(_BoundedConnection)
-
-    websocket = await service._websocket_connect("wss://example.test")
-
-    assert websocket.send_timeout == timeout
-
-
-@pytest.mark.asyncio
-async def test_bounded_send_passes_through_without_timeout():
-    """With no send timeout the send is awaited unchanged."""
-    conn = _BoundedConnection.__new__(_BoundedConnection)
-    sent = AsyncMock()
-
-    with patch.object(ClientConnection, "send", sent):
-        await conn.send(b"audio")
-
-    sent.assert_awaited_once_with(b"audio")
-
-
-@pytest.mark.asyncio
-async def test_bounded_send_aborts_transport_when_send_stalls(log_sink):
-    """A send that outlasts the timeout drops the connection and fails as closed."""
-    conn = _BoundedConnection.__new__(_BoundedConnection)
-    conn.send_timeout = 0.05
-    conn.transport = MagicMock()
-    conn.request = MagicMock(headers={"Host": "stt.example.test"})
-    conn.protocol = MagicMock(close_exc=ConnectionClosedError(None, None))
-    conn.connection_lost_waiter = asyncio.get_running_loop().create_future()
-    conn.connection_lost_waiter.set_result(None)
-
-    async def stalled_send(self, *args, **kwargs):
-        await _real_sleep(5)
-
-    with patch.object(ClientConnection, "send", stalled_send):
-        with pytest.raises(ConnectionClosedError):
-            await conn.send(b"audio")
-
-    conn.transport.abort.assert_called_once_with()
-    assert "send to stt.example.test did not complete" in log_sink.getvalue()
-
-
-@pytest.mark.asyncio
-async def test_bounded_send_leaves_other_timeouts_alone():
-    """A TimeoutError raised by the send itself is not mistaken for the bound expiring."""
-    conn = _BoundedConnection.__new__(_BoundedConnection)
-    conn.send_timeout = 5.0
-    conn.transport = MagicMock()
-
-    with patch.object(ClientConnection, "send", AsyncMock(side_effect=TimeoutError("inner"))):
-        with pytest.raises(TimeoutError, match="inner"):
-            await conn.send(b"audio")
-
-    conn.transport.abort.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_bounded_send_against_peer_that_stops_reading():
-    """End to end: a send that cannot drain is bounded and closes the connection.
-
-    Pausing writes on the connection is what the transport does once a peer stops
-    reading and the write buffer fills, which leaves the send waiting on the peer.
+    Pausing writes is what the transport does once a peer stops reading and the
+    write buffer fills, which leaves the send waiting on the peer.
     """
-    release_peer = asyncio.Event()
+    make = lambda uri: EchoSTTService(uri, **service_kwargs)
+    with ConnectRecorder().patching() as connects:
+        async with running(server, make, clock) as run:
+            first = await server.connection(0)
+            connects.connections[0].pause_writing()
+            await run.worker.queue_frame(audio())
 
-    async def deaf_peer(reader, writer):
-        request = await reader.readuntil(b"\r\n\r\n")
-        key = next(
-            line.split(":", 1)[1].strip()
-            for line in request.decode().split("\r\n")
-            if line.lower().startswith("sec-websocket-key:")
-        )
-        accept = base64.b64encode(
-            hashlib.sha1((key + _WS_GUID).encode()).digest()  # noqa: S324 - required by RFC 6455
-        ).decode()
-        writer.write(
-            b"HTTP/1.1 101 Switching Protocols\r\n"
-            b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
-            b"Sec-WebSocket-Accept: " + accept.encode() + b"\r\n\r\n"
-        )
-        await writer.drain()
-        await release_peer.wait()
+            timer = await clock.wait_for("timeout")
+            assert timer.delay == send_timeout
+            clock.advance(send_timeout)
 
-    server = await asyncio.start_server(deaf_peer, "127.0.0.1", 0)
-    port = server.sockets[0].getsockname()[1]
-    service = ConcreteWebsocketService(ws_send_timeout=0.3, ws_close_timeout=0.1)
-    try:
-        websocket = await service._websocket_connect(f"ws://127.0.0.1:{port}", ping_interval=None)
-        websocket.pause_writing()
+            await run.wait_errors(1)
+            assert await first.wait_ended() == 1006
+            await server.connection(1)
 
-        started = time.monotonic()
-        with pytest.raises(ConnectionClosedError):
-            await websocket.send(b"audio")
-        elapsed = time.monotonic() - started
+            (error,) = run.errors
+            assert isinstance(error.frame.exception, ConnectionClosedError)
+            assert error.message == f"Error sending audio: {DROPPED}"
+            assert error.usable
+            assert logs.matching("did not complete") == [
+                f"Websocket send to {server.host} did not complete within {send_timeout}s; "
+                f"the peer has stopped reading, dropping the connection"
+            ]
 
-        assert 0.3 <= elapsed < 3.0
-        assert websocket.close_code == 1006
-    finally:
-        release_peer.set()
-        server.close()
+
+@pytest.mark.asyncio
+async def test_without_a_send_timeout_a_stalled_send_waits(clock, server):
+    """With no send timeout a stalled send waits for the peer, however long.
+
+    The audio frame goes on downstream only once its send returns.
+    """
+    make = lambda uri: EchoSTTService(uri, ws_send_timeout=None)
+    with ConnectRecorder().patching() as connects:
+        async with running(server, make, clock) as run:
+            connection = await server.connection(0)
+            connects.connections[0].pause_writing()
+            await run.worker.queue_frame(audio())
+            await connection.wait_received(1)
+            clock.advance(3600)
+
+            assert not run.downstream.of_type(InputAudioRawFrame)
+
+            connects.connections[0].resume_writing()
+            await wait_until(
+                lambda: run.downstream.of_type(InputAudioRawFrame), "the send to return"
+            )
+
+            assert connection.received == [audio().audio]
+            assert connection.open
+            assert clock.timeouts == []
+            assert run.errors == []
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_raised_by_the_send_itself_is_not_the_send_timeout(logs, clock, server):
+    """A ``TimeoutError`` from the send itself reaches the caller and keeps the connection."""
+    async with running(server, EchoSTTService, clock) as run:
+        connection = await server.connection(0)
+        with patch.object(ClientConnection, "send", side_effect=TimeoutError("inner")):
+            await run.send(audio())
+
+        (error,) = run.errors
+        assert isinstance(error.frame.exception, TimeoutError)
+        assert error.message == "Error sending audio: inner"
+        assert logs.matching("did not complete") == []
+        assert connection.open
+        assert len(server.handshakes) == 1
 
 
 # ---------------------------------------------------------------------------
-# Dropped connections — replacing or clearing an open connection aborts it
+# Dropped connections: replacing or clearing an open connection aborts it
 # ---------------------------------------------------------------------------
 
 
-class _Peer:
-    """A local WebSocket server that records which connections are still open."""
+@pytest.mark.asyncio
+async def test_a_cancelled_disconnect_still_ends_the_connection(logs, server):
+    """A disconnect cancelled before its close ends the connection as it clears it.
+
+    The service says goodbye and waits for the server to close, which this one
+    never does, and cancelling the pipeline cancels the settings change that is
+    disconnecting.
+    """
+    async with running(server, lambda uri: EchoSTTService(uri, goodbye=True)) as run:
+        connection = await server.connection(0)
+        await run.worker.queue_frame(STTUpdateSettingsFrame(delta=STTSettings(model="other")))
+        await connection.wait_received(1)
+
+        await run.worker.cancel()
+
+        assert await connection.wait_ended() == 1006
+        assert connection.received == ["bye"]
+        assert logs.matching(ABORTING) == [f"{run.service}: {ABORTING}"]
+        assert len(server.handshakes) == 1
+
+
+@pytest.mark.asyncio
+async def test_replacing_a_connection_aborts_only_the_old_one(logs, clock, server):
+    """A service that opens its new connection first drops the old one by replacing it."""
+    make = lambda uri: EchoSTTService(uri, switch_on_settings=True)
+    async with running(server, make, clock) as run:
+        old = await server.connection(0)
+        await run.send(STTUpdateSettingsFrame(delta=STTSettings(model="other")))
+
+        assert await old.wait_ended() == 1006
+        new = await server.connection(1)
+        await new.send("hello")
+        await run.wait_transcripts(1)
+
+        assert new.open
+        assert run.transcripts() == [("final", "hello")]
+        assert logs.matching(ABORTING) == [f"{run.service}: {ABORTING}"]
+        assert len(server.handshakes) == 2
+
+
+class OwnedConnection:
+    """A connection that isn't a ``websockets`` one, which its owner closes.
+
+    It receives nothing until it is closed.
+    """
 
     def __init__(self):
-        self.open = set()
-        self.close_codes: list[int | None] = []
+        self.state = State.OPEN
+        self.transport = Mock()
+        self.closed = asyncio.Event()
 
-    async def handle(self, websocket):
-        self.open.add(websocket)
-        try:
-            await websocket.wait_closed()
-        finally:
-            self.open.discard(websocket)
-            self.close_codes.append(websocket.close_code)
+    async def send(self, message):
+        pass
 
-    async def wait_until_all_closed(self, timeout: float = 2.0):
-        deadline = time.monotonic() + timeout
-        while self.open and time.monotonic() < deadline:
-            await _real_sleep(0.01)
-        return not self.open
+    async def recv(self):
+        await self.closed.wait()
+        raise ConnectionClosedOK(None, None)
 
+    async def ping(self):
+        pass
 
-@pytest_asyncio.fixture
-async def peer():
-    peer = _Peer()
-    async with serve(peer.handle, "127.0.0.1", 0) as server:
-        peer.url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-        yield peer
+    async def close(self):
+        self.state = State.CLOSED
+        self.closed.set()
 
+    async def wait_closed(self):
+        await self.closed.wait()
 
-class _CancellableDisconnectService(ConcreteWebsocketService):
-    """Disconnects the way most services do, with an await before the close."""
+    def __aiter__(self):
+        return self
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.disconnecting = asyncio.Event()
-
-    async def _disconnect_websocket(self):
-        try:
-            if self._websocket:
-                # Stands in for a final message to the provider.
-                self.disconnecting.set()
-                await asyncio.Event().wait()
-                await self._websocket.close()
-        finally:
-            self._websocket = None
+    async def __anext__(self):
+        await self.closed.wait()
+        raise StopAsyncIteration
 
 
 @pytest.mark.asyncio
-async def test_clearing_an_open_connection_aborts_it(service, peer):
-    """The service never leaves an open connection behind when it clears the reference."""
-    service._websocket = await service._websocket_connect(peer.url)
-    websocket = service._websocket
+async def test_replacing_a_connection_that_isnt_a_websockets_one_leaves_it_alone(logs, server):
+    """Only ``websockets`` connections are aborted; any other is left for its owner."""
 
-    service._websocket = None
+    async def owned_connect(uri, **kwargs):
+        return OwnedConnection()
 
-    assert await peer.wait_until_all_closed()
-    assert websocket.state is State.CLOSED
+    make = lambda uri: EchoSTTService(uri, switch_on_settings=True)
+    with ConnectRecorder(owned_connect).patching() as connects:
+        async with running(server, make) as run:
+            await run.send(STTUpdateSettingsFrame(delta=STTSettings(model="other")))
 
-
-@pytest.mark.asyncio
-async def test_clearing_a_closed_connection_leaves_its_close_alone(service, peer):
-    """A connection closed before it is cleared keeps its clean close."""
-    service._websocket = await service._websocket_connect(peer.url)
-    websocket = service._websocket
-    await websocket.close()
-
-    with patch.object(websocket.transport, "abort") as abort:
-        service._websocket = None
-
-    abort.assert_not_called()
-    assert await peer.wait_until_all_closed()
-    assert peer.close_codes == [1000]
+            old, new = connects.connections
+            old.transport.abort.assert_not_called()
+            assert not old.closed.is_set()
+            assert new.state is State.OPEN
+            assert logs.matching(ABORTING) == []
 
 
-@pytest.mark.asyncio
-async def test_replacing_a_connection_aborts_only_the_old_one(service, peer):
-    """The replacement stays open while the connection it replaces is aborted."""
-    old = await service._websocket_connect(peer.url)
-    new = await service._websocket_connect(peer.url)
-    service._websocket = old
+class EarlyConnectionSTTService(EchoSTTService):
+    """Sets its connection before initializing its bases."""
 
-    service._websocket = new
-
-    await _real_sleep(0.05)
-    assert old.state is State.CLOSED
-    assert new.state is State.OPEN
-    assert len(peer.open) == 1
-    await new.close()
+    def __init__(self, uri: str, **kwargs):
+        self._websocket = None
+        super().__init__(uri, **kwargs)
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_disconnect_still_ends_the_connection(peer):
-    """A disconnect cancelled before its close ends the connection as it clears it."""
-    service = _CancellableDisconnectService()
-    service._websocket = await service._websocket_connect(peer.url)
-    disconnect = asyncio.create_task(service._disconnect_websocket())
-    await service.disconnecting.wait()
+async def test_a_service_can_set_its_connection_before_initializing_its_bases(clock, server):
+    """The connection reads as unset before the websocket service is initialized."""
+    async with running(server, EarlyConnectionSTTService, clock) as run:
+        await (await server.connection(0)).send("hello")
+        await run.wait_transcripts(1)
 
-    disconnect.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await disconnect
-
-    assert service._websocket is None
-    assert await peer.wait_until_all_closed()
-
-
-@pytest.mark.asyncio
-async def test_clearing_something_other_than_a_connection_does_nothing(service):
-    """Only real connections are aborted, so test doubles pass through untouched."""
-    fake = MagicMock()
-    service._websocket = fake
-
-    service._websocket = None
-
-    fake.transport.abort.assert_not_called()
-
-
-def test_the_connection_reads_as_none_before_init():
-    """Subclasses that initialize their other bases first can read it early."""
-    service = ConcreteWebsocketService.__new__(ConcreteWebsocketService)
-
-    assert service._websocket is None
+        assert run.transcripts() == [("final", "hello")]

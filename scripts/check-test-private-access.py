@@ -16,7 +16,8 @@ flags, in every file under ``tests/``:
 - the same name given as a string to ``patch.object()``, ``setattr()``,
   ``getattr()``, ``hasattr()`` or ``delattr()``;
 - a ``patch()`` target under ``pipecat`` with a private part, such as
-  ``"pipecat.services.foo.FooService._connect"``;
+  ``"pipecat.services.foo.FooService._connect"``, and the same dotted target
+  given to ``monkeypatch.setattr()`` or ``monkeypatch.delattr()``;
 - a private name or module imported from ``pipecat``.
 
 This holds for the test's own fakes too: a member the test reads from outside
@@ -44,6 +45,7 @@ TESTS = ROOT / "tests"
 BASELINE = ROOT / "scripts" / "test-private-access-baseline.txt"
 
 NAMED_ATTRIBUTE_CALLS = {"object", "setattr", "getattr", "hasattr", "delattr"}
+DOTTED_TARGET_CALLS = {"patch", "setattr", "delattr"}
 
 
 def is_private(name: str) -> bool:
@@ -88,14 +90,13 @@ def private_accesses(tree: ast.Module) -> list[tuple[int, str]]:
                 found.append((node.lineno, node.attr))
         elif isinstance(node, ast.Call):
             name = call_name(node)
-            if name in NAMED_ATTRIBUTE_CALLS:
+            target = string_argument(node, 0)
+            if target and target.split(".")[0] == "pipecat" and name in DOTTED_TARGET_CALLS:
+                found.extend((node.lineno, p) for p in target.split(".") if is_private(p))
+            elif name in NAMED_ATTRIBUTE_CALLS:
                 attr = string_argument(node, 1)
                 if attr and is_private(attr):
                     found.append((node.lineno, attr))
-            elif name == "patch":
-                target = string_argument(node, 0)
-                if target and target.split(".")[0] == "pipecat":
-                    found.extend((node.lineno, p) for p in target.split(".") if is_private(p))
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 parts = alias.name.split(".")

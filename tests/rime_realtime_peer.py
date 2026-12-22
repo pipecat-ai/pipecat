@@ -9,7 +9,9 @@
 import asyncio
 import base64
 import json
+import types
 from contextlib import asynccontextmanager
+from unittest.mock import patch
 
 from rimelabs_sdk import Rime
 from websockets.asyncio.server import serve
@@ -263,7 +265,7 @@ class Capture(FrameProcessor):
 
 
 class Output(BaseOutputTransport):
-    """Capture audio written through the unchanged output transport."""
+    """Capture frames as they arrive and audio written through the unchanged transport."""
 
     def __init__(self, *, enabled=True, channels=1):
         super().__init__(
@@ -271,7 +273,13 @@ class Output(BaseOutputTransport):
                 audio_out_enabled=enabled, audio_out_sample_rate=24000, audio_out_channels=channels
             )
         )
+        self.received = []
         self.writes = []
+
+    async def process_frame(self, frame, direction):
+        if direction == FrameDirection.DOWNSTREAM:
+            self.received.append(frame)
+        await super().process_frame(frame, direction)
 
     async def start(self, frame: StartFrame):
         await self.set_transport_ready(frame)
@@ -286,6 +294,13 @@ async def until(predicate, timeout=3):
     async with asyncio.timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.005)
+
+
+def short_shutdown(seconds):
+    """Shorten the service's shutdown drain deadline, its only ``asyncio.timeout``."""
+    module = types.SimpleNamespace(**vars(asyncio))
+    module.timeout = lambda _: asyncio.timeout(seconds)
+    return patch("pipecat.services.rime.realtime.llm.asyncio", module)
 
 
 async def open_with_run(worker, context):
@@ -305,50 +320,54 @@ async def conversation(
     peer = Peer(unversioned=unversioned)
     context = context or LLMContext()
     upstream, downstream = [], []
-    async with serve(peer.handler, "127.0.0.1", 0) as server:
-        endpoint = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime"
-        async with Rime(api_key="local-peer") as client:
-            service = RimeRealtimeLLMService(client=client, endpoint=endpoint, **options)
-            service._shutdown_timeout = 0.4
-            pair = LLMContextAggregatorPair(context)
-            output = Output(enabled=enabled)
-            pipeline = Pipeline(
-                [
-                    Capture(upstream, FrameDirection.UPSTREAM),
-                    pair.user(),
-                    service,
-                    Capture(upstream, FrameDirection.UPSTREAM),
-                    output,
-                    Capture(downstream, FrameDirection.DOWNSTREAM),
-                    pair.assistant(),
-                ]
-            )
-            worker = PipelineWorker(
-                pipeline, params=worker_params, enable_rtvi=False, cancel_on_idle_timeout=False
-            )
-            runner = WorkerRunner(handle_sigint=False)
-            started = asyncio.Event()
-
-            @worker.event_handler("on_pipeline_started")
-            async def on_started(*args):
-                started.set()
-
-            await runner.add_workers(worker)
-            async with asyncio.TaskGroup() as tasks:
-                running = tasks.create_task(runner.run())
-                await asyncio.wait_for(started.wait(), 3)
-                await until(lambda: any(isinstance(f, LLMServiceMetadataFrame) for f in upstream))
-                await opening(worker, context)
-                initial = await peer.next()
-                response = await peer.start(initial)
-                await peer.end(response)
-                await until(
-                    lambda: any(type(f).__name__ == "LLMFullResponseEndFrame" for f in downstream)
+    with short_shutdown(0.4):
+        async with serve(peer.handler, "127.0.0.1", 0) as server:
+            endpoint = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime"
+            async with Rime(api_key="local-peer") as client:
+                service = RimeRealtimeLLMService(client=client, endpoint=endpoint, **options)
+                pair = LLMContextAggregatorPair(context)
+                output = Output(enabled=enabled)
+                pipeline = Pipeline(
+                    [
+                        Capture(upstream, FrameDirection.UPSTREAM),
+                        pair.user(),
+                        service,
+                        Capture(upstream, FrameDirection.UPSTREAM),
+                        output,
+                        Capture(downstream, FrameDirection.DOWNSTREAM),
+                        pair.assistant(),
+                    ]
                 )
-                try:
-                    yield peer, service, worker, context, output, upstream, downstream
-                finally:
-                    for gate in peer.gates.values():
-                        gate.set()
-                    await worker.queue_frame(EndFrame())
-                    await asyncio.wait_for(running, 3)
+                worker = PipelineWorker(
+                    pipeline, params=worker_params, enable_rtvi=False, cancel_on_idle_timeout=False
+                )
+                runner = WorkerRunner(handle_sigint=False)
+                started = asyncio.Event()
+
+                @worker.event_handler("on_pipeline_started")
+                async def on_started(*args):
+                    started.set()
+
+                await runner.add_workers(worker)
+                async with asyncio.TaskGroup() as tasks:
+                    running = tasks.create_task(runner.run())
+                    await asyncio.wait_for(started.wait(), 3)
+                    await until(
+                        lambda: any(isinstance(f, LLMServiceMetadataFrame) for f in upstream)
+                    )
+                    await opening(worker, context)
+                    initial = await peer.next()
+                    response = await peer.start(initial)
+                    await peer.end(response)
+                    await until(
+                        lambda: any(
+                            type(f).__name__ == "LLMFullResponseEndFrame" for f in downstream
+                        )
+                    )
+                    try:
+                        yield peer, service, worker, context, output, upstream, downstream
+                    finally:
+                        for gate in peer.gates.values():
+                            gate.set()
+                        await worker.queue_frame(EndFrame())
+                        await asyncio.wait_for(running, 3)

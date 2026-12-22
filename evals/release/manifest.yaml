@@ -206,6 +206,8 @@ suite:
     scenarios: [scripted/weather_function_call_audio]
   - bot: realtime/realtime-inworld.py
     scenarios: [scripted/weather_function_call_audio]
+  - bot: realtime/realtime-meta-responses-delegation.py
+    scenarios: [scripted/weather_function_call_audio]
   - bot: realtime/realtime-openai.py
     scenarios: [scripted/weather_function_call_audio]
   - bot: realtime/realtime-rime.py
@@ -340,6 +342,13 @@ suite:
   - bot: realtime/realtime-rime-async-tool.py
     concurrency: 1
     scenarios: [scripted/async_tool]
+
+  #
+  # Client functions: the bot's client runs the function. The harness plays the
+  # client, answering the call or, to exercise the timeout, leaving it unanswered.
+  #
+  - bot: function-calling/function-calling-client.py
+    scenarios: [scripted/client_function_call]
 
   #
   # Function calling with video: the bot calls a vision function that requests a
@@ -554,6 +563,8 @@ suite:
     scenarios: [scripted/expressive_conversation]
   - bot: expressive-conversation/expressive-conversation-gemini.py
     scenarios: [scripted/expressive_conversation]
+  - bot: expressive-conversation/expressive-conversation-gradium.py
+    scenarios: [scripted/expressive_conversation, scripted/interruption]
   - bot: expressive-conversation/expressive-conversation-inworld.py
     scenarios: [scripted/expressive_conversation]
   - bot: expressive-conversation/expressive-conversation-minimax.py

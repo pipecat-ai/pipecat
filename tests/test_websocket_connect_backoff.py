@@ -6,334 +6,335 @@
 
 """Tests for how WebsocketService holds back handshakes after failed ones."""
 
-import asyncio
-import time
-from unittest.mock import AsyncMock, patch
-
 import pytest
-from websockets.datastructures import Headers
-from websockets.exceptions import InvalidStatus
-from websockets.http11 import Response
-from websockets.protocol import State
 
-from pipecat.frames.frames import ErrorFrame, Frame, StartFrame, TTSSpeakFrame
-from pipecat.services.ai_service import AIService
-from pipecat.services.tts_service import WebsocketTTSService
-from pipecat.services.websocket_service import WebsocketConnectDeferredError, WebsocketService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.frames.frames import InterruptionFrame, TTSSpeakFrame, TTSUpdateSettingsFrame
+from pipecat.services.settings import TTSSettings
+from pipecat.services.websocket_service import WebsocketConnectDeferredError
+from tests.websocket_service_helpers import (
+    MAX_CONNECT_FAILURES,
+    START,
+    EchoSTTService,
+    EchoTTSService,
+    FakeClock,
+    LogRecorder,
+    Refusal,
+    ServiceRun,
+    WebsocketServer,
+    running,
+)
 
-WAIT = 0.05
+REFUSED = "server rejected WebSocket connection: HTTP 429"
 
-
-def _refused(retry_after: str | None = None) -> InvalidStatus:
-    headers = Headers({"Retry-After": retry_after} if retry_after is not None else {})
-    return InvalidStatus(Response(429, "Too Many Requests", headers))
-
-
-class _Websocket:
-    """An open websocket that never receives anything."""
-
-    state = State.OPEN
-
-    async def send(self, message):
-        pass
-
-    async def ping(self):
-        pass
-
-    async def close(self):
-        self.state = State.CLOSED
+REFUSED_503 = "server rejected WebSocket connection: HTTP 503"
 
 
-class _Handshakes:
-    """Stands in for ``websocket_connect``, refusing the first ``failures`` handshakes."""
-
-    def __init__(self, failures: int, error_factory=_refused):
-        self.failures = failures
-        self.error_factory = error_factory
-        self.times: list[float] = []
-
-    async def __call__(self, *args, **kwargs):
-        self.times.append(time.monotonic())
-        if len(self.times) <= self.failures:
-            raise self.error_factory()
-        return _Websocket()
+@pytest.fixture
+def logs():
+    with LogRecorder().installed() as recorder:
+        yield recorder
 
 
-def _patch_handshakes(handshakes: _Handshakes):
-    return patch("pipecat.services.websocket_service.websocket_connect", new=handshakes)
+@pytest.fixture
+def clock():
+    return FakeClock()
 
 
-class _Service(AIService, WebsocketService):
-    """A frame processor mixing in WebsocketService, recording what it reports."""
+@pytest.fixture
+def server(clock):
+    return WebsocketServer(clock.monotonic)
 
-    def __init__(self, **kwargs):
-        AIService.__init__(self)
-        WebsocketService.__init__(
-            self, reconnect_backoff_min_wait=WAIT, reconnect_backoff_max_wait=WAIT, **kwargs
+
+def tts(**kwargs):
+    """Builds an EchoTTSService whose backoff starts at 1s and doubles."""
+    return lambda uri: EchoTTSService(uri, reconnect_backoff_min_wait=1.0, **kwargs)
+
+
+def held_back(run: ServiceRun, wait: float, failures: int) -> str:
+    """The error a connect held back by ``failures`` failed handshakes reports."""
+    return (
+        f"Error connecting: {run.service} not connecting for another {wait:.1f}s "
+        f"after {failures} failed attempts"
+    )
+
+
+def gave_up(run: ServiceRun, error: str = REFUSED) -> str:
+    """The error that reports giving up after the last failed handshake."""
+    return f"{run.service} failed to connect {MAX_CONNECT_FAILURES} times in a row: {error}"
+
+
+def deferred(run: ServiceRun) -> list[bool]:
+    """Whether each error came from a connect held back without a handshake."""
+    return [isinstance(e.frame.exception, WebsocketConnectDeferredError) for e in run.errors]
+
+
+@pytest.mark.asyncio
+async def test_a_first_failure_is_retried_at_once(clock, server):
+    server.refuse(Refusal())
+    async with running(server, tts(), clock) as run:
+        await run.send(TTSSpeakFrame("Hello."))
+        connection = await server.connection(0)
+        await connection.wait_received(1)
+
+        assert server.handshake_times == [START, START]
+        assert [handshake.refused for handshake in server.handshakes] == [429, None]
+        assert connection.received == ["Hello."]
+        assert [(e.message, e.usable) for e in run.errors] == [
+            (f"Error connecting: {REFUSED}", True)
+        ]
+
+
+@pytest.mark.asyncio
+async def test_a_second_failure_holds_back_the_next_until_the_backoff_passes(clock, server):
+    server.refuse(Refusal(), Refusal())
+    async with running(server, tts(), clock) as run:
+        await run.send(TTSSpeakFrame("Turn 1."))
+        await run.send(TTSSpeakFrame("Turn 2."))
+        clock.advance(0.5)
+        await run.send(TTSSpeakFrame("Turn 3."))
+        clock.advance(0.5)
+        await run.send(TTSSpeakFrame("Turn 4."))
+        connection = await server.connection(0)
+        await connection.wait_received(1)
+
+        assert server.handshake_times == [START, START, START + 1]
+        assert run.error_messages == [
+            f"Error connecting: {REFUSED}",
+            f"Error connecting: {REFUSED}",
+        ]
+        assert deferred(run) == [False, False]
+        assert connection.received == ["Turn 4."]
+
+
+@pytest.mark.asyncio
+async def test_handshakes_stop_after_the_maximum_failures_in_a_row(logs, clock, server):
+    """The last failure gives up for good: nothing connects again until made usable."""
+    server.refuse_every = Refusal()
+    async with running(server, tts(), clock) as run:
+        await run.send(TTSSpeakFrame("Turn 1."))
+        clock.advance(1)
+        await run.send(TTSSpeakFrame("Turn 2."))
+        await run.send(TTSSpeakFrame("Turn 3."))
+        clock.advance(2)
+        await run.send(TTSSpeakFrame("Turn 4."))
+        await run.send(TTSSpeakFrame("Turn 5."))
+        await run.send(InterruptionFrame())
+
+        service = run.service
+        refused = f"Error connecting: {REFUSED}"
+        assert server.handshake_times == [START, START, START + 1, START + 3]
+        assert [(e.message, e.usable) for e in run.errors] == [
+            (refused, True),
+            (refused, True),
+            (refused, True),
+            (gave_up(run), False),
+            (refused, False),
+            (f"Error connecting: {service} not connecting: gave up after 4 failed attempts", False),
+        ]
+        assert deferred(run) == [False, False, False, False, False, True]
+        assert run.connection_errors == [gave_up(run)]
+        assert run.usable_changes == [False]
+        assert logs.matching("not speaking") == [
+            f"{service}: service is no longer usable, not speaking [Turn 4.]",
+            f"{service}: service is no longer usable, not speaking [Turn 5.]",
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_after, wait", [("10", 10.0), ("3600", 30.0)], ids=["waited out", "capped"]
+)
+async def test_a_retry_after_holds_back_the_next_handshake(clock, server, retry_after, wait):
+    """A refusal's ``Retry-After`` holds back even the retry of a first failure, up to 30s."""
+    server.refuse(Refusal(429, retry_after))
+    async with running(server, tts(), clock) as run:
+        await run.send(TTSSpeakFrame("Turn 1."))
+        clock.advance(wait - 0.5)
+        await run.send(TTSSpeakFrame("Turn 2."))
+        clock.advance(0.5)
+        await run.send(TTSSpeakFrame("Turn 3."))
+        connection = await server.connection(0)
+        await connection.wait_received(1)
+
+        assert server.handshake_times == [START, START + wait]
+        assert run.error_messages == [f"Error connecting: {REFUSED}"]
+        assert connection.received == ["Turn 3."]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_date_is_ignored(clock, server):
+    server.refuse(Refusal(429, "Wed, 21 Oct 2026 07:28:00 GMT"))
+    async with running(server, tts(), clock) as run:
+        await run.send(TTSSpeakFrame("Hello."))
+        connection = await server.connection(0)
+        await connection.wait_received(1)
+
+        assert server.handshake_times == [START, START]
+        assert run.error_messages == [f"Error connecting: {REFUSED}"]
+
+
+@pytest.mark.asyncio
+async def test_a_successful_handshake_starts_the_count_over(clock, server):
+    """After a handshake succeeds, the next failure is retried at once, as a first one."""
+    server.refuse(Refusal(), Refusal())
+    async with running(server, tts(), clock) as run:
+        await run.send(TTSSpeakFrame("Turn 1."))
+        clock.advance(1)
+        await run.send(TTSSpeakFrame("Turn 2."))
+        first = await server.connection(0)
+        await first.wait_received(1)
+
+        server.refuse(Refusal())
+        await run.send(TTSUpdateSettingsFrame(delta=TTSSettings(voice="other")))
+        await run.send(TTSSpeakFrame("Turn 3."))
+        second = await server.connection(1)
+        await second.wait_received(1)
+
+        assert server.handshake_times == [START, START, START + 1, START + 1, START + 1]
+        assert await first.wait_ended() == 1000
+        assert first.received == ["Turn 2."]
+        assert second.received == ["Turn 3."]
+        assert deferred(run) == [False, False, False]
+
+
+@pytest.mark.asyncio
+async def test_making_the_service_usable_again_starts_the_count_over(clock, server):
+    server.refuse_every = Refusal()
+    async with running(server, tts(), clock) as run:
+        await run.send(TTSSpeakFrame("Turn 1."))
+        clock.advance(1)
+        await run.send(TTSSpeakFrame("Turn 2."))
+        clock.advance(2)
+        await run.send(TTSSpeakFrame("Turn 3."))
+
+        server.refuse_every = None
+        server.refuse(Refusal())
+        await run.service.set_usable(True)
+        await run.send(TTSSpeakFrame("Turn 4."))
+        await run.send(TTSSpeakFrame("Turn 5."))
+        connection = await server.connection(0)
+        await connection.wait_received(1)
+
+        assert server.handshake_times == [START, START, START + 1, START + 3, START + 3, START + 3]
+        refused = f"Error connecting: {REFUSED}"
+        assert connection.received == ["Turn 5."]
+        assert run.usable_changes == [False, True]
+        assert run.error_messages == [refused, refused, refused, gave_up(run), refused, refused]
+        assert deferred(run) == [False] * 6
+
+
+@pytest.mark.asyncio
+async def test_disconnecting_and_connecting_again_keeps_the_count(clock, server):
+    """A settings change reconnects, and its handshakes count toward the same limit."""
+    server.refuse_every = Refusal()
+    async with running(server, tts(), clock) as run:
+        await run.send(TTSUpdateSettingsFrame(delta=TTSSettings(voice="v1")))
+        await run.send(TTSUpdateSettingsFrame(delta=TTSSettings(voice="v2")))
+        clock.advance(1)
+        await run.send(TTSUpdateSettingsFrame(delta=TTSSettings(voice="v3")))
+        clock.advance(2)
+        await run.send(TTSUpdateSettingsFrame(delta=TTSSettings(voice="v4")))
+
+        refused = f"Error connecting: {REFUSED}"
+        assert server.handshake_times == [START, START, START + 1, START + 3]
+        assert run.error_messages == [
+            refused,
+            refused,
+            held_back(run, 1.0, 2),
+            refused,
+            gave_up(run),
+            refused,
+        ]
+        assert run.usable_changes == [False]
+
+
+@pytest.mark.asyncio
+async def test_text_sent_while_held_back_is_skipped_quietly(clock, server):
+    """Text makes no handshake and reports nothing while held back or after giving up."""
+    server.refuse_every = Refusal()
+    async with running(server, tts(), clock) as run:
+        await run.send(TTSSpeakFrame("Turn 1."))
+        await run.send(TTSSpeakFrame("Turn 2."))
+        clock.advance(1)
+        await run.send(TTSSpeakFrame("Turn 3."))
+        clock.advance(2)
+        await run.send(TTSSpeakFrame("Turn 4."))
+
+        server.refuse_every = None
+        await run.service.set_usable(True)
+        await run.send(TTSSpeakFrame("Turn 5."))
+        connection = await server.connection(0)
+        await connection.wait_received(1)
+
+        refused = f"Error connecting: {REFUSED}"
+        assert server.handshake_times == [START, START, START + 1, START + 3, START + 3]
+        assert run.error_messages == [refused, refused, refused, gave_up(run), refused]
+        assert deferred(run) == [False] * 5
+        assert connection.received == ["Turn 5."]
+
+
+@pytest.mark.asyncio
+async def test_receive_loop_reconnects_count_toward_the_limit(logs, clock, server):
+    """The receive loop's failed reconnects and the first connect's add up to giving up."""
+    server.refuse_every = Refusal(503)
+    make = lambda uri: EchoSTTService(uri, reconnect_backoff_min_wait=1.0)
+    async with running(server, make, clock) as run:
+        await clock.run_until(lambda: len(run.connection_errors) == 4, "giving up")
+
+        service = run.service
+        attempt = lambda n: f"{service} reconnection attempt {n} failed: {REFUSED_503}"
+        assert server.handshake_times == [START, START, START + 1, START + 3]
+        assert [(e.message, e.usable) for e in run.errors] == [
+            (f"Unable to connect: {REFUSED_503}", True),
+            (attempt(1), True),
+            (attempt(2), True),
+            (gave_up(run, REFUSED_503), False),
+            (attempt(3), False),
+        ]
+        assert run.connection_errors == [
+            attempt(1),
+            attempt(2),
+            gave_up(run, REFUSED_503),
+            attempt(3),
+        ]
+        assert logs.matching("abandoning reconnection") == [
+            f"{service} abandoning reconnection: the service is no longer usable"
+        ]
+
+
+@pytest.mark.asyncio
+async def test_a_receive_loop_reconnect_that_wakes_early_is_not_held_back(clock, server):
+    """A sleep may end just before its deadline: the reconnect connects all the same."""
+    make = lambda uri: EchoSTTService(uri, reconnect_backoff_min_wait=1.0)
+    async with running(server, make, clock) as run:
+        first = await server.connection(0)
+        server.refuse(Refusal(429, "10"))
+        first.drop()
+        await clock.run_until(
+            lambda: clock.pending("sleep") and clock.sleeps[-1] == 9.0, "the hold"
         )
-        self.reported: list[tuple[ErrorFrame, bool]] = []
+        clock.wake_early(clock.pending("sleep")[0], by=0.001)
+        await server.wait_handshakes(3)
 
-    async def _connect_websocket(self):
-        self._websocket = await self._websocket_connect("wss://example.test")
-
-    async def _disconnect_websocket(self):
-        self._websocket = None
-
-    async def _receive_messages(self):
-        pass
-
-    async def _report_error(self, error: ErrorFrame, force_treat_as_permanent: bool = False):
-        self.reported.append((error, force_treat_as_permanent))
-        await self.push_error_frame(error, force_treat_as_permanent=force_treat_as_permanent)
-
-
-async def _try_connect(service: _Service) -> Exception | None:
-    try:
-        await service._websocket_connect("wss://example.test")
-    except Exception as e:
-        return e
-    return None
+        assert server.handshake_times == [START, START, pytest.approx(START + 10 - 0.001)]
+        assert [handshake.refused for handshake in server.handshakes] == [None, 429, None]
+        assert deferred(run) == [False]
 
 
 @pytest.mark.asyncio
-async def test_a_first_failure_is_retried_at_once():
-    service = _Service()
-    handshakes = _Handshakes(failures=1)
-
-    with _patch_handshakes(handshakes):
-        assert isinstance(await _try_connect(service), InvalidStatus)
-        assert await _try_connect(service) is None
-
-    assert len(handshakes.times) == 2
-
-
-@pytest.mark.asyncio
-async def test_a_second_failure_holds_back_the_next_until_the_backoff_passes():
-    service = _Service()
-    handshakes = _Handshakes(failures=2)
-
-    with _patch_handshakes(handshakes):
-        assert isinstance(await _try_connect(service), InvalidStatus)
-        assert isinstance(await _try_connect(service), InvalidStatus)
-        assert isinstance(await _try_connect(service), WebsocketConnectDeferredError)
-        assert len(handshakes.times) == 2
-
-        await asyncio.sleep(WAIT)
-        assert await _try_connect(service) is None
-
-    assert len(handshakes.times) == 3
-
-
-@pytest.mark.asyncio
-async def test_handshakes_stop_after_the_maximum_failures_in_a_row():
-    service = _Service()
-    handshakes = _Handshakes(failures=100)
-
-    with _patch_handshakes(handshakes):
-        for _ in range(WebsocketService._connect_max_failures):
-            assert isinstance(await _try_connect(service), InvalidStatus)
-            await asyncio.sleep(WAIT)
-        assert isinstance(await _try_connect(service), WebsocketConnectDeferredError)
-
-    assert len(handshakes.times) == WebsocketService._connect_max_failures
-    assert service.is_usable is False
-    error, permanent = service.reported[-1]
-    assert permanent
-    assert "failed to connect 4 times in a row" in error.error
-
-
-@pytest.mark.asyncio
-async def test_a_retry_after_longer_than_the_backoff_is_waited_out():
-    service = _Service()
-    handshakes = _Handshakes(failures=1, error_factory=lambda: _refused("1"))
-
-    with _patch_handshakes(handshakes):
-        await _try_connect(service)
-
-    assert service._handshake_not_before - time.monotonic() > 0.9
-
-
-@pytest.mark.asyncio
-async def test_a_retry_after_is_capped():
-    service = _Service()
-    handshakes = _Handshakes(failures=1, error_factory=lambda: _refused("3600"))
-
-    with _patch_handshakes(handshakes):
-        await _try_connect(service)
-
-    wait = service._handshake_not_before - time.monotonic()
-    assert wait <= WebsocketService._connect_max_retry_after
-
-
-@pytest.mark.asyncio
-async def test_a_successful_handshake_starts_the_count_over():
-    service = _Service()
-    handshakes = _Handshakes(failures=2)
-
-    with _patch_handshakes(handshakes):
-        for _ in range(3):
-            await _try_connect(service)
-            await asyncio.sleep(WAIT)
-
-    assert len(handshakes.times) == 3
-    assert service._handshake_failures == 0
-    assert service._handshake_not_before == 0.0
-
-
-@pytest.mark.asyncio
-async def test_making_the_service_usable_again_starts_the_count_over():
-    service = _Service()
-    handshakes = _Handshakes(failures=WebsocketService._connect_max_failures)
-
-    with _patch_handshakes(handshakes):
-        for _ in range(WebsocketService._connect_max_failures):
-            await _try_connect(service)
-            await asyncio.sleep(WAIT)
-        assert service.is_usable is False
-
-        await service.set_usable(True)
-        assert await _try_connect(service) is None
-
-    assert service._handshake_failures == 0
-
-
-@pytest.mark.asyncio
-async def test_receive_loop_reconnects_are_not_held_back_but_count():
-    service = _Service()
-    handshakes = _Handshakes(failures=1)
-
-    with _patch_handshakes(handshakes):
-        await _try_connect(service)
-        service._reconnect_in_progress = True
-        assert await _try_connect(service) is None
-
-    assert len(handshakes.times) == 2
-
-
-@pytest.mark.asyncio
-async def test_connect_and_disconnect_cycles_do_not_start_the_count_over():
-    service = _Service()
-    handshakes = _Handshakes(failures=100)
-
-    with _patch_handshakes(handshakes):
-        for _ in range(WebsocketService._connect_max_failures + 2):
-            await service._disconnect()
-            await service._connect()
-            await _try_connect(service)
-            await asyncio.sleep(WAIT)
-
-    assert len(handshakes.times) == WebsocketService._connect_max_failures
-
-
-@pytest.mark.asyncio
-async def test_connect_held_back_follows_the_gate():
-    service = _Service()
-    handshakes = _Handshakes(failures=WebsocketService._connect_max_failures)
-
-    with _patch_handshakes(handshakes):
-        assert not service._connect_held_back
-        await _try_connect(service)
-        assert not service._connect_held_back
-        await _try_connect(service)
-        assert service._connect_held_back
-        await asyncio.sleep(WAIT)
-        assert not service._connect_held_back
-
-        for _ in range(2):
-            await _try_connect(service)
-            await asyncio.sleep(WAIT)
-        assert service._connect_held_back
-
-        await service.set_usable(True)
-        assert not service._connect_held_back
-
-
-@pytest.mark.asyncio
-async def test_a_receive_loop_reconnect_waits_out_a_retry_after():
-    service = _Service()
-    handshakes = _Handshakes(failures=1, error_factory=lambda: _refused("5"))
-
-    with _patch_handshakes(handshakes):
-        await _try_connect(service)
-        # Set by the receive loop around its reconnects.
-        service._reconnect_in_progress = True
-        with patch(
-            "pipecat.services.websocket_service.asyncio.sleep", new_callable=AsyncMock
-        ) as sleep:
-            await service._reconnect_websocket(1)
-
-    (wait,), _ = sleep.await_args
-    assert 4.9 < wait <= 5
-    assert len(handshakes.times) == 2
-
-
-class _OnDemandTTSService(WebsocketTTSService):
-    """Connects the way websocket TTS services do: at start, and again on demand to speak,
-    which the base class does before the text reaches ``run_tts``.
-
-    A failed connect reports an error and leaves no websocket.
-    """
-
-    def __init__(self, **kwargs):
-        super().__init__(reconnect_backoff_min_wait=WAIT, reconnect_backoff_max_wait=WAIT, **kwargs)
-
-    async def start(self, frame: StartFrame):
-        await super().start(frame)
-        await self._connect()
-
-    async def _connect(self):
-        await super()._connect()
-        await self._connect_websocket()
-
-    async def _connect_websocket(self):
-        try:
-            self._websocket = await self._websocket_connect("wss://example.test")
-        except Exception as e:
-            self._websocket = None
-            await self.push_error(error_msg=f"Error connecting: {e}", exception=e)
-
-    async def _disconnect_websocket(self):
-        self._websocket = None
-
-    async def _receive_messages(self):
-        pass
-
-    async def run_tts(self, text: str, context_id: str):
-        yield None
-
-
-@pytest.mark.asyncio
-async def test_a_tts_service_refused_on_every_turn_gives_up():
-    """Turns during the backoff make no handshake, and after the last failure the
-    service is unusable, so later turns make none either."""
-    service = _OnDemandTTSService()
-    handshakes = _Handshakes(failures=100)
-
-    frames: list[Frame] = []
-    for i in range(12):
-        frames += [TTSSpeakFrame(f"Turn {i}."), SleepFrame(sleep=WAIT / 2)]
-
-    with _patch_handshakes(handshakes):
-        _, up = await run_test(service, frames_to_send=frames, expected_up_frames=None)
-
-    assert len(handshakes.times) == WebsocketService._connect_max_failures
-    assert service.is_usable is False
-    # The first failure is retried at once, the later ones after the backoff.
-    gaps = [b - a for a, b in zip(handshakes.times, handshakes.times[1:])]
-    assert min(gaps[1:]) >= WAIT
-    errors = [f for f in up if isinstance(f, ErrorFrame)]
-    assert any("failed to connect 4 times in a row" in e.error for e in errors)
-
-
-@pytest.mark.asyncio
-async def test_a_tts_service_refused_once_speaks_again_after_the_backoff():
-    service = _OnDemandTTSService()
-    handshakes = _Handshakes(failures=1)
-
-    frames = [SleepFrame(sleep=WAIT * 2), TTSSpeakFrame("Hello.")]
-    with _patch_handshakes(handshakes):
-        await run_test(service, frames_to_send=frames, expected_up_frames=None)
-
-    assert len(handshakes.times) == 2
-    assert service.is_usable is True
+async def test_a_receive_loop_reconnect_waits_out_a_retry_after(logs, clock, server):
+    """A reconnect isn't refused while held back: it waits until the hold ends."""
+    make = lambda uri: EchoSTTService(uri, reconnect_backoff_min_wait=1.0)
+    async with running(server, make, clock) as run:
+        first = await server.connection(0)
+        server.refuse(Refusal(429, "10"))
+        first.drop()
+
+        await clock.run_until(lambda: len(server.connections) == 2, "the reconnect")
+
+        assert server.handshake_times == [START, START, START + 10]
+        assert clock.sleeps == [1.0, 9.0]
+        assert logs.matching("before reconnecting") == [
+            f"{run.service} waiting 9.0s before reconnecting"
+        ]
+        assert deferred(run) == [False]

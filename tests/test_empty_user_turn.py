@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMRunFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     TranscriptionFrame,
     TTSTextFrame,
@@ -277,28 +278,36 @@ class TestEmptyUserTurnIdle(unittest.IsolatedAsyncioTestCase):
 
 
 class TestEmptyUserTurnRealtime(unittest.IsolatedAsyncioTestCase):
-    async def _recoveries(self, frames: list[Frame], **pair_kwargs) -> list[str]:
-        context = LLMContext()
-        user, assistant = LLMContextAggregatorPair(
-            context, user_params=_user_params(), **pair_kwargs
-        )
-        await run_test(
-            Pipeline([user, assistant]), frames_to_send=[*frames, *_bot_speaking(), *_empty_turn()]
-        )
-        return _developer_messages(context)
-
     async def test_disabled_in_explicit_realtime_mode(self):
-        self.assertEqual(await self._recoveries([], realtime_service_mode=True), [])
+        params = _user_params()
+        LLMContextAggregatorPair(LLMContext(), user_params=params, realtime_service_mode=True)
+        self.assertIsNone(params.empty_user_turn)
 
     async def test_disabled_when_realtime_service_announces_itself(self):
-        frames = [LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True)]
-        self.assertEqual(await self._recoveries(frames), [])
+        params = _user_params()
+        user, assistant = LLMContextAggregatorPair(LLMContext(), user_params=params)
+        await run_test(
+            Pipeline([user, assistant]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                )
+            ],
+        )
+        self.assertIsNone(params.empty_user_turn)
 
     async def test_kept_for_a_non_realtime_service(self):
-        frames = [LLMServiceMetadataFrame(service_name="FakeLLM")]
-        self.assertEqual(
-            await self._recoveries(frames), [DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT]
+        context = LLMContext()
+        user, assistant = LLMContextAggregatorPair(context, user_params=_user_params())
+        await run_test(
+            Pipeline([user, assistant]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(service_name="FakeLLM"),
+                *_bot_speaking(),
+                *_empty_turn(),
+            ],
         )
+        self.assertEqual(_developer_messages(context), [DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT])
 
 
 if __name__ == "__main__":

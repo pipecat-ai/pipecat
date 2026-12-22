@@ -1,0 +1,1 @@
+- `SonioxOmnioLLMService` now defaults to `omnio-v1`, the only model Soniox lists for Omnio.

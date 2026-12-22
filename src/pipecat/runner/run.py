@@ -1110,6 +1110,8 @@ def _setup_unified_start_route(
             async def _bot_then_cleanup():
                 try:
                     await bot_coro
+                    # The signals are uvicorn's, which shuts the server down on them.
+                    await _wait_for_sip_call_transfers(handle_signals=False)
                 finally:
                     await _delete_provisioned_client()
 
@@ -1715,6 +1717,17 @@ def _setup_sip_routes(app: FastAPI, args: argparse.Namespace):
     if not _transport_routes_enabled("sip"):
         return
 
+    @asynccontextmanager
+    async def sip_lifespan(app: FastAPI):
+        yield
+        # Hang up the calls bots transferred before the server exits.
+        waits = list(_sip_call_transfer_waits)
+        for wait in waits:
+            wait.cancel()
+        await asyncio.gather(*waits, return_exceptions=True)
+
+    _add_lifespan_to_app(app, sip_lifespan)
+
     @app.post("/daily-sip-trunk-webhook")
     async def handle_sip_trunk_webhook(request: Request):
         try:
@@ -1766,7 +1779,13 @@ def _setup_sip_routes(app: FastAPI, args: argparse.Namespace):
             raise HTTPException(status_code=500, detail=str(e))
 
         bot_module = _get_bot_module()
-        _start_bot_session(bot_module.bot(runner_args))
+        bot_coro = bot_module.bot(runner_args)
+
+        async def _bot_then_wait():
+            await bot_coro
+            await _wait_for_sip_call_transfers(handle_signals=False)
+
+        _start_bot_session(_bot_then_wait())
         return {"status": "OK", "sessionId": session_id}
 
 
@@ -1978,6 +1997,41 @@ async def _run_daily_direct(args: argparse.Namespace):
         await bot_module.bot(runner_args)
 
 
+# Server mode: the bot sessions waiting for a SIP call they transferred.
+# uvicorn exits by raising again the signal that stopped it, and a SIGTERM
+# then ends the process before these tasks would be cancelled, so the
+# server's shutdown cancels them first (see _setup_sip_routes): each wait
+# then hangs its calls up.
+_sip_call_transfer_waits: set[asyncio.Task] = set()
+
+
+async def _wait_for_sip_call_transfers(handle_signals: bool = True):
+    """Stay up for a call the bot transferred, which lives in this process.
+
+    Such a call is still on the bot's SIP account after the bot's pipeline
+    has ended; see :func:`pipecat.transports.sip.transport.wait_for_call_transfers`.
+
+    Args:
+        handle_signals: Whether SIGINT and SIGTERM end the call while this
+            waits. False in server mode, where the signals are uvicorn's and
+            the server's shutdown ends the call.
+    """
+    # A bot that never loaded the SIP transport has transferred nothing.
+    transport = sys.modules.get("pipecat.transports.sip.transport")
+    if transport is None:
+        return
+    if handle_signals:
+        await transport.wait_for_call_transfers()
+        return
+    task = asyncio.current_task()
+    assert task is not None  # A coroutine awaited by a task.
+    _sip_call_transfer_waits.add(task)
+    try:
+        await transport.wait_for_call_transfers(handle_signals=False)
+    finally:
+        _sip_call_transfer_waits.discard(task)
+
+
 async def _run_sip(args: argparse.Namespace):
     """Run a bot with the SIP transport immediately (no FastAPI server).
 
@@ -2025,6 +2079,7 @@ async def _run_sip(args: argparse.Namespace):
 
         try:
             await bot_module.bot(runner_args)
+            await _wait_for_sip_call_transfers()
         finally:
             await cleanup(session, config)
 
