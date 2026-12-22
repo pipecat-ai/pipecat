@@ -9,7 +9,9 @@
 import asyncio
 import base64
 import json
+import re
 import time
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -34,11 +36,14 @@ from pipecat.services.assemblyai.tts import AssemblyAITTSService
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
+from tests.websocket_service_helpers import FakeClock, ModuleAsyncio, ServiceRun, wait_until
 
 # 80 ms of 24 kHz 16-bit mono audio per Audio frame, two frames per request.
 AUDIO_CHUNK = b"\x01\x02" * 1920
 CHUNK_MS = 80
 WORD_MS = 50
+# Montgomery, the voice the service sends when no voice is set and the language is English or unset.
+MONTGOMERY_VOICE_ID = "aai-montgomery"
 
 
 @pytest.mark.asyncio
@@ -114,6 +119,198 @@ async def test_token_speak_frame_preserves_unflushed_llm_request(protected, fill
     assert captured["connections"] == 1
 
 
+def _skipping_cancel_server(
+    captured: dict, skip: int, *, empty_first: bool = False, cancel_delay: float = 0
+):
+    """A Cancel may advance the server's next ID by more than one."""
+
+    async def handler(ws):
+        captured["connections"] = captured.get("connections", 0) + 1
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "Begin",
+                    "id": "skipping",
+                    "expires_at": time.time() + 3600,
+                    "configuration": {"word_boundaries": True},
+                }
+            )
+        )
+        flush_id, session_ms, buffer = 0, 0, ""
+        empty_due = False
+        async for raw in ws:
+            msg = json.loads(raw)
+            captured["messages"].append(msg)
+            if msg["type"] == "Generate":
+                buffer += msg["text"]
+            elif msg["type"] == "Cancel":
+                # A tail already in transit belongs to an old request.
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "Audio",
+                            "audio": base64.b64encode(AUDIO_CHUNK).decode(),
+                            "flush_id": max(0, flush_id - 1),
+                        }
+                    )
+                )
+                flush_id += skip
+                buffer = ""
+                empty_due = empty_first
+                await asyncio.sleep(cancel_delay)
+                await ws.send(json.dumps({"type": "Cancelled", "audio_duration_seconds": 0.08}))
+            elif msg["type"] == "Flush":
+                text, buffer = buffer, ""
+                interrupted = text.startswith("Interrupted")
+                duration = 0 if empty_due else CHUNK_MS
+                if duration:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "Audio",
+                                "audio": base64.b64encode(AUDIO_CHUNK).decode(),
+                                "flush_id": flush_id,
+                            }
+                        )
+                    )
+                if not interrupted:
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "FlushDone",
+                                "flush_id": flush_id,
+                                "audio_duration_ms": duration,
+                            }
+                        )
+                    )
+                    if duration:
+                        await ws.send(
+                            json.dumps(
+                                {
+                                    "type": "WordBoundaries",
+                                    "flush_id": flush_id,
+                                    "audio_start_ms": session_ms,
+                                    "words": [
+                                        {
+                                            "word": word,
+                                            "start": session_ms + i * 10,
+                                            "end": session_ms + (i + 1) * 10,
+                                        }
+                                        for i, word in enumerate(text.split())
+                                    ],
+                                }
+                            )
+                        )
+                empty_due = False
+                session_ms += duration
+                flush_id += 1
+
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip", [1, 4, 9])
+@pytest.mark.parametrize("token_mode", [False, True])
+async def test_repeated_interruptions_follow_server_flush_ids(skip, token_mode):
+    """New replies survive skipped IDs, queued requests and repeated barge-in."""
+    captured = {"messages": []}
+    mode = TextAggregationMode.TOKEN if token_mode else TextAggregationMode.SENTENCE
+    frames = []
+    for number in range(2):
+        frames.extend(
+            [
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text=f"Interrupted {number}. "),
+                LLMTextFrame(text="Interrupted tail. "),
+                LLMFullResponseEndFrame(),
+                SleepFrame(sleep=0.1),
+                InterruptionFrame(),
+                SleepFrame(sleep=0.05),
+                TTSSpeakFrame(text=f"Recovered {number}."),
+                SleepFrame(sleep=0.15),
+                BotStoppedSpeakingFrame(),
+            ]
+        )
+    async with serve(_skipping_cancel_server(captured, skip), "127.0.0.1", 0) as server:
+        service = _service(server, text_aggregation_mode=mode, stop_frame_timeout_s=0.3)
+        down, up = await asyncio.wait_for(run_test(service, frames_to_send=frames), timeout=5)
+    words = [f.text for f in down if isinstance(f, TTSTextFrame)]
+    assert words == ["Recovered", "0.", "Recovered", "1."]
+    assert len(_sent(captured, "Cancel")) == 2
+    assert captured["connections"] == 1
+    assert not any(isinstance(f, ErrorFrame) for f in up)
+    assert not service.get_audio_contexts()
+
+
+@pytest.mark.asyncio
+async def test_empty_flush_done_after_cancel_anchors_next_audio_request():
+    """An empty request's FlushDone establishes the ID before the next Audio."""
+    captured = {"messages": []}
+    async with serve(
+        _skipping_cancel_server(captured, 7, empty_first=True), "127.0.0.1", 0
+    ) as server:
+        down, _ = await asyncio.wait_for(
+            run_test(
+                _service(server, stop_frame_timeout_s=0.3),
+                frames_to_send=[
+                    TTSSpeakFrame(text="Interrupted reply."),
+                    SleepFrame(sleep=0.1),
+                    InterruptionFrame(),
+                    SleepFrame(sleep=0.05),
+                    TTSSpeakFrame(text="Silent."),
+                    SleepFrame(sleep=0.4),
+                    TTSSpeakFrame(text="Recovered audio."),
+                    SleepFrame(sleep=0.2),
+                ],
+            ),
+            timeout=5,
+        )
+    words = [f.text for f in down if isinstance(f, TTSTextFrame)]
+    assert words == ["Recovered", "audio."]
+
+
+@pytest.mark.asyncio
+async def test_queued_replies_after_overlapping_cancel_acknowledgments():
+    """Two outstanding Cancels gate stale audio before rebasing queued new requests."""
+    captured = {"messages": []}
+    async with serve(
+        _skipping_cancel_server(captured, 5, cancel_delay=0.1), "127.0.0.1", 0
+    ) as server:
+        service = _service(server, stop_frame_timeout_s=0.5)
+        down, up = await asyncio.wait_for(
+            run_test(
+                service,
+                frames_to_send=[
+                    TTSSpeakFrame(text="Interrupted first."),
+                    SleepFrame(sleep=0.03),
+                    InterruptionFrame(),
+                    SleepFrame(sleep=0.02),
+                    TTSSpeakFrame(text="Interrupted second."),
+                    SleepFrame(sleep=0.02),
+                    InterruptionFrame(),
+                    SleepFrame(sleep=0.02),
+                    LLMFullResponseStartFrame(),
+                    LLMTextFrame(text="Recovered first. "),
+                    LLMTextFrame(text="Recovered second."),
+                    LLMFullResponseEndFrame(),
+                    SleepFrame(sleep=0.4),
+                ],
+            ),
+            timeout=5,
+        )
+    words = [f.text for f in down if isinstance(f, TTSTextFrame)]
+    assert words == ["Recovered", "first.", "Recovered", "second."]
+    recovered = {f.context_id for f in down if isinstance(f, TTSTextFrame)}
+    audio = b"".join(
+        f.audio for f in down if isinstance(f, TTSAudioRawFrame) and f.context_id in recovered
+    )
+    assert audio == AUDIO_CHUNK * 2
+    assert len(_sent(captured, "Cancel")) == 2
+    assert not any(isinstance(f, ErrorFrame) for f in up)
+    assert not service.get_audio_contexts()
+    assert captured["connections"] == 1
+
+
 def _server(
     captured: dict,
     *,
@@ -124,6 +321,7 @@ def _server(
     error_once: bool = False,
     configuration: dict | None = None,
     expires_in: float = 3600,
+    split_words=str.split,
 ):
     """Build a fake server following the documented Streaming TTS protocol.
 
@@ -135,7 +333,8 @@ def _server(
     first, with ``error_once``) with that Error; ``error_before_begin`` refuses
     every session with it in place of Begin. ``configuration`` adds keys to
     Begin's configuration, and ``expires_in`` sets the first session's
-    expires_at; later sessions last an hour.
+    expires_at; later sessions last an hour. ``split_words`` splits a request's
+    text into the units WordBoundaries lists.
     """
 
     async def handler(ws):
@@ -208,7 +407,7 @@ def _server(
                                 "end": session_ms + (i + 1) * WORD_MS,
                                 "confidence": 0.9,
                             }
-                            for i, word in enumerate(buffer.split())
+                            for i, word in enumerate(split_words(buffer))
                         ]
                         await ws.send(
                             json.dumps(
@@ -319,22 +518,115 @@ async def test_llm_turn_flushes_each_sentence_into_one_context():
     assert pts[2] - pts[0] == CHUNK_MS * 2 * 1_000_000
 
 
+# Units as the server lists them in Japanese, Chinese and Cantonese: each Han or
+# kana character, with the punctuation around it, and each run of other letters
+# and numbers.
+_CJK = "぀-ヿ一-鿿"
+_CJK_PUNCT = "、。，！？「」"
+_CJK_UNITS = re.compile(rf"[「]*[{_CJK}][{_CJK_PUNCT}]*|[^\s{_CJK}{_CJK_PUNCT}]+[{_CJK_PUNCT}]*")
+
+
+def _cjk_units(text: str) -> list[str]:
+    return _CJK_UNITS.findall(text)
+
+
 @pytest.mark.asyncio
-async def test_missing_word_boundaries_still_close_the_context(monkeypatch):
-    """Without WordBoundaries the context closes after the grace period and keeps its text."""
-    monkeypatch.setattr(assemblyai_tts, "_WORD_BOUNDARIES_GRACE_S", 0.05)
+async def test_japanese_words_keep_the_text_spacing():
+    """Character units are not words: the transcript keeps the text's own spacing."""
     captured: dict = {"messages": []}
-    async with serve(_server(captured, word_boundaries=False), "127.0.0.1", 0) as server:
+    text = "私はiPhone 15で写真を撮りました。"
+    server_handler = _server(captured, split_words=_cjk_units)
+    async with serve(server_handler, "127.0.0.1", 0) as server:
+        service = _service(server, settings=AssemblyAITTSService.Settings(language=Language.JA))
         down_frames, _ = await run_test(
-            _service(server),
+            service,
             frames_to_send=[
-                TTSSpeakFrame(text="Hello from AssemblyAI."),
+                TTSSpeakFrame(text=text),
                 SleepFrame(sleep=0.3),
                 BotStoppedSpeakingFrame(),
             ],
         )
 
+    word_frames = [f for f in down_frames if isinstance(f, TTSTextFrame)]
+    assert len(word_frames) == len(_cjk_units(text))
+    assert all(f.includes_inter_frame_spaces for f in word_frames)
+    assert "".join(f.text for f in word_frames) == text
+
+
+@pytest.mark.asyncio
+async def test_voice_language_reported_by_begin_decides_word_spacing():
+    """Without a language set, the session speaks the voice's own, as Begin reports it."""
+    captured: dict = {"messages": []}
+    text = "こんにちは、元気ですか？"
+    server_handler = _server(
+        captured, split_words=_cjk_units, configuration={"language": "japanese"}
+    )
+    async with serve(server_handler, "127.0.0.1", 0) as server:
+        service = _service(server, settings=AssemblyAITTSService.Settings(voice="aai-kanon"))
+        down_frames, _ = await run_test(
+            service,
+            frames_to_send=[
+                TTSSpeakFrame(text=text),
+                SleepFrame(sleep=0.3),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    word_frames = [f for f in down_frames if isinstance(f, TTSTextFrame)]
+    assert all(f.includes_inter_frame_spaces for f in word_frames)
+    assert "".join(f.text for f in word_frames) == text
+
+
+@pytest.mark.asyncio
+async def test_chinese_turn_has_no_space_between_sentences():
+    """A Chinese reply's sentences join as written, without a space added between them."""
+    captured: dict = {"messages": []}
+    sentences = ["我用iPhone15拍照。", "「你好」，他说。"]
+    text = "".join(sentences)
+    server_handler = _server(captured, split_words=_cjk_units)
+    async with serve(server_handler, "127.0.0.1", 0) as server:
+        service = _service(server, settings=AssemblyAITTSService.Settings(language=Language.ZH))
+        down_frames, _ = await run_test(
+            service,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                *[LLMTextFrame(text=ch) for ch in text],
+                LLMFullResponseEndFrame(),
+                SleepFrame(sleep=0.3),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    generates = [m["text"] for m in _sent(captured, "Generate")]
+    assert generates == sentences
+    word_frames = [f for f in down_frames if isinstance(f, TTSTextFrame)]
+    assert all(f.includes_inter_frame_spaces for f in word_frames)
+    assert "".join(f.text for f in word_frames) == text
+
+
+@pytest.mark.asyncio
+async def test_missing_word_boundaries_still_close_the_context():
+    """Without WordBoundaries the context closes after the grace period and keeps its text."""
+    captured: dict = {"messages": []}
+    # Begin promises WordBoundaries, but none ever arrive.
+    server_handler = _server(
+        captured, word_boundaries=False, configuration={"word_boundaries": True}
+    )
+    async with serve(server_handler, "127.0.0.1", 0) as server:
+        down_frames, _ = await run_test(
+            _service(server),
+            frames_to_send=[
+                TTSSpeakFrame(text="Hello from AssemblyAI."),
+                # The grace period for WordBoundaries is a second.
+                SleepFrame(sleep=1.5),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
     assert sum(isinstance(f, TTSStoppedFrame) for f in down_frames) == 1
+    # The context closes within the sleep, ahead of the frame sent after it.
+    types = [type(f) for f in down_frames]
+    assert types.index(TTSStoppedFrame) < types.index(BotStoppedSpeakingFrame)
     text = " ".join(f.text for f in down_frames if isinstance(f, TTSTextFrame))
     assert text == "Hello from AssemblyAI."
 
@@ -409,6 +701,29 @@ async def test_missing_voice_makes_the_service_unusable():
     errors = [f for f in up_frames if isinstance(f, ErrorFrame)]
     assert any("3012 voice_not_found" in f.error for f in errors)
     assert captured["connections"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [None, "assemblyai-tts-1-1"])
+async def test_unpaired_voice_suggests_naming_the_model_without_one(model):
+    """A custom voice ready only on an older model is refused by the default model."""
+    captured: dict = {"messages": []}
+    error = _error(
+        3014,
+        "voice_not_paired",
+        "Voice is not ready on model assemblyai-tts-1-1.",
+        param="voice_id",
+    )
+    async with serve(_server(captured, error_before_begin=error), "127.0.0.1", 0) as server:
+        service = _service(
+            server, settings=AssemblyAITTSService.Settings(voice="my-clone", model=model)
+        )
+        _, up_frames = await run_test(service, frames_to_send=[SleepFrame(sleep=0.3)])
+
+    errors = [f.error for f in up_frames if isinstance(f, ErrorFrame)]
+    assert any("3014 voice_not_paired" in e for e in errors)
+    hinted = any('model="assemblyai-tts-1"' in e for e in errors)
+    assert hinted is (model is None)
 
 
 @pytest.mark.asyncio
@@ -521,14 +836,26 @@ async def test_begin_limits_size_generate_messages():
 
 
 @pytest.mark.asyncio
-async def test_idle_session_is_kept_alive(monkeypatch):
-    """An idle session sends KeepAlive, since the server closes sessions that go quiet."""
-    monkeypatch.setattr(assemblyai_tts, "_KEEPALIVE_INTERVAL_S", 0.1)
+async def test_idle_session_is_kept_alive():
+    """An idle session sends KeepAlive every 30 seconds, since the server closes
+    sessions that go quiet."""
     captured: dict = {"messages": []}
-    async with serve(_server(captured), "127.0.0.1", 0) as server:
-        await run_test(_service(server), frames_to_send=[SleepFrame(sleep=0.35)])
+    # The keepalive loop of the TTS base class keeps time on the clock.
+    clock = FakeClock()
+    with patch("pipecat.services.tts_service.asyncio", ModuleAsyncio(clock)):
+        async with serve(_server(captured), "127.0.0.1", 0) as server:
+            async with ServiceRun(_service(server)).running():
+                for count in (1, 2):
+                    timer = await clock.wait_for("sleep")
+                    assert timer.delay == 30.0
+                    assert _sent(captured, "KeepAlive") == [{"type": "KeepAlive"}] * (count - 1)
+                    clock.advance(30.0)
+                    await wait_until(
+                        lambda count=count: len(_sent(captured, "KeepAlive")) == count,
+                        f"{count} KeepAlives",
+                    )
 
-    assert len(_sent(captured, "KeepAlive")) >= 2
+    assert captured["messages"] == [{"type": "KeepAlive"}] * 2
 
 
 @pytest.mark.asyncio
@@ -626,13 +953,28 @@ async def test_context_recreated_after_quiet_timeout_restarts_word_times():
     assert offsets_ms == [0, WORD_MS, 0, WORD_MS, 2 * WORD_MS, 2 * CHUNK_MS]
 
 
-def test_language_is_sent_when_set():
-    service = AssemblyAITTSService(
-        api_key="test-key",
-        settings=AssemblyAITTSService.Settings(voice="aai-jane", language=Language.ES),
+async def _connect_query(
+    settings: AssemblyAITTSService.Settings | None = None, sample_rate: int = 24000
+) -> dict[str, list[str]]:
+    """Connect to the fake server and return the connect URL's query."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured), "127.0.0.1", 0) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        service = AssemblyAITTSService(
+            api_key="test-key",
+            url=f"ws://127.0.0.1:{port}/v1/ws",
+            sample_rate=sample_rate,
+            settings=settings,
+        )
+        await run_test(service, frames_to_send=[])
+    return parse_qs(urlparse(captured["path"]).query)
+
+
+@pytest.mark.asyncio
+async def test_language_is_sent_when_set():
+    query = await _connect_query(
+        AssemblyAITTSService.Settings(voice="aai-jane", language=Language.ES), sample_rate=16000
     )
-    service._sample_rate = 16000
-    query = parse_qs(urlparse(service._build_websocket_url()).query)
     assert query["voice_id"] == ["aai-jane"]
     assert query["language"] == ["spanish"]
     assert query["sample_rate"] == ["16000"]
@@ -643,36 +985,89 @@ def test_language_enum_maps_to_language_name():
         api_key="test-key",
         settings=AssemblyAITTSService.Settings(language=Language.DE_DE),
     )
-    assert service._settings.language == "german"
+    assert service.settings.language == "german"
 
 
-def test_default_voice_is_sent_and_language_is_left_to_the_server():
-    service = AssemblyAITTSService(api_key="test-key")
-    service._sample_rate = 24000
-    query = parse_qs(urlparse(service._build_websocket_url()).query)
-    assert query["voice_id"] == [assemblyai_tts._DEFAULT_VOICE_ID]
+@pytest.mark.asyncio
+async def test_default_voice_is_sent_and_language_is_left_to_the_server():
+    query = await _connect_query()
+    assert query["voice_id"] == [MONTGOMERY_VOICE_ID]
     assert "language" not in query
 
 
-def test_voice_none_leaves_the_voice_to_the_server():
-    service = AssemblyAITTSService(
-        api_key="test-key", settings=AssemblyAITTSService.Settings(voice=None)
-    )
-    service._sample_rate = 24000
-    query = parse_qs(urlparse(service._build_websocket_url()).query)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "language",
+    [None, Language.EN, Language.EN_GB, "english"],
+)
+async def test_montgomery_speaks_english_without_a_voice(language):
+    query = await _connect_query(AssemblyAITTSService.Settings(voice=None, language=language))
+    assert query["voice_id"] == [MONTGOMERY_VOICE_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", [Language.JA, Language.ES, "korean"])
+async def test_other_languages_without_a_voice_use_the_language_default_voice(language):
+    query = await _connect_query(AssemblyAITTSService.Settings(language=language))
     assert "voice_id" not in query
 
 
-def test_cloned_voice_and_model_are_sent():
-    service = AssemblyAITTSService(
-        api_key="test-key",
-        settings=AssemblyAITTSService.Settings(
+@pytest.mark.asyncio
+async def test_voice_is_sent_in_any_language():
+    query = await _connect_query(
+        AssemblyAITTSService.Settings(voice="aai-jane", language=Language.JA)
+    )
+    assert query["voice_id"] == ["aai-jane"]
+    assert query["language"] == ["japanese"]
+
+
+@pytest.mark.parametrize(
+    "language,name",
+    [
+        (Language.AF, "afrikaans"),
+        (Language.AR_EG, "arabic"),
+        (Language.CA, "catalan"),
+        (Language.DA, "danish"),
+        (Language.NL_BE, "dutch"),
+        (Language.FI, "finnish"),
+        (Language.HE, "hebrew"),
+        (Language.HI, "hindi"),
+        (Language.JA_JP, "japanese"),
+        (Language.KO, "korean"),
+        (Language.RO, "romanian"),
+        (Language.RU, "russian"),
+        (Language.SV, "swedish"),
+        (Language.TR, "turkish"),
+        (Language.UR_PK, "urdu"),
+        (Language.VI, "vietnamese"),
+        # Mandarin
+        (Language.ZH, "chinese"),
+        (Language.ZH_CN, "chinese"),
+        (Language.ZH_TW, "chinese"),
+        (Language.CMN, "chinese"),
+        (Language.CMN_CN, "chinese"),
+        # Cantonese, including Hong Kong Chinese
+        (Language.YUE, "cantonese"),
+        (Language.YUE_CN, "cantonese"),
+        (Language.ZH_HK, "cantonese"),
+        # Bokmål, the only Norwegian the API speaks
+        (Language.NO, "norwegian"),
+        (Language.NB_NO, "norwegian"),
+        (Language.NN, "norwegian"),
+    ],
+)
+def test_assemblyai_tts_1_1_languages_map_to_language_names(language, name):
+    assert assemblyai_tts.language_to_assemblyai_tts_language(language) == name
+
+
+@pytest.mark.asyncio
+async def test_cloned_voice_and_model_are_sent():
+    query = await _connect_query(
+        AssemblyAITTSService.Settings(
             voice="01a142a4-66f3-7315-b15f-668b6edfb595",
             model="assemblyai-tts-1",
-        ),
+        )
     )
-    service._sample_rate = 24000
-    query = parse_qs(urlparse(service._build_websocket_url()).query)
     assert query["voice_id"] == ["01a142a4-66f3-7315-b15f-668b6edfb595"]
     assert query["model_id"] == ["assemblyai-tts-1"]
     assert "voice" not in query

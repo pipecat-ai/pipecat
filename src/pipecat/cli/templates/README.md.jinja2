@@ -4,8 +4,6 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
 {% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports %}
 {% include '_readme_blocks/how_it_works_daily_pstn.jinja2' %}
-{% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-{% include '_readme_blocks/how_it_works_twilio_daily_sip.jinja2' %}
 {% endif %}
 ## Configuration
 
@@ -44,8 +42,6 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 
 {% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports %}
 {% include '_readme_blocks/setup_daily_pstn.jinja2' %}
-{% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-{% include '_readme_blocks/setup_twilio_daily_sip.jinja2' %}
 {% else %}
 ## Setup
 {% if 'twilio' in transports %}
@@ -55,6 +51,10 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 {% if 'telnyx' in transports %}
 
 {% include '_readme_blocks/setup_telnyx.jinja2' %}
+{% endif %}
+{% if 'sip_dialin' in transports or 'sip_dialout' in transports %}
+
+{% include '_readme_blocks/setup_sip.jinja2' %}
 {% endif %}
 
 ### Server
@@ -83,10 +83,23 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
    ```bash
    uv run bot.py
    ```
+{% if 'sip_dialin' in transports or 'sip_dialout' in transports %}
 
+   For a SIP call, run `uv run bot.py -t sip -d` instead (see Setting Up SIP).
+{% endif %}
+
+{% if 'sip_dialin' in transports or 'sip_dialout' in transports %}
+   The runner serves every transport; the caller selects which one (a web/mobile
+   client picks its transport when it connects). To talk to the bot locally, open
+   http://localhost:7860/client. It runs over SmallWebRTC, a dev dependency that
+   the Docker image (`uv sync --no-dev`) leaves out.
+{% else %}
    The runner serves every transport; the caller selects which one (a web/mobile
    client picks its transport when it connects; a telephony provider connects to
-   `/ws`).
+   `/ws`). To talk to the bot locally, open http://localhost:7860/client. It runs
+   over SmallWebRTC, a dev dependency that the Docker image (`uv sync --no-dev`)
+   leaves out.
+{% endif %}
 {% if has_telephony %}
 
    For telephony, expose the bot with a public tunnel and point your provider's
@@ -103,6 +116,8 @@ A Pipecat AI voice agent built with {% if mode == 'cascade' %}a cascade pipeline
 ## Testing with evals
 
 This project includes behavioral evals: scripted conversations that drive the bot headless — no live call needed. Starter scenarios live in `server/evals/`; edit them as your bot takes shape and copy them to add more.
+
+The eval tooling is a dev dependency: `uv sync` installs it, and the Docker image, which syncs with `--no-dev`, leaves it out. A deployed bot needs nothing extra: `create_transport()` in `bot.py` builds the eval transport when the harness connects.
 
 From `server/`, run the bot, then drive scenarios against it from a second terminal (the bot stays up across runs):
 
@@ -209,8 +224,6 @@ uv run pipecat eval run evals/starter_audio.yaml -v   # full audio round trip (l
 
 {% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports %}
 {% include '_readme_blocks/project_structure_daily_pstn.jinja2' %}
-{% elif 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
-{% include '_readme_blocks/project_structure_twilio_daily_sip.jinja2' %}
 {% else %}
 ## Project Structure
 
@@ -249,6 +262,12 @@ uv run pipecat eval run evals/starter_audio.yaml -v   # full audio round trip (l
 {% if deploy_to_cloud %}
 
 ## Deploying to Pipecat Cloud
+
+Deploying uses the Pipecat CLI's Pipecat Cloud plugin. Install the CLI with it:
+
+```bash
+uv tool install "pipecat-ai[cli]" --with pipecatcloud
+```
 
 This project is configured for deployment to Pipecat Cloud. You can learn how to deploy to Pipecat Cloud in the [Pipecat Quickstart Guide](https://docs.pipecat.ai/getting-started/quickstart#step-2-deploy-to-production).
 
@@ -289,15 +308,48 @@ With Whisker you can:
 {% endif %}
 ## Building with an AI coding agent
 
-Extending this bot with Claude Code, Codex, or another AI coding assistant? Give it live, accurate Pipecat context instead of stale training data with the **Pipecat Context Hub** — a local index of Pipecat docs, examples, and API source your agent queries over MCP:
+This project is ready for Claude Code, Codex, or another coding agent: `AGENTS.md` tells the agent how to extend, run, and test this bot.
+
+### The Context Hub
+
+The **Pipecat Context Hub** is a local index of Pipecat docs, examples, and API source that your agent queries over MCP, so it writes current APIs instead of outdated ones from its training data. `pipecat init` registers its MCP server with the coding agents it finds, unless you passed `--no-context-hub`; if yours isn't set up, run `pipecat context-hub install --no-refresh`. Build the index once, before your first session (a few minutes and about 900 MB):
 
 ```bash
-# The Context Hub ships with the CLI
-uv tool install "pipecat-ai[cli]"
-pipecat context-hub install
+pipecat context-hub refresh
 ```
 
-`install` registers the MCP server with each coding agent it finds and builds the index — a few minutes and about 900 MB the first time. MCP servers load at session start, so do this before opening your coding session, and note the server won't start against an empty index. See the [Pipecat Context Hub docs](https://docs.pipecat.ai/api-reference/context-hub) for the full setup.
+The MCP server won't start against an empty index, and MCP servers load at session start, so restart a session that was already open. Re-run the same command after you upgrade Pipecat to pick up newer content. For an editor without a CLI, such as Cursor, VS Code, or Zed, `pipecat context-hub install --print-config` prints the config to paste. See the [Pipecat Context Hub docs](https://docs.pipecat.ai/api-reference/context-hub) for the full setup.
+
+### Your first prompt: write a spec, not a wish
+
+Your transport and services are already in place, so describe what the bot should do. A prompt like this gets a working bot on the first pass. Copy it and edit:
+
+```text
+Make this bot a {{ "phone" if bot_type == "telephony" else "voice" }} assistant for my flower shop, Field & Flower, that
+takes customer orders.
+
+The bot should be able to:
+  - list the available bouquets
+  - check if a specific flower is in stock
+  - add a flower to the order
+  - get a summary of the order
+  - set the delivery details
+  - place the order
+  - end the {{ "call" if bot_type == "telephony" else "conversation" }}
+
+When the {{ "call" if bot_type == "telephony" else "conversation" }} starts, the bot greets the {{ "caller" if bot_type == "telephony" else "user" }} with exactly:
+"This is Field & Flower, your local flower shop. How can I help you today?"
+
+This is a demo: use a mock backend for the flower data, and "place the
+order" only needs to log the order.
+```
+
+- **List the capabilities.** Each line becomes a tool the bot can call; vague verbs become vague tools.
+- **Quote wording that matters.** If a greeting, name, or phrase must be exact, give it verbatim; otherwise the LLM improvises.
+- **Say what's mock and what's real**, so the agent builds the backend you asked for and nothing more.
+- **Change services or transports in plain words** ("use a different TTS"); the agent swaps them in the existing bot.
+
+Once the first version works, iterate one feature at a time.{% if enable_eval %} The agent checks its own work with the eval harness (see [Testing with evals](#testing-with-evals)), so "run the evals" is a fair ask after any change.{% endif %} It stops and asks for API keys rather than inventing them.
 
 ## Learn More
 

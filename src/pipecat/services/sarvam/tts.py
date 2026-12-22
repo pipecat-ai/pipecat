@@ -11,22 +11,23 @@ Indian languages:
 
 **Model Variants:**
 
-- **bulbul:v3** (default): Sarvam's current TTS model, with temperature control
-    - Does NOT support: pitch, loudness
-    - Supports: pace (0.5-2.0), temperature (0.01-1.0)
+- **bulbul:v3**: Sarvam's previous default TTS model
+    - Supports: pace (0.5-2.0), pitch (-0.5-0.5), loudness (0.1-2.5),
+      temperature (0.01-1.0)
     - Default sample rate: 24000 Hz
     - Preprocessing is always enabled
     - Speakers: shubh (default), aditya, ritu, priya, neha, rahul, pooja, rohan,
       simran, kavya, amit, dev, ishita, shreya, ratan, varun, manan, sumit, roopa,
-      kabir, aayan, ashutosh, advait
+      kabir, aayan, ashutosh, advait, anand, tanya, tarun, sunny, mani, gokul,
+      vijay, shruti, suhani, mohit, kavitha, rehan, soham, rupali
 
-- **bulbul:v4-flash**: Low-latency TTS model
-    - Supports: pitch, loudness, pace (0.5-2.0)
-    - Does NOT support: temperature
+- **bulbul:v4-flash** (default): The TTS model Sarvam recommends
+    - Supports: pace (0.5-2.0), pitch (-0.5-0.5), loudness (0.1-2.5),
+      temperature (0.01-1.0)
     - Default sample rate: 24000 Hz
     - Preprocessing is always enabled
-    - Speakers: its own catalogue, listed in Sarvam's docs; the bulbul:v3 names
-      are not accepted
+    - Speakers: shubh_en_narration_gentle (default), and the rest of its own
+      catalogue, listed in Sarvam's docs; the bulbul:v3 names are not accepted
 
 - **bulbul:v2** (deprecated): Sarvam's previous TTS model. Sarvam's API answers a
   request for it with "Model 'bulbul:v2' has been deprecated. Please use
@@ -75,16 +76,14 @@ class SarvamTTSModel(StrEnum):
                 Will be removed in 2.0.0.
 
         BULBUL_V3_BETA: Pre-GA tag of the v3 model.
-        BULBUL_V3: Current TTS model, with temperature control.
-            - Does NOT support pitch/loudness
+        BULBUL_V3: Current TTS model.
+            - Supports pitch, loudness and temperature
             - Pace range: 0.5-2.0
-            - Supports temperature parameter
             - Default sample rate: 24000 Hz
             - Preprocessing is always enabled
         BULBUL_V4_FLASH: Low-latency TTS model, with its own speaker catalogue.
-            - Supports pitch/loudness
+            - Supports pitch, loudness and temperature
             - Pace range: 0.5-2.0
-            - Does NOT support temperature
             - Default sample rate: 24000 Hz
             - Preprocessing is always enabled
     """
@@ -140,6 +139,20 @@ class SarvamTTSSpeakerV3(StrEnum):
     SHUBH = "shubh"
     ASHUTOSH = "ashutosh"
     ADVAIT = "advait"
+    ANAND = "anand"
+    TANYA = "tanya"
+    TARUN = "tarun"
+    SUNNY = "sunny"
+    MANI = "mani"
+    GOKUL = "gokul"
+    VIJAY = "vijay"
+    SHRUTI = "shruti"
+    SUHANI = "suhani"
+    MOHIT = "mohit"
+    KAVITHA = "kavitha"
+    REHAN = "rehan"
+    SOHAM = "soham"
+    RUPALI = "rupali"
     AMELIA = "amelia"
     SOPHIA = "sophia"
 
@@ -181,8 +194,8 @@ TTS_MODEL_CONFIGS: dict[str, TTSModelConfig] = {
         speakers=tuple(s.value for s in SarvamTTSSpeakerV2),
     ),
     "bulbul:v3-beta": TTSModelConfig(
-        supports_pitch=False,
-        supports_loudness=False,
+        supports_pitch=True,
+        supports_loudness=True,
         supports_temperature=True,
         default_sample_rate=24000,
         default_speaker="shubh",
@@ -191,8 +204,8 @@ TTS_MODEL_CONFIGS: dict[str, TTSModelConfig] = {
         speakers=tuple(s.value for s in SarvamTTSSpeakerV3),
     ),
     "bulbul:v3": TTSModelConfig(
-        supports_pitch=False,
-        supports_loudness=False,
+        supports_pitch=True,
+        supports_loudness=True,
         supports_temperature=True,
         default_sample_rate=24000,
         default_speaker="shubh",
@@ -203,7 +216,7 @@ TTS_MODEL_CONFIGS: dict[str, TTSModelConfig] = {
     "bulbul:v4-flash": TTSModelConfig(
         supports_pitch=True,
         supports_loudness=True,
-        supports_temperature=False,
+        supports_temperature=True,
         default_sample_rate=24000,
         default_speaker="shubh_en_narration_gentle",
         pace_range=(0.5, 2.0),
@@ -228,6 +241,28 @@ def get_speakers_for_model(model: str) -> list[str]:
         return list(TTS_MODEL_CONFIGS[model].speakers)
     # Default to v3 speakers for unknown models
     return list(TTS_MODEL_CONFIGS["bulbul:v3"].speakers)
+
+
+# bulbul:v4-flash shares no voice name with bulbul:v3 and refuses every v3 voice.
+_BULBUL_V3_SPEAKERS = frozenset(s.value for s in SarvamTTSSpeakerV3)
+
+
+def _default_model_for_voice(voice: Any) -> str:
+    """Pick the model for a service built without one.
+
+    bulbul:v4-flash is the default, but it refuses a bulbul:v3 voice, so an app
+    that set only a v3 voice (as before v4-flash became the default) stays on
+    bulbul:v3 rather than failing at its first sentence.
+    """
+    if voice in _BULBUL_V3_SPEAKERS:
+        logger.warning(
+            f"Voice '{voice}' is a bulbul:v3 voice and no model was set, so using "
+            f"bulbul:v3 rather than the default bulbul:v4-flash, which refuses it. "
+            f'Set Settings(model="bulbul:v3") to silence this warning, or pick a '
+            f"bulbul:v4-flash voice to move to bulbul:v4-flash."
+        )
+        return SarvamTTSModel.BULBUL_V3.value
+    return SarvamTTSModel.BULBUL_V4_FLASH.value
 
 
 def language_to_sarvam_language(language: Language) -> str:
@@ -277,13 +312,16 @@ class SarvamHttpTTSSettings(TTSSettings):
         enable_preprocessing: Whether to enable text preprocessing. Defaults to False.
             **Note:** Always enabled for bulbul:v3 and bulbul:v4-flash (cannot be disabled).
         pace: Speech pace multiplier, 0.5 to 2.0. Defaults to 1.0.
-        pitch: Voice pitch adjustment. Defaults to 0.0.
-            **Note:** Supported by bulbul:v4-flash; ignored by bulbul:v3.
-        loudness: Volume multiplier. Defaults to 1.0.
-            **Note:** Supported by bulbul:v4-flash; ignored by bulbul:v3.
+        pitch: Voice pitch adjustment, -0.5 to 0.5. Defaults to 0.0.
+        loudness: Volume multiplier, 0.1 to 2.5. Defaults to 1.0.
         temperature: Controls output randomness (0.01 to 1.0). Lower values = more
             deterministic, higher = more random. Defaults to 0.6.
-            **Note:** Supported by bulbul:v3; ignored by bulbul:v4-flash.
+        dict_id: ID of a pronunciation dictionary to apply during synthesis. Create
+            dictionaries with Sarvam's ``/text-to-speech/pronunciation-dictionary``
+            endpoints. Defaults to None (no dictionary).
+            **Note:** Supported by bulbul:v3 and bulbul:v4-flash. An unknown ID fails
+            the utterance with ``SarvamHttpTTSService``; with ``SarvamTTSService`` it
+            is reported as an error and synthesis continues without the dictionary.
     """
 
     _aliases: ClassVar[dict[str, str]] = {
@@ -297,6 +335,7 @@ class SarvamHttpTTSSettings(TTSSettings):
     pitch: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     loudness: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     temperature: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    dict_id: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 @dataclass
@@ -324,28 +363,28 @@ class SarvamHttpTTSService(TTSService):
 
     **Models:**
 
-    - **bulbul:v3** (default):
-        - Does NOT support: pitch, loudness (will be ignored)
-        - Supports: pace (0.5 to 2.0), temperature (0.01 to 1.0)
+    - **bulbul:v3**:
+        - Supports: pace (0.5 to 2.0), pitch (-0.5 to 0.5), loudness (0.1 to 2.5),
+          temperature (0.01 to 1.0)
         - Default sample rate: 24000 Hz
         - Preprocessing is always enabled
         - Speakers: shubh, aditya, ritu, priya, neha, rahul, pooja, rohan, simran,
           kavya, amit, dev, ishita, shreya, ratan, varun, manan, sumit, roopa,
-          kabir, aayan, ashutosh, advait
+          kabir, aayan, ashutosh, advait, anand, tanya, tarun, sunny, mani, gokul,
+          vijay, shruti, suhani, mohit, kavitha, rehan, soham, rupali
 
-    - **bulbul:v4-flash**:
-        - Supports: pitch, loudness, pace (0.5 to 2.0)
-        - Does NOT support: temperature (will be ignored)
+    - **bulbul:v4-flash** (default):
+        - Supports: the same four controls as bulbul:v3, over the same ranges
         - Default sample rate: 24000 Hz
         - Preprocessing is always enabled
-        - Speakers: its own catalogue, listed in Sarvam's docs; the bulbul:v3
-          names are not accepted
+        - Speakers: shubh_en_narration_gentle (default), and the rest of its own
+          catalogue, listed in Sarvam's docs; the bulbul:v3 names are not accepted
 
     The previous model, bulbul:v2, is deprecated: Sarvam's API rejects it.
 
     Example::
 
-        # Using bulbul:v3 (default) with temperature control
+        # Using bulbul:v3 with temperature control
         tts = SarvamHttpTTSService(
             api_key="your-api-key",
             aiohttp_session=session,
@@ -375,18 +414,20 @@ class SarvamHttpTTSService(TTSService):
 
         Parameters:
             language: Language for synthesis. Defaults to English (India).
-            pitch: Voice pitch adjustment (-0.75 to 0.75). Defaults to 0.0.
-                **Note:** Only supported for bulbul:v2. Ignored for v3 models.
+            pitch: Voice pitch adjustment. Defaults to 0.0.
+                - bulbul:v3 and bulbul:v4-flash: Range -0.5 to 0.5
+                - bulbul:v2: Range -0.75 to 0.75
             pace: Speech pace multiplier. Defaults to 1.0.
-                - bulbul:v3: Range 0.5 to 2.0
+                - bulbul:v3 and bulbul:v4-flash: Range 0.5 to 2.0
                 - bulbul:v2: Range 0.3 to 3.0
-            loudness: Volume multiplier (0.3 to 3.0). Defaults to 1.0.
-                **Note:** Only supported for bulbul:v2. Ignored for v3 models.
+            loudness: Volume multiplier. Defaults to 1.0.
+                - bulbul:v3 and bulbul:v4-flash: Range 0.1 to 2.5
+                - bulbul:v2: Range 0.3 to 3.0
             enable_preprocessing: Whether to enable text preprocessing. Defaults to False.
                 **Note:** Always enabled for bulbul:v3 (cannot be disabled).
-            temperature: Controls output randomness for bulbul:v3 (0.01 to 1.0).
+            temperature: Controls output randomness (0.01 to 1.0).
                 Lower values = more deterministic, higher = more random. Defaults to 0.6.
-                **Note:** Only supported for bulbul:v3. Ignored for v2.
+                **Note:** Not supported for bulbul:v2.
         """
 
         language: Language | None = Language.EN
@@ -394,19 +435,19 @@ class SarvamHttpTTSService(TTSService):
             default=0.0,
             ge=-0.75,
             le=0.75,
-            description="Voice pitch adjustment. Only for bulbul:v2.",
+            description="Voice pitch adjustment. v2: -0.75-0.75, v3 and v4-flash: -0.5-0.5.",
         )
         pace: float | None = Field(
             default=1.0,
             ge=0.3,
             le=3.0,
-            description="Speech pace. v2: 0.3-3.0, v3: 0.5-2.0.",
+            description="Speech pace. v2: 0.3-3.0, v3 and v4-flash: 0.5-2.0.",
         )
         loudness: float | None = Field(
             default=1.0,
             ge=0.3,
             le=3.0,
-            description="Volume multiplier. Only for bulbul:v2.",
+            description="Volume multiplier. v2: 0.3-3.0, v3 and v4-flash: 0.1-2.5.",
         )
         enable_preprocessing: bool | None = Field(
             default=False,
@@ -416,7 +457,7 @@ class SarvamHttpTTSService(TTSService):
             default=0.6,
             ge=0.01,
             le=1.0,
-            description="Output randomness for bulbul:v3 only. Range: 0.01-1.0.",
+            description="Output randomness. Not supported for bulbul:v2. Range: 0.01-1.0.",
         )
 
     def __init__(
@@ -443,17 +484,19 @@ class SarvamHttpTTSService(TTSService):
                     Use ``settings=SarvamHttpTTSService.Settings(voice=...)`` instead.
                     Will be removed in 2.0.0.
 
-            model: TTS model to use. Defaults to "bulbul:v3", Sarvam's current
-                model; "bulbul:v4-flash" is also available.
+            model: TTS model to use. Defaults to "bulbul:v4-flash", the model
+                Sarvam recommends, or to "bulbul:v3" when the voice is a
+                bulbul:v3 voice. Use "bulbul:v3" for the extension languages
+                v4-flash doesn't serve.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=SarvamHttpTTSService.Settings(model=...)`` instead.
                     Will be removed in 2.0.0.
 
             base_url: Sarvam AI API base URL. Defaults to "https://api.sarvam.ai".
-            sample_rate: Audio sample rate in Hz (8000, 16000, 22050, 24000, and,
-                for bulbul:v3, 32000, 44100, 48000). If None, uses model-specific
-                default.
+            sample_rate: Audio sample rate in Hz: 8000, 16000, 22050, 24000, 32000,
+                44100 or 48000, on both bulbul:v3 and bulbul:v4-flash. If None, uses
+                model-specific default.
             params: Additional voice and preprocessing parameters. If None, uses defaults.
 
                 .. deprecated:: 0.0.105
@@ -466,14 +509,15 @@ class SarvamHttpTTSService(TTSService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="bulbul:v3",
-            voice="shubh",
+            model="bulbul:v4-flash",
+            voice="shubh_en_narration_gentle",
             language="en-IN",
             enable_preprocessing=False,
             pace=1.0,
             pitch=None,
             loudness=None,
             temperature=None,
+            dict_id=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -504,6 +548,10 @@ class SarvamHttpTTSService(TTSService):
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
             default_settings.apply_update(settings)
+
+        # With no model set, a bulbul:v3 voice keeps bulbul:v3 (`params` has no model)
+        if model is None and (settings is None or not is_given(settings.model)):
+            default_settings.model = _default_model_for_voice(default_settings.voice)
 
         # Get model configuration (validates model exists)
         resolved_model = assert_given(default_settings.model)
@@ -635,6 +683,8 @@ class SarvamHttpTTSService(TTSService):
                 payload["temperature"] = (
                     self._settings.temperature if self._settings.temperature is not None else 0.6
                 )
+            if self._settings.dict_id is not None:
+                payload["dict_id"] = self._settings.dict_id
 
             headers = {
                 "api-subscription-key": self._api_key,
@@ -691,22 +741,22 @@ class SarvamTTSService(InterruptibleTTSService):
 
     **Models:**
 
-    - **bulbul:v3** (default):
-        - Does NOT support: pitch, loudness (will be ignored)
-        - Supports: pace (0.5 to 2.0), temperature (0.01 to 1.0)
+    - **bulbul:v3**:
+        - Supports: pace (0.5 to 2.0), pitch (-0.5 to 0.5), loudness (0.1 to 2.5),
+          temperature (0.01 to 1.0)
         - Default sample rate: 24000 Hz
         - Preprocessing is always enabled
         - Speakers: shubh, aditya, ritu, priya, neha, rahul, pooja, rohan, simran,
           kavya, amit, dev, ishita, shreya, ratan, varun, manan, sumit, roopa,
-          kabir, aayan, ashutosh, advait
+          kabir, aayan, ashutosh, advait, anand, tanya, tarun, sunny, mani, gokul,
+          vijay, shruti, suhani, mohit, kavitha, rehan, soham, rupali
 
-    - **bulbul:v4-flash**:
-        - Supports: pitch, loudness, pace (0.5 to 2.0)
-        - Does NOT support: temperature (will be ignored)
+    - **bulbul:v4-flash** (default):
+        - Supports: the same four controls as bulbul:v3, over the same ranges
         - Default sample rate: 24000 Hz
         - Preprocessing is always enabled
-        - Speakers: its own catalogue, listed in Sarvam's docs; the bulbul:v3
-          names are not accepted
+        - Speakers: shubh_en_narration_gentle (default), and the rest of its own
+          catalogue, listed in Sarvam's docs; the bulbul:v3 names are not accepted
 
     The previous model, bulbul:v2, is deprecated: Sarvam's API rejects it.
 
@@ -719,7 +769,7 @@ class SarvamTTSService(InterruptibleTTSService):
 
     Example::
 
-        # Using bulbul:v3 (default) with temperature control
+        # Using bulbul:v3 with temperature control
         tts = SarvamTTSService(
             api_key="your-api-key",
             settings=SarvamTTSService.Settings(
@@ -749,13 +799,15 @@ class SarvamTTSService(InterruptibleTTSService):
             Will be removed in 2.0.0.
 
         Parameters:
-            pitch: Voice pitch adjustment (-0.75 to 0.75). Defaults to 0.0.
-                **Note:** Only supported for bulbul:v2. Ignored for v3 models.
+            pitch: Voice pitch adjustment. Defaults to 0.0.
+                - bulbul:v3 and bulbul:v4-flash: Range -0.5 to 0.5
+                - bulbul:v2: Range -0.75 to 0.75
             pace: Speech pace multiplier. Defaults to 1.0.
-                - bulbul:v3: Range 0.5 to 2.0
+                - bulbul:v3 and bulbul:v4-flash: Range 0.5 to 2.0
                 - bulbul:v2: Range 0.3 to 3.0
-            loudness: Volume multiplier (0.3 to 3.0). Defaults to 1.0.
-                **Note:** Only supported for bulbul:v2. Ignored for v3 models.
+            loudness: Volume multiplier. Defaults to 1.0.
+                - bulbul:v3 and bulbul:v4-flash: Range 0.1 to 2.5
+                - bulbul:v2: Range 0.3 to 3.0
             enable_preprocessing: Enable text preprocessing. Defaults to False.
                 **Note:** Always enabled for bulbul:v3.
             min_buffer_size: Minimum characters to buffer before generating audio.
@@ -767,16 +819,18 @@ class SarvamTTSService(InterruptibleTTSService):
             output_audio_bitrate: Audio bitrate (32k, 64k, 96k, 128k, 192k).
                 Defaults to "128k".
             language: Target language for synthesis. Supports Indian languages.
-            temperature: Controls output randomness for bulbul:v3 (0.01 to 1.0).
+            temperature: Controls output randomness (0.01 to 1.0).
                 Lower = more deterministic, higher = more random. Defaults to 0.6.
-                **Note:** Only supported for bulbul:v3. Ignored for v2.
+                **Note:** Not supported for bulbul:v2.
 
         **Speakers by Model:**
 
         bulbul:v3:
             - shubh (default), aditya, ritu, priya, neha, rahul, pooja, rohan,
               simran, kavya, amit, dev, ishita, shreya, ratan, varun, manan,
-              sumit, roopa, kabir, aayan, ashutosh, advait
+              sumit, roopa, kabir, aayan, ashutosh, advait, anand, tanya, tarun,
+              sunny, mani, gokul, vijay, shruti, suhani, mohit, kavitha, rehan,
+              soham, rupali
 
         bulbul:v2:
             - Female: anushka (default), manisha, vidya, arya
@@ -787,19 +841,19 @@ class SarvamTTSService(InterruptibleTTSService):
             default=0.0,
             ge=-0.75,
             le=0.75,
-            description="Voice pitch adjustment. Only for bulbul:v2.",
+            description="Voice pitch adjustment. v2: -0.75-0.75, v3 and v4-flash: -0.5-0.5.",
         )
         pace: float | None = Field(
             default=1.0,
             ge=0.3,
             le=3.0,
-            description="Speech pace. v2: 0.3-3.0, v3: 0.5-2.0.",
+            description="Speech pace. v2: 0.3-3.0, v3 and v4-flash: 0.5-2.0.",
         )
         loudness: float | None = Field(
             default=1.0,
             ge=0.3,
             le=3.0,
-            description="Volume multiplier. Only for bulbul:v2.",
+            description="Volume multiplier. v2: 0.3-3.0, v3 and v4-flash: 0.1-2.5.",
         )
         enable_preprocessing: bool | None = Field(
             default=False,
@@ -826,7 +880,7 @@ class SarvamTTSService(InterruptibleTTSService):
             default=0.6,
             ge=0.01,
             le=1.0,
-            description="Output randomness for bulbul:v3 only. Range: 0.01-1.0.",
+            description="Output randomness. Not supported for bulbul:v2. Range: 0.01-1.0.",
         )
 
     def __init__(
@@ -847,8 +901,10 @@ class SarvamTTSService(InterruptibleTTSService):
 
         Args:
             api_key: Sarvam API key for authenticating TTS requests.
-            model: TTS model to use. Defaults to "bulbul:v3", Sarvam's current
-                model; "bulbul:v4-flash" is also available.
+            model: TTS model to use. Defaults to "bulbul:v4-flash", the model
+                Sarvam recommends, or to "bulbul:v3" when the voice is a
+                bulbul:v3 voice. Use "bulbul:v3" for the extension languages
+                v4-flash doesn't serve.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=SarvamTTSService.Settings(model=...)`` instead.
@@ -884,8 +940,8 @@ class SarvamTTSService(InterruptibleTTSService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="bulbul:v3",
-            voice="shubh",
+            model="bulbul:v4-flash",
+            voice="shubh_en_narration_gentle",
             language="en-IN",
             enable_preprocessing=False,
             min_buffer_size=50,
@@ -894,6 +950,7 @@ class SarvamTTSService(InterruptibleTTSService):
             pitch=None,
             loudness=None,
             temperature=None,
+            dict_id=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -936,6 +993,10 @@ class SarvamTTSService(InterruptibleTTSService):
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
             default_settings.apply_update(settings)
+
+        # With no model set, a bulbul:v3 voice keeps bulbul:v3 (`params` has no model)
+        if model is None and (settings is None or not is_given(settings.model)):
+            default_settings.model = _default_model_for_voice(default_settings.voice)
 
         # Get model configuration (validates model exists)
         resolved_model = assert_given(default_settings.model)
@@ -1151,6 +1212,8 @@ class SarvamTTSService(InterruptibleTTSService):
             config_data["loudness"] = self._settings.loudness
         if self._config.supports_temperature and self._settings.temperature is not None:
             config_data["temperature"] = self._settings.temperature
+        if self._settings.dict_id is not None:
+            config_data["dict_id"] = self._settings.dict_id
         logger.debug(f"Config being sent is {config_data}")
         config_message = {"type": "config", "data": config_data}
 

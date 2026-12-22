@@ -8,7 +8,7 @@
 
 The contract under test: output written before an EndFrame (e.g. a farewell
 spoken by the TTS via Flows' `end_conversation` action) must reach the client
-before the server closes the shared connection — and the server must still be
+before the server closes the shared connection, and the server must still be
 torn down once the session ends.
 
 These drive a real transport over a real WebSocket connection and assert on
@@ -21,9 +21,10 @@ import socket
 import unittest
 from unittest.mock import AsyncMock
 
+import pytest
 import websockets
 
-from pipecat.frames.frames import EndFrame, Frame, OutputAudioRawFrame
+from pipecat.frames.frames import EndFrame, Frame, OutputAudioRawFrame, TextFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.serializers.base_serializer import FrameSerializer
@@ -31,7 +32,12 @@ from pipecat.transports.websocket.server import (
     SingleClientWebsocketServerParams,
     SingleClientWebsocketServerTransport,
 )
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.workers.runner import WorkerRunner
+from tests.frame_processor_helpers import frame_processor_setup
+from tests.websocket_transport_helpers import PacingClock
+
+SERVER_MODULE = "pipecat.transports.websocket.server"
 
 SAMPLE_RATE = 16000
 
@@ -50,15 +56,15 @@ def _free_port() -> int:
 class _RawAudioSerializer(FrameSerializer):
     """Serialize audio frames as their raw bytes and EndFrame as a marker."""
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         if isinstance(frame, OutputAudioRawFrame):
-            return frame.audio
+            return [frame.audio]
         if isinstance(frame, EndFrame):
-            return END_MARKER
-        return None
+            return [END_MARKER]
+        return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
-        return None
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        return []
 
 
 def _params() -> SingleClientWebsocketServerParams:
@@ -73,6 +79,12 @@ class WebsocketServerTransportTest(unittest.IsolatedAsyncioTestCase):
 
     async def _serve(self, transport, processors) -> tuple[PipelineWorker, asyncio.Task]:
         """Run `processors` on a worker, returning it and its run task."""
+        self.client_connected = asyncio.Event()
+
+        @transport.event_handler("on_client_connected")
+        async def on_client_connected(transport, websocket):
+            self.client_connected.set()
+
         worker = PipelineWorker(
             Pipeline(processors),
             cancel_on_idle_timeout=False,
@@ -85,14 +97,23 @@ class WebsocketServerTransportTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(run_task.cancel)
         return worker, run_task
 
-    async def _connect(self, port: int):
-        """Connect a client, retrying until the server is listening."""
+    async def _connect(self, port: int, served: bool = True):
+        """Connect a client, retrying until the server is listening.
+
+        With ``served``, wait until the transport reports the client connected,
+        which it does only when it has an output.
+        """
         for _ in range(50):
             try:
-                return await websockets.connect(f"ws://localhost:{port}")
+                client = await websockets.connect(f"ws://localhost:{port}")
+                break
             except OSError:
                 await asyncio.sleep(0.1)
-        self.fail(f"could not connect to ws://localhost:{port}")
+        else:
+            self.fail(f"could not connect to ws://localhost:{port}")
+        if served:
+            await asyncio.wait_for(self.client_connected.wait(), 5)
+        return client
 
     async def _assert_not_listening(self, port: int):
         """Assert nothing accepts connections on `port` (server torn down)."""
@@ -126,9 +147,6 @@ class TestGoodbyeFlushedBeforeClose(WebsocketServerTransportTest):
 
         reader_task = asyncio.create_task(read_until_closed())
 
-        # Let on_client_connected propagate to the output transport.
-        await asyncio.sleep(0.2)
-
         await worker.queue_frames(
             [
                 OutputAudioRawFrame(audio=GOODBYE_AUDIO, sample_rate=SAMPLE_RATE, num_channels=1),
@@ -137,7 +155,7 @@ class TestGoodbyeFlushedBeforeClose(WebsocketServerTransportTest):
         )
 
         # The session ends and, once the goodbye has been delivered, the server
-        # closes the connection — so both the worker and the reader finish.
+        # closes the connection, so both the worker and the reader finish.
         await asyncio.wait_for(run_task, 10)
         await asyncio.wait_for(reader_task, 5)
         await client.close()
@@ -163,7 +181,6 @@ class TestServerTornDownAfterSession(WebsocketServerTransportTest):
         worker, run_task = await self._serve(transport, [transport.input(), transport.output()])
         client = await self._connect(port)
 
-        await asyncio.sleep(0.2)
         await worker.queue_frames([EndFrame()])
         await asyncio.wait_for(run_task, 10)
         await client.close()
@@ -172,16 +189,15 @@ class TestServerTornDownAfterSession(WebsocketServerTransportTest):
 
     async def test_server_torn_down_without_output_transport(self):
         # With no output transport, the input is the only holder of the shared
-        # server, so its EndFrame alone drives the teardown — no separate backstop
+        # server, so its EndFrame alone drives the teardown, with no separate backstop
         # needed.
         port = _free_port()
         transport = SingleClientWebsocketServerTransport(
             params=_params(), host="localhost", port=port
         )
         worker, run_task = await self._serve(transport, [transport.input()])
-        client = await self._connect(port)
+        client = await self._connect(port, served=False)
 
-        await asyncio.sleep(0.2)
         await worker.queue_frames([EndFrame()])
         await asyncio.wait_for(run_task, 10)
         await client.close()
@@ -194,20 +210,33 @@ class _CoalescingSerializer(FrameSerializer):
 
     def __init__(self):
         super().__init__()
-        self._seen = 0
+        self.seen = 0
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Emit the accumulated block on every third audio frame."""
         if not isinstance(frame, OutputAudioRawFrame):
-            return None
-        self._seen += 1
-        if self._seen % 3:
-            return None
-        return frame.audio * 3
+            return []
+        self.seen += 1
+        if self.seen % 3:
+            return []
+        return [frame.audio * 3]
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Unused; only the output transport is exercised here."""
-        return None
+        return []
+
+
+class _RecordingConnection:
+    """A client connection that records what it is sent."""
+
+    def __init__(self):
+        self.sent: list[str | bytes] = []
+
+    async def send(self, payload: str | bytes):
+        self.sent.append(payload)
+
+    async def close(self):
+        pass
 
 
 class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
@@ -215,17 +244,16 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
 
     A serializer that buffers audio across calls emits no payload on most of
     them. Those frames have still been written, so pacing has to follow the
-    frames taken rather than the payloads that go out, and the frames have to
-    keep reaching downstream consumers.
+    frames taken rather than the payloads that go out.
     """
 
-    def _make_output(self, serializer):
+    async def _make_output(self, serializer):
         params = SingleClientWebsocketServerParams(serializer=serializer, audio_out_enabled=True)
         output = SingleClientWebsocketServerTransport(params=params).output()
-        output._websocket = AsyncMock()
-        output._sample_rate = SAMPLE_RATE
-        output._write_audio_sleep = AsyncMock()
-        return output
+        await output.setup(frame_processor_setup(TaskManager(), audio_out_sample_rate=SAMPLE_RATE))
+        connection = _RecordingConnection()
+        await output.set_client_connection(connection)
+        return output, connection
 
     @staticmethod
     def _audio_frame():
@@ -233,13 +261,24 @@ class TestWriteAudioFramePacesWrittenFrames(unittest.IsolatedAsyncioTestCase):
 
     async def test_every_frame_is_paced_when_payloads_are_coalesced(self):
         """Pacing follows the frames taken, not the payloads that go out."""
-        output = self._make_output(_CoalescingSerializer())
+        output, connection = await self._make_output(_CoalescingSerializer())
+        interval = output.audio_chunk_size / (SAMPLE_RATE * 2)
 
-        written = [await output.write_audio_frame(self._audio_frame()) for _ in range(9)]
+        with PacingClock().patching(SERVER_MODULE) as clock:
+            written = [await output.write_frame(self._audio_frame()) for _ in range(9)]
 
         self.assertEqual(written, [True] * 9)
-        self.assertEqual(output._write_audio_sleep.await_count, 9)
-        self.assertEqual(output._websocket.send.await_count, 3)
+        self.assertEqual(clock.sleeps, [0] + [pytest.approx(interval)] * 8)
+        self.assertEqual(len(connection.sent), 3)
+
+    async def test_every_payload_of_a_list_is_sent_in_order(self):
+        serializer = _CoalescingSerializer()
+        serializer.serialize = AsyncMock(return_value=["first", b"second"])
+        output, connection = await self._make_output(serializer)
+
+        self.assertTrue(await output.write_frame(TextFrame("hello")))
+
+        self.assertEqual(connection.sent, ["first", b"second"])
 
 
 if __name__ == "__main__":

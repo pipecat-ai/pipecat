@@ -61,6 +61,9 @@ def language_to_aws_language(language: Language) -> str:
         # Arabic
         Language.AR: "arb",
         Language.AR_AE: "ar-AE",
+        # Basque
+        Language.EU: "eu-ES",
+        Language.EU_ES: "eu-ES",
         # Catalan
         Language.CA: "ca-ES",
         # Chinese
@@ -90,12 +93,18 @@ def language_to_aws_language(language: Language) -> str:
         Language.FR: "fr-FR",
         Language.FR_BE: "fr-BE",
         Language.FR_CA: "fr-CA",
+        # Galician
+        Language.GL: "gl-ES",
+        Language.GL_ES: "gl-ES",
         # German
         Language.DE: "de-DE",
         Language.DE_AT: "de-AT",
         Language.DE_CH: "de-CH",
         # Hindi
         Language.HI: "hi-IN",
+        # Hungarian
+        Language.HU: "hu-HU",
+        Language.HU_HU: "hu-HU",
         # Icelandic
         Language.IS: "is-IS",
         # Italian
@@ -118,6 +127,9 @@ def language_to_aws_language(language: Language) -> str:
         Language.RO: "ro-RO",
         # Russian
         Language.RU: "ru-RU",
+        # Slovak
+        Language.SK: "sk-SK",
+        Language.SK_SK: "sk-SK",
         # Spanish
         Language.ES: "es-ES",
         Language.ES_MX: "es-MX",

@@ -113,7 +113,13 @@ class EvalOutputTransport(SingleClientWebsocketServerOutputTransport):
         """Report output images; otherwise behave like the base output transport."""
         await super().process_frame(frame, direction)
         if isinstance(frame, OutputImageRawFrame):
-            await self._write_frame(frame)
+            await self._send_frame(frame)
+
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write a frame, except an image, which was reported as it arrived."""
+        if isinstance(frame, OutputImageRawFrame):
+            return False
+        return await super().write_frame(frame)
 
 
 @deprecated(

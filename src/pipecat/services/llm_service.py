@@ -41,6 +41,7 @@ from pipecat.frames.frames import (
     BackgroundWorkFinishedFrame,
     BackgroundWorkStartedFrame,
     CancelFrame,
+    ClientFunctionCallResultFrame,
     EndFrame,
     ErrorFrame,
     ExpressionMetadataFrame,
@@ -52,6 +53,7 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     InterruptionFrame,
+    LLMCancelFunctionCallsFrame,
     LLMConfigureOutputFrame,
     LLMContextFrame,
     LLMContextSummaryRequestFrame,
@@ -90,6 +92,7 @@ from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.file_resolver import FileResolver
 from pipecat.utils.log_config import _get_llm_context_log_mode, _LLMContextLogMode
+from pipecat.utils.text.speakers import speaker_instructions
 from pipecat.utils.types import assert_given
 
 if TYPE_CHECKING:
@@ -99,6 +102,10 @@ if TYPE_CHECKING:
 
 # Type alias for a callable that handles LLM function calls.
 FunctionCallHandler = Callable[["FunctionCallParams"], Awaitable[None]]
+
+# Type alias for a callable that settles a client function call with the
+# client's answer (see `LLMService.register_client_function`).
+ClientFunctionResultHandler = Callable[["FunctionCallParams", Any], Awaitable[None]]
 
 
 # The two roles a service can fill in an
@@ -214,6 +221,8 @@ class FunctionCallRegistryItem:
             from an advertised tool set (listed in an ``LLMContext`` or
             ``LLMSetToolsFrame``). False for every explicitly registered handler —
             direct or non-direct — and for the catch-all and built-in handlers.
+        client_function: Whether the client executes the function (registered
+            with ``register_client_function``).
     """
 
     function_name: str | None
@@ -222,6 +231,7 @@ class FunctionCallRegistryItem:
     timeout_secs: float | None = None
     cancellable_by_llm: bool = False
     auto_registered: bool = False
+    client_function: bool = False
 
 
 @dataclass
@@ -244,6 +254,12 @@ class FunctionCallRunnerItem:
             final result, a timeout, or a cancellation. Results reported after
             that are rejected, since the rest of the pipeline has stopped
             tracking the call.
+        in_progress_sent: Whether the call's in-progress frame has been
+            broadcast. A call cancelled before then has it broadcast ahead of
+            the cancel, so the aggregator always has a call to settle.
+        result_delivered: Whether the handler has reported its final result.
+            Such a call is over for the pipeline and is no longer cancelled,
+            even while its handler is still running.
     """
 
     registry_item: FunctionCallRegistryItem
@@ -254,6 +270,8 @@ class FunctionCallRunnerItem:
     run_llm: bool | None = None
     group_id: str | None = None
     settled: bool = False
+    in_progress_sent: bool = False
+    result_delivered: bool = False
 
 
 # `default=BaseLLMAdapter` (PEP 696) so that unparameterized subclasses
@@ -348,12 +366,15 @@ class LLMService(AIService, Generic[TAdapter]):
         """Initialize the LLM service.
 
         Args:
-            run_in_parallel: Whether to run function calls in parallel or sequentially.
+            run_in_parallel: Whether the function calls of one LLM response run
+                at the same time (True) or one after another (False). Defaults to
+                True.
+            group_parallel_tools: Whether the function calls of one LLM response
+                are grouped, so inference runs once, after every call in the
+                group has completed. This applies whether the calls run at the
+                same time or one after another (see ``run_in_parallel``). When
+                False, each function call result runs inference as it arrives.
                 Defaults to True.
-            group_parallel_tools: Whether to group parallel function calls so the LLM
-                is triggered exactly once after all calls in the batch complete. When
-                False, each function call result triggers the LLM independently as it
-                arrives. Defaults to True.
             function_call_timeout_secs: Optional timeout in seconds for function calls.
                 A call that runs past it is cancelled: its handler is thrown an
                 ``asyncio.CancelledError``, the call is settled as cancelled, and
@@ -431,6 +452,10 @@ class LLMService(AIService, Generic[TAdapter]):
         # The instruction as last composed, so a recomposition that changes
         # nothing (every tool sync recomposes) is not logged again.
         self._composed_system_instruction: str | None = None
+        # The speakers the TTS service downstream voices, from its latest
+        # TTSMetadataFrame, when it voices several: the LLM is taught to tag
+        # each line with its speaker.
+        self._tts_speakers: list[str] | None = None
         # With expressive conversation on, the expression the TTS service
         # downstream performs, from its latest TTSMetadataFrame, and the
         # signals perceived of how the user spoke, from the latest
@@ -470,6 +495,8 @@ class LLMService(AIService, Generic[TAdapter]):
         # again or stops being advertised (see _sync_registered_tool_handlers).
         self._explicitly_unregistered_function_names: set[str | None] = set()
         self._function_call_tasks: dict[asyncio.Task | None, FunctionCallRunnerItem] = {}
+        # Client function calls waiting for the client's answer, by tool call id.
+        self._client_function_calls: dict[str, asyncio.Future] = {}
         self._sequential_runner_task: asyncio.Task | None = None
         self._skip_tts: bool | None = None
         self._summary_task: asyncio.Task | None = None
@@ -634,7 +661,7 @@ class LLMService(AIService, Generic[TAdapter]):
             True if this service reports TTFAT.
         """
         if self._reports_ttfat is None:
-            self._reports_ttfat = not self.service_metadata_frame().is_realtime_service
+            self._reports_ttfat = not self.service_metadata_frame().kind.answers_in_audio
         return self._reports_ttfat
 
     @property
@@ -729,14 +756,13 @@ class LLMService(AIService, Generic[TAdapter]):
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """The metadata frame this LLM service broadcasts at start.
 
-        The base returns a plain (non-realtime) frame; realtime
+        The base returns a plain frame, for a cascade LLM. Realtime
         (speech-to-speech) subclasses override this to set
-        ``is_realtime_service=True`` and, when their turns are provider-driven,
-        recommend ``ExternalUserTurnStrategies`` via ``user_turn_strategies``.
-
-        Mostly here for conceptual consistency — today only realtime services
-        need to override it — but it's a natural placeholder for future
-        LLM-service metadata.
+        ``kind=LLMServiceKind.REALTIME`` and, when their turns are
+        provider-driven, recommend ``ExternalUserTurnStrategies`` via
+        ``user_turn_strategies``. A subclass that hears the user's audio
+        itself and is otherwise a cascade LLM sets
+        ``kind=LLMServiceKind.AUDIO_INPUT``.
         """
         return LLMServiceMetadataFrame(service_name=self.name)
 
@@ -1002,9 +1028,14 @@ class LLMService(AIService, Generic[TAdapter]):
         await self._cancel_frame_in_progress(context_frame)
 
     def _handle_tts_metadata(self, frame: TTSMetadataFrame):
-        """Teach the expression the TTS service performs, replacing any before it."""
-        self._tts_expression = frame.expression
-        self._warn_about_policy()
+        """Teach the speakers the TTS service voices, and the expression it performs.
+
+        The expression only with expressive conversation on.
+        """
+        self._tts_speakers = frame.speakers
+        if self._expressive:
+            self._tts_expression = frame.expression
+            self._warn_about_policy()
         self._compose_system_instruction()
 
     def _warn_about_policy(self):
@@ -1044,7 +1075,8 @@ class LLMService(AIService, Generic[TAdapter]):
         Joins the user's base system instruction (the single source of truth,
         captured at construction and refreshed on runtime ``system_instruction``
         updates) with any appended instructions (e.g. the ``UIWorker`` prompt
-        guide), how to read perception and the expression tags the TTS service
+        guide), the speaker tags, when the TTS service voices several speakers,
+        how to read perception and the expression tags the TTS service
         performs (with expressive conversation on), and what each LLM
         extension contributes, in extension order. Safe to call repeatedly — it always
         rebuilds from the base, so it never compounds, and it logs the result
@@ -1053,6 +1085,8 @@ class LLMService(AIService, Generic[TAdapter]):
         base = self._base_system_instruction
         parts = [base] if base else []
         parts.extend(self._appended_system_instructions)
+        if self._tts_speakers:
+            parts.append(speaker_instructions(self._tts_speakers))
         expression = expression_instructions(
             None if self._tagged_after_llm else self._tts_expression,
             self._expression_policy,
@@ -1181,7 +1215,14 @@ class LLMService(AIService, Generic[TAdapter]):
                 await self._update_settings(delta)
         elif isinstance(frame, LLMContextSummaryRequestFrame):
             await self._handle_summary_request(frame)
-        elif isinstance(frame, TTSMetadataFrame) and self._expressive:
+        elif isinstance(frame, ClientFunctionCallResultFrame):
+            self._handle_client_function_call_result(frame)
+        elif isinstance(frame, LLMCancelFunctionCallsFrame):
+            tool_call_ids = set(frame.tool_call_ids)
+            await self._cancel_function_call_tasks(
+                lambda item: item.tool_call_id in tool_call_ids, reason=frame.reason
+            )
+        elif isinstance(frame, TTSMetadataFrame):
             self._handle_tts_metadata(frame)
         elif isinstance(frame, PerceptionMetadataFrame) and self._expressive:
             self._perception = frame.perception
@@ -1511,6 +1552,115 @@ class LLMService(AIService, Generic[TAdapter]):
                 await cleanup()
             except Exception as e:
                 logger.error(f"{self} error running tool cleanup {cleanup}: {e}")
+
+    def register_client_function(
+        self,
+        function_name: str | None,
+        *,
+        result_handler: ClientFunctionResultHandler | None = None,
+        run_llm: bool | None = None,
+        cancel_on_interruption: bool | None = None,
+        timeout_secs: float | None = None,
+    ):
+        """Register a function that the client executes.
+
+        Use this when the state a tool acts on lives in the client (a game, a
+        native app, a page) rather than somewhere the server can reach. The
+        tool is advertised to the LLM the usual way, but instead of running a
+        handler here, the service marks the call's
+        :class:`~pipecat.frames.frames.FunctionCallInProgressFrame` with
+        ``client_function`` and waits for a
+        :class:`~pipecat.frames.frames.ClientFunctionCallResultFrame` with the
+        same ``tool_call_id``. With RTVI, the client receives the call as
+        ``llm-function-call-in-progress`` with its name and arguments, whatever
+        ``RTVIObserverParams.function_call_report_level`` says, and answers
+        with ``llm-function-call-result``.
+
+        Only calls to functions registered here can be answered by the client;
+        a client result for any other call is ignored.
+
+        By default the client's answer becomes the call's result as is. Pass a
+        ``result_handler`` to check or transform it first: it receives the
+        call's parameters and the client's answer, and settles the call with
+        ``params.result_callback``, as a server-side handler would. An
+        exception it raises settles the call as failed, like one raised by
+        any handler.
+
+        Example::
+
+            async def check_location(params: FunctionCallParams, result: Any):
+                if not isinstance(result, dict) or "city" not in result:
+                    result = {"error": "The client didn't return a location."}
+                await params.result_callback(result)
+
+            llm.register_client_function("get_location", result_handler=check_location)
+
+        A client function behaves like any other registered function: a
+        synchronous call holds the LLM until the client answers, interruptions
+        and timeouts cancel it, and a result arriving after the call settled is
+        ignored.
+
+        Args:
+            function_name: The name of the function. Use None for a catch-all
+                that sends every function call without its own handler to the
+                client.
+            result_handler: Settles the call with the client's answer, in place
+                of using the answer as the result. Defaults to ``None``.
+            run_llm: Whether to run the LLM after the client's answer settles
+                the call, as ``FunctionCallResultProperties.run_llm``. A
+                ``result_handler`` sets it in the properties it passes to
+                ``params.result_callback`` instead. Defaults to ``None`` (decided
+                as for any function call result).
+            cancel_on_interruption: Whether an interruption cancels the call.
+                Same meaning as in :meth:`register_function`: ``False`` makes
+                the call asynchronous. Defaults to ``None`` (True).
+            timeout_secs: How long to wait for the client, overriding the
+                global ``function_call_timeout_secs``. Defaults to ``None``.
+
+        Raises:
+            ValueError: If both ``result_handler`` and ``run_llm`` are given.
+        """
+        if result_handler is not None and run_llm is not None:
+            raise ValueError(
+                "register_client_function() takes result_handler or run_llm, not both: a"
+                " result_handler sets run_llm in the properties it passes to result_callback."
+            )
+
+        async def handler(params: FunctionCallParams):
+            # Registered when the call's in-progress frame went out, so an
+            # answer arriving before this handler starts isn't lost.
+            result = await self._client_function_calls[params.tool_call_id]
+            if result_handler is not None:
+                await result_handler(params, result)
+            elif run_llm is not None:
+                await params.result_callback(
+                    result, properties=FunctionCallResultProperties(run_llm=run_llm)
+                )
+            else:
+                await params.result_callback(result)
+
+        self.register_function(
+            function_name,
+            handler,
+            cancel_on_interruption=cancel_on_interruption,
+            timeout_secs=timeout_secs,
+        )
+        self._functions[function_name].client_function = True
+
+    def _awaits_client_function_result(self, tool_call_id: str) -> bool:
+        """Whether a client function call with this id is waiting for the client's answer."""
+        future = self._client_function_calls.get(tool_call_id)
+        return future is not None and not future.done()
+
+    def _handle_client_function_call_result(self, frame: ClientFunctionCallResultFrame):
+        if not self._awaits_client_function_result(frame.tool_call_id):
+            logger.warning(
+                f"{self} Ignoring client result for function call [{frame.tool_call_id}]: no"
+                " client function call is waiting for it. It may have timed out or been"
+                " cancelled, or it isn't registered with register_client_function()."
+            )
+            return
+        self._client_function_calls[frame.tool_call_id].set_result(frame.result)
 
     @deprecated(
         "`LLMService.register_direct_function` is deprecated since 1.4.0 and will be removed in "
@@ -2083,14 +2233,21 @@ class LLMService(AIService, Generic[TAdapter]):
         # extension's tool is one unless it asks for its calls to be announced.
         internal = self._extension_tool_names - self._announced_extension_tool_names
         user_visible_calls = [fc for fc in function_calls if fc.function_name not in internal]
-        if user_visible_calls:
-            await self._call_event_handler("on_function_calls_started", user_visible_calls)
-            await self.broadcast_frame(FunctionCallsStartedFrame, function_calls=user_visible_calls)
 
         # When group_parallel_tools is True all calls share a group_id so the
         # aggregator triggers the LLM exactly once after the last one completes.
         # When False, group_id is None and each result triggers inference independently.
         group_id = str(uuid.uuid4()) if self._group_parallel_tools else None
+
+        # The frame tells the aggregator each call's group ahead of its
+        # in-progress frame. Internal calls are left out of it, so the aggregator
+        # doesn't hold a group's inference for an internal call that hasn't
+        # started yet; one LLM response rarely mixes an internal call with others.
+        if user_visible_calls:
+            await self._call_event_handler("on_function_calls_started", user_visible_calls)
+            await self.broadcast_frame(
+                FunctionCallsStartedFrame, function_calls=user_visible_calls, group_id=group_id
+            )
 
         runner_items = []
         for function_call in function_calls:
@@ -2176,6 +2333,36 @@ class LLMService(AIService, Generic[TAdapter]):
         for runner_item in runner_items:
             await self._sequential_runner_queue.put(runner_item)
 
+    async def _broadcast_function_call_in_progress(
+        self, runner_item: FunctionCallRunnerItem, item: FunctionCallRegistryItem
+    ):
+        """Tell the pipeline a function call is running.
+
+        The in-progress frame lets the assistant aggregator add the call to the
+        context. An async call is also background work: the pipeline is told
+        when it starts and when it settles.
+
+        Args:
+            runner_item: The function call that is running.
+            item: The registry item the call runs with.
+        """
+        runner_item.in_progress_sent = True
+        if item.client_function:
+            self._client_function_calls[runner_item.tool_call_id] = (
+                asyncio.get_running_loop().create_future()
+            )
+        await self.broadcast_frame(
+            FunctionCallInProgressFrame,
+            function_name=runner_item.function_name,
+            tool_call_id=runner_item.tool_call_id,
+            arguments=runner_item.arguments,
+            cancel_on_interruption=item.cancel_on_interruption,
+            group_id=runner_item.group_id,
+            client_function=item.client_function,
+        )
+        if not item.cancel_on_interruption:
+            await self.broadcast_frame(BackgroundWorkStartedFrame, work_id=runner_item.tool_call_id)
+
     async def _run_function_call(self, runner_item: FunctionCallRunnerItem):
         # Re-resolve the registry item at execution time. The function may have
         # been unregistered between queuing and execution, in which case we
@@ -2201,23 +2388,8 @@ class LLMService(AIService, Generic[TAdapter]):
             f"{self} Calling function [{runner_item.function_name}:{runner_item.tool_call_id}] with arguments {runner_item.arguments}"
         )
 
-        # Broadcast function call in-progress. This frame will let our assistant
-        # context aggregator know that we are in the middle of a function
-        # call. Some contexts/aggregators may not need this. But some definitely
-        # do (Anthropic, for example).
-        await self.broadcast_frame(
-            FunctionCallInProgressFrame,
-            function_name=runner_item.function_name,
-            tool_call_id=runner_item.tool_call_id,
-            arguments=runner_item.arguments,
-            cancel_on_interruption=item.cancel_on_interruption,
-            group_id=runner_item.group_id,
-        )
-        # An async call is background work: the pipeline is told when it
-        # starts and when it settles.
+        await self._broadcast_function_call_in_progress(runner_item, item)
         async_call = not item.cancel_on_interruption
-        if async_call:
-            await self.broadcast_frame(BackgroundWorkStartedFrame, work_id=runner_item.tool_call_id)
 
         timeout_task: asyncio.Task | None = None
         # Set when the handler raises, so the result settling the call on its
@@ -2254,6 +2426,7 @@ class LLMService(AIService, Generic[TAdapter]):
 
             if is_final:
                 runner_item.settled = True
+                runner_item.result_delivered = True
                 # Only a final result settles the call, so only a final result
                 # clears the deadline. An intermediate update must leave it
                 # armed — otherwise a progress report permanently unbounds a
@@ -2351,6 +2524,7 @@ class LLMService(AIService, Generic[TAdapter]):
                 )
             )
         finally:
+            self._client_function_calls.pop(runner_item.tool_call_id, None)
             if timeout_task and not timeout_task.done():
                 await self.cancel_task(timeout_task)
 
@@ -2468,7 +2642,9 @@ class LLMService(AIService, Generic[TAdapter]):
         # Snapshot first: cancel_task awaits, during which done callbacks may
         # mutate _function_call_tasks.
         for task, runner_item in list(self._function_call_tasks.items()):
-            if not predicate(runner_item):
+            # A call that reported its final result is over for the pipeline,
+            # though its handler may still be running (e.g. cleaning up).
+            if runner_item.result_delivered or not predicate(runner_item):
                 continue
 
             name = runner_item.function_name
@@ -2516,12 +2692,20 @@ class LLMService(AIService, Generic[TAdapter]):
         Returns:
             The cancelled call, described for ``on_function_calls_cancelled``.
         """
+        # A call cancelled before it started still announces itself, so the
+        # aggregator, which settles a cancel against the call's in-progress
+        # frame, isn't left waiting for one that never comes.
+        if not runner_item.in_progress_sent:
+            await self._broadcast_function_call_in_progress(runner_item, runner_item.registry_item)
         await self.broadcast_frame(
             FunctionCallCancelFrame,
             function_name=runner_item.function_name,
             tool_call_id=runner_item.tool_call_id,
             run_llm=run_llm,
         )
+        # A call cancelled before its task started never reaches the task's
+        # cleanup, so its client answer is forgotten here.
+        self._client_function_calls.pop(runner_item.tool_call_id, None)
         if not runner_item.registry_item.cancel_on_interruption:
             await self.broadcast_frame(
                 BackgroundWorkFinishedFrame, work_id=runner_item.tool_call_id
@@ -2594,6 +2778,9 @@ class LLMService(AIService, Generic[TAdapter]):
 
         Its handler is thrown ``asyncio.CancelledError``, the call is settled
         downstream as cancelled, and ``on_function_calls_cancelled`` fires.
+
+        Does the work of :class:`~pipecat.frames.frames.LLMCancelFunctionCallsFrame`,
+        for code that holds the service.
 
         Args:
             tool_call_id: The call to cancel.
