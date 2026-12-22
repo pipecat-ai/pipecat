@@ -299,17 +299,33 @@ class BaseWhisperSTTService(SegmentedSTTService):
                 logger.debug(f"Transcription: [{text}]")
                 timestamp = time_now_iso8601()
                 runs = self._diarized_runs(text, self._speaker_words(response))
+                frame_language = self._frame_language()
                 for speaker, run_text in runs:
                     yield TranscriptionFrame(
                         run_text,
                         self._user_id,
                         timestamp,
+                        frame_language,
                         result=response,
                         speaker=speaker,
                     )
 
         except Exception as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
+
+    def _frame_language(self) -> Language | None:
+        """Return the configured language as a ``Language`` for transcription frames.
+
+        Returns:
+            The configured language, or ``None`` when unset or not a known code.
+        """
+        language = self._settings.language
+        if not language:
+            return None
+        try:
+            return Language(language)
+        except ValueError:
+            return None
 
     def _speaker_words(self, response: Transcription) -> list[tuple[str, Any]] | None:
         """Return a diarized response's ``(text, speaker)`` pairs in transcript order.
