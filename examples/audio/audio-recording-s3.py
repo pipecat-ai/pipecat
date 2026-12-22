@@ -24,6 +24,10 @@ Requirements:
         AWS_REGION=your_bucket_region
         AWS_ACCESS_KEY_ID=your_access_key_id
         AWS_SECRET_ACCESS_KEY=your_secret_access_key
+
+It runs on any transport the development runner supports, a phone call with
+``-t sip`` among them. To stream audio to a service as the call runs, such as
+transcription on a wss:// WebSocket, see audio-recording.py.
 """
 
 import os

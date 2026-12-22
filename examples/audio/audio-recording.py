@@ -21,13 +21,24 @@ The example:
 Requirements:
     - OpenAI API key (for GPT-4)
     - Cartesia API key (for text-to-speech)
-    - Daily API key (for video/audio transport)
+    - Deepgram API key (for speech-to-text)
 
     Environment variables (.env file):
         OPENAI_API_KEY=your_openai_key
         CARTESIA_API_KEY=your_cartesia_key
-        DAILY_API_KEY=your_daily_key
         DEEPGRAM_API_KEY=your_deepgram_key
+        DAILY_API_KEY=your_daily_key  (with -t daily only)
+
+It runs on any transport the development runner supports:
+    python audio-recording.py            (WebRTC, in the browser)
+    python audio-recording.py -t daily   (Daily)
+    python audio-recording.py -t sip     (a phone call; SIP_USER, SIP_PASS and
+                                          SIP_DOMAIN name the account, see
+                                          pipecat.runner.sip)
+
+On a SIP call, the recording holds the bot's conversation. A call that
+SIPTransport.sip_call_transfer() connects to another party is not in it, and
+neither is the hold music or ring tone the caller hears meanwhile.
 
 The recordings will be saved in a 'recordings' directory with timestamps:
     recordings/
@@ -105,6 +116,36 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     # call start_recording() to start it on demand.
     audiobuffer = AudioBufferProcessor(auto_start_recording=True)
 
+    # To stream the user's audio to an external service as the call runs,
+    # such as a transcription service on a secure WebSocket (wss://), add a
+    # second AudioBufferProcessor with a small buffer_size next to this one,
+    # so the recording above stays in one piece. buffer_size counts the bytes
+    # of one track, 16-bit mono at sample_rate: 3200 bytes is 100 ms at
+    # 16 kHz. Each event runs in a task of its own, so the handler only queues
+    # the chunk, and one task sends the chunks in order:
+    #
+    #     import asyncio
+    #     from websockets.asyncio.client import connect
+    #
+    #     stream = AudioBufferProcessor(
+    #         sample_rate=16000, buffer_size=3200, auto_start_recording=True
+    #     )
+    #     chunks = asyncio.Queue()
+    #
+    #     @stream.event_handler("on_track_audio_data")
+    #     async def on_stream_audio(buffer, user_audio, bot_audio, sample_rate, num_channels):
+    #         chunks.put_nowait(user_audio)
+    #
+    #     async def send_chunks():
+    #         async with connect("wss://transcription.example.com/stream") as ws:
+    #             while True:
+    #                 await ws.send(await chunks.get())
+    #
+    #     sender = asyncio.create_task(send_chunks())
+    #
+    # Read the service's replies with ws.recv() in another task, and put
+    # `stream` in the pipeline after transport.output(), next to `audiobuffer`.
+
     context = LLMContext()
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
@@ -116,7 +157,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             llm,
             tts,
             transport.output(),
-            audiobuffer,  # Add audio buffer to pipeline
+            # To record any bot, add the processor here, after
+            # transport.output(): it receives the user's audio from
+            # transport.input() and the bot's audio as the transport sends it.
+            audiobuffer,
             assistant_aggregator,
         ]
     )
