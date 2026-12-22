@@ -85,8 +85,8 @@ class AzureSTTSettings(STTSettings):
     ``model`` and ``language`` are inherited from ``STTSettings`` /
     ``ServiceSettings``. ``model`` names the Azure speech model the recognizer
     runs, such as ``"azure-transcribe-streaming"``; ``None`` (the default)
-    keeps Azure's standard real-time model. A named model needs Speech SDK
-    1.52.0 or later and has to be served from the resource's region. See
+    keeps Azure's standard real-time model. A named model has to be served from
+    the resource's region. See
     `Azure Transcribe Streaming
     <https://learn.microsoft.com/en-us/azure/ai-services/speech-service/azure-transcribe-streaming-speech-sdk>`_.
 
@@ -305,7 +305,8 @@ class AzureSTTService(STTService):
             ) or language_to_azure_language(Language.EN_US)
 
         if "model" in changed:
-            self._apply_model()
+            # Assigned even when None, which clears a previously named model.
+            self._speech_config.model = assert_given(self._settings.model)
 
         if "profanity" in changed:
             self._apply_profanity()
