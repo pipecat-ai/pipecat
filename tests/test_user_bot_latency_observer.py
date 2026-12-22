@@ -5,6 +5,7 @@ from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     ClientConnectedFrame,
     Frame,
+    FunctionCallCancelFrame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     InterruptionFrame,
@@ -975,6 +976,42 @@ class TestLatencyContributions(_CycleDriver, unittest.IsolatedAsyncioTestCase):
         # Nothing left over once the tool spans are named.
         residual = next((c for c in contributions if c.label == "pipeline"), None)
         self.assertIsNone(residual)
+
+    async def test_a_timed_out_function_call_is_listed_as_a_function_handler(self):
+        """The wait for a call that hit its timeout belongs to the call."""
+        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.02, timestamp=self.clock))
+        await self._push(
+            TranscriptionFrame(user_id="u", text="weather?", timestamp=""), source="STT#0"
+        )
+        await self._push(LLMFullResponseStartFrame(), source="LLM#0")
+        self._wait(0.02)
+        await self._push(MetricsFrame(data=[TTFBMetricsData(processor="LLM#0", value=0.02)]))
+        await self._push(
+            FunctionCallInProgressFrame(function_name="get_weather", tool_call_id="1", arguments={})
+        )
+        self._wait(10.0)
+        await self._push(
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="1", run_llm=True)
+        )
+        await self._push(LLMFullResponseStartFrame(), source="LLM#0")
+        self._wait(0.02)
+        await self._push(MetricsFrame(data=[TTFBMetricsData(processor="LLM#0", value=0.02)]))
+        await self._push(LLMTextFrame("I couldn't get the weather."), source="LLM#0")
+        self._wait(0.02)
+        await self._push(
+            TTSAudioRawFrame(audio=b"", sample_rate=24000, num_channels=1), source="TTS#0"
+        )
+        await self._push(BotStartedSpeakingFrame(), source="Transport#0")
+        await self._settle()
+
+        breakdown = self.breakdowns[-1]
+        self.assertEqual([c.function_name for c in breakdown.function_calls], ["get_weather"])
+        self.assertAlmostEqual(breakdown.function_calls[0].duration_secs, 10.0, places=3)
+
+        by_label = {c.label: c for c in breakdown.contributions}
+        self.assertNotIn("pipeline", by_label)
+        self.assertEqual(by_label["function handler"].owner, "get_weather")
+        self.assertAlmostEqual(by_label["function handler"].duration_secs, 10.0, places=3)
 
     async def test_concurrent_handlers_are_one_span(self):
         """Handlers dispatched together count their wall clock once."""
