@@ -2000,14 +2000,20 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         self._last_sent_time = now  # Update last sent time
         logger.trace(f"Sending video frame to Gemini: {frame}")
 
+        session = self._session
         # Encoding runs in a thread so it doesn't hold up audio on the event loop.
         image, mime_type = await encode_image(frame.image, frame.size, frame.format)
-        # The session may have gone away while the frame was encoding.
-        if self._disconnecting or not self._session:
+        # Video may have been paused, or the session replaced, while the frame was encoding.
+        if (
+            self._video_input_paused
+            or self._disconnecting
+            or self._session is not session
+            or not self._ready_for_realtime_input
+        ):
             return
 
         try:
-            await self._session.send_realtime_input(video=Blob(data=image, mime_type=mime_type))
+            await session.send_realtime_input(video=Blob(data=image, mime_type=mime_type))
         except Exception as e:
             await self._handle_send_error(e)
 

@@ -1474,10 +1474,11 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         self._last_sent_time = now  # Update last sent time
         logger.trace(f"Sending video frame to OpenAI Realtime: {frame}")
 
+        websocket = self._websocket
         # Encoding runs in a thread so it doesn't hold up audio on the event loop.
         image, mime_type = await encode_image(frame.image, frame.size, frame.format)
-        # The connection may have gone away while the frame was encoding.
-        if self._disconnecting or not self._websocket:
+        # Video may have been paused, or the connection replaced, while the frame was encoding.
+        if self._video_input_paused or self._disconnecting or self._websocket is not websocket:
             return
 
         # Create data URI for the video frame

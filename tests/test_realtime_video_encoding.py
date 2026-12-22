@@ -31,13 +31,14 @@ def _video_frame(format: str = "RGB") -> InputImageRawFrame:
 
 
 @contextmanager
-def _encoding_threads():
-    """Record the thread each image is encoded on."""
+def _encoding_threads(while_encoding=lambda: None):
+    """Record the thread each image is encoded on, running ``while_encoding`` there."""
     threads = []
     save = Image.Image.save
 
     def recording_save(image, *args, **kwargs):
         threads.append(threading.current_thread())
+        while_encoding()
         return save(image, *args, **kwargs)
 
     with patch.object(Image.Image, "save", recording_save):
@@ -49,10 +50,12 @@ def _decoded(data: bytes) -> tuple[str | None, tuple[int, int]]:
         return image.format, image.size
 
 
-async def _send_to_openai(frame: InputImageRawFrame) -> list[str]:
+async def _send_to_openai(
+    frame: InputImageRawFrame, service: OpenAIRealtimeLLMService | None = None
+) -> list[str]:
     """The image URL of every picture the OpenAI service sends for a video frame."""
     server = FakeRealtimeServer()
-    service = OpenAIRealtimeLLMService(api_key="test-key")
+    service = service or OpenAIRealtimeLLMService(api_key="test-key")
     await run_realtime(service, server, [SleepFrame(sleep=0.05), frame, SleepFrame(sleep=0.2)])
     return [
         content["image_url"]
@@ -91,3 +94,29 @@ async def test_gemini_live_encodes_video_off_the_event_loop(format):
     assert len(videos) == 1 and videos[0].mime_type == "image/jpeg"
     assert _decoded(videos[0].data) == ("JPEG", SIZE)
     assert threads and threading.main_thread() not in threads
+
+
+@pytest.mark.asyncio
+async def test_openai_realtime_drops_a_frame_when_video_is_paused_while_it_encodes():
+    service = OpenAIRealtimeLLMService(api_key="test-key")
+
+    with _encoding_threads(lambda: service.set_video_input_paused(True)) as threads:
+        urls = await _send_to_openai(_video_frame(), service)
+
+    assert threads and urls == []
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_drops_a_frame_when_video_is_paused_while_it_encodes():
+    api = FakeLiveAPI()
+    service = api.service()
+    pipeline = LivePipeline(service)
+
+    with _encoding_threads(lambda: service.set_video_input_paused(True)) as threads:
+        async with pipeline.running():
+            await api.connected()
+            await pipeline.send(LLMContextFrame(context=LLMContext()))
+            await pipeline.send(_video_frame())
+
+    assert threads
+    assert not [sent for sent in api.session.realtime_inputs() if "video" in sent]
