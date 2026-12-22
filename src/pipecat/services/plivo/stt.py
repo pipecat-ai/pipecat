@@ -22,7 +22,7 @@ from websockets.protocol import State
 
 from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
-    CancelFrame,
+    EndFrame,
     ErrorFrame,
     Frame,
     InterimTranscriptionFrame,
@@ -248,12 +248,19 @@ class PlivoSTTService(WebsocketSTTService):
         await self._send(audio)
         yield None
 
-    async def cancel(self, frame: CancelFrame):
-        """Cancel the service, dropping the transcripts still to come."""
-        # A done receive task ends the wait in _disconnect_websocket.
-        if self._receive_task:
-            await self.cancel_task(self._receive_task)
-        await super().cancel(frame)
+    async def stop(self, frame: EndFrame):
+        """Stop the service once the API has sent its last transcripts.
+
+        Args:
+            frame: The end frame.
+        """
+        # The API answers CloseStream with its last transcripts, then closes. Marked as a
+        # disconnect first, so the receive loop ends there instead of reconnecting.
+        self._disconnecting = True
+        if self._is_open() and self._receive_task:
+            await self._send(json.dumps({"type": "CloseStream"}))
+            await asyncio.wait({self._receive_task}, timeout=1.0)
+        await super().stop(frame)
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta. Every setting is in the connection, so it reconnects."""
@@ -285,18 +292,17 @@ class PlivoSTTService(WebsocketSTTService):
         await self._connect_websocket()
 
         # Started even if the connection failed: the loop retries.
-        if not self._receive_task or self._receive_task.done():
+        if not self._receive_task:
             self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
 
     async def _disconnect(self):
         await super()._disconnect()
 
-        # Closed first: the receive task reads the last transcripts.
-        await self._disconnect_websocket()
-
         if self._receive_task:
             await self.cancel_task(self._receive_task)
             self._receive_task = None
+
+        await self._disconnect_websocket()
 
     async def _connect_websocket(self):
         try:
@@ -336,13 +342,8 @@ class PlivoSTTService(WebsocketSTTService):
 
     async def _disconnect_websocket(self):
         try:
-            if self._is_open():
-                logger.debug(f"{self}: Disconnecting from Plivo")
-                await self._send(json.dumps({"type": "CloseStream"}))
-                # The server sends its last transcripts, then closes. A reconnect does not wait.
-                if self._disconnecting and not self._reconnecting and self._receive_task:
-                    await asyncio.wait({self._receive_task}, timeout=1.0)
             if self._websocket:
+                logger.debug(f"{self}: Disconnecting from Plivo")
                 await self._websocket.close()
         finally:
             self._websocket = None
