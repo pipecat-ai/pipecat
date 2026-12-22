@@ -309,6 +309,7 @@ class BaseWhisperSTTService(SegmentedSTTService):
                     )
 
         except Exception as e:
+            await self.stop_processing_metrics()
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
 
     def _speaker_words(self, response: Transcription) -> list[tuple[str, Any]] | None:
