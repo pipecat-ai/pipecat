@@ -11,7 +11,6 @@ creating images from text prompts.
 """
 
 import base64
-import io
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Literal, cast
@@ -19,7 +18,6 @@ from typing import Literal, cast
 import aiohttp
 from loguru import logger
 from openai import AsyncOpenAI
-from PIL import Image
 
 from pipecat.frames.frames import (
     ErrorFrame,
@@ -28,6 +26,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.services.image_service import ImageGenService
 from pipecat.services.settings import ImageGenSettings
+from pipecat.utils.image import decode_image
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 # Hint set for the `size` argument to `images.generate`. The values mirror the
@@ -223,10 +222,5 @@ class OpenAIImageGenService(ImageGenService):
 
         # GPT Image PNGs can carry an alpha channel, while output transports
         # render RGB video by default.
-        generated = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        yield URLImageRawFrame(
-            image=generated.tobytes(),
-            size=generated.size,
-            format=generated.mode,
-            url=image_url,
-        )
+        pixels, size, mode = await decode_image(image_bytes, "RGB")
+        yield URLImageRawFrame(image=pixels, size=size, format=mode, url=image_url)

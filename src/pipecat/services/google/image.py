@@ -10,7 +10,6 @@ This module provides integration with Google's Gemini image models for
 generating images from text prompts using the Gemini API.
 """
 
-import io
 import os
 
 # Suppress gRPC fork warnings
@@ -21,7 +20,6 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel, Field
 
 from pipecat.frames.frames import ErrorFrame, Frame, URLImageRawFrame
@@ -32,6 +30,7 @@ from pipecat.services.google.utils import (
 from pipecat.services.image_service import ImageGenService
 from pipecat.services.settings import ImageGenSettings
 from pipecat.utils.deprecation import deprecated, warn_deprecated
+from pipecat.utils.image import decode_image
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 try:
@@ -213,12 +212,12 @@ class GoogleImageGenService(ImageGenService):
                     return
 
                 # Output transports render RGB video by default.
-                image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+                pixels, size, mode = await decode_image(image_bytes, "RGB")
                 yield URLImageRawFrame(
                     url=None,  # Gemini returns the image inline, not as a URL
-                    image=image.tobytes(),
-                    size=image.size,
-                    format=image.mode,
+                    image=pixels,
+                    size=size,
+                    format=mode,
                 )
 
         except Exception as e:

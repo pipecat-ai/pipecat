@@ -11,16 +11,15 @@ using REST endpoints for creating images from text prompts.
 """
 
 import asyncio
-import io
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 
 import aiohttp
-from PIL import Image
 
 from pipecat.frames.frames import ErrorFrame, Frame, URLImageRawFrame
 from pipecat.services.image_service import ImageGenService
 from pipecat.services.settings import ImageGenSettings
+from pipecat.utils.image import decode_image
 from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 
@@ -156,9 +155,6 @@ class AzureImageGenServiceREST(ImageGenService):
 
             # Load the image from the url
             async with self._aiohttp_session.get(image_url) as response:
-                image_stream = io.BytesIO(await response.content.read())
-                image = Image.open(image_stream)
-                frame = URLImageRawFrame(
-                    url=image_url, image=image.tobytes(), size=image.size, format=image.mode
-                )
+                pixels, size, mode = await decode_image(await response.content.read())
+                frame = URLImageRawFrame(url=image_url, image=pixels, size=size, format=mode)
                 yield frame

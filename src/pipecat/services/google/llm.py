@@ -10,7 +10,6 @@ This module provides Google Gemini integration for the Pipecat framework,
 including LLM services, context management, and message aggregation.
 """
 
-import io
 import os
 import re
 import uuid
@@ -20,7 +19,6 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Optional, Union, cast
 
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel, Field
 
 from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
@@ -55,6 +53,7 @@ from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.image import decode_image
 from pipecat.utils.tracing.service_decorators import traced_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
@@ -743,12 +742,14 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
                                 )
                             elif part.inline_data and part.inline_data.data:
                                 # Here we assume that inline_data is an image.
-                                image = Image.open(io.BytesIO(part.inline_data.data))
+                                pixels, size, mode = await decode_image(
+                                    part.inline_data.data, "RGB"
+                                )
                                 await self.push_frame(
                                     AssistantImageRawFrame(
-                                        image=image.tobytes(),
-                                        size=image.size,
-                                        format="RGB",
+                                        image=pixels,
+                                        size=size,
+                                        format=mode,
                                         original_data=part.inline_data.data,
                                         original_mime_type=part.inline_data.mime_type,
                                     )
