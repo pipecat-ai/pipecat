@@ -220,20 +220,40 @@ class PlivoSTTService(WebsocketSTTService):
         self._receive_task = None
 
     def can_generate_metrics(self) -> bool:
-        """Check if this service can generate metrics."""
+        """Check if this service can generate metrics.
+
+        Returns:
+            True, as Plivo STT supports metrics generation.
+        """
         return True
 
     def language_to_service_language(self, language: Language) -> str | None:
-        """Convert a Language enum to Plivo's language code."""
+        """Convert a Language enum to Plivo's language code.
+
+        Args:
+            language: The language to convert.
+
+        Returns:
+            Plivo's language code.
+        """
         return language_to_plivo_language(language)
 
     async def setup(self, setup: FrameProcessorSetup):
-        """Set up the service and connect."""
+        """Set up the service and connect.
+
+        Args:
+            setup: Configuration object containing setup parameters.
+        """
         await super().setup(setup)
         await self._connect()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
-        """Process a frame, finalizing when the VAD stops."""
+        """Process a frame, finalizing when the VAD stops.
+
+        Args:
+            frame: The frame to process.
+            direction: The direction of frame processing.
+        """
         await super().process_frame(frame, direction)
 
         if isinstance(frame, VADUserStoppedSpeakingFrame) and self._is_open():
@@ -471,7 +491,11 @@ class PlivoHttpSTTService(SegmentedSTTService):
         self._session = aiohttp_session
 
     def can_generate_metrics(self) -> bool:
-        """Check if this service can generate metrics."""
+        """Check if this service can generate metrics.
+
+        Returns:
+            True, as Plivo STT supports metrics generation.
+        """
         return True
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
@@ -482,7 +506,14 @@ class PlivoHttpSTTService(SegmentedSTTService):
         return await super()._update_settings(delta)
 
     def language_to_service_language(self, language: Language) -> str | None:
-        """Convert a Language enum to Plivo's language code."""
+        """Convert a Language enum to Plivo's language code.
+
+        Args:
+            language: The language to convert.
+
+        Returns:
+            Plivo's language code.
+        """
         return language_to_plivo_language(language)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
