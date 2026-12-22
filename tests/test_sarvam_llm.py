@@ -6,6 +6,7 @@
 
 import asyncio
 import platform
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,6 +26,7 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.sarvam.llm import SarvamLLMService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.types import NotGiven
+from tests.openai_http_helpers import answered_by, http
 
 PIPECAT_USER_AGENT = f"Pipecat/{pipecat_version()} Python/{platform.python_version()}"
 
@@ -912,3 +914,98 @@ def test_sarvam_llm_model_without_reasoning_gets_no_default_and_no_log():
     assert "reasoning_effort" not in params.get("extra_body", {})
     mock_logger.info.assert_not_called()
     mock_logger.warning.assert_not_called()
+
+
+async def _sent_session_affinity(*updates: SarvamLLMService.Settings, **kwargs) -> list[list[str]]:
+    """The ``x-session-affinity`` values on each request a service puts on the wire.
+
+    Sends one request, then one more after each settings update.
+    """
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        chunk = (
+            '{"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m",'
+            ' "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop"}]}'
+        )
+        return http.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {chunk}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    with answered_by("pipecat.services.openai.base_llm", handler):
+        service = SarvamLLMService(api_key="test-key", **kwargs)
+
+    frames = [LLMContextFrame(_hello())]
+    for update in updates:
+        frames += [LLMUpdateSettingsFrame(delta=update), LLMContextFrame(_hello())]
+    await run_test(service, frames_to_send=frames)
+
+    assert len(requests) == len(updates) + 1
+    return [request.headers.get_list("x-session-affinity") for request in requests]
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_session_affinity_defaults_to_an_id_per_service():
+    first, after_model_change = await _sent_session_affinity(
+        SarvamLLMService.Settings(model="gemma4")
+    )
+    (other,) = await _sent_session_affinity()
+
+    assert len(first) == len(other) == 1
+    assert uuid.UUID(first[0]) != uuid.UUID(other[0])
+    assert after_model_change == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["x-session-affinity", "X-Session-Affinity"])
+@pytest.mark.parametrize(
+    "setting, default_header, extra_header, expected",
+    [
+        ({"session_affinity": "setting"}, None, None, ["setting"]),
+        ({"session_affinity": None}, None, None, []),
+        ({}, "default", None, ["default"]),
+        ({}, None, "extra", ["extra"]),
+        ({"session_affinity": "setting"}, "default", None, ["setting"]),
+        ({"session_affinity": "setting"}, "default", "extra", ["extra"]),
+        ({"session_affinity": None}, "default", None, ["default"]),
+        ({}, "default", "extra", ["extra"]),
+    ],
+)
+async def test_sarvam_llm_session_affinity_precedence(
+    header, setting, default_header, extra_header, expected
+):
+    extra = {"extra_headers": {header: extra_header}} if extra_header else {}
+    sent = await _sent_session_affinity(
+        settings=SarvamLLMService.Settings(**setting, extra=extra),
+        default_headers={header: default_header} if default_header else None,
+    )
+    assert sent == [expected]
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_session_affinity_changes_at_runtime():
+    sent = await _sent_session_affinity(
+        SarvamLLMService.Settings(session_affinity="second"),
+        SarvamLLMService.Settings(session_affinity=None),
+        settings=SarvamLLMService.Settings(session_affinity="first"),
+    )
+    assert sent == [["first"], ["second"], []]
+
+
+def test_sarvam_llm_session_affinity_keeps_the_callers_extra_headers():
+    extra = {"extra_headers": {"X-Custom": "kept"}}
+    service, _ = _service(
+        settings=SarvamLLMService.Settings(session_affinity="conversation", extra=extra)
+    )
+    params = service.build_chat_completion_params(
+        OpenAILLMInvocationParams(
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=OPENAI_NOT_GIVEN,
+            tool_choice=OPENAI_NOT_GIVEN,
+        )
+    )
+    assert params["extra_headers"] == {"X-Custom": "kept", "x-session-affinity": "conversation"}
+    assert extra == {"extra_headers": {"X-Custom": "kept"}}
