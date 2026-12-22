@@ -1808,14 +1808,14 @@ wheels = [
 
 [[package]]
 name = "daily-python"
-version = "0.38.0"
+version = "0.40.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2a/41/4d0c0e6900e4be88024a1b65d78b722b12b3ec219d76912082e089a0ac92/daily_python-0.38.0-cp39-abi3-macosx_13_0_arm64.whl", hash = "sha256:b5624b983aba85aeff93ed4fadd6eafef5ea9d31493b6e45cb887d57420e771f", size = 12605500, upload-time = "2026-11-12T21:51:10.832Z" },
-    { url = "https://files.pythonhosted.org/packages/3a/ff/1df9945cb3ca6204e7fc922779ce9419a2b8d86c9414a5095b327a0ec89d/daily_python-0.38.0-cp39-abi3-macosx_13_0_x86_64.whl", hash = "sha256:d1856190c9cefaa630e3b741f35035a5318a890193ae3ed027c7e9a4b5d04265", size = 13838390, upload-time = "2026-11-12T21:51:13.553Z" },
-    { url = "https://files.pythonhosted.org/packages/09/10/1762e574bbe84db1063370c2a28cae13ccfd8ac1a7b2397ed6a4c9c4b23c/daily_python-0.38.0-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:cc4f34d3f9288926499cc9c5e933c4f7fb3c9a1ac9d30b0a3b23cc83fac106d2", size = 14375473, upload-time = "2026-11-12T21:51:16.889Z" },
-    { url = "https://files.pythonhosted.org/packages/fd/cb/e63b64336a9b50d4a2f5e557666b4e3f1753ca72447dd44060241d814d3d/daily_python-0.38.0-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:d528926073c892841e71619515fdb4489dbc889336c2063c0e97b4e0df40ce3c", size = 15152522, upload-time = "2026-11-12T21:51:19.701Z" },
-    { url = "https://files.pythonhosted.org/packages/7b/26/8e4388d24e3242fdd523f9039bbe4656ff3f64a0bd08a1457de6fd18f9e8/daily_python-0.38.0-cp39-abi3-win_amd64.whl", hash = "sha256:fa75eed91106689195e2c2b1935c3f681185d40d0a0ea8d598a7287571e5be16", size = 13801949, upload-time = "2026-11-12T21:51:22.653Z" },
+    { url = "https://files.pythonhosted.org/packages/45/82/dbed90c0cb23a303b27477ea41d385e21a3a9eb254299955340e29ca4e18/daily_python-0.40.0-cp39-abi3-macosx_13_0_arm64.whl", hash = "sha256:a0c32a24b981a1016003546bce50772a994beb7ff0c8644d4f63003114158d29", size = 12712425, upload-time = "2026-12-19T01:54:04.322Z" },
+    { url = "https://files.pythonhosted.org/packages/2f/85/365964efe2bce924a5601f08fb1622ab893860c38536a475f485958b14fd/daily_python-0.40.0-cp39-abi3-macosx_13_0_x86_64.whl", hash = "sha256:59521020ca039151d4c4442e3bbd75a1620f4bee1baf00f8027424b934ced778", size = 13942522, upload-time = "2026-12-19T01:54:07.707Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/c3/9232cce85cfac8b76dff9172679ae5ee4ad2821053b95afe69f015bb4c83/daily_python-0.40.0-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:309886ea2dc2cf2ade326ff32578867485760962a94f38af858b2c79d5ecea37", size = 14459864, upload-time = "2026-12-19T01:54:10.438Z" },
+    { url = "https://files.pythonhosted.org/packages/03/c1/11232d06adbfa007a9c6776c21e5926063c103fd95a837d965b5c64f21aa/daily_python-0.40.0-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:57ef94cf9cab52ee7cab6ca47c644305325cbd608ec33d0deaae0766f7a71938", size = 15235707, upload-time = "2026-12-19T01:54:13.332Z" },
+    { url = "https://files.pythonhosted.org/packages/66/77/8b4a6f6477fe77dcc8c8843349a6eb0bc20c34534ecf0a4a974eeb5991f2/daily_python-0.40.0-cp39-abi3-win_amd64.whl", hash = "sha256:4ddc2c0a74e0644c6ad1e252ddaaf06500d5a40f74d1cec9a0bf23e5694e762c", size = 13879168, upload-time = "2026-12-19T01:54:16.619Z" },
 ]
 
 [[package]]
@@ -6399,7 +6399,7 @@ requires-dist = [
     { name = "camb-sdk", marker = "extra == 'camb'", specifier = ">=1.5.4,<2" },
     { name = "coremltools", marker = "extra == 'local-smart-turn'", specifier = ">=8.0" },
     { name = "cryptography", marker = "extra == 'moq'", specifier = ">=45.0.0" },
-    { name = "daily-python", marker = "extra == 'daily'", specifier = ">=0.36.0,<1" },
+    { name = "daily-python", marker = "extra == 'daily'", specifier = ">=0.40.0,<1" },
     { name = "docstring-parser", specifier = ">=0.16,<1" },
     { name = "einops", marker = "extra == 'moondream'", specifier = ">=0.8.0,<1" },
     { name = "fastapi", marker = "extra == 'runner'", specifier = ">=0.115.6,<1" },

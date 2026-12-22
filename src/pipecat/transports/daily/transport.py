@@ -22,6 +22,7 @@ import aiohttp
 from loguru import logger
 from pydantic import BaseModel
 
+from pipecat import version as pipecat_version
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
 from pipecat.frames.frames import (
@@ -926,6 +927,8 @@ class DailyTransportClient(EventHandler):
         microphone_enabled = self._params.audio_out_enabled and self._params.microphone_out_enabled
 
         client_settings: dict[str, Any] = {
+            # Attributes the session to Pipecat in Daily's call logs.
+            "aboutClient": {"library": "pipecat-ai", "library_version": pipecat_version()},
             "inputs": {
                 "camera": {
                     "isEnabled": camera_enabled,
