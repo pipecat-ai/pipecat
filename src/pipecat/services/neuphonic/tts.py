@@ -200,7 +200,6 @@ class NeuphonicTTSService(InterruptibleTTSService):
         self._url = url
         self._receive_task = None
         self._encoding = encoding
-        self._sampling_rate = sample_rate
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -282,7 +281,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
                 "speed": self._settings.speed,
                 "temperature": self._settings.temperature,
                 "encoding": self._encoding,
-                "sampling_rate": self._sampling_rate,
+                "sampling_rate": self.sample_rate,
                 "voice_id": self._settings.voice,
                 "ipa_key": self._settings.ipa_key,
             }
