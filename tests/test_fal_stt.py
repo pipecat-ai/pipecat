@@ -6,6 +6,7 @@
 
 """Tests for FalSTTService session lifecycle, language handling, and processing metrics."""
 
+from collections.abc import Callable
 from unittest.mock import patch
 
 import aiohttp
@@ -49,6 +50,19 @@ class FakeResponse:
         return False
 
 
+class FakeClock:
+    """Deterministic wall clock for processing duration assertions."""
+
+    def __init__(self, start: float = 1000.0):
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class FakeSession:
     """Stands in for ``aiohttp.ClientSession``: records requests and closing."""
 
@@ -56,17 +70,21 @@ class FakeSession:
         self,
         response: FakeResponse | None = None,
         error: Exception | None = None,
+        on_post: Callable[[], None] | None = None,
     ):
         self.closed = False
         self.requests: list[str] = []
         self.payloads: list[dict] = []
         self._response = response or FakeResponse()
         self._error = error
+        self._on_post = on_post
 
     def post(self, url, **kwargs):
         self.requests.append(url)
         if "json" in kwargs:
             self.payloads.append(kwargs["json"])
+        if self._on_post is not None:
+            self._on_post()
         if self._error is not None:
             raise self._error
         return self._response
@@ -161,18 +179,23 @@ def _processing_metrics(frames: list) -> list[ProcessingMetricsData]:
 
 @pytest.mark.asyncio
 async def test_transcribe_with_default_language_emits_frame_and_metrics():
-    session = FakeSession(FakeResponse(payload={"text": "  hello fal  "}))
+    clock = FakeClock()
+    session = FakeSession(
+        FakeResponse(payload={"text": "  hello fal  "}),
+        on_post=lambda: clock.advance(0.05),
+    )
     service = FalSTTService(
         api_key="test-key",
         aiohttp_session=session,  # type: ignore[arg-type]
         trailing_silence_secs=0,
     )
 
-    received_down, received_up = await run_test(
-        service,
-        frames_to_send=_segment_with_pause(),
-        pipeline_params=PipelineParams(enable_metrics=True),
-    )
+    with patch("pipecat.processors.metrics.frame_processor_metrics.time.time", clock):
+        received_down, received_up = await run_test(
+            service,
+            frames_to_send=_segment_with_pause(),
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
 
     transcripts = [f for f in received_down if isinstance(f, TranscriptionFrame)]
     assert len(transcripts) == 1
@@ -183,7 +206,7 @@ async def test_transcribe_with_default_language_emits_frame_and_metrics():
 
     metrics = _processing_metrics(list(received_down))
     assert len(metrics) == 1
-    assert metrics[0].value < 0.15
+    assert metrics[0].value == pytest.approx(0.05)
 
 
 @pytest.mark.asyncio
@@ -212,40 +235,50 @@ async def test_transcribe_with_language_none_omits_language_and_succeeds():
 
 @pytest.mark.asyncio
 async def test_empty_transcript_stops_processing_metrics():
-    session = FakeSession(FakeResponse(payload={"text": "   "}))
+    clock = FakeClock()
+    session = FakeSession(
+        FakeResponse(payload={"text": "   "}),
+        on_post=lambda: clock.advance(0.05),
+    )
     service = FalSTTService(
         api_key="test-key",
         aiohttp_session=session,  # type: ignore[arg-type]
         trailing_silence_secs=0,
     )
 
-    received_down, received_up = await run_test(
-        service,
-        frames_to_send=_segment_with_pause(),
-        pipeline_params=PipelineParams(enable_metrics=True),
-    )
+    with patch("pipecat.processors.metrics.frame_processor_metrics.time.time", clock):
+        received_down, received_up = await run_test(
+            service,
+            frames_to_send=_segment_with_pause(),
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
 
     assert not any(isinstance(f, TranscriptionFrame) for f in received_down)
     assert not any(isinstance(f, ErrorFrame) for f in received_up)
     metrics = _processing_metrics(list(received_down))
     assert len(metrics) == 1
-    assert metrics[0].value < 0.15
+    assert metrics[0].value == pytest.approx(0.05)
 
 
 @pytest.mark.asyncio
 async def test_http_error_pushes_error_and_stops_processing_metrics():
-    session = FakeSession(FakeResponse(status=500, error_text="server error"))
+    clock = FakeClock()
+    session = FakeSession(
+        FakeResponse(status=500, error_text="server error"),
+        on_post=lambda: clock.advance(0.05),
+    )
     service = FalSTTService(
         api_key="test-key",
         aiohttp_session=session,  # type: ignore[arg-type]
         trailing_silence_secs=0,
     )
 
-    received_down, received_up = await run_test(
-        service,
-        frames_to_send=_segment_with_pause(),
-        pipeline_params=PipelineParams(enable_metrics=True),
-    )
+    with patch("pipecat.processors.metrics.frame_processor_metrics.time.time", clock):
+        received_down, received_up = await run_test(
+            service,
+            frames_to_send=_segment_with_pause(),
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
 
     errors = [f for f in received_up if isinstance(f, ErrorFrame)]
     assert len(errors) == 1
@@ -253,23 +286,28 @@ async def test_http_error_pushes_error_and_stops_processing_metrics():
     assert not any(isinstance(f, TranscriptionFrame) for f in received_down)
     metrics = _processing_metrics(list(received_down))
     assert len(metrics) == 1
-    assert metrics[0].value < 0.15
+    assert metrics[0].value == pytest.approx(0.05)
 
 
 @pytest.mark.asyncio
 async def test_request_exception_pushes_error_and_stops_processing_metrics():
-    session = FakeSession(error=RuntimeError("network down"))
+    clock = FakeClock()
+    session = FakeSession(
+        error=RuntimeError("network down"),
+        on_post=lambda: clock.advance(0.05),
+    )
     service = FalSTTService(
         api_key="test-key",
         aiohttp_session=session,  # type: ignore[arg-type]
         trailing_silence_secs=0,
     )
 
-    received_down, received_up = await run_test(
-        service,
-        frames_to_send=_segment_with_pause(),
-        pipeline_params=PipelineParams(enable_metrics=True),
-    )
+    with patch("pipecat.processors.metrics.frame_processor_metrics.time.time", clock):
+        received_down, received_up = await run_test(
+            service,
+            frames_to_send=_segment_with_pause(),
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
 
     errors = [f for f in received_up if isinstance(f, ErrorFrame)]
     assert len(errors) == 1
@@ -277,4 +315,4 @@ async def test_request_exception_pushes_error_and_stops_processing_metrics():
     assert not any(isinstance(f, TranscriptionFrame) for f in received_down)
     metrics = _processing_metrics(list(received_down))
     assert len(metrics) == 1
-    assert metrics[0].value < 0.15
+    assert metrics[0].value == pytest.approx(0.05)
