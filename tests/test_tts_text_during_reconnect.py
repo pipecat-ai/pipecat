@@ -6,7 +6,7 @@
 
 """Tests for text that reaches a websocket TTS service while it reconnects.
 
-The service runs against a local fake Cartesia server that drops the first
+Each service runs against a local fake of its server that drops the first
 connection when it receives text.
 """
 
@@ -20,6 +20,7 @@ from websockets.asyncio.server import serve
 
 from pipecat.frames.frames import TTSAudioRawFrame, TTSSpeakFrame
 from pipecat.services.cartesia.tts import CartesiaTTSService
+from pipecat.services.resembleai.tts import ResembleAITTSService
 from pipecat.tests.utils import SleepFrame, run_test
 
 AUDIO = base64.b64encode(b"\x01\x00" * 2400).decode()
@@ -152,4 +153,67 @@ async def test_text_while_a_closed_connection_reopens_is_spoken_on_it():
 
     assert cartesia.handshakes == 2
     assert cartesia.text_per_connection == [["One."], ["Two."]]
+    assert any(isinstance(frame, TTSAudioRawFrame) for frame in down_frames)
+
+
+class _ResembleNoticesTheDropLate(ResembleAITTSService):
+    """Leaves the dropped connection unhandled for a while, as a busy loop does."""
+
+    async def _maybe_try_reconnect(self, *args, **kwargs):
+        await asyncio.sleep(0.1)
+        return await super()._maybe_try_reconnect(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_resemble_still_waits_for_the_receive_loop_after_a_failed_send():
+    """A failed send disconnects and connects, and later drops are still reopened."""
+    handshakes = 0
+    text_per_connection: list[list[str]] = []
+
+    async def refuse_first_two(connection, request):
+        nonlocal handshakes
+        handshakes += 1
+        if handshakes <= 2:
+            return connection.respond(503, "unavailable")
+
+    async def handle(websocket):
+        received: list[str] = []
+        text_per_connection.append(received)
+        async for message in websocket:
+            request = json.loads(message)
+            received.append(request["data"])
+            if len(text_per_connection) == 1:
+                websocket.transport.abort()
+                return
+            request_id = request["request_id"]
+            await websocket.send(
+                json.dumps({"type": "audio", "request_id": request_id, "audio_content": AUDIO})
+            )
+            await websocket.send(json.dumps({"type": "audio_end", "request_id": request_id}))
+
+    async with serve(handle, "127.0.0.1", 0, process_request=refuse_first_two) as server:
+        port = server.sockets[0].getsockname()[1]
+        tts = _ResembleNoticesTheDropLate(
+            api_key="test",
+            url=f"ws://127.0.0.1:{port}",
+            settings=ResembleAITTSService.Settings(voice="voice"),
+            reconnect_backoff_min_wait=0.05,
+        )
+        down_frames, _ = await asyncio.wait_for(
+            run_test(
+                tts,
+                frames_to_send=[
+                    TTSSpeakFrame("Unsent."),
+                    # The backoff after two failed handshakes is at least 1s.
+                    SleepFrame(sleep=1.1),
+                    TTSSpeakFrame("One."),
+                    SleepFrame(sleep=0.05),
+                    TTSSpeakFrame("Two."),
+                    SleepFrame(sleep=0.6),
+                ],
+            ),
+            timeout=10,
+        )
+
+    assert text_per_connection == [["One."], ["Two."]]
     assert any(isinstance(frame, TTSAudioRawFrame) for frame in down_frames)

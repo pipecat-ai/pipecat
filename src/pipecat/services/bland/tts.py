@@ -222,11 +222,6 @@ class BlandTTSService(WebsocketTTSService):
     async def _connect(self):
         await super()._connect()
 
-        # Bland ends a session after 60s without a client message, which a
-        # conversational gap reaches easily. The socket it closed is settled
-        # before a new one replaces it.
-        if self._websocket and self._websocket.state is not State.OPEN:
-            await self._close_socket()
         await self._connect_websocket()
 
         if self._websocket:
@@ -296,13 +291,10 @@ class BlandTTSService(WebsocketTTSService):
             self._websocket = None
             await self._call_event_handler("on_connection_error", f"{e}")
 
-    async def _close_socket(self):
-        """Settle and close the socket.
+    async def _disconnect_websocket(self):
+        """Settle the session's usage and close the socket."""
+        await self.stop_all_metrics()
 
-        Split from ``_disconnect_websocket`` so ``_connect`` can replace a socket
-        Bland closed while idle without stopping the metrics of the turn about
-        to be sent.
-        """
         websocket = self._websocket
         try:
             # Only a live socket can be settled. Bland reaps an idle session after
@@ -335,9 +327,6 @@ class BlandTTSService(WebsocketTTSService):
                     logger.debug(f"{self} failed to close Bland websocket: {e}")
             self._websocket = None
 
-    async def _disconnect_websocket(self):
-        await self.stop_all_metrics()
-        await self._close_socket()
         await self._call_event_handler("on_disconnected")
 
     def _get_websocket(self):

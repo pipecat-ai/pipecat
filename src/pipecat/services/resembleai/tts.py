@@ -205,6 +205,8 @@ class ResembleAITTSService(WebsocketTTSService):
 
     async def _connect(self):
         """Connect to the Resemble AI WebSocket."""
+        await super()._connect()
+
         await self._connect_websocket()
 
         if self._websocket:

@@ -2808,9 +2808,9 @@ class WebsocketTTSService(TTSService, WebsocketService):
         """Check if the service is ready to send a keepalive.
 
         Returns:
-            True if the websocket is open.
+            True if the connection is open.
         """
-        return self._websocket is not None and self._websocket.state is State.OPEN
+        return self._connection_open()
 
     async def _send_keepalive(self):
         """Send a keepalive message over the websocket.
