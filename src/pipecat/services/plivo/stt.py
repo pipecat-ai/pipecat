@@ -161,11 +161,6 @@ def _query(settings: PlivoSTTSettings) -> dict[str, Any]:
     }
 
 
-def _transcript_language(settings: PlivoSTTSettings, matched: str | None) -> Language | None:
-    """Return the set language, or the one the API matched from several."""
-    return _frame_language(matched if settings.languages else assert_given(settings.language))
-
-
 class PlivoSTTService(WebsocketSTTService):
     """Plivo STT service for the Realtime API, with interim transcripts.
 
@@ -213,7 +208,6 @@ class PlivoSTTService(WebsocketSTTService):
             "User-Agent": USER_AGENT,
         }
         self._receive_task = None
-        self._connected_settings = self._settings
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate metrics."""
@@ -309,14 +303,13 @@ class PlivoSTTService(WebsocketSTTService):
             if self._is_open():
                 return
             logger.debug("Connecting to Plivo STT")
-            self._connected_settings = copy.copy(self._settings)
             params = {
-                **_query(self._connected_settings),
+                **_query(self._settings),
                 "encoding": "linear16",
                 "sample_rate": self.sample_rate,
                 "interim_results": "true",
-                "endpointing": self._connected_settings.endpointing,
-                "punct_hold": self._connected_settings.punct_hold,
+                "endpointing": self._settings.endpointing,
+                "punct_hold": self._settings.punct_hold,
             }
             query = urlencode({k: v for k, v in params.items() if v is not None})
             self._websocket = await self._websocket_connect(
@@ -379,7 +372,9 @@ class PlivoSTTService(WebsocketSTTService):
         alternatives = (data.get("channel") or {}).get("alternatives") or [{}]
         transcript = _transcript(alternatives[0])
         matched = ((alternatives[0] or {}).get("languages") or [None])[0]
-        language = _transcript_language(self._connected_settings, matched)
+        language = _frame_language(
+            matched if self._settings.languages else assert_given(self._settings.language)
+        )
 
         if not data.get("is_final"):
             if transcript:
@@ -482,8 +477,7 @@ class PlivoHttpSTTService(SegmentedSTTService):
         Yields:
             Frame: A TranscriptionFrame, or an ErrorFrame if the request fails.
         """
-        settings = copy.copy(self._settings)  # an update may come during the request
-        params = _query(settings)
+        params = _query(self._settings)
         try:
             await self.start_processing_metrics()
             async with self._session.post(
@@ -511,7 +505,9 @@ class PlivoHttpSTTService(SegmentedSTTService):
             return
         transcript = _transcript((result.get("channels") or [None])[0])
         if transcript:
-            language = _transcript_language(settings, result.get("language"))
+            # The language of the request: an update may have come since.
+            language = params["language"]
+            language = _frame_language(result.get("language") if language == "multi" else language)
             await self._handle_transcription(transcript, True, language)
             yield TranscriptionFrame(
                 transcript, self._user_id, time_now_iso8601(), language, result=result

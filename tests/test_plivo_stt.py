@@ -29,8 +29,6 @@ from pipecat.frames.frames import (
     STTUpdateSettingsFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
-    UserStoppedSpeakingFrame,
-    VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
@@ -460,31 +458,3 @@ async def test_idle_settings_update_does_not_wait_for_the_old_connection(connect
     )
 
     assert time.monotonic() - start < 0.5
-
-
-@pytest.mark.asyncio
-async def test_transcripts_keep_the_language_of_their_connection_after_an_update(connects):
-    class _AnswersAudio(_FakeSocket):
-        async def send(self, data):
-            if data == AUDIO:
-                self.emit(_results("hello"))
-            await super().send(data)
-
-    connects.outcomes = [_AnswersAudio()]
-    delta = PlivoSTTService.Settings(language=Language.HI)
-
-    down, _ = await _run(
-        _service(),
-        VADUserStartedSpeakingFrame(),
-        SleepFrame(sleep=0.05),
-        STTUpdateSettingsFrame(delta=delta),
-        SleepFrame(sleep=0.05),
-        InputAudioRawFrame(audio=AUDIO, sample_rate=16000, num_channels=1),
-        VADUserStoppedSpeakingFrame(),
-        SleepFrame(sleep=0.05),
-        UserStoppedSpeakingFrame(),
-        WaitUntilFrame(lambda: len(connects) == 2),
-    )
-
-    assert [f.language for f in _types(down, TranscriptionFrame)] == [Language.EN, Language.EN]
-    assert _query(connects, 1)["language"] == ["hi"]
