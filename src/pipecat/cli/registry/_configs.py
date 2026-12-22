@@ -78,6 +78,12 @@ SERVICE_CONFIGS = {
     "openai_realtime_stt": 'OpenAIRealtimeSTTService(api_key=os.environ["OPENAI_API_KEY"])',
     "rime_stt": 'RimeSTTService(api_key=os.getenv("RIME_API_KEY"))',
     "sarvam_stt": 'SarvamSTTService(api_key=os.environ["SARVAM_API_KEY"])',
+    "plivo_stt": (
+        "PlivoSTTService(\n"
+        '        auth_id=os.environ["PLIVO_AUTH_ID"],\n'
+        '        auth_token=os.environ["PLIVO_AUTH_TOKEN"]\n'
+        "    )\n"
+    ),
     "sarvam_realtime_stt": 'SarvamRealtimeSTTService(api_key=os.environ["SARVAM_API_KEY"])',
     "smallest_stt": 'SmallestSTTService(api_key=os.environ["SMALLEST_API_KEY"])',
     "soniox_stt": 'SonioxSTTService(api_key=os.environ["SONIOX_API_KEY"])',
