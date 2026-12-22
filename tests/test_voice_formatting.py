@@ -7,6 +7,7 @@
 import locale
 import unittest
 
+from pipecat.transcriptions.language import Language
 from pipecat.utils.text.alnum_utils import alnum_only
 from pipecat.utils.text.transforms.acronyms import normalize_acronyms
 from pipecat.utils.text.transforms.currency import expand_currency
@@ -879,6 +880,23 @@ class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
     async def test_expand_numbers_enabled(self):
         formatter = VoiceFormatter(expand_numbers=True, number_digit_cutoff=2025)
         self.assertIn("forty-two", await formatter("Room 42", "*"))
+
+    async def test_non_english_language_skips_english_expansions(self):
+        formatter = VoiceFormatter(language="fr", expand_numbers=True)
+        text = "Rendez-vous le 05/03/2026. 50 %. 1.250 \u20ac. 5 km. 42."
+        self.assertEqual(await formatter(text, "*"), text)
+
+    async def test_non_english_language_keeps_structural_and_custom_transforms(self):
+        formatter = VoiceFormatter(
+            language=Language.FR,
+            custom_replacements=[(r"\bDr\.", "Docteur")],
+        )
+        result = await formatter("**Dr.** voir [le site](https://example.com) et 50 %", "*")
+        self.assertEqual(result, "Docteur voir le site et 50 %")
+
+    async def test_english_regional_language_keeps_english_expansions(self):
+        formatter = VoiceFormatter(language="en-IN")
+        self.assertIn("fifty percent", await formatter("50 %", "*"))
 
     async def test_percentage_trailing_zeros(self):
         self.assertIn("one percent", await VoiceFormatter()("Up 1.0%", "*"))

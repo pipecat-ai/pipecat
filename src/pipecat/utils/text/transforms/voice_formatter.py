@@ -7,6 +7,7 @@
 """Configurable voice formatting bundle for TTS preprocessing."""
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
 
 
 class VoiceFormatter:
@@ -32,6 +33,7 @@ class VoiceFormatter:
     def __init__(
         self,
         *,
+        language: Language | str | None = None,
         strip_markdown: bool = True,
         strip_urls: bool = True,
         expand_phone_numbers: bool = True,
@@ -49,6 +51,11 @@ class VoiceFormatter:
         """Initialize the voice formatter.
 
         Args:
+            language: Language of the voice, as a :class:`Language` or language code.
+                When set to a non-English language, English-only expansions for dates,
+                currency, percentages, units, and numbers are skipped so the TTS engine
+                can read those expressions in its configured language. ``None`` keeps
+                the historical English behavior.
             strip_markdown: Strip Markdown formatting symbols (bold, italic, headers,
                 code spans). Enabled by default.
             strip_urls: Reduce a Markdown link or image to its label or alt text so
@@ -84,6 +91,12 @@ class VoiceFormatter:
         """
         self._transforms = []
 
+        # These built-in expansions currently produce English words and interpret
+        # numeric punctuation using English conventions. Leave such expressions
+        # untouched for other languages so the TTS engine can read them safely.
+        language_code = str(language).replace("_", "-").split("-", 1)[0].lower()
+        use_english_expansions = language is None or language_code == "en"
+
         if strip_markdown:
             from pipecat.utils.text.transforms.strip_markdown import StripMarkdown
 
@@ -104,17 +117,17 @@ class VoiceFormatter:
 
             self._transforms.append(_expand_phone_numbers)
 
-        if normalize_dates:
+        if normalize_dates and use_english_expansions:
             from pipecat.utils.text.transforms.dates import normalize_dates as _normalize_dates
 
             self._transforms.append(_normalize_dates)
 
-        if expand_currency:
+        if expand_currency and use_english_expansions:
             from pipecat.utils.text.transforms.currency import expand_currency as _expand_currency
 
             self._transforms.append(_expand_currency)
 
-        if expand_percentages:
+        if expand_percentages and use_english_expansions:
             from pipecat.utils.text.transforms.percentages import (
                 expand_percentages as _expand_percentages,
             )
@@ -125,7 +138,7 @@ class VoiceFormatter:
 
         # expand_units must run before normalize_acronyms: uppercase unit abbreviations
         # like "MB" or "MPH" would be letter-spaced first and then not recognized.
-        if expand_units:
+        if expand_units and use_english_expansions:
             from pipecat.utils.text.transforms.units import expand_units as _expand_units
 
             self._transforms.append(_expand_units)
@@ -137,7 +150,7 @@ class VoiceFormatter:
 
             self._transforms.append(_normalize_acronyms)
 
-        if expand_numbers:
+        if expand_numbers and use_english_expansions:
             from pipecat.utils.text.transforms.numbers import expand_numbers as _expand_numbers
 
             self._transforms.append(_expand_numbers(digit_cutoff=number_digit_cutoff))
