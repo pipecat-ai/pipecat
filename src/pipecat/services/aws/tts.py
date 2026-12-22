@@ -11,7 +11,7 @@ supporting multiple languages, voices, and SSML features.
 """
 
 from collections.abc import AsyncGenerator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any
 from xml.sax.saxutils import escape
@@ -335,22 +335,6 @@ class AWSPollyTTSService(TTSService):
         self._client = None
         await self._client_stack.aclose()
 
-    @asynccontextmanager
-    async def _polly_client(self):
-        """Yield the shared client, or a client for this request outside a pipeline.
-
-        A service that was never set up gets no cleanup() call, so it keeps
-        nothing open between requests.
-        """
-        if self._client is not None:
-            yield self._client
-            return
-        async with self._aws_session.create_client(  # pyright: ignore[reportGeneralTypeIssues]
-            "polly",
-            **self._aws_params,  # pyright: ignore[reportArgumentType]
-        ) as client:
-            yield client
-
     def language_to_service_language(self, language: Language) -> str | None:
         """Convert a Language enum to AWS Polly language format.
 
@@ -427,30 +411,29 @@ class AWSPollyTTSService(TTSService):
             # Filter out None values
             filtered_params = {k: v for k, v in params.items() if v is not None}
 
-            async with self._polly_client() as polly:
-                response = await polly.synthesize_speech(**filtered_params)
-                if "AudioStream" in response:
-                    # Get the streaming body and read it
-                    stream = response["AudioStream"]
-                    try:
-                        audio_data = await stream.read()
-                    finally:
-                        # Releases a body cut short (interruption); no-op after a full read.
-                        stream.close()
-                else:
-                    logger.error(f"{self} No audio stream in response")
-                    return
+            response = await self._client.synthesize_speech(**filtered_params)
+            if "AudioStream" in response:
+                # Get the streaming body and read it
+                stream = response["AudioStream"]
+                try:
+                    audio_data = await stream.read()
+                finally:
+                    # Releases a body cut short (interruption); no-op after a full read.
+                    stream.close()
+            else:
+                logger.error(f"{self} No audio stream in response")
+                return
 
-                await self.start_tts_usage_metrics(text)
+            await self.start_tts_usage_metrics(text)
 
-                CHUNK_SIZE = self.chunk_size
+            CHUNK_SIZE = self.chunk_size
 
-                for i in range(0, len(audio_data), CHUNK_SIZE):
-                    chunk = audio_data[i : i + CHUNK_SIZE]
-                    if len(chunk) > 0:
-                        await self.stop_ttfb_metrics()
-                        frame = TTSAudioRawFrame(chunk, sample_rate, 1, context_id=context_id)
-                        yield frame
+            for i in range(0, len(audio_data), CHUNK_SIZE):
+                chunk = audio_data[i : i + CHUNK_SIZE]
+                if len(chunk) > 0:
+                    await self.stop_ttfb_metrics()
+                    frame = TTSAudioRawFrame(chunk, sample_rate, 1, context_id=context_id)
+                    yield frame
 
         except (BotoCoreError, ClientError) as error:
             error_message = f"AWS Polly TTS error: {str(error)}"
