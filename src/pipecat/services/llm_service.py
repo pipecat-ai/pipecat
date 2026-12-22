@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -105,7 +106,51 @@ FunctionCallHandler = Callable[["FunctionCallParams"], Awaitable[None]]
 
 # Type alias for a callable that settles a client function call with the
 # client's answer (see `LLMService.register_client_function`).
-ClientFunctionResultHandler = Callable[["FunctionCallParams", Any], Awaitable[None]]
+ClientFunctionResultHandler = (
+    Callable[["FunctionCallParams", Any], Awaitable[None]]
+    | Callable[["FunctionCallParams", Any, str | None], Awaitable[None]]
+)
+
+
+class _ClientFunctionCallError(Exception):
+    """Internal exception raised when a client reports a function call error."""
+
+    def __init__(self, message: str, *, run_llm: bool | None = None):
+        super().__init__(message)
+        self.run_llm = run_llm
+
+
+def _result_handler_accepts_error(
+    handler: ClientFunctionResultHandler,
+) -> tuple[bool, bool, bool]:
+    """Return ``(accepts_error, as_keyword, error_optional)`` for a client ``result_handler``."""
+    sig = inspect.signature(handler)
+    params = list(sig.parameters.values())
+    positional = [
+        p
+        for p in params
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+
+    error_param = sig.parameters.get("error")
+    if error_param is not None:
+        is_kw_only = error_param.kind == inspect.Parameter.KEYWORD_ONLY
+        is_third_or_later_pos = error_param in positional and positional.index(error_param) >= 2
+        if is_kw_only or is_third_or_later_pos:
+            optional = error_param.default is not inspect.Parameter.empty
+            as_keyword = error_param.kind != inspect.Parameter.POSITIONAL_ONLY
+            return True, as_keyword, optional
+
+    if len(positional) >= 3:
+        optional = positional[2].default is not inspect.Parameter.empty
+        return True, False, optional
+
+    if any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params):
+        return True, False, True
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return True, True, True
+
+    return False, False, False
 
 
 # The two roles a service can fill in an
@@ -1579,16 +1624,25 @@ class LLMService(AIService, Generic[TAdapter]):
         Only calls to functions registered here can be answered by the client;
         a client result for any other call is ignored.
 
-        By default the client's answer becomes the call's result as is. Pass a
-        ``result_handler`` to check or transform it first: it receives the
-        call's parameters and the client's answer, and settles the call with
-        ``params.result_callback``, as a server-side handler would. An
-        exception it raises settles the call as failed, like one raised by
-        any handler.
+        By default the client's answer becomes the call's result as is, and an
+        error reported by the client settles the call as failed (just as a
+        raising server-side handler does). Pass a ``result_handler`` to check
+        or transform the answer first: it receives ``(params, result)`` or
+        ``(params, result, error=None)`` and settles the call with
+        ``params.result_callback``, as a server-side handler would. A 2-argument
+        handler is skipped when the client reports an error so the call still
+        settles as failed; a handler accepting ``error`` receives it and
+        decides how to settle the call. An exception ``result_handler`` raises
+        settles the call as failed, like one raised by any handler.
 
         Example::
 
-            async def check_location(params: FunctionCallParams, result: Any):
+            async def check_location(
+                params: FunctionCallParams, result: Any, error: str | None = None
+            ):
+                if error is not None:
+                    await params.result_callback({"error": error})
+                    return
                 if not isinstance(result, dict) or "city" not in result:
                     result = {"error": "The client didn't return a location."}
                 await params.result_callback(result)
@@ -1605,7 +1659,8 @@ class LLMService(AIService, Generic[TAdapter]):
                 that sends every function call without its own handler to the
                 client.
             result_handler: Settles the call with the client's answer, in place
-                of using the answer as the result. Defaults to ``None``.
+                of using the answer as the result. Accepts ``(params, result)``
+                or ``(params, result, error=None)``. Defaults to ``None``.
             run_llm: Whether to run the LLM after the client's answer settles
                 the call, as ``FunctionCallResultProperties.run_llm``. A
                 ``result_handler`` sets it in the properties it passes to
@@ -1626,18 +1681,36 @@ class LLMService(AIService, Generic[TAdapter]):
                 " result_handler sets run_llm in the properties it passes to result_callback."
             )
 
+        accepts_error, error_as_keyword, error_optional = (
+            _result_handler_accepts_error(result_handler)
+            if result_handler is not None
+            else (False, False, False)
+        )
+
         async def handler(params: FunctionCallParams):
             # Registered when the call's in-progress frame went out, so an
             # answer arriving before this handler starts isn't lost.
-            result = await self._client_function_calls[params.tool_call_id]
+            frame: ClientFunctionCallResultFrame = await self._client_function_calls[
+                params.tool_call_id
+            ]
             if result_handler is not None:
-                await result_handler(params, result)
+                if accepts_error and (frame.error is not None or not error_optional):
+                    if error_as_keyword:
+                        await cast(Any, result_handler)(params, frame.result, error=frame.error)
+                    else:
+                        await cast(Any, result_handler)(params, frame.result, frame.error)
+                elif frame.error is not None:
+                    raise _ClientFunctionCallError(frame.error)
+                else:
+                    await cast(Any, result_handler)(params, frame.result)
+            elif frame.error is not None:
+                raise _ClientFunctionCallError(frame.error, run_llm=run_llm)
             elif run_llm is not None:
                 await params.result_callback(
-                    result, properties=FunctionCallResultProperties(run_llm=run_llm)
+                    frame.result, properties=FunctionCallResultProperties(run_llm=run_llm)
                 )
             else:
-                await params.result_callback(result)
+                await params.result_callback(frame.result)
 
         self.register_function(
             function_name,
@@ -1660,7 +1733,7 @@ class LLMService(AIService, Generic[TAdapter]):
                 " cancelled, or it isn't registered with register_client_function()."
             )
             return
-        self._client_function_calls[frame.tool_call_id].set_result(frame.result)
+        self._client_function_calls[frame.tool_call_id].set_result(frame)
 
     @deprecated(
         "`LLMService.register_direct_function` is deprecated since 1.4.0 and will be removed in "
@@ -2506,6 +2579,25 @@ class LLMService(AIService, Generic[TAdapter]):
             # _cancel_function_call_tasks, e.g. teardown.
             runner_item.settled = True
             raise
+        except _ClientFunctionCallError as e:
+            error_message = f"Error executing function call [{runner_item.function_name}]: {e}"
+            await self.push_error(
+                error_msg=error_message,
+                exception=e,
+                category=ErrorCategory.APPLICATION,
+            )
+            call_error = str(e)
+            properties = (
+                FunctionCallResultProperties(run_llm=e.run_llm)
+                if e.run_llm is not None
+                else None
+            )
+            await function_call_result_callback(
+                self.FUNCTION_CALL_ERROR_MESSAGE_TEMPLATE.format(
+                    function_name=runner_item.function_name
+                ),
+                properties=properties,
+            )
         except Exception as e:
             error_message = f"Error executing function call [{runner_item.function_name}]: {e}"
             # Pushing the error with category "APPLICATION" since the failure came

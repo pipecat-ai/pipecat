@@ -148,6 +148,7 @@ class TestRTVIObserverReportLevel(unittest.IsolatedAsyncioTestCase):
                     "tool_call_id": "client_call",
                     "function_name": "get_location",
                     "arguments": arguments,
+                    "client_function": True,
                 },
                 {"tool_call_id": "server_call"},
             ],
@@ -167,7 +168,14 @@ class TestRTVIObserverReportLevel(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             messages,
-            [{"tool_call_id": "client_call", "function_name": "get_location", "arguments": {}}],
+            [
+                {
+                    "tool_call_id": "client_call",
+                    "function_name": "get_location",
+                    "arguments": {},
+                    "client_function": True,
+                }
+            ],
         )
 
     async def test_client_function_call_at_full_level_reports_its_result(self):
@@ -207,6 +215,7 @@ class TestRTVIObserverReportLevel(unittest.IsolatedAsyncioTestCase):
                         "tool_call_id": "client_call",
                         "function_name": "get_location",
                         "arguments": {"precise": True},
+                        "client_function": True,
                     },
                 ),
                 (
@@ -220,6 +229,44 @@ class TestRTVIObserverReportLevel(unittest.IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+    async def test_client_function_flag_gated_by_protocol_version(self):
+        from types import SimpleNamespace
+
+        for version, expected_flag in (([2, 5, 0], False), ([2, 6, 0], True)):
+            with self.subTest(version=version):
+                rtvi = SimpleNamespace(client_ready=True, client_version=version)
+                observer = RTVIObserver(
+                    rtvi=rtvi,
+                    params=RTVIObserverParams(
+                        function_call_report_level={"*": RTVIFunctionCallReportLevel.NONE}
+                    ),
+                )
+                sent = []
+                observer.send_rtvi_message = AsyncMock(side_effect=lambda m: sent.append(m))
+
+                await run_test(
+                    IdentityFilter(),
+                    frames_to_send=[
+                        FunctionCallInProgressFrame(
+                            function_name="get_location",
+                            tool_call_id="client_call",
+                            arguments={"precise": True},
+                            client_function=True,
+                        ),
+                    ],
+                    observers=[observer],
+                )
+
+                payload = sent[0].data.model_dump(exclude_none=True)
+                expected = {
+                    "tool_call_id": "client_call",
+                    "function_name": "get_location",
+                    "arguments": {"precise": True},
+                }
+                if expected_flag:
+                    expected["client_function"] = True
+                self.assertEqual(payload, expected)
 
 
 if __name__ == "__main__":
