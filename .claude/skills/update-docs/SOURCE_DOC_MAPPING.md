@@ -33,6 +33,7 @@ These source paths don't follow the standard `services/{provider}/{type}.py` →
 | `services/google/interactions/vertex/llm.py` | `api-reference/server/services/llm/google-interactions-vertex.mdx`                                                           |
 | `services/google/gemini_live/**`             | `api-reference/server/services/s2s/gemini-live.mdx`                                                                          |
 | `services/google/gemini_live/vertex/llm.py`  | `api-reference/server/services/s2s/gemini-live-vertex.mdx`                                                                   |
+| `services/google/gemini_live_interactions/**` | `api-reference/server/services/s2s/gemini-live-interactions.mdx` |
 | `services/aws/nova_sonic/**`                 | `api-reference/server/services/s2s/aws.mdx`                                                                                  |
 | `services/ultravox/**`                       | `api-reference/server/services/s2s/ultravox.mdx`                                                                             |
 | `services/grok/realtime/**`                  | `api-reference/server/services/s2s/grok.mdx`                                                                                 |
