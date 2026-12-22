@@ -61,6 +61,7 @@ class PlivoFrameSerializer(FrameSerializer):
                     instead. Will be removed in 2.0.0.
 
             auto_hang_up: Whether to automatically terminate call on EndFrame.
+            hang_up_timeout_secs: How long to wait for the hang-up request before giving up.
             ignore_rtvi_messages: Inherited from base FrameSerializer, defaults to True.
         """
 
@@ -69,6 +70,7 @@ class PlivoFrameSerializer(FrameSerializer):
         plivo_sample_rate: int | None = None
         sample_rate: int | None = None
         auto_hang_up: bool = True
+        hang_up_timeout_secs: float = 10.0
 
         @model_validator(mode="before")
         @classmethod
@@ -202,7 +204,8 @@ class PlivoFrameSerializer(FrameSerializer):
             auth = aiohttp.BasicAuth(auth_id, auth_token)
 
             # Make the DELETE request to hang up the call
-            async with aiohttp.ClientSession() as session:
+            timeout = aiohttp.ClientTimeout(total=self._params.hang_up_timeout_secs)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.delete(endpoint, auth=auth) as response:
                     if response.status == 204:  # Plivo returns 204 for successful hangup
                         logger.debug(f"Successfully terminated Plivo call {call_id}")
@@ -216,6 +219,11 @@ class PlivoFrameSerializer(FrameSerializer):
                             f"Status {response.status}, Response: {error_text}"
                         )
 
+        except TimeoutError:
+            logger.error(
+                f"Timed out hanging up Plivo call {call_id} after "
+                f"{self._params.hang_up_timeout_secs}s"
+            )
         except Exception as e:
             logger.error(f"Failed to hang up Plivo call: {e}")
 

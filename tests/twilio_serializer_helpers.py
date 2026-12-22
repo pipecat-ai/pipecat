@@ -63,7 +63,7 @@ class FakeTwilioAPI:
 
     @contextlib.contextmanager
     def patching(self) -> Iterator["FakeTwilioAPI"]:
-        with patch("aiohttp.ClientSession", lambda: FakeClientSession(self)):
+        with patch("aiohttp.ClientSession", lambda **kwargs: FakeClientSession(self)):
             yield self
 
 
