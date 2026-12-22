@@ -898,6 +898,17 @@ class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
         formatter = VoiceFormatter(language="en-IN")
         self.assertIn("fifty percent", await formatter("50 %", "*"))
 
+    async def test_non_english_language_preserves_email_address(self):
+        formatter = VoiceFormatter(language="fr", email_to_speech=True)
+        text = "Contact prem@example.com pour plus d'informations."
+        self.assertEqual(await formatter(text, "*"), text)
+
+    async def test_unspecified_language_preserves_legacy_email_expansion(self):
+        formatter = VoiceFormatter(language=None, email_to_speech=True)
+        result = await formatter("Contact prem@example.com", "*")
+        self.assertIn("at", result)
+        self.assertIn("dot", result)
+
     async def test_percentage_trailing_zeros(self):
         self.assertIn("one percent", await VoiceFormatter()("Up 1.0%", "*"))
         formatter = VoiceFormatter(percentage_trailing_zeros=True)

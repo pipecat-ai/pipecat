@@ -53,8 +53,9 @@ class VoiceFormatter:
         Args:
             language: Language of the voice, as a :class:`Language` or language code.
                 When set to a non-English language, English-only expansions for dates,
-                currency, percentages, units, and numbers are skipped so the TTS engine
-                can read those expressions in its configured language. ``None`` keeps
+                currency, percentages, units, numbers, and email addresses are skipped
+                so the TTS engine can read those expressions in its configured language.
+                ``None`` keeps
                 the historical English behavior.
             strip_markdown: Strip Markdown formatting symbols (bold, italic, headers,
                 code spans). Enabled by default.
@@ -105,7 +106,7 @@ class VoiceFormatter:
         # email_to_speech must run before expand_phone_numbers (phone regex matches
         # digit-only domains) and before normalize_acronyms (all-caps local parts get
         # letter-spaced, breaking the email pattern).
-        if email_to_speech:
+        if email_to_speech and use_english_expansions:
             from pipecat.utils.text.transforms.email import email_to_speech as _email_to_speech
 
             self._transforms.append(_email_to_speech)
