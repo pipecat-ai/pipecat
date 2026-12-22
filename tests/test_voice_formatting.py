@@ -883,7 +883,7 @@ class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_english_language_skips_english_expansions(self):
         formatter = VoiceFormatter(language="fr", expand_numbers=True)
-        text = "Rendez-vous le 05/03/2026. 50 %. 1.250 \u20ac. 5 km. 42."
+        text = "Rendez-vous le 05/03/2026. 50 %. $42.50. 1.250 \u20ac. 5 km. 42."
         self.assertEqual(await formatter(text, "*"), text)
 
     async def test_non_english_language_keeps_structural_and_custom_transforms(self):
