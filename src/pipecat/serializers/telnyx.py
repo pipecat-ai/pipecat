@@ -12,7 +12,7 @@ from typing import Any, cast
 
 import aiohttp
 from loguru import logger
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
@@ -74,7 +74,7 @@ class TelnyxFrameSerializer(FrameSerializer):
         inbound_encoding: str = "PCMU"
         outbound_encoding: str = "PCMU"
         auto_hang_up: bool = True
-        hang_up_timeout_secs: float = 10.0
+        hang_up_timeout_secs: float = Field(default=10.0, gt=0)
 
         @model_validator(mode="before")
         @classmethod

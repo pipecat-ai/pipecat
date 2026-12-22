@@ -16,6 +16,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from loguru import logger
+from pydantic import ValidationError
 
 from pipecat.frames.frames import EndFrame
 from pipecat.serializers.plivo import PlivoFrameSerializer
@@ -123,3 +124,13 @@ async def test_hang_up_gives_up_on_a_provider_that_never_answers(make_serializer
 )
 def test_hang_up_is_bounded_by_default(serializer):
     assert serializer.InputParams().hang_up_timeout_secs == 10.0
+
+
+@pytest.mark.parametrize(
+    "serializer", [TwilioFrameSerializer, TelnyxFrameSerializer, PlivoFrameSerializer]
+)
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_hang_up_timeout_cannot_be_turned_off(serializer, timeout):
+    """aiohttp reads a total of zero or less as no limit at all."""
+    with pytest.raises(ValidationError):
+        serializer.InputParams(hang_up_timeout_secs=timeout)

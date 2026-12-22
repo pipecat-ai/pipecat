@@ -11,7 +11,7 @@ import json
 from typing import Any, cast
 
 from loguru import logger
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
@@ -97,7 +97,7 @@ class TwilioFrameSerializer(FrameSerializer):
         twilio_sample_rate: int | None = None
         sample_rate: int | None = None
         auto_hang_up: bool = True
-        hang_up_timeout_secs: float = 10.0
+        hang_up_timeout_secs: float = Field(default=10.0, gt=0)
 
         @model_validator(mode="before")
         @classmethod
