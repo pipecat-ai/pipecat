@@ -7,8 +7,16 @@
 import asyncio
 import unittest
 from dataclasses import dataclass
+from itertools import product
 
-from pipecat.frames.frames import CancelFrame, EndFrame, Frame, InputAudioRawFrame, TextFrame
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    Frame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+    TextFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.sync_parallel_pipeline import FrameOrder, SyncParallelPipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
@@ -48,6 +56,29 @@ class EmitTaggedFrameProcessor(FrameProcessor):
             if self._delay > 0:
                 await asyncio.sleep(self._delay)
             await self.push_frame(TaggedFrame(tag=self._tag))
+        else:
+            await self.push_frame(frame, direction)
+
+
+class SpeakProcessor(FrameProcessor):
+    """Emits TaggedFrames for a TextFrame like a TTS service streaming its audio.
+
+    The first text is spoken until it is interrupted, any other with one frame.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._spoken = 0
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, TextFrame):
+            self._spoken += 1
+            await self.push_frame(TaggedFrame(tag=frame.text), direction)
+            while self._spoken == 1:
+                await asyncio.sleep(0)
+                await self.push_frame(TaggedFrame(tag=frame.text), direction)
         else:
             await self.push_frame(frame, direction)
 
@@ -158,6 +189,30 @@ class TestSyncParallelPipeline(unittest.IsolatedAsyncioTestCase):
             down_frames = await end_pipeline(pipeline, [TextFrame(text="Hello")])
 
             assert [type(f) for f in down_frames] == [TextFrame, TextFrame, EndFrame], frame_order
+
+    async def test_interruption_drops_held_output(self):
+        """Output held for an interrupted frame doesn't come out with the next one."""
+        for frame_order, direction in product(FrameOrder, FrameDirection):
+            pipeline = SyncParallelPipeline(
+                [SpeakProcessor()], [IdentityFilter()], frame_order=frame_order
+            )
+            down_frames, up_frames = await run_test(
+                pipeline,
+                frames_to_send=[
+                    TextFrame(text="interrupted"),
+                    SleepFrame(sleep=0.1),
+                    InterruptionFrame(),
+                    SleepFrame(sleep=0.1),
+                    TextFrame(text="next"),
+                ],
+                frames_to_send_direction=direction,
+            )
+            frames = down_frames if direction == FrameDirection.DOWNSTREAM else up_frames
+
+            assert isinstance(frames[0], InterruptionFrame), (frame_order, direction)
+            spoken = [f.tag for f in frames if isinstance(f, TaggedFrame)]
+            texts = [f.text for f in frames if isinstance(f, TextFrame)]
+            assert (spoken, texts) == (["next"], ["next"]), (frame_order, direction)
 
     async def test_system_frame_pushed_once(self):
         """A system frame comes out once, even though every pipeline passes it on."""
