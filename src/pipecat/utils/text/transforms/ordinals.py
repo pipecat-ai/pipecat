@@ -90,7 +90,7 @@ async def expand_ordinals(
     Args:
         text: Input text possibly containing ordinals.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English, Spanish and any language
+        language: Language of the text. English, Spanish, Turkish and any language
             registered with
             :func:`~pipecat.utils.text.transforms.languages.register_language` that
             writes ordinals are supported; text in any other language is left

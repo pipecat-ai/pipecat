@@ -89,6 +89,10 @@ CASES = {
         (TR, "1 234,50 TL", "bin iki yüz otuz dört Türk lirası elli kuruş"),
         (TR, "Fiyat 2.50 TL", "Fiyat iki Türk lirası elli kuruş"),
         (TR, "Fiyat 1.250 TL", "Fiyat bin iki yüz elli Türk lirası"),
+        # The currency's name after the amount isn't said twice.
+        (TR, "Fiyat $20 dolar", "Fiyat yirmi dolar"),
+        (TR, "Fiyat ₺500 lira", "Fiyat ₺500 lira"),
+        (TR, "Fiyat $20 dolara", "Fiyat $20 dolara"),
         # Three digits after the decimal separator may be thousands.
         (TR, "Fiyat 1,500 TL", "Fiyat 1,500 TL"),
         (TR, "Fiyat $1,500", "Fiyat $1,500"),
@@ -141,7 +145,14 @@ CASES = {
         (TR, "Oran 3.45 oldu", "Oran 3.45 oldu"),
         (TR, "13:00-17:00", "on üç ila on yedi"),
         (TR, "13:00-17:00 arası açık", "on üç ile on yedi arası açık"),
-        (TR, "09:05", "dokuz sıfır beş"),
+        (TR, "saat 09:05", "saat dokuz sıfır beş"),
+        (TR, "Saat 9:00 ile 17:00 arası", "Saat dokuz ile on yedi arası"),
+        # Without a cue it may not be a time.
+        (TR, "Yuhanna 3:16'yı oku", "Yuhanna 3:16'yı oku"),
+        (TR, "Oran 16:10", "Oran 16:10"),
+        (TR, "Fiyat 3.45-4.20 arası", "Fiyat 3.45-4.20 arası"),
+        (TR, "14.30 saatinde gelin", "on dört otuz saatinde gelin"),
+        (TR, "Video 1:30 dakika", "Video 1:30 dakika"),
         (TR, "09:05'te", "dokuz sıfır beşte"),
         (TR, "14.00'te", "on dörtte"),
         (TR, "25:00", "25:00"),

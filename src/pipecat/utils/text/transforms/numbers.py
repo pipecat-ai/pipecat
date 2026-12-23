@@ -92,7 +92,7 @@ def expand_numbers(
     quantities (e.g. ``"42"`` → ``"forty-two"``). Pass ``None`` to expand all
     numbers as words regardless of magnitude.
 
-    The transform writes English, Spanish and any language registered with
+    The transform writes English, Spanish, Turkish and any language registered with
     :func:`~pipecat.utils.text.transforms.languages.register_language`, each read
     with its own separators:
     ``"1.234,5"`` in Spanish is ``"mil doscientos treinta y cuatro coma cinco"``.

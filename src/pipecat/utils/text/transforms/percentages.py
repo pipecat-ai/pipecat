@@ -98,7 +98,7 @@ def expand_percentages(
     fraction is read one digit at a time, like ``expand_numbers``, so every
     written digit is spoken (``"1.10%"`` becomes ``"one point one zero percent"``).
 
-    The transform writes English, Spanish and any language registered with
+    The transform writes English, Spanish, Turkish and any language registered with
     :func:`~pipecat.utils.text.transforms.languages.register_language`, each read
     with its own separators:
     ``"12,5 %"`` in Spanish is ``"doce coma cinco por ciento"``, and in Mexican

@@ -129,6 +129,9 @@ def _noun(name: str, head: str | None = None) -> _Noun:
 
 # The words that make a reading sure.
 _TIME_CUES = frozenset({"saat", "saati", "saatte"})
+_AFTER_TIME = frozenset({"saatinde", "saatlerinde"})
+# "'yı" follows a verse or a score as well as a time ("Yuhanna 3:16'yı oku").
+_ACCUSATIVE = frozenset({"ı", "i", "u", "ü", "yı", "yi", "yu", "yü"})
 _DATE_CUES = frozenset({"tarih", "tarihi", "tarihinde", "tarihine"})
 # The nouns an ordinal is written before ("3. taksit"), with the case endings they
 # carry there ("katında", "sırada").
@@ -147,6 +150,8 @@ _ORDINAL_NOUN_ENDINGS = frozenset(
 )  # fmt: skip
 # The nouns a range of plain numbers is written before ("2-3 gün", "10-15 kişi").
 _RANGE_NOUNS = ("gün", "kişi", "adet", "yaş")
+# How the word after an amount starts when it names the currency again ("₺500 liraya").
+_CURRENCY_WORDS = ("lira", "dolar", "avro", "euro", "sterlin")
 # The word after a range that makes it "ile" rather than "ila" ("on üç ile on yedi
 # arası").
 _BETWEEN = frozenset({"arası", "arasında", "arasındaki", "aralığı", "aralığında"})
@@ -325,16 +330,24 @@ class Turkish(SpokenLanguage):
     def is_sure(self, category: TransformCategory, context: Context) -> bool:
         """Whether Turkish is sure enough to say what was found.
 
-        A dotted time ("14.30") needs "saat" before it or a suffix after it
-        ("14.30'da"), a day-first date a "tarih" cue before or after it or a
+        A time ("14:30", "14.30") needs "saat" before it, a suffix ("14.30'da") or
+        "saatinde" after it, or to be in a range written with colons, and a day-first
+        date a "tarih" cue before or after it or a
         suffix, an ordinal ("3.") one of the nouns ordinals are written before ("3.
         taksit"; capitalized, only where the ordinal starts the sentence, since "3." may
         also end one), and a range of plain numbers one of the nouns such ranges count
-        ("2-3 gün").
+        ("2-3 gün"). An amount whose currency is named again in other words ("₺500
+        liraya") is left as written.
         """
         before = _lower(context.before or "")
-        if category is TransformCategory.TIMES and "." in context.written:
-            return context.suffix is not None or before in _TIME_CUES
+        if category is TransformCategory.TIMES:
+            has_suffix = context.suffix is not None and _lower(context.suffix) not in _ACCUSATIVE
+            after = _lower(context.after or "")
+            # With dots, a range may be of prices ("3.45-4.20 arası").
+            is_range = "." not in context.written and (context.is_range or after in _BETWEEN)
+            return has_suffix or is_range or before in _TIME_CUES or after in _AFTER_TIME
+        if category is TransformCategory.CURRENCY:
+            return not _lower(context.after or "").startswith(_CURRENCY_WORDS)
         if category is TransformCategory.DATES and not context.written[:4].isdigit():
             after = _lower(context.after or "")
             return context.suffix is not None or before in _DATE_CUES or after in _DATE_CUES

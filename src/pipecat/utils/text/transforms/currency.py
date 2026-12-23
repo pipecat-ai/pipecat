@@ -421,7 +421,7 @@ async def expand_currency(
     Args:
         text: Input text possibly containing currency expressions.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English, Spanish and any language
+        language: Language of the text. English, Spanish, Turkish and any language
             registered with
             :func:`~pipecat.utils.text.transforms.languages.register_language` are
             supported, each read with its own separators; text in any other
