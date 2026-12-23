@@ -1334,9 +1334,19 @@ class LLMService(AIService, Generic[TAdapter]):
         await self.push_frame(LLMTextFrame(text))
 
     async def _handle_interruptions(self, _: InterruptionFrame):
-        for function_name, entry in self._functions.items():
-            if entry.cancel_on_interruption:
-                await self._cancel_function_call(function_name)
+        # Settle every interruptible call, running or queued, before awaiting
+        # handler cancellation. The sequential runner resumes as soon as the
+        # running call finishes.
+        interruptible_names = {
+            function_name
+            for function_name, entry in self._functions.items()
+            if entry.cancel_on_interruption
+        }
+        if interruptible_names:
+            await self._cancel_function_call_tasks(
+                lambda item: item.registry_item.function_name in interruptible_names,
+                reason="interruption",
+            )
 
     async def _handle_user_turn_response_cancel(self, frame: UserTurnResponseCancelFrame):
         """Stop generating a response whose user turn turned out to be unfinished.
@@ -2853,12 +2863,6 @@ class LLMService(AIService, Generic[TAdapter]):
         """
         await self._cancel_function_call_tasks(
             lambda item: item.tool_call_id == tool_call_id, reason=reason
-        )
-
-    async def _cancel_function_call(self, function_name: str | None):
-        await self._cancel_function_call_tasks(
-            lambda item: item.registry_item.function_name == function_name,
-            reason="interruption",
         )
 
     def _function_call_task_finished(self, task: asyncio.Task):
