@@ -26,7 +26,7 @@ _ROMAN_NUMERALS = [
 ]  # fmt: skip
 
 
-def _roman(numeral: str) -> int | None:
+def roman_value(numeral: str) -> int | None:
     """The value of a Roman numeral, or ``None`` unless it is written the usual way."""
     value = 0
     for i, letter in enumerate(numeral):
@@ -65,7 +65,11 @@ def _write_ordinals(spoken: SpokenLanguage, text: str) -> str:
     )
     if roman:
         text = say_matches(
-            roman, lambda m: say(m, _roman(m[1]), "."), text, spoken, TransformCategory.ORDINALS
+            roman,
+            lambda m: say(m, roman_value(m[1]), "."),
+            text,
+            spoken,
+            TransformCategory.ORDINALS,
         )
     return text
 
