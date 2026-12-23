@@ -89,6 +89,11 @@ CASES = {
         (TR, "1 234,50 TL", "bin iki yüz otuz dört Türk lirası elli kuruş"),
         (TR, "Fiyat 2.50 TL", "Fiyat iki Türk lirası elli kuruş"),
         (TR, "Fiyat 1.250 TL", "Fiyat bin iki yüz elli Türk lirası"),
+        # Three digits after the decimal separator may be thousands.
+        (TR, "Fiyat 1,500 TL", "Fiyat 1,500 TL"),
+        (TR, "Fiyat $1,500", "Fiyat $1,500"),
+        (TR, "Fiyat 0,125 TL", "Fiyat sıfır Türk lirası on iki kuruş"),
+        (TR, "$1,234 milyon", "bir virgül iki üç dört milyon dolar"),
         (TR, "1 bin TL", "bin Türk lirası"),
         (TR, "10-15 TL", "on ila on beş Türk lirası"),
     ],
@@ -191,6 +196,7 @@ EVERYDAY = [
         "Toplam tutar bin iki yüz elli Türk lirası yetmiş beş kuruş.",
         "Toplam tutar bin iki yüz elli Türk lirası yetmiş beş kuruş.",
     ),
+    ("Fiyat 1,500 TL.", "Fiyat 1,500 TL.", "Fiyat 1,500 TL."),
     (
         "Hesabınızda 250 TL'niz var.",
         "Hesabınızda iki yüz elli Türk liranız var.",

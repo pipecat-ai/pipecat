@@ -168,6 +168,8 @@ class Turkish(SpokenLanguage):
 
     decimal = ","
     group = "."
+    # A bot may write "1,500 TL" or "$1,500" for a thousand and five hundred.
+    mixes_separators = True
     point = "virgül"
     minus = "eksi"
     to = "ila"
