@@ -27,6 +27,20 @@ def _suffix_pattern(marks: frozenset[str]) -> re.Pattern[str]:
     return re.compile(rf"(?:{alternation(marks)})([^\W\d_]+)")
 
 
+def is_period_ordinal(spoken: "SpokenLanguage", text: str, end: int) -> bool:
+    """Whether the number ending at *end* is written as an ordinal with a period mark.
+
+    It is when the language marks ordinals with a period and a lowercase word follows
+    ("3. kerta"); a period before anything else may end the sentence.
+    """
+    return any(
+        mark.endswith(".")
+        and text.startswith(mark, end)
+        and (word_after(text, end + len(mark)) or "")[:1].islower()
+        for mark in spoken.ordinal_marks
+    )
+
+
 def is_sure_at(
     spoken: "SpokenLanguage",
     category: "TransformCategory",

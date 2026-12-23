@@ -29,6 +29,9 @@ CASES = {
         (Language.EN, "Update to version 2.10", "Update to version 2.10"),
         (Language.EN, "I have 5 100 things", "I have 5 100 things"),
         (Language.EN, "It takes 2-3 days", "It takes two-three days"),
+        # A date that isn't one is left whole.
+        (Language.EN, "Due 13/45/2026", "Due 13/45/2026"),
+        (Language.EN, "I have 3. then 4", "I have three. then four"),
     ],
     "expand_numbers(digit_cutoff=2025)": [
         (Language.EN, "Code 2030", "Code 2 0 3 0"),

@@ -33,6 +33,8 @@ CASES = {
         (Language.ES_US, "Son 1,000 personas", "Son mil personas"),
         # A number written in the other convention is left whole.
         (Language.ES, "Mide 3.5 metros", "Mide 3.5 metros"),
+        # A date that isn't one is left whole.
+        (Language.ES, "El 31/02/2026", "El 31/02/2026"),
     ],
     "expand_numbers(digit_cutoff=2025)": [
         (Language.ES, "Código 2030,5", "Código 2 0 3 0 coma 5"),

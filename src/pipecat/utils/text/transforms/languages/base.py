@@ -522,7 +522,8 @@ class SpokenLanguage:
         """Whether the language is sure enough of what was found to say it.
 
         Every transform asks before saying anything, a range included; what the
-        language isn't sure of is left as written for the TTS service to read. Answer
+        language isn't sure of is left as written for the TTS service to read, and the
+        numbers in a date or an ordinal left that way aren't read on their own. Answer
         ``False`` only where a reading is likely wrong, since the text is then left
         unread for every bot of the language: a cue a word away ("version" before
         "2.10"), a written form with another common meaning ("5m" for million), or a
