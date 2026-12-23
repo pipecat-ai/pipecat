@@ -132,12 +132,13 @@ class AzureLLMService(OpenAILLMService):
         self._use_v1_api = endpoint.rstrip("/").endswith(V1_ENDPOINT_PATH)
         super().__init__(api_key=api_key, settings=default_settings, **kwargs)
 
-    def create_client(self, api_key=None, base_url=None, **kwargs):
+    def create_client(self, api_key=None, base_url=None, default_headers=None, **kwargs):
         """Create OpenAI-compatible client for Azure OpenAI endpoint.
 
         Args:
             api_key: API key for authentication. Uses instance key if None.
             base_url: Base URL for the client. Ignored for Azure implementation.
+            default_headers: Additional HTTP headers to include in requests.
             **kwargs: Additional keyword arguments. Ignored for Azure implementation.
 
         Returns:
@@ -150,6 +151,7 @@ class AzureLLMService(OpenAILLMService):
             return AsyncOpenAI(
                 api_key=self._token_provider or api_key,
                 base_url=self._endpoint.rstrip("/") + "/",
+                default_headers=default_headers,
             )
 
         logger.debug(f"Creating Azure OpenAI client with endpoint {self._endpoint}")
@@ -158,4 +160,5 @@ class AzureLLMService(OpenAILLMService):
             azure_endpoint=self._endpoint,
             api_version=self._api_version,
             azure_ad_token_provider=self._token_provider,
+            default_headers=default_headers,
         )
