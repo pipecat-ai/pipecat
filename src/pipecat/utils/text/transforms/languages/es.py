@@ -139,7 +139,12 @@ class Spanish(SpokenLanguage):
 
     percent = "por ciento"
 
-    currency_codes = {"US$": Currency.DOLLAR, "MX$": Currency.PESO}
+    currency_codes = {
+        "US$": Currency.DOLLAR,
+        "MX$": Currency.PESO,
+        "USD": Currency.DOLLAR,
+        "MXN": Currency.PESO,
+    }
     currency_names = {
         Currency.DOLLAR: CurrencyName(
             _masculine("dólar", "dólares"), _masculine("centavo", "centavos")
@@ -161,6 +166,7 @@ class Spanish(SpokenLanguage):
         "billon": "billón",
         "billones": "billones",
     }
+    currency_linker = "de"
     cents_joiner = "con"
     symbol_after = True
     # Spanish style groups thousands with a space as well: "1 234,50 €".

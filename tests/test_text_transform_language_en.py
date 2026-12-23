@@ -67,6 +67,15 @@ CASES = {
         (Language.EN, "It raised $2.5bn", "It raised two point five billion dollars"),
         (Language.EN, "Only ₹5 lakhs", "Only five lakh rupees"),
         (Language.EN, "From $10-20", "From ten dollars to twenty dollars"),
+        # The currency's name after the amount isn't said twice.
+        (Language.EN, "It costs $5 dollars", "It costs five dollars"),
+        (Language.EN, "It raised $5 million dollars", "It raised five million dollars"),
+        (Language.EN, "It costs $1.50 dollars", "It costs one dollar and fifty cents"),
+        (Language.EN, "Only £1 pound", "Only one pound"),
+        (Language.EN, "From $10-20 dollars", "From ten dollars to twenty dollars"),
+        # Another noun is kept.
+        (Language.EN, "A $5 pound of coffee", "A five dollars pound of coffee"),
+        (Language.EN, "Send €5 dollars", "Send five euros dollars"),
     ],
     "expand_units": [
         (Language.EN, "It has 5m users", "It has 5m users"),

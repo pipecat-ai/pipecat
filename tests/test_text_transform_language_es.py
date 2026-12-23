@@ -131,6 +131,22 @@ CASES = {
         (Language.ES_MX, "Cuesta $42.50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
         (Language.ES_MX, "Cuesta US$42.50", "Cuesta cuarenta y dos dólares con cincuenta centavos"),
         (Language.ES_AR, "Cuesta $42,50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
+        # The currency's name after the amount isn't said twice.
+        (Language.ES_MX, "Cuesta $500 pesos", "Cuesta quinientos pesos"),
+        (Language.ES_MX, "Cuesta $1 peso", "Cuesta un peso"),
+        (Language.ES_MX, "Son $5 millones de pesos", "Son cinco millones de pesos"),
+        (Language.ES_MX, "Cuesta $20.50 pesos", "Cuesta veinte pesos con cincuenta centavos"),
+        (Language.ES_MX, "Cuesta $500 MXN", "Cuesta quinientos pesos"),
+        (Language.ES, "Cuesta 20 € euros", "Cuesta veinte euros"),
+        # It says which currency a "$" is, in a range too.
+        (Language.ES_MX, "Cuesta $20 dólares", "Cuesta veinte dólares"),
+        (Language.ES_MX, "Cuesta $20 USD", "Cuesta veinte dólares"),
+        (Language.ES, "Cuesta $20 pesos", "Cuesta veinte pesos"),
+        (Language.ES_MX, "De $10-20 dólares", "De diez dólares a veinte dólares"),
+        (Language.ES_MX, "De $10 a $20 USD", "De diez dólares a veinte dólares"),
+        (Language.ES_MX, "Pagué $500 y $20 dólares", "Pagué quinientos pesos y veinte dólares"),
+        (Language.ES_MX, "Son 20 USD o USD 30", "Son veinte dólares o treinta dólares"),
+        (Language.ES, "Cuesta $1,500 pesos", "Cuesta $1,500 pesos"),
         # An amount written in the other convention is left whole.
         (Language.ES, "Cuesta $42.50", "Cuesta $42.50"),
         (Language.ES_MX, "Son 42,50 €", "Son 42,50 €"),
@@ -297,6 +313,7 @@ EVERYDAY = [
     ("Es la 2.ª vez que llama.", "Es la 2.ª vez que llama.", "Es la segunda vez que llama."),
     ("Cuesta $1,500.", "Cuesta $1,500.", "Cuesta $1,500."),
     ("Cuesta US$1,500.", "Cuesta US$1,500.", "Cuesta US$1,500."),
+    ("Cuesta 1,500 USD.", "Cuesta 1,500 USD.", "Cuesta 1,500 USD."),
     ("Pesa 3.5 kg.", "Pesa 3.5 kilogramos.", "Pesa 3.5 kilogramos."),
     ("Su código es 004512.", "Su código es 004512.", "Su código es 004512."),
 ]

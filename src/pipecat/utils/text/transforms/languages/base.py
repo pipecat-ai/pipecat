@@ -370,6 +370,10 @@ class SpokenLanguage:
     """Scale abbreviations written directly after an amount ("$2.5bn"), lowercase,
     with how each is said."""
 
+    currency_linker: str = ""
+    """The word that may join an amount to its currency's name in the text ("de" in "$5
+    millones de pesos"), or ``""`` for none."""
+
     cents_joiner: str
     """The word between an amount's units and its subunits ("and"), or ``""`` for
     none."""
