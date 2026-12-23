@@ -1228,7 +1228,7 @@ class ServiceRegistry:
             include_params=[],
             manual_config=True,
             additional_imports=[
-                "from pipecat.services.openai.realtime.events import SessionProperties, InputAudioTranscription"
+                "from pipecat.services.openai.realtime.events import SessionProperties, AudioConfiguration, AudioInput, InputAudioTranscription"
             ],
         ),
         ServiceDefinition(
@@ -1421,7 +1421,11 @@ MANUAL_SERVICE_CONFIGS = {
     ),
     "azure_realtime": (
         "session_properties = SessionProperties(\n"
-        '    input_audio_transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "    audio=AudioConfiguration(\n"
+        "        input=AudioInput(\n"
+        '            transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "        )\n"
+        "    ),\n"
         ")\n"
         "\n"
         "llm = AzureRealtimeLLMService(\n"

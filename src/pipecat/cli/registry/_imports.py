@@ -161,7 +161,7 @@ IMPORTS = {
     "aws_nova_realtime": ["from pipecat.services.aws.nova_sonic.llm import AWSNovaSonicLLMService"],
     "azure_realtime": [
         "from pipecat.services.azure.realtime.llm import AzureRealtimeLLMService",
-        "from pipecat.services.openai.realtime.events import SessionProperties, InputAudioTranscription",
+        "from pipecat.services.openai.realtime.events import SessionProperties, AudioConfiguration, AudioInput, InputAudioTranscription",
     ],
     "azure_voice_live": [
         "from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService",

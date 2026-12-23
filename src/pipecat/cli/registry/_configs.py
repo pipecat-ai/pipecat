@@ -724,7 +724,11 @@ SERVICE_CONFIGS = {
     ),
     "azure_realtime": (
         "session_properties = SessionProperties(\n"
-        '    input_audio_transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "    audio=AudioConfiguration(\n"
+        "        input=AudioInput(\n"
+        '            transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "        )\n"
+        "    ),\n"
         ")\n"
         "llm = AzureRealtimeLLMService(\n"
         '    api_key=os.getenv("AZURE_REALTIME_API_KEY"),\n'
