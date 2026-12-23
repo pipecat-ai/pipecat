@@ -22,8 +22,13 @@ from pipecat.utils.text.transforms.text_transform import TextTransform
 # Matches integers and decimals, accepting both thousands grouping ("1,000,000")
 # and Indian lakh/crore grouping ("1,00,000"). A dotted sequence such as a version
 # ("1.2.3") or an IP address is not a decimal, and a clock time ("9:05") or ratio
-# ("3:1") is not two numbers, so no part of either matches.
-_NUMBER_RE = re.compile(rf"(?<!\d[.:])\b({GROUPED_DIGITS})(?:\.(\d+))?\b(?![.:]\d)")
+# ("3:1") is not two numbers, so no part of either matches. A grouped number
+# touching a letter ("6,000kg") is left alone like an ungrouped one; the
+# lookahead keeps the pattern from backtracking to a prefix of a grouping
+# continuation (",000" or ",00,000").
+_NUMBER_RE = re.compile(
+    rf"(?<!\d[.:])\b({GROUPED_DIGITS})(?!(?:,\d{{2}})*,\d{{3}})(?:\.(\d+))?\b(?![.:]\d)"
+)
 
 _MISSING_ZERO_RE = missing_zero(r"\b(?![.:]\d)")
 
