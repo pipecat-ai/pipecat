@@ -449,6 +449,18 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
             await expand_percentages()("(−2.5%)", "*"), "(minus two point five percent)"
         )
         self.assertEqual(await expand_percentages()("-5%", "*"), "minus five percent")
+        # Negative percentage ranges speak both signs and read the dash as "to", matching expand_units.
+        self.assertEqual(
+            await expand_percentages()("-10–-5%", "*"), "minus 10 to minus five percent"
+        )
+        self.assertEqual(await expand_percentages()("−5–10%", "*"), "minus 5 to ten percent")
+        self.assertEqual(await expand_percentages()("-5-10%", "*"), "minus 5 to ten percent")
+        self.assertEqual(
+            await expand_percentages()("-5%–-2%", "*"), "minus five percent to minus two percent"
+        )
+        self.assertEqual(
+            await expand_percentages()("-5 - -2%", "*"), "minus 5 to minus two percent"
+        )
 
     async def test_range_and_negative_with_trailing_zeros(self):
         transform = expand_percentages(read_trailing_zeros=True)
