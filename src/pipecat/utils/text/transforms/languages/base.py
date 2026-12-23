@@ -47,7 +47,6 @@ class Gender(Enum):
 
     MASCULINE = "masculine"
     FEMININE = "feminine"
-    NEUTER = "neuter"
 
 
 class PluralCategory(Enum):

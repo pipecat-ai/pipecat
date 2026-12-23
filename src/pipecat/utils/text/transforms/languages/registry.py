@@ -15,8 +15,6 @@ from pipecat.utils.text.transforms.languages.base import SpokenLanguage, Transfo
 from pipecat.utils.text.transforms.text_transform import language_entry, to_language
 
 _registered: dict[Language, type[SpokenLanguage]] = {}
-# The classes each registration replaced, so unregistering one restores them.
-_replaced: dict[Language, list[type[SpokenLanguage]]] = {}
 _instances: dict[Language, SpokenLanguage] = {}
 _warned: set[tuple[TransformCategory, str]] = set()
 
@@ -26,7 +24,7 @@ def register_language(language_class: type[SpokenLanguage]) -> type[SpokenLangua
 
     The class writes its :attr:`~SpokenLanguage.language` and that language's
     regions, unless a region is registered on its own. Registering a class for a
-    language already registered replaces it until it is unregistered.
+    language already registered replaces it.
 
     Each region is checked for what the categories the class claims need (see
     :meth:`SpokenLanguage.problems`), so a missing piece fails when the language is
@@ -52,8 +50,6 @@ def register_language(language_class: type[SpokenLanguage]) -> type[SpokenLangua
             p if len(r) == len(regions) else f"{p} (in {', '.join(r)})" for p, r in problems.items()
         ]
         raise ValueError(f"Can't register {language_class.__name__}: {'; '.join(lines)}")
-    if (current := _registered.get(language_class.language)) is not None:
-        _replaced.setdefault(language_class.language, []).append(current)
     _registered[language_class.language] = language_class
     _instances.clear()
     return language_class
@@ -67,19 +63,12 @@ def _regions(language: Language) -> list[Language]:
 def unregister_language(language_class: type[SpokenLanguage]) -> None:
     """Stop the transforms from writing a language registered with :func:`register_language`.
 
-    The class it replaced, if any, writes the language again.
-
     Args:
         language_class: The language. Nothing changes if it isn't registered.
     """
-    language = language_class.language
-    if _registered.get(language) is not language_class:
-        return
-    if replaced := _replaced.get(language):
-        _registered[language] = replaced.pop()
-    else:
-        del _registered[language]
-    _instances.clear()
+    if _registered.get(language_class.language) is language_class:
+        del _registered[language_class.language]
+        _instances.clear()
 
 
 def registered_languages() -> tuple[type[SpokenLanguage], ...]:

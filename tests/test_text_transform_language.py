@@ -693,12 +693,14 @@ def test_registering_checks_the_new_categories(category, attributes, problem):
         register_language(language_class)
 
 
-def test_unregistering_a_language_restores_the_one_it_replaced():
+def test_registering_a_language_again_replaces_it():
     class _Override(Spanish):
         percent = "por cien"
 
     register_language(_Override)
     assert isinstance(spoken_language(Language.ES_MX), _Override)
 
+    # A class that isn't registered any more is not unregistered.
+    register_language(Spanish)
     unregister_language(_Override)
     assert type(spoken_language(Language.ES_MX)) is Spanish
