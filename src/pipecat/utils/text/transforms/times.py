@@ -19,7 +19,6 @@ from pipecat.utils.text.transforms.languages import (
     write_in_language,
 )
 
-
 # "am" or "pm" after a time, however it is written ("9:00 am", "9:00 a.m.").
 _AM_PM = re.compile(r"\s+[ap](?:m\b|\.\s?m\b)", re.IGNORECASE)
 
