@@ -154,6 +154,14 @@ def _azure():
     )
 
 
+def _modal():
+    from pipecat.services.modal.llm import ModalLLMService
+
+    return ModalLLMService(
+        settings=ModalLLMService.Settings(model=os.environ["MODAL_MODEL"]),
+    )
+
+
 def _grok():
     from pipecat.services.xai.llm import GrokLLMService
 
@@ -266,6 +274,7 @@ CASES = [
         ("AZURE_CHATGPT_API_KEY", "AZURE_CHATGPT_ENDPOINT", "AZURE_CHATGPT_MODEL"),
         _azure,
     ),
+    _Case("modal", ("MODAL_PROXY_TOKEN", "MODAL_MODEL"), _modal),
     _Case("grok", ("XAI_API_KEY",), _grok, expects_reasoning=True),
     _Case(
         "anthropic",
