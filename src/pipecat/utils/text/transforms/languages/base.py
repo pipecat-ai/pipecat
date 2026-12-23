@@ -250,7 +250,8 @@ _TRIALS: Mapping[TransformCategory, tuple[str, Callable[["SpokenLanguage"], obje
     TransformCategory.ORDINALS: ("say_ordinal", lambda s: s.say_ordinal(3, None, True)),
 }
 
-_RATE_UNITS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
+RATE_UNITS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
+"""The units that can end a rate ("km/h")."""
 
 # The categories that read ranges ("5-10 km"), which call range_word().
 _READS_RANGES = frozenset(
@@ -391,6 +392,11 @@ class SpokenLanguage:
     shares ("km", "kg", "°C"), lowercase, such as "seg" for seconds. An
     abbreviation for an hour, minute or second also ends a rate ("m/seg")."""
 
+    spaced_units: frozenset[Unit] = frozenset()
+    """The units among meters, grams, liters, volts and inches that may be written after
+    a space ("5 V"). Their abbreviations are also common words in some languages, so
+    without this they are read only right after the number ("5V")."""
+
     per: str
     """The word that joins a rate's units ("per"), or ``""`` for none."""
 
@@ -447,6 +453,7 @@ class SpokenLanguage:
                 regional variants (``Language.ES_MX`` for ``Language.ES``).
         """
         self.region = region
+        """The region of the text, for a method that says something by region."""
 
     def problems(self) -> list[str]:
         """What the language lacks to write the categories it claims, in this region.
@@ -464,7 +471,7 @@ class SpokenLanguage:
             if category is TransformCategory.UNITS:
                 if not self.unit_names:
                     found.append(f"{name} needs a name in unit_names")
-                elif _RATE_UNITS & set(self.unit_names) and not hasattr(self, "per"):
+                elif RATE_UNITS & set(self.unit_names) and not hasattr(self, "per"):
                     found.append(f"{name} needs per, since it names a time unit")
             if category is TransformCategory.ORDINALS and not self.ordinal_marks:
                 found.append(f"{name} needs a mark in ordinal_marks")
@@ -521,8 +528,10 @@ class SpokenLanguage:
     def is_sure(self, category: TransformCategory, context: Context) -> bool:
         """Whether the language is sure enough of what was found to say it.
 
-        Every transform asks before saying anything, a range included; what the
-        language isn't sure of is left as written for the TTS service to read. Answer
+        Every transform but ``email_to_speech`` asks before saying what it found, a
+        range included (a minus sign before it is said either way); what the
+        language isn't sure of is left as written for the TTS service to read, and the
+        numbers in a date or an ordinal left that way aren't read on their own. Answer
         ``False`` only where a reading is likely wrong, since the text is then left
         unread for every bot of the language: a cue a word away ("version" before
         "2.10"), a written form with another common meaning ("5m" for million), or a

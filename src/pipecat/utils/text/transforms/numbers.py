@@ -20,7 +20,11 @@ from pipecat.utils.text.transforms._amount import (
     say_minus,
     word_after,
 )
-from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
+from pipecat.utils.text.transforms._matches import (
+    is_period_ordinal,
+    is_sure_at,
+    say_matches,
+)
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -29,6 +33,15 @@ from pipecat.utils.text.transforms.languages import (
 from pipecat.utils.text.transforms.text_transform import TextTransform
 
 _NEGATIVE_NUMBER_RE = minus_before(r"\d")
+
+# A full numeric date ("15/07/2026", "2026-07-15"), whichever separators the language
+# writes dates with. Its numbers aren't read one by one.
+_DATE_RE = re.compile(r"\b(?:\d{1,2}([/.-])\d{1,2}\1\d{4}|\d{4}-\d{2}-\d{2})\b")
+
+
+def _has_leading_zero(whole: str) -> bool:
+    """Whether a whole number is written with a leading zero ("004512"), as codes are."""
+    return len(whole) > 1 and whole.startswith("0")
 
 
 @dataclass(frozen=True)
@@ -93,6 +106,12 @@ def expand_numbers(
     decimal written without its leading zero reads as if it had one (``".5"`` →
     ``"zero point five"``).
 
+    Some numbers are left as written for the TTS service: the parts of a numeric date
+    (``"15/07/2026"``, which ``normalize_dates`` reads), a number written as an ordinal
+    with a period (``"3. kerta"``, which ``expand_ordinals`` reads), and a number with a
+    leading zero (``"004512"``), a code rather than a quantity, unless it is above
+    *digit_cutoff* and read digit-by-digit.
+
     Args:
         digit_cutoff: Numbers larger than this value are read digit-by-digit,
             unless written with thousand separators. ``None`` disables the
@@ -121,6 +140,9 @@ def expand_numbers(
                 result += f" {spoken.point} " + " ".join(frac_str)
             return result
 
+        if _has_leading_zero(whole_str):
+            return match.group(0)
+
         # Reading the fraction one digit at a time keeps trailing zeros audible,
         # which also keeps a decimal agreeing with the plural unit expand_units
         # picks for it ("1.0 kilometers").
@@ -130,6 +152,8 @@ def expand_numbers(
         # A range the language is sure of has its dash read as the range word; each
         # number is then read on its own.
         end = match.end(2)
+        if _has_leading_zero(match.group(1)) or _has_leading_zero(match.group(2)):
+            return match.group(0)
         if not is_sure_at(
             spoken, TransformCategory.NUMBERS, match.string, match.start(), end, is_range=True
         ):
@@ -146,9 +170,16 @@ def expand_numbers(
         text = patterns.missing_zero.sub("0", text)
         text = patterns.range.sub(lambda m: _range(m, spoken), text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
+        dates = [m.span() for m in _DATE_RE.finditer(text)]
+
+        def _say(match: re.Match) -> str:
+            in_date = any(start <= match.start() < end for start, end in dates)
+            is_ordinal = not match.group(2) and is_period_ordinal(spoken, text, match.end())
+            return match.group(0) if in_date or is_ordinal else _num_to_words(match, spoken)
+
         return say_matches(
             patterns.number,
-            lambda m: _num_to_words(m, spoken),
+            _say,
             text,
             spoken,
             TransformCategory.NUMBERS,

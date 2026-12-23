@@ -95,9 +95,9 @@ class VoiceFormatter:
             expand_ordinals: Expand ordinals to spoken form (e.g. ``"3rd"`` →
                 ``"third"``, ``"1.º piso"`` → ``"primer piso"`` in Spanish).
                 Disabled by default.
-            expand_abbreviations: Expand the abbreviations the language lists
-                (e.g. ``"IVA"`` → ``"impuesto sobre el valor añadido"``). Disabled by
-                default; a language that lists none leaves the text unchanged.
+            expand_abbreviations: Expand the abbreviations a registered language lists
+                in its ``abbreviations``. Disabled by default; English and Spanish list
+                none, so their text is left unchanged.
             custom_replacements: List of ``(regex_pattern, replacement)`` pairs applied
                 after all other transforms.
         """

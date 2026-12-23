@@ -14,7 +14,13 @@ import pytest
 
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms.languages import English
-from tests.text_transform_language_helpers import TRANSFORMS, case_params, categories_with_cases
+from tests.text_transform_language_helpers import (
+    DEFAULT_FORMATTER,
+    FULL_FORMATTER,
+    TRANSFORMS,
+    case_params,
+    categories_with_cases,
+)
 
 CASES = {
     "expand_numbers": [
@@ -29,9 +35,15 @@ CASES = {
         (Language.EN, "Update to version 2.10", "Update to version 2.10"),
         (Language.EN, "I have 5 100 things", "I have 5 100 things"),
         (Language.EN, "It takes 2-3 days", "It takes two-three days"),
+        # A code or a date that isn't one is left whole.
+        (Language.EN, "Room 007, code 004512", "Room 007, code 004512"),
+        (Language.EN, "Got 0 of 10, 0.5 left", "Got zero of ten, zero point five left"),
+        (Language.EN, "Due 13/45/2026", "Due 13/45/2026"),
+        (Language.EN, "I have 3. then 4", "I have three. then four"),
     ],
     "expand_numbers(digit_cutoff=2025)": [
         (Language.EN, "Code 2030", "Code 2 0 3 0"),
+        (Language.EN, "Code 004512", "Code 0 0 4 5 1 2"),
     ],
     "expand_percentages": [
         (Language.EN, "Up 12.5%", "Up twelve point five percent"),
@@ -50,8 +62,10 @@ CASES = {
     ],
     "expand_units": [
         (Language.EN, "It has 5m users", "It has 5m users"),
+        (Language.EN, "It is 5m-10m wide", "It is 5 meters to 10 meters wide"),
         (Language.EN, "Rolling out 5g networks", "Rolling out 5g networks"),
         (Language.EN, "Add 2g of salt", "Add 2 grams of salt"),
+        (Language.EN, "In 5 m or 5 V", "In 5 m or 5 V"),
         (Language.EN, "Only 1km left", "Only 1 kilometer left"),
         (Language.EN, "Run 5km at 100kph", "Run 5 kilometers at 100 kilometers per hour"),
         (Language.EN, "It's 25°C", "It's 25 degrees Celsius"),
@@ -87,11 +101,91 @@ CASES = {
     ],
 }
 
+# Sentences a bot commonly says: as written, by default, and with every option on.
+EVERYDAY = [
+    (
+        "Your total is $42.50, due on 05/10/2025.",
+        "Your total is forty-two dollars and fifty cents, due on May 10th, twenty twenty-five.",
+        "Your total is forty-two dollars and fifty cents, due on May tenth, twenty twenty-five.",
+    ),
+    (
+        "The plan costs $20-30 a month.",
+        "The plan costs twenty dollars to thirty dollars a month.",
+        "The plan costs twenty dollars to thirty dollars a month.",
+    ),
+    (
+        "It's $10 for 3 months.",
+        "It's ten dollars for 3 months.",
+        "It's ten dollars for three months.",
+    ),
+    (
+        "1. Coffee: $2\n2. Tea: $3\n3. Juice: $4",
+        "1. Coffee: two dollars\n2. Tea: three dollars\n3. Juice: four dollars",
+        "one. Coffee: two dollars\ntwo. Tea: three dollars\nthree. Juice: four dollars",
+    ),
+    ("The room is 5m wide.", "The room is 5 meters wide.", "The room is five meters wide."),
+    (
+        "Keep 2m apart from others.",
+        "Keep 2 meters apart from others.",
+        "Keep two meters apart from others.",
+    ),
+    (
+        "The pool is 5m-10m.",
+        "The pool is 5 meters to 10 meters.",
+        "The pool is five meters to ten meters.",
+    ),
+    ("Add 5g of salt.", "Add 5 grams of salt.", "Add five grams of salt."),
+    (
+        "We have 5m users on 5g networks.",
+        "We have 5m users on 5g networks.",
+        "We have 5m users on 5g networks.",
+    ),
+    (
+        "It's between 20-25°C today.",
+        "It's between 20 to 25 degrees Celsius today.",
+        "It's between twenty to twenty-five degrees Celsius today.",
+    ),
+    (
+        "Your balance is -$15.20.",
+        "Your balance is minus fifteen dollars and twenty cents.",
+        "Your balance is minus fifteen dollars and twenty cents.",
+    ),
+    ("Delivery takes 2-3 days.", "Delivery takes 2-3 days.", "Delivery takes two-three days."),
+    (
+        "You save 15-20% this week.",
+        "You save 15 to twenty percent this week.",
+        "You save fifteen to twenty percent this week.",
+    ),
+    (
+        "Your appointment is at 9:30 on 2025-03-14.",
+        "Your appointment is at 9:30 on March 14th, twenty twenty-five.",
+        "Your appointment is at nine thirty on March fourteenth, twenty twenty-five.",
+    ),
+    ("Your code is 004512.", "Your code is 004512.", "Your code is 004512."),
+    (
+        "Call 415-555-0132.",
+        "Call 4 1 5 5 5 5 0 1 3 2.",
+        "Call four one five five five five zero one three two.",
+    ),
+    (
+        "The 25 MB file is the 3rd one.",
+        "The 25 megabytes file is the 3rd one.",
+        "The twenty-five megabytes file is the third one.",
+    ),
+]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("transform", "language", "written", "spoken"), case_params(CASES))
 async def test_case(transform, language, written, spoken):
     assert await TRANSFORMS[transform](written, "*", language) == spoken
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("written", "by_default", "in_full"), EVERYDAY)
+async def test_everyday_sentence(written, by_default, in_full):
+    assert await DEFAULT_FORMATTER(written, "*", Language.EN) == by_default
+    assert await FULL_FORMATTER(written, "*", Language.EN) == in_full
 
 
 def test_every_category_english_writes_has_cases():

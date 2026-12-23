@@ -8,7 +8,9 @@
 
 Each language has its own test file, ``test_text_transform_language_<code>.py``,
 with a ``CASES`` dict mapping a transform's name in :data:`TRANSFORMS` to its cases,
-``(language, written, spoken)``.
+``(language, written, spoken)``. Its ``EVERYDAY`` list holds sentences a bot commonly says,
+``(written, spoken by default, spoken with every option on)``, so a change made for one
+way of writing shows what it does to the others.
 """
 
 import pytest
@@ -48,6 +50,11 @@ TRANSFORMS = {
     ),
 }
 """Each transform a case may name."""
+
+DEFAULT_FORMATTER = VoiceFormatter()
+FULL_FORMATTER = VoiceFormatter(
+    expand_numbers=True, normalize_times=True, expand_ordinals=True, expand_abbreviations=True
+)
 
 
 def transform_category(transform: str) -> TransformCategory | None:

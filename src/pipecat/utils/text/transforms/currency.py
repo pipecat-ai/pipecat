@@ -45,6 +45,26 @@ class _CurrencyPatterns:
     negative_after: re.Pattern[str] | None
 
 
+def _not_a_suffix(spoken: SpokenLanguage) -> str:
+    """Regex guard before a symbol or code: it isn't written after an amount.
+
+    In a language that writes the symbol after the amount, the symbol in "12 € 3 meses"
+    belongs to the 12. One after a space is a prefix only when it touches the next
+    number ("Plan 1 $20").
+    """
+    if not spoken.symbol_after:
+        return ""
+    # A symbol that ends a code is read with the code's letters before it ("US$").
+    symbols = tuple(spoken.currency_symbols)
+    codes = {c[:-1] for c in spoken.currency_codes if c.endswith(symbols)}
+    starts = ["", *(re.escape(c) for c in sorted(codes))]
+    ends = [r"\d", *(rf"\b{re.escape(w)}" for w in spoken.scale_words)]
+    touching = "".join(rf"(?<!\d{start})" for start in starts)
+    spaced = "|".join(rf"(?<={end}\s{start})" for end in ends for start in starts)
+    written = alternation([*spoken.currency_symbols, *spoken.currency_codes])
+    return rf"{touching}(?!(?:{spaced})(?:{written})\s)"
+
+
 @cache
 def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     """Build the patterns for amounts written the way *spoken* writes them."""
@@ -74,7 +94,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     # The codes are matched case-sensitively ((?-i:...)) so "RS232 port" or "Audi RS3"
     # is not read as rupees, and the trailing dot of "Rs." is allowed by the ``\.?``
     # suffix.
-    start = rf"(?:{symbols}|(?<!\w)(?-i:{codes})\.?)"
+    start = rf"{_not_a_suffix(spoken)}(?:{symbols}|(?<!\w)(?-i:{codes})\.?)"
 
     # An amount may be followed by scale words ("$2.5 billion", "₹1.5 lakh crore") or
     # an abbreviation ("$2.5bn"), which multiply the whole amount, so the fraction is
@@ -132,12 +152,12 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
         rf"(?:{point}(\d+))?(?<=\d)(?![.,]\d){NOT_BEFORE_SPACE_GROUP}"
         rf"(?:\s+(?i:({scale_word}(?:\s+{scale_word})*)))?\s?({after})"
     )
-    # A range of them writes the symbol once, after the second amount ("10-20 €"):
-    # the dash becomes the language's range word. The second amount and its symbol
-    # are captured, so the first number can agree with the currency and the word
-    # after the range is found.
+    # A range of them writes the symbol after the second amount ("10-20 €") or after
+    # both ("10 €-20 €"): the dash becomes the language's range word. The second amount
+    # and its symbol are captured, so the first number can agree with the currency and
+    # the word after the range is found.
     range_after = re.compile(
-        rf"(?<![\w.,\-–])({number})(?:[-–]|\s[-–]\s)(?=({number}\s?({after})))"
+        rf"(?<![\w.,\-–])({number})(\s?{after})?(?:[-–]|\s[-–]\s)(?=({number}\s?({after})))"
     )
     negative_after = minus_before(rf"{number}\s?{after}")
     return _CurrencyPatterns(
@@ -254,11 +274,14 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
 
         def range_after(m: re.Match) -> str:
             if not is_sure_at(
-                spoken, TransformCategory.CURRENCY, m.string, m.start(), m.end(2), is_range=True
+                spoken, TransformCategory.CURRENCY, m.string, m.start(), m.end(3), is_range=True
             ):
                 return m.group(0)
-            word = spoken.range_word(word_after(m.string, m.end(2)))
-            return f"{_range_start(spoken, m.group(1), m.group(3))} {word} "
+            word = spoken.range_word(word_after(m.string, m.end(3)))
+            if m.group(2):
+                # The first amount has its own symbol, and is said with it below.
+                return f"{m.group(1)}{m.group(2)} {word} "
+            return f"{_range_start(spoken, m.group(1), m.group(4))} {word} "
 
         text = patterns.range_after.sub(range_after, text)
         text = say_minus(patterns.negative_after, text, spoken.minus)

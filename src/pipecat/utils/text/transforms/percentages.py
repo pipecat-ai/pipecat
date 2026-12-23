@@ -20,6 +20,7 @@ from pipecat.utils.text.transforms._amount import (
     SPACES,
     grouped_digits,
     missing_zero,
+    say_minus,
     word_after,
 )
 from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
@@ -209,7 +210,7 @@ def _percent_transform(
         patterns = _patterns(spoken.decimal, spoken.group)
         text = patterns.missing_zero.sub("0", text)
         text = _write_ranges(spoken, patterns, text)
-        text = patterns.negative.sub(f"{spoken.minus} ", text)
+        text = say_minus(patterns.negative, text, spoken.minus)
         if spoken.percent_before:
             text = say_matches(
                 patterns.percent_first,

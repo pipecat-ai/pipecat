@@ -36,6 +36,7 @@ from pipecat.utils.text.transforms import (
     expand_ordinals,
     expand_percentages,
     expand_units,
+    normalize_acronyms,
     normalize_dates,
     normalize_times,
 )
@@ -358,6 +359,30 @@ async def test_transforms_handle_any_text_in_every_language(transform):
             assert isinstance(await TRANSFORMS[transform](text, "*", language), str)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", [Language.EN, Language.ES])
+@pytest.mark.parametrize(
+    "text", ["{}", "{} km", "{} kg/h", "{}°C", "{}%", "${}", "{} €", "5-{} km"]
+)
+@pytest.mark.parametrize(
+    "transform", [name for name in TRANSFORMS if not name.startswith("VoiceFormatter")]
+)
+async def test_a_number_too_long_to_say_keeps_its_digits(transform, text, language):
+    digits = "1" * 5000
+
+    assert digits in await TRANSFORMS[transform](text.format(digits), "*", language)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", [Language.EN, Language.ES])
+async def test_the_longest_number_said_has_24_digits(language):
+    transform = expand_numbers(digit_cutoff=None)
+
+    assert not any(c.isdigit() for c in await transform("1" * 24, "*", language))
+    for length in (25, 28, 40):
+        assert await transform("1" * length, "*", language) == "1" * length
+
+
 # Registering a language
 
 
@@ -503,10 +528,12 @@ class _Marked(SpokenLanguage):
     unit_names = {
         Unit.KILOMETER: Noun("<km>", "<kms>"),
         Unit.MINUTE: Noun("<min>", "<mins>"),
+        Unit.METER: Noun("<m>", "<ms>"),
         Unit.VOLT: Noun("<v>", "<vs>"),
         Unit.KILOWATT_HOUR: Noun("<kwh>", "<kwhs>"),
     }
     unit_abbreviations = {"mn": Unit.MINUTE}
+    spaced_units = frozenset({Unit.VOLT})
     per = "<per>"
     day_first = True
     date_separators = "./"
@@ -601,7 +628,21 @@ def marked():
         (expand_units, "10-15 km x ja 5 km", "10-15 km x ja <5> <kms>"),
         (expand_units, "5 km’ssa ja 2,5 km", "<5> <kms>[ssa:<km>] ja <2,5> <kms>"),
         (expand_units, "5 mn, 5 km/mn", "<5> <mins>, <5> <kms> <per> <min>"),
-        (expand_units, "5V, 5 V ja 5 kWh", "<5> <vs>, 5 V ja <5> <kwhs>"),
+        (expand_units, "5V, 5 V ja 5 kWh", "<5> <vs>, <5> <vs> ja <5> <kwhs>"),
+        (expand_units, "5 v, 5 m ja 5m", "5 v, 5 m ja <5> <ms>"),
+        (
+            expand_units,
+            "5-10 V, -5 V ja 5 Volvoa",
+            "5 <to> <10> <vs>, <minus> <5> <vs> ja 5 Volvoa",
+        ),
+        # What another transform reads, or the language isn't sure of, is left whole.
+        (expand_numbers(digit_cutoff=None), "3. talo, 2026. talo", "3. talo, 2026. talo"),
+        (expand_numbers(digit_cutoff=None), "Sija 2. Hei 3.", "Sija <2>. Hei <3>."),
+        (expand_numbers(digit_cutoff=None), "15.07.2026 ja 15/07/2026", "15.07.2026 ja 15/07/2026"),
+        (expand_numbers(digit_cutoff=None), "01-05 päivää", "01-05 päivää"),
+        (expand_numbers(digit_cutoff=None), "004512'n ja 0", "004512'n ja <0>"),
+        (normalize_acronyms, "XIX. talo, XIX, EU. talo", "XIX. talo, X I X, E U. talo"),
+        (normalize_acronyms, "Osa XIX. Hei", "Osa X I X. Hei"),
         (normalize_dates, "05.03.2026'lla", "<5/3/2026>[lla:]"),
         (normalize_times, "14.30'lla, 9:05", "<14h30>[lla:], <9h05>"),
         (expand_ordinals, "3. kerta ja 4. talo", "<3th+> kerta ja 4. talo"),
