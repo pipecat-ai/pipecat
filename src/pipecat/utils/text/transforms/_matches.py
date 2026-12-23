@@ -9,16 +9,14 @@
 import re
 from collections.abc import Callable
 from functools import cache
-from typing import TYPE_CHECKING
 
 from pipecat.utils.text.transforms._amount import alternation, word_after, word_before
-
-if TYPE_CHECKING:
-    from pipecat.utils.text.transforms.languages.base import (
-        Noun,
-        SpokenLanguage,
-        TransformCategory,
-    )
+from pipecat.utils.text.transforms.languages.base import (
+    Context,
+    Noun,
+    SpokenLanguage,
+    TransformCategory,
+)
 
 
 @cache
@@ -32,7 +30,7 @@ def _suffix_pattern(marks: frozenset[str]) -> re.Pattern[str]:
 _MAX_DIGITS = 24
 
 
-def is_period_ordinal(spoken: "SpokenLanguage", text: str, end: int) -> bool:
+def is_period_ordinal(spoken: SpokenLanguage, text: str, end: int) -> bool:
     """Whether the number ending at *end* is written as an ordinal with a period mark.
 
     It is when the language marks ordinals with a period and a lowercase word follows
@@ -47,8 +45,8 @@ def is_period_ordinal(spoken: "SpokenLanguage", text: str, end: int) -> bool:
 
 
 def is_sure_at(
-    spoken: "SpokenLanguage",
-    category: "TransformCategory",
+    spoken: SpokenLanguage,
+    category: TransformCategory,
     text: str,
     start: int,
     end: int,
@@ -72,9 +70,6 @@ def is_sure_at(
     """
     if sum(c.isdigit() for c in text[start:end]) > _MAX_DIGITS:
         return False
-    # Imported here: the languages import this package's helpers.
-    from pipecat.utils.text.transforms.languages.base import Context
-
     after_end = end + len(suffix) + 1 if suffix else end
     context = Context(
         written=text[start:end],
@@ -88,10 +83,10 @@ def is_sure_at(
 
 def say_matches(
     pattern: re.Pattern[str],
-    say: "Callable[[re.Match], str | tuple[str, Noun | None]]",
+    say: Callable[[re.Match], str | tuple[str, Noun | None]],
     text: str,
-    spoken: "SpokenLanguage",
-    category: "TransformCategory",
+    spoken: SpokenLanguage,
+    category: TransformCategory,
     is_range: bool = False,
 ) -> str:
     """Replace each match of *pattern* the language is sure of with what *say* returns.
@@ -138,5 +133,5 @@ def say_matches(
     return "".join(parts)
 
 
-def _words(said: "str | tuple[str, Noun | None]") -> "tuple[str, Noun | None]":
+def _words(said: str | tuple[str, Noun | None]) -> tuple[str, Noun | None]:
     return said if isinstance(said, tuple) else (said, None)

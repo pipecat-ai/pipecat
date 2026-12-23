@@ -28,6 +28,7 @@ from pipecat.utils.text.transforms.languages import (
     Unit,
     write_in_language,
 )
+from pipecat.utils.text.transforms.languages.base import RATE_UNITS
 
 # The unit each abbreviation is written for, lowercase.
 _ABBREVIATIONS = {
@@ -89,8 +90,6 @@ _PER_UNITS = {
     "minute": Unit.MINUTE,
 }
 
-_RATE_DENOMINATORS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
-
 # Units written with a letter or word that is also a common word, with how each is
 # written: only expanded right after a digit, as written, so "5m" but not "1 m
 # people" (where "m" is a word) or "1 in 5" (a preposition). Liters are also written
@@ -140,7 +139,7 @@ def _written_units(spoken: SpokenLanguage) -> tuple[dict[str, Unit], dict[str, U
     an hour, minute or second also end a rate ("m/seg").
     """
     units = {**_ABBREVIATIONS, **spoken.unit_abbreviations}
-    rates = {a: u for a, u in spoken.unit_abbreviations.items() if u in _RATE_DENOMINATORS}
+    rates = {a: u for a, u in spoken.unit_abbreviations.items() if u in RATE_UNITS}
     return units, {**_PER_UNITS, **rates}
 
 

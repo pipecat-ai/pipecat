@@ -250,7 +250,8 @@ _TRIALS: Mapping[TransformCategory, tuple[str, Callable[["SpokenLanguage"], obje
     TransformCategory.ORDINALS: ("say_ordinal", lambda s: s.say_ordinal(3, None, True)),
 }
 
-_RATE_UNITS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
+RATE_UNITS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
+"""The units that can end a rate ("km/h")."""
 
 # The categories that read ranges ("5-10 km"), which call range_word().
 _READS_RANGES = frozenset(
@@ -469,7 +470,7 @@ class SpokenLanguage:
             if category is TransformCategory.UNITS:
                 if not self.unit_names:
                     found.append(f"{name} needs a name in unit_names")
-                elif _RATE_UNITS & set(self.unit_names) and not hasattr(self, "per"):
+                elif RATE_UNITS & set(self.unit_names) and not hasattr(self, "per"):
                     found.append(f"{name} needs per, since it names a time unit")
             if category is TransformCategory.ORDINALS and not self.ordinal_marks:
                 found.append(f"{name} needs a mark in ordinal_marks")
