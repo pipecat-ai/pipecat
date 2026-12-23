@@ -276,6 +276,27 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
         """TTFS doesn't apply: the server defines turn boundaries directly."""
         return False
 
+    @property
+    def supports_idle_parking(self) -> bool:
+        """Whether the Ink-2 ASR connection can be parked while idle.
+
+        Returns:
+            True, as a connection can be closed and opened again on demand.
+        """
+        return True
+
+    def _is_user_turn_open(self) -> bool:
+        return self._user_is_speaking
+
+    async def _wake_connection(self):
+        await super()._wake_connection()
+        await asyncio.wait_for(
+            self._connection_established_event.wait(), timeout=self._connection_timeout
+        )
+
+    async def _close_turn_on_park(self):
+        await self._end_turn_cut_short()
+
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Recommend turn strategies that leave turn detection to the server.
 

@@ -62,6 +62,9 @@ _VERSIONED_MODEL = re.compile(r"stt-rt-v(\d+)")
 # The first real-time model version that accepts agent text input.
 _AGENT_TEXT_INPUT_MIN_VERSION = 6
 
+# Longest a park waits for Soniox to send the final tokens of the ended session.
+_PARK_DRAIN_TIMEOUT_SECS = 2.0
+
 
 class SonioxContextGeneralItem(BaseModel):
     """Represents a key-value pair for structured general context information."""
@@ -479,8 +482,11 @@ class SonioxSTTService(WebsocketSTTService):
         self._final_transcription_buffer = []
         self._last_tokens_received: float | None = None
 
-        # Turn tracking for Soniox turn-detection mode.
-        self._user_turn_open = False
+        # Turn tracking for Soniox turn-detection mode. Parking bumps the
+        # session number as the session starts ending, so a turn opened after
+        # belongs to the next session and the ending one doesn't close it.
+        self._session = 0
+        self._turn_session: int | None = None
 
         self._receive_task = None
         if is_given(lead := default_settings.agent_text_lead_ms) and lead < 0:
@@ -524,7 +530,7 @@ class SonioxSTTService(WebsocketSTTService):
             )
         return frame
 
-    async def _user_turn_started(self):
+    async def _user_turn_started(self, session: int | None = None):
         """Propose a turn start — Soniox turn-detection mode only.
 
         Soniox has no speech-started event, so the turn opens on the local VAD
@@ -532,22 +538,76 @@ class SonioxSTTService(WebsocketSTTService):
         otherwise; whichever arrives first wins, the other is a no-op. The
         proposal goes out before any transcription frames for the turn are
         pushed.
+
+        Args:
+            session: The session the turn belongs to; the current one if not given.
         """
-        if self._vad_force_turn_endpoint or self._user_turn_open:
+        if self._vad_force_turn_endpoint or self._turn_session is not None:
             return
-        self._user_turn_open = True
+        self._turn_session = self._session if session is None else session
         await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
 
-    async def _user_turn_stopped(self):
+    async def _user_turn_stopped(self, session: int | None = None):
         """Propose a turn stop — Soniox turn-detection mode only.
 
         Broadcast right after the endpoint's finalized TranscriptionFrame (same
         downstream queue, so ordering is preserved).
+
+        Args:
+            session: Close the turn only if it belongs to this session; any
+                open turn if not given.
         """
-        if self._vad_force_turn_endpoint or not self._user_turn_open:
+        if self._vad_force_turn_endpoint or self._turn_session is None:
             return
-        self._user_turn_open = False
+        if session is not None and session != self._turn_session:
+            return
+        self._turn_session = None
         await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
+
+    @property
+    def supports_idle_parking(self) -> bool:
+        """Whether the Soniox session can be parked while idle.
+
+        Not while agent text input or echo cancellation is on: the bot's text
+        belongs to the session it was sent to, so a new session would lose it.
+
+        Returns:
+            True unless agent text input is enabled.
+        """
+        return not self._agent_text_input_enabled()
+
+    def _is_user_turn_open(self) -> bool:
+        return self._turn_session is not None
+
+    async def _park_connection(self):
+        """End the session, wait for its final tokens, then disconnect."""
+        receive_task = self._receive_task
+        # Set first, so the receive loop doesn't reconnect when the session ends.
+        self._disconnecting = True
+        self._session += 1
+        await self._send_stop_recording()
+        if receive_task and not receive_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(receive_task), _PARK_DRAIN_TIMEOUT_SECS)
+            except TimeoutError:
+                logger.debug(f"{self}: Soniox did not end the session in time")
+            except Exception:
+                # The receive loop reports its own errors.
+                pass
+        await self._disconnect()
+
+    async def _close_turn_on_park(self):
+        # The session usually closes its turn as it ends; this covers one that
+        # didn't end in time.
+        await self._user_turn_stopped(self._session - 1)
+
+    async def _finalize_held_speech(self):
+        if (
+            self._vad_force_turn_endpoint
+            and self._websocket
+            and self._websocket.state is State.OPEN
+        ):
+            await self._websocket.send(FINALIZE_MESSAGE)
 
     async def _update_settings(self, delta: Settings) -> dict[str, Any]:
         """Apply settings delta and reconnect if anything changed.
@@ -652,7 +712,12 @@ class SonioxSTTService(WebsocketSTTService):
             await self._user_turn_started()
         elif isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
             # Send finalize message to Soniox so we get the final tokens asap.
-            if self._websocket and self._websocket.state is State.OPEN:
+            # With idle parking on, the finalize follows its queued audio.
+            if (
+                self._websocket
+                and self._websocket.state is State.OPEN
+                and not self._is_idle_parking_on()
+            ):
                 await self._websocket.send(FINALIZE_MESSAGE)
                 logger.debug(f"Triggered finalize event on: {frame.name=}, {direction=}")
 
@@ -965,6 +1030,7 @@ class SonioxSTTService(WebsocketSTTService):
         """
         # Transcription frame will be only sent after we get the "endpoint" event.
         self._final_transcription_buffer = []
+        session = self._session
 
         async def send_endpoint_transcript():
             if self._final_transcription_buffer:
@@ -988,7 +1054,7 @@ class SonioxSTTService(WebsocketSTTService):
 
         async def finalize_turn():
             await send_endpoint_transcript()
-            await self._user_turn_stopped()
+            await self._user_turn_stopped(session)
 
         async for message in self._get_websocket():
             try:
@@ -1012,7 +1078,7 @@ class SonioxSTTService(WebsocketSTTService):
                         # In Soniox turn-detection mode, the first token of a new
                         # turn opens it (no-op in Pipecat mode or when a VAD
                         # signal already opened the turn).
-                        await self._user_turn_started()
+                        await self._user_turn_started(session)
                     if token["is_final"]:
                         if is_end_token(token):
                             # Found an endpoint, tokens until here will be sent as transcript,

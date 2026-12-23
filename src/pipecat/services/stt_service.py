@@ -19,6 +19,8 @@ from websockets.protocol import State
 from pipecat.audio.speech_segment_buffer import SpeechSegmentBuffer
 from pipecat.audio.utils import create_file_resampler, create_stream_resampler, pcm_to_wav
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     CancelFrame,
     EagerTranscriptionFrame,
     EndFrame,
@@ -44,6 +46,7 @@ from pipecat.metrics.metrics import STTUsage
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import STTSettings
+from pipecat.services.stt_idle_parking import STTIdleParkingParams, _IdleParkingSupervisor
 from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.transcriptions.language import Language
@@ -145,6 +148,7 @@ class STTService(AIService):
         keepalive_timeout: float | None = None,
         keepalive_interval: float = 5.0,
         text_transforms: list[tuple[TranscriptionType | str, TextTransform]] | None = None,
+        idle_parking: STTIdleParkingParams | None = None,
         settings: STTSettings | None = None,
         **kwargs,
     ):
@@ -175,6 +179,10 @@ class STTService(AIService):
                 pushed, as ``(text_type, transform)`` pairs: ``TranscriptionType.FINAL``,
                 ``TranscriptionType.INTERIM``, or ``"*"`` for both. They run in
                 order.
+            idle_parking: Close the provider connection while nobody is talking and
+                open it again when speech returns, so the provider does not bill for
+                silence. Only services whose :attr:`supports_idle_parking` is True
+                park; None, the default, keeps the connection open.
             settings: The runtime-updatable settings for the STT service.
             **kwargs: Additional arguments passed to the parent AIService.
         """
@@ -248,6 +256,10 @@ class STTService(AIService):
         self._reconnecting: bool = False
         # Audio frames received while _reconnecting is True, replayed after reconnect.
         self._reconnect_audio_buffer: list[tuple[InputAudioRawFrame, FrameDirection]] = []
+
+        # Owns the connection when idle parking is on (see start()).
+        self._idle_parking = idle_parking
+        self._idle_parker: _IdleParkingSupervisor | None = None
 
         self._register_event_handler("on_connected")
         self._register_event_handler("on_disconnected")
@@ -639,9 +651,25 @@ class STTService(AIService):
         await super().setup(setup)
         self._sample_rate = self._init_sample_rate or setup.audio_in_sample_rate
 
+    async def start(self, frame: StartFrame):
+        """Start the STT service, and idle parking when it is configured.
+
+        Args:
+            frame: The start frame.
+        """
+        await super().start(frame)
+        if self._idle_parking is None or self._idle_parker is not None:
+            return
+        if not self.supports_idle_parking:
+            logger.warning(f"{self}: idle parking is not supported, so it stays off")
+            return
+        self._idle_parker = _IdleParkingSupervisor(self, self._idle_parking)
+        self._idle_parker.start()
+
     async def cleanup(self):
         """Clean up STT service resources."""
         await super().cleanup()
+        await self._stop_idle_parking()
         await self._cancel_ttfb_timeout()
         await self._cancel_keepalive_task()
         self._reconnect_audio_buffer.clear()
@@ -663,6 +691,11 @@ class STTService(AIService):
         """
         await super().cancel(frame)
         await self._flush_stt_usage_metrics()
+
+    async def _stop_idle_parking(self):
+        if self._idle_parker is not None:
+            await self._idle_parker.stop()
+            self._idle_parker = None
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply an STT settings delta.
@@ -699,6 +732,8 @@ class STTService(AIService):
                 delta.language = converted
 
         changed = await super()._update_settings(delta)
+        if changed and self._idle_parker is not None:
+            self._idle_parker.on_settings_changed()
         return changed
 
     async def process_audio_frame(self, frame: InputAudioRawFrame, direction: FrameDirection):
@@ -706,7 +741,8 @@ class STTService(AIService):
 
         If a reconnect is in progress, the frame is buffered and replayed
         once the connection is restored. If the service is muted, the frame
-        is dropped. Otherwise the frame's audio is resampled to
+        is dropped. While idle parking holds audio, the frame is held and sent
+        once the connection opens. Otherwise the frame's audio is resampled to
         :attr:`send_sample_rate` and sent to the STT service and, if a user_id
         is present, it is stored for use in transcription results.
 
@@ -718,14 +754,24 @@ class STTService(AIService):
             self._reconnect_audio_buffer.append((frame, direction))
             return
 
-        if self._muted:
-            return
-
         # A service that can no longer work can't transcribe anything, and
         # services that connect on demand would attempt a handshake per chunk.
         if not self.is_usable:
             return
 
+        if self._muted:
+            return
+
+        if self._idle_parker is not None:
+            # Idle parking sends it, in order, once the connection is open.
+            if frame.audio:
+                self._idle_parker.queue_audio(frame)
+            return
+
+        await self._send_audio_to_stt(frame)
+
+    async def _send_audio_to_stt(self, frame: InputAudioRawFrame):
+        """Resample a frame's audio and send it to the STT service."""
         self._last_audio_time = time.monotonic()
 
         # UserAudioRawFrame contains a user_id (e.g. Daily, Livekit)
@@ -748,6 +794,10 @@ class STTService(AIService):
 
         await self.process_generator(self.run_stt(audio))
 
+    async def _restart_audio_stream(self):
+        """Start a new audio stream, which does not continue the audio sent before."""
+        await self._send_resampler.reset()
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process frames, handling VAD events and audio segmentation.
 
@@ -755,6 +805,14 @@ class STTService(AIService):
             frame: The frame to process.
             direction: The direction of frame processing.
         """
+        if isinstance(frame, (EndFrame, CancelFrame)) and self._idle_parker is not None:
+            if isinstance(frame, EndFrame):
+                # Transcribe the audio still queued before ending.
+                await self._idle_parker.drain()
+            # Stopped before the service's own teardown, which then has the
+            # connection to itself.
+            await self._stop_idle_parking()
+
         await super().process_frame(frame, direction)
 
         if isinstance(frame, InputAudioRawFrame):
@@ -772,6 +830,10 @@ class STTService(AIService):
             await self.push_frame(frame, direction)
         elif isinstance(frame, UserStoppedSpeakingFrame):
             await self._maybe_reconnect_on_user_stopped_speaking()
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, (BotStartedSpeakingFrame, BotStoppedSpeakingFrame)):
+            if self._idle_parker is not None:
+                self._idle_parker.on_bot_speaking(isinstance(frame, BotStartedSpeakingFrame))
             await self.push_frame(frame, direction)
         elif isinstance(frame, STTUpdateSettingsFrame):
             if frame.service is not None and frame.service is not self:
@@ -819,6 +881,14 @@ class STTService(AIService):
             frame, (TranscriptionFrame, InterimTranscriptionFrame, EagerTranscriptionFrame)
         ):
             await self._transform_transcription(frame)
+
+        if (
+            self._idle_parker is not None
+            and direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame))
+        ):
+            # The provider is still transcribing, so the connection is in use.
+            self._idle_parker.note_transcript()
 
         if isinstance(frame, TranscriptionFrame):
             # Store the transcript time for TTFB calculation
@@ -921,6 +991,8 @@ class STTService(AIService):
         await self._reset_stt_ttfb_state()
         self._user_speaking = True
         self._can_reconnect = False
+        if self._idle_parker is not None:
+            self._idle_parker.note_activity()
         self._finalize_requested = False
         self._finalize_pending = False
         self._last_transcript_time = 0
@@ -933,7 +1005,10 @@ class STTService(AIService):
         was requested while the user was speaking.
         """
         self._can_reconnect = True
-        if self._need_reconnect:
+        if self._idle_parker is not None:
+            # The supervisor makes any reconnect it was asked for now.
+            self._idle_parker.poke()
+        elif self._need_reconnect:
             await self._reconnect()
 
     async def _handle_vad_user_stopped_speaking(self, frame: VADUserStoppedSpeakingFrame):
@@ -946,6 +1021,10 @@ class STTService(AIService):
             frame: The VAD user stopped speaking frame.
         """
         self._user_speaking = False
+
+        if self._idle_parker is not None:
+            # Finalized once the audio queued before it is sent.
+            self._idle_parker.note_speech_end()
 
         # Skip TTFB measurement if stop_secs is not set
         if frame.stop_secs == 0.0:
@@ -967,7 +1046,10 @@ class STTService(AIService):
         """Mute or unmute transcription."""
         self._muted = frame.mute
         logger.debug(f"STT service {'muted' if frame.mute else 'unmuted'}")
-        if frame.mute:
+        if self._idle_parker is not None:
+            # Audio queued before the mute is still sent, then the stream restarts.
+            self._idle_parker.on_mute(frame.mute)
+        elif frame.mute:
             # Audio is dropped while muted, so the audio after unmuting must
             # not start with the end of the audio before.
             await self._send_resampler.reset()
@@ -1060,6 +1142,10 @@ class STTService(AIService):
         is received.
         """
         logger.debug(f"{self} requesting to reconnect!")
+        if self._idle_parker is not None:
+            # Idle parking owns the connection, so it makes the reconnect.
+            self._idle_parker.request_reconnect()
+            return
         if self._can_reconnect:
             await self._reconnect()
         else:
@@ -1113,6 +1199,56 @@ class STTService(AIService):
             silence: Silent 16-bit mono PCM audio bytes.
         """
         raise NotImplementedError("Subclasses must override _send_keepalive")
+
+    # ------------------------------------------------------------------
+    # Idle parking (see STTIdleParkingParams)
+    # ------------------------------------------------------------------
+
+    @property
+    def supports_idle_parking(self) -> bool:
+        """Whether the service can close its connection while idle and reopen it.
+
+        A service that supports it implements :meth:`_park_connection` and
+        :meth:`_wake_connection`, and :meth:`_is_user_turn_open` if the
+        provider tracks turns.
+
+        Returns:
+            False by default.
+        """
+        return False
+
+    def _is_idle_parking_on(self) -> bool:
+        """Whether idle parking sends the audio, through its queue.
+
+        A service that finalizes speech on ``VADUserStoppedSpeakingFrame``
+        skips it while this is True: :meth:`_finalize_held_speech` finalizes
+        once the audio queued before the frame is sent.
+        """
+        return self._idle_parker is not None
+
+    def _is_user_turn_open(self) -> bool:
+        """Whether the provider has a user turn in progress, which keeps the connection open."""
+        return False
+
+    async def _park_connection(self):
+        """Close the provider connection while idle."""
+        pass
+
+    async def _wake_connection(self):
+        """Open the provider connection, ready for audio, or raise if it can't be opened."""
+        pass
+
+    async def _close_turn_on_park(self):
+        """End a provider turn that parking closed the connection in the middle of."""
+        pass
+
+    async def _finalize_held_speech(self):
+        """Finalize speech after its audio, while idle parking is on.
+
+        Called once the audio queued before a ``VADUserStoppedSpeakingFrame``
+        is sent, for services that finalize on that frame.
+        """
+        pass
 
 
 class SegmentedSTTService(STTService):
@@ -1478,6 +1614,16 @@ class WebsocketSTTService(STTService, WebsocketService):
     def _is_keepalive_ready(self) -> bool:
         """Check if the websocket is open and ready for keepalive."""
         return self._websocket is not None and self._websocket.state is State.OPEN
+
+    async def _park_connection(self):
+        """Close the websocket while idle."""
+        await self._disconnect()
+
+    async def _wake_connection(self):
+        """Open the websocket, raising if it doesn't open."""
+        await self._connect()
+        if not self._is_keepalive_ready():
+            raise ConnectionError(f"{self}: websocket did not open")
 
     async def _send_keepalive(self, silence: bytes):
         """Send silent audio over the websocket to keep the connection alive.

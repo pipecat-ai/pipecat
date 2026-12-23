@@ -30,6 +30,7 @@ from pipecat.frames.frames import (
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     StartFrame,
+    STTMuteFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
     TranscriptionSpeaker,
@@ -50,8 +51,10 @@ from pipecat.services.soniox.stt import (
     END_TOKEN,
     FINALIZED_TOKEN,
     SonioxSTTService,
+    SonioxSTTSettings,
     language_to_soniox_language,
 )
+from pipecat.services.stt_idle_parking import STTIdleParkingParams
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
@@ -1271,3 +1274,53 @@ async def test_a_failed_config_send_aborts_the_connection(soniox):
 
     assert "Unable to connect to Soniox: send failed" in run.errors[0].error
     soniox.connections[0].transport.abort.assert_called()
+
+
+def _parking_service() -> SonioxSTTService:
+    return _service(
+        vad_force_turn_endpoint=False,
+        settings=SonioxSTTSettings(enable_agent_text_input=False),
+        idle_parking=STTIdleParkingParams(mute_secs=0.01, wake_on_bot_stopped_speaking=False),
+    )
+
+
+@pytest.mark.asyncio
+async def test_mute_park_closes_the_turn_when_the_session_ends_it(soniox):
+    async with _running(_parking_service()) as run:
+        await run.send(VADUserStartedSpeakingFrame(), STTMuteFrame(mute=True))
+        # Parking ends the session with an empty message; Soniox then finishes it.
+        await _wait_until(lambda: "" in soniox.connection.sent)
+        soniox.connection.reply(tokens=[], finished=True)
+        await run.wait_for(ProposedUserStoppedSpeakingFrame)
+        await _wait_until(lambda: soniox.connection.closed)
+
+    assert run.turn_frames().count(ProposedUserStoppedSpeakingFrame) == 1
+
+
+@pytest.mark.asyncio
+async def test_mute_park_closes_the_turn_when_the_session_does_not_end_in_time(soniox):
+    async with _running(_parking_service()) as run:
+        await run.send(VADUserStartedSpeakingFrame(), STTMuteFrame(mute=True))
+        # Soniox never finishes the session, so parking gives up waiting.
+        await _wait_until(lambda: run.of(ProposedUserStoppedSpeakingFrame), timeout=4.0)
+
+    assert soniox.connection.closed
+    assert run.turn_frames().count(ProposedUserStoppedSpeakingFrame) == 1
+
+
+@pytest.mark.asyncio
+async def test_idle_park_keeps_a_turn_opened_while_the_session_ends(soniox):
+    service = _service(
+        vad_force_turn_endpoint=False,
+        settings=SonioxSTTSettings(enable_agent_text_input=False),
+        idle_parking=STTIdleParkingParams(listening_secs=0.05, wake_on_bot_stopped_speaking=False),
+    )
+    async with _running(service) as run:
+        ending = soniox.connection
+        await _wait_until(lambda: "" in ending.sent)  # parking ends the idle session
+        await run.send(VADUserStartedSpeakingFrame())  # new speech, for the next session
+        await run.wait_for(ProposedUserStartedSpeakingFrame)
+        ending.reply(tokens=[], finished=True)
+        await _wait_until(lambda: len(soniox.connections) == 2)  # woken for the speech
+
+    assert run.turn_frames() == [VADUserStartedSpeakingFrame, ProposedUserStartedSpeakingFrame]
