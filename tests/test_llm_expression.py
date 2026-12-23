@@ -73,7 +73,7 @@ async def test_the_tts_expression_is_taught_after_the_prompt():
 
     up = await _send_up(llm, _metadata(CALM_HAPPY))
 
-    assert llm._settings.system_instruction == f"APP\n\n{expression_instructions(CALM_HAPPY)}"
+    assert llm.settings.system_instruction == f"APP\n\n{expression_instructions(CALM_HAPPY)}"
     assert [f for f in up if isinstance(f, TTSMetadataFrame)]
 
 
@@ -83,7 +83,7 @@ async def test_nothing_is_taught_without_expressive_conversation():
 
     await _send_up(llm, _metadata(CALM_HAPPY), params=None)
 
-    assert llm._settings.system_instruction == "APP"
+    assert llm.settings.system_instruction == "APP"
 
 
 @pytest.mark.asyncio
@@ -92,7 +92,7 @@ async def test_the_latest_tts_replaces_what_is_taught():
 
     await _send_up(llm, _metadata(CALM_HAPPY), _metadata(LAUGHTER))
 
-    assert llm._settings.system_instruction == f"APP\n\n{expression_instructions(LAUGHTER)}"
+    assert llm.settings.system_instruction == f"APP\n\n{expression_instructions(LAUGHTER)}"
 
 
 @pytest.mark.asyncio
@@ -101,7 +101,7 @@ async def test_a_tts_that_performs_nothing_is_taught_nothing():
 
     await _send_up(llm, _metadata(CALM_HAPPY), _metadata(None))
 
-    assert llm._settings.system_instruction == "APP"
+    assert llm.settings.system_instruction == "APP"
 
 
 @pytest.mark.asyncio
@@ -111,7 +111,7 @@ async def test_the_policy_shapes_what_is_taught():
 
     await _send_up(llm, _metadata(CALM_HAPPY), params=_expressive(policy))
 
-    assert llm._settings.system_instruction == (
+    assert llm.settings.system_instruction == (
         f"APP\n\n{expression_instructions(CALM_HAPPY, policy)}"
     )
 
@@ -130,8 +130,8 @@ async def test_every_llm_in_a_switcher_is_taught_the_policy():
     )
 
     taught = f"APP\n\n{expression_instructions(CALM_HAPPY, policy)}"
-    assert first._settings.system_instruction == taught
-    assert second._settings.system_instruction == taught
+    assert first.settings.system_instruction == taught
+    assert second.settings.system_instruction == taught
 
 
 async def _policy_warnings(policy: ExpressionPolicy, *metadata: TTSMetadataFrame) -> list[str]:
@@ -205,7 +205,7 @@ async def test_the_perception_upstream_is_taught_with_the_tts_expression():
     )
     await _send_up(llm, _metadata(CALM_HAPPY))
 
-    assert llm._settings.system_instruction == (
+    assert llm.settings.system_instruction == (
         f"APP\n\n{expression_instructions(CALM_HAPPY, perception=TONE)}"
     )
 
@@ -227,7 +227,7 @@ async def test_perception_without_tts_expression_is_taught_without_presets_or_wa
     finally:
         logger.remove(handler_id)
 
-    assert llm._settings.system_instruction == (
+    assert llm.settings.system_instruction == (
         f"APP\n\n{expression_instructions(None, perception=TONE)}\n\nApologize once."
     )
     assert not [w for w in warnings if "expression policy" in w]
@@ -249,7 +249,7 @@ async def test_an_llm_that_filters_incomplete_turns_is_told_a_reading_doesnt_dec
     config = UserTurnCompletionConfig()
     completion = config.completion_instructions
     note = perception_turn_completion_instructions(*config.markers)
-    assert llm._settings.system_instruction == (
+    assert llm.settings.system_instruction == (
         f"APP\n\n{expression_instructions(None, perception=TONE)}\n\n{completion}\n\n{note}"
     )
 
@@ -266,7 +266,7 @@ async def test_an_llm_that_filters_incomplete_turns_without_perception_gets_no_r
         pipeline_params=EXPRESSIVE,
     )
 
-    assert llm._settings.system_instruction == (
+    assert llm.settings.system_instruction == (
         f"APP\n\n{UserTurnCompletionConfig().completion_instructions}"
     )
 
@@ -279,7 +279,7 @@ async def test_perception_is_not_taught_without_expressive_conversation():
         llm, frames_to_send=[PerceptionMetadataFrame(service_name="tone", perception=TONE)]
     )
 
-    assert llm._settings.system_instruction == "APP"
+    assert llm.settings.system_instruction == "APP"
 
 
 @pytest.mark.asyncio
@@ -294,8 +294,8 @@ async def test_every_llm_in_a_switcher_is_taught_the_perception():
     )
 
     taught = f"APP\n\n{expression_instructions(None, perception=TONE)}"
-    assert first._settings.system_instruction == taught
-    assert second._settings.system_instruction == taught
+    assert first.settings.system_instruction == taught
+    assert second.settings.system_instruction == taught
 
 
 TAGGER = ExpressionMetadataFrame(service_name="tagger")
@@ -320,7 +320,7 @@ async def test_a_tagger_after_the_llm_leaves_it_taught_no_tags():
         logger.remove(handler_id)
 
     # The tagger follows the policy's presets; the LLM keeps the developer's own lines.
-    assert llm._settings.system_instruction == (
+    assert llm.settings.system_instruction == (
         f"APP\n\n{expression_instructions(None, perception=TONE)}\n\nApologize once."
     )
     assert not [w for w in warnings if "expression policy" in w]
@@ -333,7 +333,7 @@ async def test_a_tagger_announced_after_the_tts_unteaches_its_tags():
 
     await _send_up(llm, _metadata(CALM_HAPPY), TAGGER)
 
-    assert llm._settings.system_instruction == "APP"
+    assert llm.settings.system_instruction == "APP"
 
 
 @pytest.mark.asyncio
@@ -344,7 +344,7 @@ async def test_an_llm_before_a_tagger_without_a_reading_is_given_no_guidance():
     await _send_up(llm, TAGGER, _metadata(CALM_HAPPY), params=_expressive(policy))
 
     # With no tags to write and no reading to act on, the LLM has no part to play.
-    assert llm._settings.system_instruction == "APP"
+    assert llm.settings.system_instruction == "APP"
 
 
 @pytest.mark.asyncio
@@ -359,5 +359,5 @@ async def test_every_llm_in_a_switcher_learns_of_the_tagger():
         pipeline_params=EXPRESSIVE,
     )
 
-    assert first._settings.system_instruction == "APP"
-    assert second._settings.system_instruction == "APP"
+    assert first.settings.system_instruction == "APP"
+    assert second.settings.system_instruction == "APP"

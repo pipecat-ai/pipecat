@@ -10,27 +10,25 @@ The Messages API methods have no parameters for them, so the service carries
 them in ``extra_body``, which the SDK merges into the request JSON as-is.
 """
 
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
 
 import pytest
 
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.anthropic.llm import AnthropicLLMService
+from tests.anthropic_llm_helpers import FakeAnthropicClient
 
 
 async def _request_kwargs(**settings: Any) -> dict[str, Any]:
     """Return the kwargs run_inference sends for a service with these settings."""
+    client = FakeAnthropicClient()
     service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(**settings)
+        api_key="test-key", settings=AnthropicLLMService.Settings(**settings), client=client
     )
-    service._client = AsyncMock()
-    service._client.beta.messages.create.return_value = SimpleNamespace(content=[])
 
     await service.run_inference(LLMContext(messages=[{"role": "user", "content": "hi"}]))
 
-    return service._client.beta.messages.create.call_args.kwargs
+    return client.requests[0]
 
 
 @pytest.mark.asyncio

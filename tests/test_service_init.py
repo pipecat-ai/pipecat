@@ -34,7 +34,10 @@ new services are covered automatically with no per-service maintenance.
 import importlib
 import inspect
 import pkgutil
+from contextlib import ExitStack
 from dataclasses import fields
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -92,25 +95,90 @@ assert ALL_SETTINGS_CLASSES, "No settings classes discovered"
 # ---------------------------------------------------------------------------
 
 
-def _try_instantiate(cls):
+def _try_instantiate(cls, **overrides):
     """Try to instantiate a service with dummy values for required args.
 
     Inspects the __init__ signature and passes "test" for every required
     keyword-only parameter.  Services that need non-string required args
     or fail for other reasons will raise and be skipped by the test.
+    ``overrides`` are passed as given.
     """
     sig = inspect.signature(cls.__init__)
-    kwargs = {}
+    kwargs = dict(overrides)
     for name, param in sig.parameters.items():
         if name == "self":
             continue
         if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
             continue
-        if param.default is not param.empty:
+        if param.default is not param.empty or name in kwargs:
             continue
         # Required parameter — pass a dummy string
         kwargs[name] = "test"
     return cls(**kwargs)
+
+
+# Services that load models or files in their constructor.  Each entry, keyed
+# by "module.QualName", holds the patches that keep construction offline and the
+# constructor kwargs that make it succeed.  The real settings checks still run.
+_OFFLINE_SERVICES = {
+    "pipecat.services.kokoro.tts.KokoroTTSService": (
+        [
+            patch(
+                "pipecat.services.kokoro.tts.Kokoro",
+                return_value=SimpleNamespace(voices={"af_heart"}),
+            ),
+        ],
+        # Existing files, so nothing is downloaded.
+        lambda cls: {
+            "settings": cls.Settings(voice="af_heart"),
+            "model_path": __file__,
+            "voices_path": __file__,
+        },
+    ),
+    "pipecat.services.moonshine.stt.MoonshineSTTService": (
+        [
+            patch("pipecat.services.moonshine.stt.get_model_for_language", return_value=("", 0)),
+            patch("pipecat.services.moonshine.stt.Transcriber"),
+        ],
+        lambda cls: {},
+    ),
+    "pipecat.services.whisper.stt.WhisperSTTService": (
+        [
+            patch(
+                "pipecat.services.whisper.stt.WhisperModel",
+                return_value=SimpleNamespace(supported_languages=["en"]),
+            )
+        ],
+        lambda cls: {},
+    ),
+    "pipecat.services.moondream.vision.MoondreamService": (
+        [patch("pipecat.services.moondream.vision.load_model", return_value=object())],
+        lambda cls: {},
+    ),
+    "pipecat.services.funasr.stt.FunASRSTTService": (
+        [patch("pipecat.services.funasr.stt.AutoModel")],
+        lambda cls: {},
+    ),
+    "pipecat.services.pocket_tts.tts.PocketTTSService": (
+        [patch("pipecat.services.pocket_tts.tts.TTSModel.load_model")],
+        lambda cls: {},
+    ),
+}
+
+
+def _instantiate(cls):
+    """Instantiate a service, offline where it needs a stub, else skip if it can't be built."""
+    key = f"{cls.__module__}.{cls.__qualname__}"
+    patches, kwargs = _OFFLINE_SERVICES.get(key, ([], lambda cls: {}))
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        try:
+            return _try_instantiate(cls, **kwargs(cls))
+        except Exception:
+            if key in _OFFLINE_SERVICES:
+                raise
+            pytest.skip("Cannot instantiate with dummy args (needs real args or credentials)")
 
 
 def _concrete_service_classes():
@@ -165,21 +233,18 @@ def test_delta_defaults_are_not_given(settings_cls):
 
 @pytest.mark.parametrize("service_cls", ALL_SERVICE_CLASSES, ids=lambda c: c.__qualname__)
 def test_service_settings_complete(service_cls):
-    """After construction, _settings must have no NOT_GIVEN values.
+    """After construction, settings must have no NOT_GIVEN values.
 
     This is what validate_complete() checks in start().  Catching it
     here means we don't need a running pipeline to find missing defaults.
     """
-    try:
-        svc = _try_instantiate(service_cls)
-    except Exception:
-        pytest.skip("Cannot instantiate with dummy args (needs real args or credentials)")
-    if not hasattr(svc, "_settings"):
-        pytest.skip("Service has no _settings")
-    for f in fields(svc._settings):
+    svc = _instantiate(service_cls)
+    if not hasattr(svc, "settings"):
+        pytest.skip("Service has no settings")
+    for f in fields(svc.settings):
         if f.name == "extra":
             continue
-        val = getattr(svc._settings, f.name)
+        val = getattr(svc.settings, f.name)
         assert is_given(val), (
-            f"{service_cls.__qualname__}._settings.{f.name} is NOT_GIVEN after construction"
+            f"{service_cls.__qualname__}.settings.{f.name} is NOT_GIVEN after construction"
         )

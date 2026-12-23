@@ -12,11 +12,10 @@ from loguru import logger
 
 from pipecat.audio.filters.aic_filter import AICFilter
 from pipecat.audio.vad.aic_quail_vad import AICQuailVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.observers.aic_tyto_observer import AICTytoObserver
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -27,10 +26,7 @@ from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.livekit.transport import LiveKitParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -96,10 +92,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, aic_fi
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         observers=[tyto],
     )
@@ -133,37 +125,10 @@ async def bot(runner_args: RunnerArguments):
         enhancement_level=0.8,
     )
 
-    # We use lambdas to defer transport parameter creation until the transport
-    # type is selected at runtime.
-    transport_params = {
-        "eval": lambda: EvalTransportParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            audio_in_filter=aic_filter,
-        ),
-        "daily": lambda: DailyParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            audio_in_filter=aic_filter,
-        ),
-        "livekit": lambda: LiveKitParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            audio_in_filter=aic_filter,
-        ),
-        "twilio": lambda: FastAPIWebsocketParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            audio_in_filter=aic_filter,
-        ),
-        "webrtc": lambda: TransportParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            audio_in_filter=aic_filter,
-        ),
-    }
-
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(
+        runner_args,
+        audio_in_filter=aic_filter,
+    )
     await run_bot(transport, runner_args, aic_filter)
 
 

@@ -10,7 +10,6 @@ from dotenv import load_dotenv
 from loguru import logger
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import Frame, InterimTranscriptionFrame, TranscriptionFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
@@ -19,10 +18,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.gladia.stt import GladiaSTTService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.livekit.transport import LiveKitParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -41,29 +37,13 @@ class TranscriptionLogger(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(audio_in_enabled=True),
-    "livekit": lambda: LiveKitParams(audio_in_enabled=True),
-    "twilio": lambda: FastAPIWebsocketParams(audio_in_enabled=True),
-    "webrtc": lambda: TransportParams(audio_in_enabled=True),
-}
-
-
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    region = os.getenv("GLADIA_REGION", "us-west")
-    assert region in ("us-west", "eu-west"), f"Invalid GLADIA_REGION: {region}"
-
     stt = GladiaSTTService(
         api_key=os.environ["GLADIA_API_KEY"],
-        region=region,
+        # US accounts use https://us.api.gladia.io/v2/live
+        url=os.getenv("GLADIA_URL", "https://eu.api.gladia.io/v2/live"),
         # settings=GladiaSTTSettings(
         #     language_config=LanguageConfig(
         #         languages=[Language.FR],
@@ -97,7 +77,11 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(
+        runner_args,
+        audio_in_enabled=True,
+        audio_out_enabled=False,
+    )
     await run_bot(transport, runner_args)
 
 

@@ -16,7 +16,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-install-project --no-dev
 
 # Copy the application code
-{% if 'daily_pstn_dialin' in transports or 'daily_pstn_dialout' in transports or 'twilio_daily_sip_dialin' in transports or 'twilio_daily_sip_dialout' in transports %}
+{% if 'daily_pstn_dialout' in transports %}
 COPY ./server_utils.py server_utils.py
 {% endif %}
 COPY ./bot.py bot.py

@@ -12,7 +12,6 @@ Plivo's TTS model.
 
 import json
 import re
-import time
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from typing import Any
@@ -227,8 +226,6 @@ class PlivoTTSService(WebsocketTTSService):
         # The contexts opened on this connection. A context takes its settings from the text that
         # opens it, so only that first text carries them.
         self._opened_contexts: set[str] = set()
-        # A refused handshake's Retry-After: a text starts no handshake before this monotonic time.
-        self._connect_not_before = 0.0
         self._receive_task = None
 
     def can_generate_metrics(self) -> bool:
@@ -314,9 +311,6 @@ class PlivoTTSService(WebsocketTTSService):
                 # A refused handshake carries its reason in its body.
                 if e.response.body:
                     error += f": {e.response.body.decode(errors='replace')}"
-                retry_after = e.response.headers.get("Retry-After", "")
-                if retry_after.isdigit():
-                    self._connect_not_before = time.monotonic() + int(retry_after)
             await self.push_error(error_msg=f"Error connecting to Plivo: {error}", exception=e)
             await self._call_event_handler("on_connection_error", error)
 
@@ -441,9 +435,9 @@ class PlivoTTSService(WebsocketTTSService):
         Yields:
             Frame: None once the text is sent; audio arrives on the receive task.
         """
-        # A refused handshake's Retry-After asks for no other handshake before its time.
+        # While failed handshakes hold back another, the text goes unsent without one.
         closed = not self._websocket or self._websocket.state is State.CLOSED
-        if closed and time.monotonic() >= self._connect_not_before:
+        if closed and not self._connect_held_back:
             await self._connect()
 
         # Text outside a turn is a context of its own, so its message finishes it.
