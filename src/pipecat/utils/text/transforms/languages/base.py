@@ -742,14 +742,28 @@ class SpokenLanguage:
 
     # Ordinals
 
+    def precedes_noun(self, following: str | None) -> bool:
+        """Whether an ordinal is said before its noun, given the word after it.
+
+        Any word counts as one; a language that shortens an ordinal before its noun
+        overrides this to leave out the words that aren't ("1.º de mayo").
+
+        Args:
+            following: The word right after the ordinal, or ``None``.
+
+        Returns:
+            What :meth:`say_ordinal` is given as *before_noun*.
+        """
+        return following is not None
+
     def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
         """Say an ordinal ("third").
 
         Args:
             n: The number.
             gender: The gender its mark shows, or ``None``.
-            before_noun: Whether a word follows it, as in "3rd place", where some
-                languages shorten it ("tercer puesto").
+            before_noun: Whether its noun follows it, as in "3rd place", where some
+                languages shorten it ("tercer puesto"). See :meth:`precedes_noun`.
 
         Returns:
             The ordinal, from num2words for the language.

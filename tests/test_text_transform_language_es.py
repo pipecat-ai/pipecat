@@ -220,7 +220,16 @@ CASES = {
     ],
     "expand_ordinals": [
         (Language.ES, "Vive en el 1.º piso", "Vive en el primer piso"),
+        (Language.ES, "Vive en el 3.er piso", "Vive en el tercer piso"),
+        (Language.ES_MX, "Vive en el 1er piso", "Vive en el primer piso"),
         (Language.ES, "Llegó 1.º", "Llegó primero"),
+        # Shortened only before its noun.
+        (Language.ES, "El 1.º de mayo", "El primero de mayo"),
+        (Language.ES, "Quedó 3.º y ganó", "Quedó tercero y ganó"),
+        (Language.ES, "Quedó 3.º ayer", "Quedó tercero ayer"),
+        (Language.ES, "Vive en el 11.º piso", "Vive en el undécimo piso"),
+        (Language.ES, "La 12.ª edición", "La duodécima edición"),
+        (Language.ES, "El 111.º aniversario", "El centésimo undécimo aniversario"),
         (Language.ES, "Es la 3.ª vez", "Es la tercera vez"),
         (Language.ES, "La 21.ª edición", "La vigésima primera edición"),
     ],

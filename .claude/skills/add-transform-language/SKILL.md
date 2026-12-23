@@ -67,7 +67,7 @@ Override a method only where the language differs from the base class's default.
 | A range of percentages said whole, the percent word once | `say_percent_range` |
 | Amounts with scale words ("2 millones") | `say_scaled_amount` |
 | Word order of a percentage, the percent word first | `say_percent` |
-| Ordinals that agree, or shorten before a noun | `say_ordinal` |
+| Ordinals that agree, or shorten before a noun | `say_ordinal`, and `precedes_noun` for the words after an ordinal that aren't its noun |
 | A reading the language isn't sure of without a cue: "5m" before "users", a number after "version", an ordinal mark not before one of the nouns ordinals are written with | `is_sure`, given what was written, the word before and after, and any suffix; answer `False` only where a reading is likely wrong, citing the source of the cue |
 | Unit abbreviations of the language's own ("seg" for seconds) | `unit_abbreviations` |
 | "m", "g", "l" or "V" isn't a word of the language, so it may follow a space ("5 V") | `spaced_units` |

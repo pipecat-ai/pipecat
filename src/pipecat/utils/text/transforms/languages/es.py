@@ -102,6 +102,18 @@ _SINGULAR_SCALES = {"millones": "millón", "billones": "billón"}
 # Said without a number when the amount is one ("$1 mil" is "mil dólares").
 _SCALES_WITHOUT_ONE = frozenset({"mil"})
 
+# The words that often follow an ordinal without being its noun ("1.º de mayo", "quedó
+# 3.º y ganó"), before which it keeps its full form.
+_NOT_ORDINAL_NOUNS = frozenset(
+    {
+        "a", "al", "ante", "con", "contra", "de", "del", "desde", "en", "entre", "hasta",
+        "para", "por", "sin", "sobre", "tras", "e", "ni", "o", "u", "y", "pero", "aunque",
+        "como", "cuando", "donde", "porque", "que", "si", "el", "la", "los", "las", "se",
+        "es", "era", "fue", "está", "ahora", "antes", "aún", "ayer", "después", "hoy", "luego",
+        "mañana", "más", "muy", "no", "también", "todavía", "ya",
+    }
+)  # fmt: skip
+
 _MONTH_NAMES = (
     "enero",
     "febrero",
@@ -218,6 +230,8 @@ class Spanish(SpokenLanguage):
     ordinal_marks = {
         "º": Gender.MASCULINE,
         ".º": Gender.MASCULINE,
+        "er": Gender.MASCULINE,
+        ".er": Gender.MASCULINE,
         "ª": Gender.FEMININE,
         ".ª": Gender.FEMININE,
     }
@@ -308,9 +322,15 @@ class Spanish(SpokenLanguage):
             return f"{hours} en punto"
         return f"{hours} y {self.cardinal(minute)}"
 
+    def precedes_noun(self, following: str | None) -> bool:
+        """Whether the word after an ordinal is its noun ("1.º piso", not "1.º de mayo")."""
+        return following is not None and following.lower() not in _NOT_ORDINAL_NOUNS
+
     def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
         """Say an ordinal in agreement with its mark ("tercera", "primer piso")."""
         words = num2words(n, lang="es", to="ordinal")
+        # num2words misspells these two ("décimoprimero", "décimosegundo").
+        words = words.replace("décimoprimero", "undécimo").replace("décimosegundo", "duodécimo")
         if gender is Gender.FEMININE:
             # Every word agrees: "vigésima primera".
             return re.sub(r"o\b", "a", words)
