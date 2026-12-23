@@ -388,6 +388,8 @@ class AssemblyAITTSService(WebsocketTTSService):
             if self._websocket and self._websocket.state is State.OPEN:
                 return
 
+            # The last session may have ended without a disconnect to reset it.
+            self._reset_session_state()
             url = self._build_websocket_url()
             logger.debug(f"{self}: connecting to {url}")
             headers = {
