@@ -221,6 +221,8 @@ class Spanish(SpokenLanguage):
         Unit.SECOND: _masculine("segundo", "segundos"),
         Unit.DEGREE: _masculine("grado", "grados"),
     }
+    # Spanish writes a space before these too ("200 g", "1,75 m").
+    spaced_units = frozenset({Unit.METER, Unit.GRAM, Unit.LITER})
     per = "por"
     temperature_scales = {
         TemperatureScale.CELSIUS: "Celsius",
