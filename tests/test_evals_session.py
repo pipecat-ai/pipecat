@@ -28,12 +28,11 @@ import tempfile
 import time
 import unittest
 import warnings
-from collections import deque
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from http import HTTPStatus
 from pathlib import Path
-from types import SimpleNamespace
+from typing import cast
 from unittest.mock import patch
 
 import websockets
@@ -45,18 +44,13 @@ from pipecat.evals.client import (
     HARNESS_ERROR_EVENT,
     EvalClient,
     EvalClientParams,
-    _BotFrameSink,
-    _BotSegmentTranscribedFrame,
-    _BotSegmentTranscriptionFrame,
-    _BotSpeechGate,
-    _PersonaTurnRelay,
-    _tag_bot_segments,
 )
 from pipecat.evals.events import EvalBotEndedError, EvalEventStream, EvalHarnessError
 from pipecat.evals.matcher import ExpectationMatcher
 from pipecat.evals.persona import EvalPersona
 from pipecat.evals.results import EvalAssertionFailure, EvalScriptResult, EvalTrace
 from pipecat.evals.scenario import (
+    EvalClientFunction,
     EvalExpectation,
     EvalFunctionCall,
     EvalScriptScenario,
@@ -69,6 +63,7 @@ from pipecat.evals.serializer import EVAL_CANCEL_MESSAGE_TYPE, EVAL_CONFIGURE_ME
 from pipecat.evals.tts import CachingTTSService
 from pipecat.expressive.perception import PerceptionSignal
 from pipecat.frames.frames import (
+    DataFrame,
     ErrorFrame,
     Frame,
     FunctionCallInProgressFrame,
@@ -79,7 +74,9 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    MetricsFrame,
     OutputTransportMessageUrgentFrame,
+    StartFrame,
     TextType,
     TranscriptionFrame,
     TranscriptionSpeaker,
@@ -93,25 +90,26 @@ from pipecat.frames.frames import (
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.llm_service import LLMService
+from pipecat.services.settings import LLMSettings
 from pipecat.services.stt_service import SegmentedSTTService, STTService
 from pipecat.services.tts_service import TTSService
-from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.turns.user_stop import (
     LLMTurnCompletionUserTurnStopStrategy,
     SpeechTimeoutUserTurnStopStrategy,
 )
-from pipecat.turns.user_turn_strategies import FilterIncompleteUserTurnStrategies
-from pipecat.utils.asyncio.task_manager import TaskManager
-from tests.frame_processor_helpers import frame_processor_setup
+from pipecat.turns.user_turn_strategies import (
+    FilterIncompleteUserTurnStrategies,
+    UserTurnStrategies,
+)
 
 
 def _rtvi(msg_type: str, data: dict | None = None) -> str:
@@ -217,29 +215,252 @@ async def _sent_by(client: EvalClient, send: Callable[[], Awaitable] | None = No
 
 
 class _RecordingAggregator(LLMUserAggregator):
-    """A bot-turn aggregator that records the params it was built with and its turn's resets."""
+    """A bot-turn aggregator recording the params it was built with, its resets and its transcripts."""
 
     def __init__(self, context: LLMContext, *, params: LLMUserAggregatorParams):
         super().__init__(context, params=params)
         self.built_with = params
         self.resets = 0
+        self.transcripts: list[TranscriptionFrame] = []
 
     async def reset(self):
         self.resets += 1
         await super().reset()
 
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        if isinstance(frame, TranscriptionFrame):
+            self.transcripts.append(frame)
+        await super().process_frame(frame, direction)
+
 
 @contextmanager
-def _bot_turn_aggregators() -> Iterator[list[_RecordingAggregator]]:
-    """Record the aggregators that the clients started in the block build for the bot's turns."""
+def _bot_turn_aggregators(
+    user_turn_strategies: UserTurnStrategies | None = None,
+) -> Iterator[list[_RecordingAggregator]]:
+    """Record the aggregators that the clients started in the block build for the bot's turns.
+
+    Args:
+        user_turn_strategies: Strategies to build them with instead of the client's.
+    """
     built: list[_RecordingAggregator] = []
 
     def aggregator(context: LLMContext, *, params: LLMUserAggregatorParams):
+        if user_turn_strategies is not None:
+            params = dataclasses.replace(params, user_turn_strategies=user_turn_strategies)
         built.append(_RecordingAggregator(context, params=params))
         return built[-1]
 
     with patch("pipecat.evals.client.LLMUserAggregator", aggregator):
         yield built
+
+
+@dataclasses.dataclass
+class _Settled(DataFrame):
+    """Sent after other frames: they have been handled once it arrives. Nothing drops it."""
+
+    interruptible: bool = dataclasses.field(default=False, init=False)
+
+
+async def _until(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    """Wait for ``condition`` to hold, failing the test if it doesn't within ``timeout``."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for the condition")
+        await asyncio.sleep(0.005)
+
+
+class _BotSTT(SegmentedSTTService):
+    """Transcribes each segment of the bot's speech as the script says, once released.
+
+    Each script entry is one segment's transcription frames, an empty list for
+    a segment with no words in it. It reports no transcription latency, so a
+    turn's speech timeout is the strategy's own.
+    """
+
+    def __init__(self, *script: list[TranscriptionFrame], released: bool = True):
+        super().__init__(ttfs_p99_latency=0.0)
+        self.script = list(script)
+        self.released = asyncio.Event()
+        if released:
+            self.released.set()
+
+    async def run_stt(self, audio: bytes):
+        await self.released.wait()
+        for frame in self.script.pop(0):
+            yield frame
+
+
+def _transcript(text: str, **kwargs) -> TranscriptionFrame:
+    return TranscriptionFrame(text=text, user_id="bot", timestamp="t", **kwargs)
+
+
+def _bot_audio() -> InputAudioRawFrame:
+    """A chunk of the bot's audio, as the client receives it."""
+    return InputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=16000, num_channels=1)
+
+
+class _PersonaLLM(LLMService):
+    """A persona LLM that records what reaches it from the sink and answers nothing."""
+
+    def __init__(self):
+        super().__init__(settings=LLMSettings(model="stand-in"))
+        self.frames: list[Frame] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            self.frames.append(frame)
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+
+
+class _RunningClient:
+    """An eval client running against a stand-in bot connection.
+
+    The test speaks for the bot at the client's input, for the VAD of the
+    aggregator that cuts the bot's speech into turns, and for the persona's
+    LLM, and reads what reached the persona's LLM and the bot.
+    """
+
+    def __init__(
+        self,
+        client: EvalClient,
+        trace: EvalTrace,
+        connection: _FakeBotConnection,
+        aggregators: list[_RecordingAggregator],
+        persona: EvalPersona | None,
+    ):
+        self.client = client
+        self.trace = trace
+        self.connection = connection
+        self._aggregators = aggregators
+        self.persona = persona
+
+    @property
+    def persona_llm(self) -> _PersonaLLM:
+        """The persona's LLM (a simulation)."""
+        assert self.persona is not None
+        return cast(_PersonaLLM, self.persona.llm)
+
+    @property
+    def aggregator(self) -> _RecordingAggregator:
+        """The aggregator that cuts the bot's transcribed speech into turns (audio mode)."""
+        [aggregator] = self._aggregators
+        return aggregator
+
+    @property
+    def reached_bot(self) -> list[Frame]:
+        """The frames that reached the client's output since the client started, but metrics."""
+        return [
+            f
+            for f in self.connection.output().frames
+            if not isinstance(f, (_Settled, MetricsFrame))
+        ]
+
+    @property
+    def reached_persona(self) -> list[Frame]:
+        """The frames that reached the persona's LLM since the client started."""
+        return [f for f in self.persona_llm.frames if not isinstance(f, _Settled)]
+
+    @property
+    def reached_bot_side(self) -> list[Frame]:
+        """The frames that went upstream out of the client's input since the client started."""
+        return [f for f in self.connection.input().frames if not isinstance(f, _Settled)]
+
+    async def bot_sends(self, *frames: Frame) -> None:
+        """Push frames in from the bot's side, one at a time, each handled before the next."""
+        for frame in frames:
+            await self.connection.input().push_frame(frame)
+            await self.settle()
+
+    async def bot_speaks(self) -> None:
+        """One segment of the bot's speech: its audio, then the VAD hearing it start and stop."""
+        await self.bot_sends(
+            _bot_audio(), VADUserStartedSpeakingFrame(), VADUserStoppedSpeakingFrame()
+        )
+
+    async def vad_hears_start(self) -> None:
+        """The aggregator's VAD hears the bot start a segment."""
+        await self.aggregator.push_frame(VADUserStartedSpeakingFrame(), FrameDirection.UPSTREAM)
+        await self.settle(FrameDirection.UPSTREAM)
+
+    async def vad_hears_stop(self) -> None:
+        """The aggregator's VAD hears the bot's segment end."""
+        await self.aggregator.push_frame(VADUserStoppedSpeakingFrame(), FrameDirection.UPSTREAM)
+        await self.settle(FrameDirection.UPSTREAM)
+
+    async def aggregator_pushes(self, *frames: Frame) -> None:
+        """Push frames downstream from the bot-turn aggregator, each handled before the next."""
+        for frame in frames:
+            await self.aggregator.push_frame(frame)
+            await self.settle()
+
+    async def persona_says(self, *frames: Frame, direction=FrameDirection.DOWNSTREAM) -> None:
+        """Push frames from the persona's LLM, each handled before the next."""
+        for frame in frames:
+            await self.persona_llm.push_frame(frame, direction)
+            await self.settle(direction)
+
+    async def settle(self, direction: FrameDirection = FrameDirection.DOWNSTREAM) -> None:
+        """Wait until the frames pushed so far in ``direction`` have gone through the pipeline."""
+        settled = _Settled()
+        if direction == FrameDirection.DOWNSTREAM:
+            await self.connection.input().push_frame(settled)
+            edge = self.connection.output()
+        else:
+            await self.connection.output().push_frame(settled, FrameDirection.UPSTREAM)
+            edge = self.connection.input()
+        await _until(lambda: any(f is settled for f in edge.frames))
+
+
+@asynccontextmanager
+async def _running_client(
+    stream: EvalEventStream,
+    *,
+    bot_stt: SegmentedSTTService | None = None,
+    persona: bool = False,
+    user_audio: bool = False,
+    user_turn_strategies: UserTurnStrategies | None = None,
+) -> AsyncIterator[_RunningClient]:
+    """Run an eval client against a stand-in bot connection, stopping it on the way out.
+
+    Args:
+        stream: Where the client reports the bot's events.
+        bot_stt: The STT for the bot's speech, for an audio run.
+        persona: Whether a persona answers the bot (a simulation).
+        user_audio: Whether the user's side speaks to the bot rather than sending text.
+        user_turn_strategies: Strategies for the bot-turn aggregator instead of the client's.
+    """
+    trace = EvalTrace()
+    caller = EvalPersona("A caller.", "A goal.", _PersonaLLM()) if persona else None
+    client = EvalClient(
+        "ws://localhost:0",
+        params=EvalClientParams(bot_audio=bot_stt is not None, user_audio=user_audio),
+        stream=stream,
+        trace=trace,
+        bot_stt=bot_stt,
+        persona=caller,
+    )
+    connection = _FakeBotConnection()
+    with (
+        patch("pipecat.evals.client.EvalClientTransport", lambda *a, **kw: connection),
+        _bot_turn_aggregators(user_turn_strategies) as aggregators,
+    ):
+        await client.start()
+    try:
+        await _until(lambda: any(isinstance(f, StartFrame) for f in connection.output().frames))
+        running = _RunningClient(client, trace, connection, aggregators, caller)
+        await running.settle()
+        connection.input().frames.clear()
+        connection.output().frames.clear()
+        if caller is not None:
+            running.persona_llm.frames.clear()
+        yield running
+    finally:
+        await client.stop()
+    if stream.harness_error is not None:
+        raise AssertionError(f"the client's pipeline failed: {stream.harness_error}")
 
 
 class TestRTVIMessagesToEvents(unittest.TestCase):
@@ -862,13 +1083,11 @@ class TestClosingBotTurn(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_closing_turn_ends_when_the_bot_stopped_speaking(self):
         turns = await self._closing_turns(
-            [
-                _bot_report("bot-started-speaking"),
-                VADUserStartedSpeakingFrame(),
-                TranscriptionFrame(text="Goodbye!", user_id="bot", timestamp="t"),
-                VADUserStoppedSpeakingFrame(),
-                _bot_report("bot-stopped-speaking"),
-            ]
+            _bot_report("bot-started-speaking"),
+            VADUserStartedSpeakingFrame(),
+            TranscriptionFrame(text="Goodbye!", user_id="bot", timestamp="t"),
+            VADUserStoppedSpeakingFrame(),
+            _bot_report("bot-stopped-speaking"),
         )
         # The completion gate ended the turn, not the stop timeout or the EndFrame.
         self.assertEqual(len(turns), 1)
@@ -876,50 +1095,53 @@ class TestClosingBotTurn(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_pause_between_sentences_does_not_end_the_closing_turn(self):
         turns = await self._closing_turns(
-            [
-                _bot_report("bot-started-speaking"),
-                VADUserStartedSpeakingFrame(),
-                TranscriptionFrame(
-                    text="Your table for two is booked.", user_id="bot", timestamp="t"
-                ),
-                VADUserStoppedSpeakingFrame(),
-                # Past the speech timeout, with the bot still speaking.
-                SleepFrame(sleep=0.3),
-                VADUserStartedSpeakingFrame(),
-                TranscriptionFrame(text="See you Friday at seven.", user_id="bot", timestamp="t"),
-                VADUserStoppedSpeakingFrame(),
-                SleepFrame(sleep=0.3),
-                _bot_report("bot-stopped-speaking"),
-            ]
+            _bot_report("bot-started-speaking"),
+            VADUserStartedSpeakingFrame(),
+            TranscriptionFrame(text="Your table for two is booked.", user_id="bot", timestamp="t"),
+            VADUserStoppedSpeakingFrame(),
+            # Past the speech timeout, with the bot still speaking.
+            0.3,
+            VADUserStartedSpeakingFrame(),
+            TranscriptionFrame(text="See you Friday at seven.", user_id="bot", timestamp="t"),
+            VADUserStoppedSpeakingFrame(),
+            0.3,
+            _bot_report("bot-stopped-speaking"),
         )
         self.assertEqual(len(turns), 1)
         strategy, text = turns[0]
         self.assertIsInstance(strategy, LLMTurnCompletionUserTurnStopStrategy)
         self.assertEqual(text, "Your table for two is booked. See you Friday at seven.")
 
-    async def _closing_turns(self, frames_to_send: list) -> list:
-        """The strategy and text of each turn the aggregator ends after the persona hung up."""
-        persona = _persona()
-        persona.hang_up()
+    async def _closing_turns(self, *steps: Frame | float) -> list:
+        """The strategy and text of each turn the aggregator ends after the persona hung up.
+
+        Args:
+            *steps: Frames from the bot's side, or seconds to let pass between them.
+        """
         # A speech timeout stands in for smart turn, hearing an end at every sentence.
         strategies = FilterIncompleteUserTurnStrategies(
             stop=[SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.1)]
         )
-        aggregator = LLMUserAggregator(
-            persona.context, params=LLMUserAggregatorParams(user_turn_strategies=strategies)
-        )
         turns = []
+        async with _running_client(
+            _stream(bot_audio=True),
+            bot_stt=_BotSTT(),
+            persona=True,
+            user_turn_strategies=strategies,
+        ) as bot:
+            await bot.client.hang_up()
 
-        @aggregator.event_handler("on_user_turn_stopped")
-        async def _on_user_turn_stopped(_aggregator, strategy, message):
-            turns.append((strategy, message.content))
+            @bot.aggregator.event_handler("on_user_turn_stopped")
+            async def _on_user_turn_stopped(_aggregator, strategy, message):
+                turns.append((strategy, message.content))
 
-        sink = _BotFrameSink(_stream(bot_audio=True), persona=persona)
-        await run_test(
-            Pipeline([aggregator, sink]),
+            for step in steps:
+                if isinstance(step, Frame):
+                    await bot.bot_sends(step)
+                else:
+                    await asyncio.sleep(step)
             # Well short of the controller's 5 s stop timeout.
-            frames_to_send=[*frames_to_send, SleepFrame(sleep=1.0)],
-        )
+            await _until(lambda: len(turns) > 0, timeout=2.0)
         return turns
 
 
@@ -1067,149 +1289,128 @@ class TestInterruptingSendDropsOpenBotTurn(unittest.IsolatedAsyncioTestCase):
 class TestBotSpeechGate(unittest.IsolatedAsyncioTestCase):
     """After a send that talked over the bot, its speech from before its reply is dropped by the time its audio began."""
 
-    async def _run(self, gate, frames, direction=FrameDirection.DOWNSTREAM):
-        return await run_test(gate, frames_to_send=frames, frames_to_send_direction=direction)
+    async def _transcripts(self, bot: _RunningClient, stt: _BotSTT, last: str) -> list[str]:
+        """Let the STT transcribe, and return what reached the bot's turns once ``last`` has."""
+        stt.released.set()
+        await _until(lambda: last in [t.text for t in bot.aggregator.transcripts])
+        return [t.text for t in bot.aggregator.transcripts]
 
     async def test_a_segment_from_before_an_interrupting_send_is_dropped_however_late_it_lands(
         self,
     ):
         stream = _stream(bot_audio=True)
-        gate = _BotSpeechGate(stream, EvalTrace(), deque())
-        before = time.monotonic()
-        stream.rtvi_message_to_event(
-            _bot_message("bot-started-speaking")
-        )  # the send talks over the bot
-        stream.input_sent()
-        stream.rtvi_message_to_event(_bot_message("bot-stopped-speaking"))
-        stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))  # the reply
-        after = time.monotonic()
-        stale = _BotSegmentTranscriptionFrame(
-            text="He had seen sunken,", user_id="", timestamp="", segment_started_at=before
-        )
-        fresh = _BotSegmentTranscriptionFrame(
-            text="Why don't scientists trust atoms?",
-            user_id="",
-            timestamp="",
-            segment_started_at=after,
-        )
-        down, _ = await self._run(gate, [stale, fresh])
-        self.assertEqual([f.text for f in down if isinstance(f, TranscriptionFrame)], [fresh.text])
+        stale, fresh = "He had seen sunken,", "Why don't scientists trust atoms?"
+        stt = _BotSTT([_transcript(stale)], [_transcript(fresh)], released=False)
+        async with _running_client(stream, bot_stt=stt) as bot:
+            await bot.bot_speaks()
+            # The send talks over the bot.
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
+            stream.input_sent()
+            stream.rtvi_message_to_event(_bot_message("bot-stopped-speaking"))
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))  # the reply
+            await bot.bot_speaks()
+            self.assertEqual(await self._transcripts(bot, stt, fresh), [fresh])
 
     async def test_a_segment_the_bot_began_after_the_send_but_before_its_reply_is_dropped(self):
         # The bot goes on speaking until it notices the user talking over it.
         stream = _stream(bot_audio=True)
-        gate = _BotSpeechGate(stream, EvalTrace(), deque())
-        stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
-        stream.input_sent()
-        still_speaking = time.monotonic()
-        stream.rtvi_message_to_event(_bot_message("bot-stopped-speaking"))
-        stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))  # the reply
-        reply = time.monotonic()
-        stale = _BotSegmentTranscriptionFrame(
-            text="She swam past", user_id="", timestamp="", segment_started_at=still_speaking
-        )
-        fresh = _BotSegmentTranscriptionFrame(
-            text="Why don't oysters donate to charity?",
-            user_id="",
-            timestamp="",
-            segment_started_at=reply,
-        )
-        down, _ = await self._run(gate, [stale, fresh])
-        self.assertEqual([f.text for f in down if isinstance(f, TranscriptionFrame)], [fresh.text])
+        stale, fresh = "She swam past", "Why don't oysters donate to charity?"
+        stt = _BotSTT([_transcript(stale)], [_transcript(fresh)], released=False)
+        async with _running_client(stream, bot_stt=stt) as bot:
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
+            stream.input_sent()
+            await bot.bot_speaks()
+            stream.rtvi_message_to_event(_bot_message("bot-stopped-speaking"))
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))  # the reply
+            await bot.bot_speaks()
+            self.assertEqual(await self._transcripts(bot, stt, fresh), [fresh])
+
+    async def test_a_segment_is_timed_from_when_it_began_not_when_it_ended(self):
+        # The segment ends after the bot's reply began, but began before the send.
+        stream = _stream(bot_audio=True)
+        stale, fresh = "Do you like", "Here's one."
+        stt = _BotSTT([_transcript(stale)], [_transcript(fresh)], released=False)
+        async with _running_client(stream, bot_stt=stt) as bot:
+            await bot.bot_sends(_bot_audio())
+            await bot.vad_hears_start()
+            # A segment still being heard is speech not yet accounted for.
+            self.assertFalse(await stream.wait_bot_transcribed(0.01))
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
+            stream.input_sent()
+            stream.rtvi_message_to_event(_bot_message("bot-stopped-speaking"))
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))  # the reply
+            await bot.vad_hears_stop()
+            # The ended segment awaits transcription, so the bot's speech is not
+            # yet fully accounted for.
+            self.assertFalse(await stream.wait_bot_transcribed(0.01))
+            await bot.bot_speaks()
+            self.assertEqual(await self._transcripts(bot, stt, fresh), [fresh])
 
     async def test_a_segment_from_before_an_observing_turn_is_dropped(self):
         # The previous reply's last segment is transcribed after the observing
         # turn began; what the bot says once it speaks again gets through.
         stream = _stream(bot_audio=True)
-        gate = _BotSpeechGate(stream, EvalTrace(), deque())
-        before = time.monotonic()
-        stream.observing_boundary()
-        stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))  # a presence check
-        after = time.monotonic()
-        stale = _BotSegmentTranscriptionFrame(
-            text="Do you have cities in mind?", user_id="", timestamp="", segment_started_at=before
-        )
-        fresh = _BotSegmentTranscriptionFrame(
-            text="Are you still there?", user_id="", timestamp="", segment_started_at=after
-        )
-        down, _ = await self._run(gate, [stale, fresh])
-        self.assertEqual([f.text for f in down if isinstance(f, TranscriptionFrame)], [fresh.text])
+        stale, fresh = "Do you have cities in mind?", "Are you still there?"
+        stt = _BotSTT([_transcript(stale)], [_transcript(fresh)], released=False)
+        async with _running_client(stream, bot_stt=stt) as bot:
+            await bot.bot_speaks()
+            stream.observing_boundary()
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))  # a presence check
+            await bot.bot_speaks()
+            self.assertEqual(await self._transcripts(bot, stt, fresh), [fresh])
 
     async def test_an_ordinary_send_drops_nothing(self):
         # The bot was quiet at the send, which waited for its speech to be
         # transcribed; a transcript of earlier audio arriving anyway is kept.
         stream = _stream(bot_audio=True)
-        gate = _BotSpeechGate(stream, EvalTrace(), deque())
-        before = time.monotonic()
-        stream.input_sent()
-        old = _BotSegmentTranscriptionFrame(
-            text="earlier audio", user_id="", timestamp="", segment_started_at=before
-        )
-        down, _ = await self._run(gate, [old])
-        self.assertEqual(
-            [f.text for f in down if isinstance(f, TranscriptionFrame)], ["earlier audio"]
-        )
+        stt = _BotSTT([_transcript("earlier audio")], released=False)
+        async with _running_client(stream, bot_stt=stt) as bot:
+            await bot.bot_speaks()
+            stream.input_sent()
+            self.assertEqual(await self._transcripts(bot, stt, "earlier audio"), ["earlier audio"])
 
     async def test_a_plain_transcript_passes(self):
         stream = _stream(bot_audio=True)
-        stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
-        stream.input_sent()
-        gate = _BotSpeechGate(stream, EvalTrace(), deque())
-        plain = TranscriptionFrame(text="untagged", user_id="", timestamp="")
-        down, _ = await self._run(gate, [plain])
-        self.assertEqual([f.text for f in down if isinstance(f, TranscriptionFrame)], ["untagged"])
-
-    async def test_the_gate_records_when_each_segment_began_as_it_ends(self):
-        starts: deque[float] = deque()
-        stream = _stream(bot_audio=True)
-        gate = _BotSpeechGate(stream, EvalTrace(), starts)
-        t0 = time.monotonic()
-        await self._run(
-            gate,
-            [VADUserStartedSpeakingFrame(), VADUserStoppedSpeakingFrame()],
-            direction=FrameDirection.UPSTREAM,
-        )
-        self.assertEqual(len(starts), 1)
-        self.assertGreaterEqual(starts[0], t0)
-        # The ended segment awaits transcription, so the bot's speech is not
-        # yet fully accounted for.
-        self.assertFalse(await stream.wait_bot_transcribed(0.01))
+        stt = _BotSTT()
+        async with _running_client(stream, bot_stt=stt) as bot:
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
+            stream.input_sent()
+            await bot.bot_sends(_transcript("untagged"))
+            self.assertEqual(await self._transcripts(bot, stt, "untagged"), ["untagged"])
 
 
 class TestTagBotSegments(unittest.IsolatedAsyncioTestCase):
     """Each transcription run takes the start of the segment it transcribes, yield or not."""
 
     async def test_runs_pair_with_starts_in_order_even_when_one_yields_nothing(self):
-        class _Segmented:
-            async def run_stt(self, audio):
-                if audio == b"silence":
-                    return
-                yield TranscriptionFrame(text=audio.decode(), user_id="", timestamp="")
-
-        stt = _Segmented()
-        starts = deque([1.0, 2.0, 3.0])
-        _tag_bot_segments(stt, starts)  # type: ignore[arg-type]
-
-        async def collect(audio):
-            return [f async for f in stt.run_stt(audio)]
-
-        first = await collect(b"first")
-        none = await collect(b"silence")
-        third = await collect(b"third")
-        self.assertEqual((first[0].text, first[0].segment_started_at), ("first", 1.0))
-        self.assertEqual((third[0].text, third[0].segment_started_at), ("third", 3.0))
-        self.assertEqual(len(starts), 0)
-        # Every run, the empty one included, ends by closing its segment.
-        for frames in (first, none, third):
-            self.assertIsInstance(frames[-1], _BotSegmentTranscribedFrame)
+        # Two segments from before an interrupting send, the second with no
+        # words, then the reply: only the reply's transcript is kept.
+        stream = _stream(bot_audio=True)
+        stt = _BotSTT([_transcript("first")], [], [_transcript("third")], released=False)
+        async with _running_client(stream, bot_stt=stt) as bot:
+            await bot.bot_speaks()
+            await bot.bot_speaks()
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))
+            stream.input_sent()
+            stream.rtvi_message_to_event(_bot_message("bot-stopped-speaking"))
+            stream.rtvi_message_to_event(_bot_message("bot-started-speaking"))  # the reply
+            await bot.bot_speaks()
+            stt.released.set()
+            await _until(lambda: [t.text for t in bot.aggregator.transcripts] == ["third"])
+            # Every run, the empty one included, ends by closing its segment.
+            await _until(lambda: "awaiting transcription" not in stream.bot_speech_outstanding)
 
     async def test_the_sink_reports_a_closed_segment_as_transcribed(self):
         stream = _stream(bot_audio=True)
-        stream.bot_segment_ended()
-        sink = _BotFrameSink(stream)
-        down, _ = await run_test(sink, frames_to_send=[_BotSegmentTranscribedFrame()])
-        self.assertTrue(await stream.wait_bot_transcribed(0.01))
-        self.assertFalse(any(isinstance(f, _BotSegmentTranscribedFrame) for f in down))
+        async with _running_client(stream, bot_stt=_BotSTT([])) as bot:
+            # A segment with no words, heard by the aggregator's VAD: no turn opens.
+            await bot.bot_sends(_bot_audio())
+            await bot.vad_hears_start()
+            await bot.vad_hears_stop()
+            self.assertTrue(await stream.wait_bot_transcribed(2.0))
+            await bot.settle()
+            # What closes the segment stops at the sink.
+            self.assertEqual([f for f in bot.reached_bot if isinstance(f, DataFrame)], [])
 
 
 class _StreamingSTT(STTService):
@@ -1263,20 +1464,19 @@ class TestBotSTTMustBeSegmented(unittest.TestCase):
 class TestTagBotSegmentsKeepsSpeakers(unittest.IsolatedAsyncioTestCase):
     """A tagged segment's speaker runs keep their speakers, so only the last is finalized."""
 
+    async def _transcribe(self, *frames: TranscriptionFrame) -> list[TranscriptionFrame]:
+        """What reaches the bot's turns of one segment the STT transcribes as ``frames``."""
+        stt = _BotSTT(list(frames))
+        async with _running_client(_stream(bot_audio=True), bot_stt=stt) as bot:
+            await bot.bot_speaks()
+            await _until(lambda: len(bot.aggregator.transcripts) == len(frames))
+            return bot.aggregator.transcripts
+
     async def test_two_speaker_runs_keep_their_speakers_and_only_the_last_is_finalized(self):
-        stt = _TwoSpeakerSTT()
-        _tag_bot_segments(stt, deque([1.0]))
-
-        pushed, _ = await run_test(
-            stt,
-            frames_to_send=[
-                VADUserStartedSpeakingFrame(),
-                InputAudioRawFrame(audio=b"\x01\x00" * 160, sample_rate=16000, num_channels=1),
-                VADUserStoppedSpeakingFrame(),
-            ],
+        runs = await self._transcribe(
+            _transcript("Hi there.", speaker=TranscriptionSpeaker("0", 1)),
+            _transcript("Hello.", speaker=TranscriptionSpeaker("1", 2)),
         )
-
-        runs = [f for f in pushed if isinstance(f, TranscriptionFrame)]
         self.assertEqual(
             [(f.text, f.speaker.label if f.speaker else None, f.finalized) for f in runs],
             [("Hi there.", "0", False), ("Hello.", "1", True)],
@@ -1294,16 +1494,9 @@ class TestTagBotSegmentsKeepsSpeakers(unittest.IsolatedAsyncioTestCase):
             perception=[PerceptionSignal("tone", labels=[("calm", 0.9)])],
         )
 
-        class _OneFrameSTT(SegmentedSTTService):
-            async def run_stt(self, audio: bytes):
-                yield original
+        [tagged] = await self._transcribe(original)
 
-        stt = _OneFrameSTT()
-        _tag_bot_segments(stt, deque([1.0]))
-        tagged = [f async for f in stt.run_stt(b"audio")][0]
-
-        self.assertIsInstance(tagged, _BotSegmentTranscriptionFrame)
-        self.assertEqual(tagged.segment_started_at, 1.0)
+        self.assertIsNot(tagged, original)
         for f in dataclasses.fields(TranscriptionFrame):
             if f.init:
                 with self.subTest(field=f.name):
@@ -2113,17 +2306,6 @@ class TestMarkerFormatChecks(unittest.TestCase):
         self.assertIsNotNone(self._check("Hi", text_after=True))
 
 
-class _Collector(FrameProcessor):
-    """Records what the processor before it pushes, without a running pipeline."""
-
-    def __init__(self):
-        super().__init__()
-        self.frames: list = []
-
-    async def queue_frame(self, frame, direction=FrameDirection.DOWNSTREAM, callback=None):
-        self.frames.append(frame)
-
-
 def _bot_response(*texts: str) -> list:
     """One of the bot's LLM responses, as the raw reports the serializer keeps them as."""
     return [
@@ -2142,148 +2324,125 @@ def _persona_response(*texts: str, skip_tts: bool = False) -> list:
     return frames
 
 
-def _persona() -> EvalPersona:
-    """A persona whose LLM is a stub: the sink tests only need its context and its hearing."""
-    return EvalPersona("A caller.", "A goal.", SimpleNamespace(register_function=lambda *a: None))  # type: ignore[arg-type]
-
-
 class TestBotFrameSink(unittest.IsolatedAsyncioTestCase):
     """The sink is the boundary between the bot's side of the pipeline and the user's."""
-
-    async def _sink(
-        self, stream: EvalEventStream | None = None, **kwargs
-    ) -> tuple[_BotFrameSink, _Collector]:
-        sink = _BotFrameSink(stream or _stream(bot_audio=True), **kwargs)
-        await sink.setup(frame_processor_setup(TaskManager()))
-        self.addAsyncCleanup(sink.cleanup)
-        nxt = _Collector()
-        sink.link(nxt)
-        return sink, nxt
-
-    async def _push(self, sink, *frames):
-        for frame in frames:
-            await sink.process_frame(frame, FrameDirection.DOWNSTREAM)
 
     async def test_frames_that_are_not_the_bots_messages_make_no_events(self):
         # The STT's transcriptions build the bot's turn in the aggregator, and the
         # aggregator's own VAD, speaking and interruption frames, computed from the
         # bot's audio, are internal plumbing: none of them is a scenario event.
         stream = _stream(bot_audio=True)
-        sink, _ = await self._sink(stream)
-        await self._push(
-            sink,
-            TranscriptionFrame(text="Paris", user_id="bot", timestamp="t"),
-            VADUserStartedSpeakingFrame(),
-            VADUserStoppedSpeakingFrame(),
-            UserStartedSpeakingFrame(),
-            UserStoppedSpeakingFrame(),
-            InterruptionFrame(),
-        )
-        self.assertEqual(stream.events_seen, [])
-
-    async def test_inject_pushes_downstream(self):
-        sink, nxt = await self._sink()
-        frame = TTSSpeakFrame("hello")
-        await sink.inject(frame)
-        self.assertEqual(nxt.frames, [frame])
+        async with _running_client(stream, bot_stt=_BotSTT()) as bot:
+            await bot.aggregator_pushes(
+                TranscriptionFrame(text="Paris", user_id="bot", timestamp="t"),
+                VADUserStartedSpeakingFrame(),
+                VADUserStoppedSpeakingFrame(),
+                UserStartedSpeakingFrame(),
+                UserStoppedSpeakingFrame(),
+                InterruptionFrame(),
+            )
+            self.assertEqual(stream.events_seen, [])
 
     async def test_the_bots_frames_stop_at_the_sink(self):
-        sink, nxt = await self._sink()
-        await self._push(
-            sink,
-            *_bot_response("Hello"),
-            _bot_report("bot-tts-text", {"text": "Hello"}),
-            _bot_report("bot-started-speaking"),
-            _bot_report(
-                "llm-function-call-in-progress", {"function_name": "f", "tool_call_id": "c"}
-            ),
-            InputTransportMessageFrame(message={"label": RTVI.MESSAGE_LABEL, "type": "x"}),
-        )
-        self.assertEqual(nxt.frames, [])
+        async with _running_client(_stream()) as bot:
+            await bot.bot_sends(
+                *_bot_response("Hello"),
+                _bot_report("bot-tts-text", {"text": "Hello"}),
+                _bot_report("bot-started-speaking"),
+                _bot_report(
+                    "llm-function-call-in-progress", {"function_name": "f", "tool_call_id": "c"}
+                ),
+                InputTransportMessageFrame(message={"label": RTVI.MESSAGE_LABEL, "type": "x"}),
+            )
+            self.assertEqual(bot.reached_bot, [])
 
     async def test_a_scripted_run_swallows_the_computed_interruption(self):
-        sink, nxt = await self._sink()
-        await self._push(sink, InterruptionFrame(), LLMContextFrame(LLMContext()))
-        self.assertEqual(nxt.frames, [])  # no persona: nothing to interrupt or run
+        async with _running_client(_stream(bot_audio=True), bot_stt=_BotSTT()) as bot:
+            await bot.aggregator_pushes(InterruptionFrame(), LLMContextFrame(LLMContext()))
+            self.assertEqual(bot.reached_bot, [])  # no persona: nothing to interrupt or run
 
     async def test_a_persona_is_interrupted_and_runs_per_context_frame(self):
-        persona = _persona()
-        context = persona.context
-        sink, nxt = await self._sink(persona=persona)
-        interruption = InterruptionFrame()
-        run = LLMContextFrame(context)
-        await self._push(sink, interruption, run)
-        self.assertEqual(nxt.frames, [interruption, run])
+        async with _running_client(_stream(bot_audio=True), bot_stt=_BotSTT(), persona=True) as bot:
+            assert bot.persona is not None
+            interruption = InterruptionFrame()
+            run = LLMContextFrame(bot.persona.context)
+            await bot.aggregator_pushes(interruption, run)
+            self.assertEqual(bot.reached_persona, [interruption, run])
 
     async def test_handing_the_persona_a_turn_notes_the_reply_it_owes(self):
-        persona = _persona()
         stream = _stream(bot_audio=True)
-        sink, _ = await self._sink(stream, persona=persona)
-        await self._push(sink, LLMContextFrame(persona.context))
-        self.assertIsNotNone(stream.persona_asked_at)
+        async with _running_client(stream, bot_stt=_BotSTT(), persona=True) as bot:
+            assert bot.persona is not None
+            await bot.aggregator_pushes(LLMContextFrame(bot.persona.context))
+            self.assertIsNotNone(stream.persona_asked_at)
 
     async def test_hang_up_silences_the_persona(self):
-        persona = _persona()
-        context = persona.context
-        sink, nxt = await self._sink(persona=persona, persona_hears=True)
-        persona.hang_up()
-        await self._push(sink, LLMContextFrame(context), *_bot_response("Anything else?"))
-        self.assertEqual(nxt.frames, [])
-        self.assertEqual(context.get_messages(), [])
+        async with _running_client(_stream(), persona=True) as bot:
+            assert bot.persona is not None
+            await bot.client.hang_up()
+            await bot.bot_sends(*_bot_response("Anything else?"))
+            self.assertEqual(bot.reached_persona, [])
+            self.assertEqual(bot.persona.context.get_messages(), [])
+
+    async def test_hang_up_stops_handing_the_persona_the_bots_turns(self):
+        async with _running_client(_stream(bot_audio=True), bot_stt=_BotSTT(), persona=True) as bot:
+            assert bot.persona is not None
+            await bot.client.hang_up()
+            await bot.aggregator_pushes(LLMContextFrame(bot.persona.context))
+            self.assertEqual(bot.reached_persona, [])
 
     async def test_text_feed_hands_the_bots_response_to_the_persona(self):
-        persona = _persona()
-        context = persona.context
-        sink, nxt = await self._sink(persona=persona, persona_hears=True)
-        await self._push(sink, *_bot_response("Hello ", "there"))
-        self.assertEqual(context.get_messages(), [{"role": "user", "content": "Hello there"}])
-        self.assertEqual(len(nxt.frames), 1)
-        self.assertIsInstance(nxt.frames[0], LLMContextFrame)
-        self.assertIs(nxt.frames[0].context, context)
+        async with _running_client(_stream(), persona=True) as bot:
+            assert bot.persona is not None
+            context = bot.persona.context
+            await bot.bot_sends(*_bot_response("Hello ", "there"))
+            self.assertEqual(context.get_messages(), [{"role": "user", "content": "Hello there"}])
+            self.assertEqual(len(bot.reached_persona), 1)
+            self.assertIsInstance(bot.reached_persona[0], LLMContextFrame)
+            self.assertIs(bot.reached_persona[0].context, context)
 
     async def test_text_feed_waits_for_the_bots_function_call(self):
-        persona = _persona()
-        context = persona.context
-        sink, nxt = await self._sink(persona=persona, persona_hears=True)
-        await self._push(
-            sink,
-            _bot_report("bot-llm-started"),
-            _bot_report("bot-llm-text", {"text": "Let me check."}),
-            _bot_report(
-                "llm-function-call-in-progress", {"function_name": "f", "tool_call_id": "c"}
-            ),
-            _bot_report("bot-llm-stopped"),
-        )
-        self.assertEqual(context.get_messages(), [])  # held: the call is still running
-        await self._push(
-            sink,
-            _bot_report("llm-function-call-stopped", {"function_name": "f", "tool_call_id": "c"}),
-            *_bot_response("It's sunny."),
-        )
-        self.assertEqual(
-            context.get_messages(), [{"role": "user", "content": "Let me check. It's sunny."}]
-        )
-        self.assertEqual(len(nxt.frames), 1)
+        async with _running_client(_stream(), persona=True) as bot:
+            assert bot.persona is not None
+            context = bot.persona.context
+            await bot.bot_sends(
+                _bot_report("bot-llm-started"),
+                _bot_report("bot-llm-text", {"text": "Let me check."}),
+                _bot_report(
+                    "llm-function-call-in-progress", {"function_name": "f", "tool_call_id": "c"}
+                ),
+                _bot_report("bot-llm-stopped"),
+            )
+            self.assertEqual(context.get_messages(), [])  # held: the call is still running
+            await bot.bot_sends(
+                _bot_report(
+                    "llm-function-call-stopped", {"function_name": "f", "tool_call_id": "c"}
+                ),
+                *_bot_response("It's sunny."),
+            )
+            self.assertEqual(
+                context.get_messages(), [{"role": "user", "content": "Let me check. It's sunny."}]
+            )
+            self.assertEqual(len(bot.reached_persona), 1)
 
     async def test_upstream_frames_are_not_the_bots(self):
         # The persona's own function call travels upstream through the sink; it
         # is neither an event nor held back.
-        stream = _stream(bot_audio=True)
-        sink, _ = await self._sink(stream)
-        prev = _Collector()
-        prev.link(sink)
-        call = FunctionCallInProgressFrame(function_name="end_call", tool_call_id="c", arguments={})
-        await sink.process_frame(call, FrameDirection.UPSTREAM)
-        self.assertEqual(prev.frames, [call])
-        self.assertEqual(stream.events_seen, [])
+        stream = _stream()
+        async with _running_client(stream, persona=True) as bot:
+            call = FunctionCallInProgressFrame(
+                function_name="end_call", tool_call_id="c", arguments={}
+            )
+            await bot.persona_says(call, direction=FrameDirection.UPSTREAM)
+            self.assertEqual(bot.reached_bot_side, [call])
+            self.assertEqual(stream.events_seen, [])
 
     async def test_text_feed_ignores_an_empty_response(self):
-        persona = _persona()
-        context = persona.context
-        sink, nxt = await self._sink(persona=persona, persona_hears=True)
-        await self._push(sink, *_bot_response())
-        self.assertEqual(context.get_messages(), [])
-        self.assertEqual(nxt.frames, [])
+        async with _running_client(_stream(), persona=True) as bot:
+            assert bot.persona is not None
+            await bot.bot_sends(*_bot_response())
+            self.assertEqual(bot.persona.context.get_messages(), [])
+            self.assertEqual(bot.reached_persona, [])
 
 
 def _untimed(events: list[dict]) -> list[dict]:
@@ -2292,133 +2451,128 @@ def _untimed(events: list[dict]) -> list[dict]:
 
 
 class TestPersonaTurnRelay(unittest.IsolatedAsyncioTestCase):
-    """The persona's text-mode responses become one send-text each."""
-
-    async def _relay(self) -> tuple[_PersonaTurnRelay, _Collector, EvalTrace, EvalEventStream]:
-        trace = EvalTrace()
-        stream = _stream(bot_audio=True)
-        relay = _PersonaTurnRelay(lambda text: {"type": "send-text", "text": text}, trace, stream)
-        await relay.setup(frame_processor_setup(TaskManager()))
-        self.addAsyncCleanup(relay.cleanup)
-        nxt = _Collector()
-        relay.link(nxt)
-        return relay, nxt, trace, stream
+    """The persona's text-mode responses become one send-text each; its spoken ones are only traced."""
 
     async def test_skip_tts_response_is_sent_as_one_text_turn(self):
-        relay, nxt, trace, stream = await self._relay()
-        frames = _persona_response("Hi ", "there.", skip_tts=True)
-        for frame in frames:
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        messages = [f for f in nxt.frames if isinstance(f, OutputTransportMessageUrgentFrame)]
-        self.assertEqual(
-            [m.message for m in messages], [{"type": "send-text", "text": "Hi there."}]
-        )
-        # The response's own frames go on, for the assistant aggregator.
-        self.assertEqual([f for f in nxt.frames if f in frames], frames)
-        self.assertTrue(any("'Hi there.' (persona, text)" in line for line in trace.lines))
-        self.assertEqual(
-            _untimed(stream.events_seen), [{"type": "persona_turn", "text": "Hi there."}]
-        )
+        stream = _stream()
+        async with _running_client(stream, persona=True) as bot:
+            frames = _persona_response("Hi ", "there.", skip_tts=True)
+            await bot.persona_says(*frames)
+            messages = [
+                f for f in bot.reached_bot if isinstance(f, OutputTransportMessageUrgentFrame)
+            ]
+            self.assertEqual(
+                [m.message for m in messages],
+                [
+                    {
+                        "label": RTVI.MESSAGE_LABEL,
+                        "type": "send-text",
+                        "id": "1",
+                        "data": {
+                            "content": "Hi there.",
+                            "options": {"run_immediately": True, "audio_response": False},
+                        },
+                    }
+                ],
+            )
+            # The response's own frames go on, for the assistant aggregator.
+            self.assertEqual([f for f in bot.reached_bot if f in frames], frames)
+            self.assertTrue(any("'Hi there.' (persona, text)" in line for line in bot.trace.lines))
+            self.assertEqual(
+                _untimed(stream.events_seen), [{"type": "persona_turn", "text": "Hi there."}]
+            )
 
     async def test_spoken_response_is_only_traced(self):
-        relay, nxt, trace, stream = await self._relay()
-        # In audio mode the TTS speaks the text and forwards the end frame after it.
-        for frame in (
-            LLMFullResponseStartFrame(),
-            LLMTextFrame(text="Hi"),
-            TTSTextFrame(text="Hi", text_type=TextType.SENTENCE),
-            LLMFullResponseEndFrame(),
-        ):
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        self.assertFalse(any(isinstance(f, OutputTransportMessageUrgentFrame) for f in nxt.frames))
-        self.assertTrue(any("'Hi' (persona, audio)" in line for line in trace.lines))
-        self.assertEqual(_untimed(stream.events_seen), [{"type": "persona_turn", "text": "Hi"}])
+        stream = _stream()
+        async with _running_client(stream, persona=True, user_audio=True) as bot:
+            # In audio mode the TTS speaks the text and forwards the end frame after it.
+            await bot.persona_says(
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text="Hi"),
+                TTSTextFrame(text="Hi", text_type=TextType.SENTENCE),
+                LLMFullResponseEndFrame(),
+            )
+            self.assertFalse(
+                any(isinstance(f, OutputTransportMessageUrgentFrame) for f in bot.reached_bot)
+            )
+            self.assertTrue(any("'Hi' (persona, audio)" in line for line in bot.trace.lines))
+            self.assertEqual(_untimed(stream.events_seen), [{"type": "persona_turn", "text": "Hi"}])
 
     async def test_a_response_without_words_is_not_a_turn(self):
         # An end_call-only response, or one cut off before any word went out.
-        relay, _, _, stream = await self._relay()
-        for frame in (LLMFullResponseStartFrame(), LLMFullResponseEndFrame()):
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        for frame in (
-            LLMFullResponseStartFrame(),
-            InterruptionFrame(),
-            LLMFullResponseEndFrame(),
-        ):
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        self.assertEqual(stream.events_seen, [])
+        stream = _stream()
+        async with _running_client(stream, persona=True) as bot:
+            await bot.persona_says(LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+            await bot.persona_says(
+                LLMFullResponseStartFrame(), InterruptionFrame(), LLMFullResponseEndFrame()
+            )
+            self.assertEqual(stream.events_seen, [])
 
     async def test_a_finished_or_cut_off_response_is_no_longer_owed(self):
-        relay, _, _, stream = await self._relay()
-        stream.persona_asked()
-        for frame in _persona_response("Hi.", skip_tts=True):
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        self.assertIsNone(stream.persona_asked_at)
-        stream.persona_asked()
-        for frame in (LLMFullResponseStartFrame(), InterruptionFrame()):
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        self.assertIsNone(stream.persona_asked_at)
+        stream = _stream()
+        async with _running_client(stream, persona=True) as bot:
+            stream.persona_asked()
+            await bot.persona_says(*_persona_response("Hi.", skip_tts=True))
+            self.assertIsNone(stream.persona_asked_at)
+            stream.persona_asked()
+            await bot.persona_says(LLMFullResponseStartFrame(), InterruptionFrame())
+            self.assertIsNone(stream.persona_asked_at)
 
     async def test_an_end_call_made_while_the_response_is_spoken_follows_its_turn(self):
         # In audio mode the persona calls end_call before the TTS has spoken
         # the response it came with.
-        relay, _, _, stream = await self._relay()
-        await relay.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
-        await relay.end_call({"type": "end_call", "text": "done"})
-        self.assertEqual(stream.events_seen, [])
-        for frame in (
-            TTSTextFrame(text="Goodbye!", text_type=TextType.SENTENCE),
-            LLMFullResponseEndFrame(),
-        ):
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        self.assertEqual(
-            _untimed(stream.events_seen),
-            [
-                {"type": "persona_turn", "text": "Goodbye!"},
-                {"type": "end_call", "text": "done"},
-            ],
-        )
+        stream = _stream()
+        async with _running_client(stream, persona=True, user_audio=True) as bot:
+            await bot.persona_says(LLMFullResponseStartFrame())
+            await bot.client.report_end_call({"type": "end_call", "text": "done"})
+            self.assertEqual(stream.events_seen, [])
+            await bot.persona_says(
+                TTSTextFrame(text="Goodbye!", text_type=TextType.SENTENCE),
+                LLMFullResponseEndFrame(),
+            )
+            self.assertEqual(
+                _untimed(stream.events_seen),
+                [
+                    {"type": "persona_turn", "text": "Goodbye!"},
+                    {"type": "end_call", "text": "done"},
+                ],
+            )
 
     async def test_an_end_call_with_no_response_going_out_is_appended_at_once(self):
-        relay, _, _, stream = await self._relay()
-        # The response already went out.
-        for frame in (LLMFullResponseStartFrame(), LLMFullResponseEndFrame()):
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        await relay.end_call({"type": "end_call", "text": "first"})
-        # The bot's speech cut the response off.
-        await relay.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
-        await relay.end_call({"type": "end_call", "text": "second"})
-        await relay.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-        self.assertEqual(
-            [e["text"] for e in stream.events_seen],
-            ["first", "second"],
-        )
+        stream = _stream()
+        async with _running_client(stream, persona=True) as bot:
+            # The response already went out.
+            await bot.persona_says(LLMFullResponseStartFrame(), LLMFullResponseEndFrame())
+            await bot.client.report_end_call({"type": "end_call", "text": "first"})
+            # The bot's speech cut the response off.
+            await bot.persona_says(LLMFullResponseStartFrame())
+            await bot.client.report_end_call({"type": "end_call", "text": "second"})
+            await bot.persona_says(InterruptionFrame())
+            self.assertEqual([e["text"] for e in stream.events_seen], ["first", "second"])
 
     async def test_a_response_interrupted_before_a_word_went_out_is_not_a_turn(self):
-        relay, _, _, stream = await self._relay()
-        for frame in (
-            LLMFullResponseStartFrame(),
-            LLMTextFrame(text="Could you"),
-            InterruptionFrame(),
-        ):
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        self.assertEqual(stream.events_seen, [])
+        stream = _stream()
+        async with _running_client(stream, persona=True, user_audio=True) as bot:
+            await bot.persona_says(
+                LLMFullResponseStartFrame(), LLMTextFrame(text="Could you"), InterruptionFrame()
+            )
+            self.assertEqual(stream.events_seen, [])
 
     async def test_an_interrupted_response_is_a_turn_of_the_words_that_went_out(self):
-        relay, _, _, stream = await self._relay()
-        await relay.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
-        await relay.end_call({"type": "end_call", "text": "done"})
-        for frame in (
-            TTSTextFrame(text="No thanks,", text_type=TextType.SENTENCE),
-            InterruptionFrame(),
-        ):
-            await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
-        self.assertEqual(
-            _untimed(stream.events_seen),
-            [
-                {"type": "persona_turn", "text": "No thanks,"},
-                {"type": "end_call", "text": "done"},
-            ],
-        )
+        stream = _stream()
+        async with _running_client(stream, persona=True, user_audio=True) as bot:
+            await bot.persona_says(LLMFullResponseStartFrame())
+            await bot.client.report_end_call({"type": "end_call", "text": "done"})
+            await bot.persona_says(
+                TTSTextFrame(text="No thanks,", text_type=TextType.SENTENCE), InterruptionFrame()
+            )
+            self.assertEqual(
+                _untimed(stream.events_seen),
+                [
+                    {"type": "persona_turn", "text": "No thanks,"},
+                    {"type": "end_call", "text": "done"},
+                ],
+            )
 
 
 class TestCutOffPersona(unittest.IsolatedAsyncioTestCase):
@@ -2591,6 +2745,8 @@ class _FakeRTVIServer:
         # After replying to this send-text content, close the connection, like a
         # bot that ends the call.
         self.close_after: str | None = None
+        # What the bot sends when its client answers a function call, given the answer.
+        self.on_call_result: Callable[[dict], list[str]] | None = None
         self._server: websockets.WebSocketServer | None = None
 
     def on_text(self, content: str, *messages: str):
@@ -2613,6 +2769,9 @@ class _FakeRTVIServer:
                     if msg["data"]["content"] == self.close_after:
                         await ws.close()
                         return
+                case "llm-function-call-result":
+                    for out in self.on_call_result(msg) if self.on_call_result else []:
+                        await ws.send(out)
                 case "raw-audio":
                     # The harness streams the user's side continuously (silence
                     # around each utterance). A real bot transcribes the audio and
@@ -2976,6 +3135,56 @@ class TestEvalsHarnessIntegration(unittest.IsolatedAsyncioTestCase):
         # The distinction the event exists for: work that finished on its own
         # stops too, and a scenario asserting cancellation must not accept it.
         result = await self._run_stopped(reported_cancelled=False, expect_cancelled=True)
+        self.assertFalse(result.passed)
+        self.assertEqual(result.failures[0].kind, "function_args_mismatch")
+
+    async def _run_stopped_with_result(self, reported: dict, expected: dict):
+        self.server.on_text(
+            "what time is it?",
+            _rtvi(
+                "llm-function-call-stopped",
+                {
+                    "function_name": "get_local_time",
+                    "tool_call_id": "call_time",
+                    "cancelled": False,
+                    "result": reported,
+                },
+            ),
+        )
+        scenario = EvalScriptScenario(
+            name="stopped_result",
+            turns=[
+                EvalScriptTurn(
+                    user="what time is it?",
+                    expect=[
+                        EvalExpectation(
+                            event="function_call_stopped",
+                            within_ms=1500,
+                            calls=[
+                                EvalFunctionCall(
+                                    name="get_local_time",
+                                    args={"cancelled": False, "result": expected},
+                                )
+                            ],
+                        ),
+                    ],
+                )
+            ],
+        )
+        return await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+    async def test_a_stopped_calls_result_matches(self):
+        result = await self._run_stopped_with_result(
+            reported={"time": "4:17 PM", "timezone": "Europe/Lisbon"},
+            expected={"time": "4:17 PM", "timezone": "Europe/Lisbon"},
+        )
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+
+    async def test_a_stopped_calls_different_result_fails(self):
+        result = await self._run_stopped_with_result(
+            reported={"time": "9:00 AM", "timezone": "Europe/Lisbon"},
+            expected={"time": "4:17 PM", "timezone": "Europe/Lisbon"},
+        )
         self.assertFalse(result.passed)
         self.assertEqual(result.failures[0].kind, "function_args_mismatch")
 
@@ -3474,6 +3683,129 @@ class TestEvalsHarnessIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context_messages, [])
 
 
+def _client_call(tool_call_id: str, name: str, arguments: dict) -> str:
+    """The bot sending a client function call to its client."""
+    return _rtvi(
+        "llm-function-call-in-progress",
+        {"tool_call_id": tool_call_id, "function_name": name, "arguments": arguments},
+    )
+
+
+def _reply(text: str) -> list[str]:
+    """A bot reply, as its LLM's messages."""
+    return [
+        _rtvi("bot-llm-started"),
+        _rtvi("bot-llm-text", {"text": text}),
+        _rtvi("bot-llm-stopped"),
+    ]
+
+
+class TestClientFunctions(unittest.IsolatedAsyncioTestCase):
+    """The harness answers the bot's calls to the scenario's client functions, as a client would."""
+
+    async def asyncSetUp(self):
+        self.server = _FakeRTVIServer(_free_port())
+        await self.server.start()
+        # The bot reads the time its client answered with back to the user.
+        self.server.on_call_result = lambda msg: _reply(f"It's {msg['data']['result']['time']}.")
+
+    async def asyncTearDown(self):
+        await self.server.stop()
+
+    def _results_sent(self) -> list[dict]:
+        return [m["data"] for m in self.server.received if m["type"] == "llm-function-call-result"]
+
+    def _scenario(self, *, within_ms: int = 2000, **kwargs) -> EvalScriptScenario:
+        return EvalScriptScenario(
+            name="client_functions",
+            turns=[
+                EvalScriptTurn(
+                    user="What time is it?",
+                    expect=[
+                        EvalExpectation(event="function_call", within_ms=within_ms),
+                        EvalExpectation(
+                            event="llm_response", within_ms=within_ms, text_contains="4:17"
+                        ),
+                    ],
+                )
+            ],
+            **kwargs,
+        )
+
+    async def test_a_listed_function_is_answered_with_its_result(self):
+        self.server.on_text(
+            "What time is it?", _client_call("call_1", "get_local_time", {"city": "Lisbon"})
+        )
+        scenario = self._scenario(
+            client_functions={"get_local_time": EvalClientFunction(result={"time": "4:17"})}
+        )
+
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        self.assertEqual(
+            self._results_sent(),
+            [
+                {
+                    "function_name": "get_local_time",
+                    "tool_call_id": "call_1",
+                    "arguments": {"city": "Lisbon"},
+                    "result": {"time": "4:17"},
+                }
+            ],
+        )
+        answers = [e for e in result.events_seen if e["type"] == "client_function_result"]
+        self.assertEqual(
+            [{k: v for k, v in e.items() if k != "at"} for e in answers],
+            [
+                {
+                    "type": "client_function_result",
+                    "name": "get_local_time",
+                    "tool_call_id": "call_1",
+                    "result": {"time": "4:17"},
+                }
+            ],
+        )
+
+    async def test_a_function_the_scenario_does_not_list_goes_unanswered(self):
+        self.server.on_text("What time is it?", _client_call("call_1", "get_local_time", {}))
+        scenario = self._scenario(
+            within_ms=500,
+            client_functions={"get_weather": EvalClientFunction(result={"sky": "clear"})},
+        )
+
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+        self.assertFalse(result.passed)
+        self.assertEqual(self._results_sent(), [])
+
+    async def test_the_answer_waits_out_the_functions_delay(self):
+        self.server.on_text("What time is it?", _client_call("call_1", "get_local_time", {}))
+        scenario = self._scenario(
+            client_functions={
+                "get_local_time": EvalClientFunction(result={"time": "4:17"}, delay_ms=300)
+            }
+        )
+
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        at = {e["type"]: e["at"] for e in result.events_seen}
+        self.assertGreaterEqual(at["client_function_result"] - at["function_call"], 0.3)
+
+    async def test_a_string_result_is_sent_as_is(self):
+        self.server.on_call_result = lambda msg: _reply(msg["data"]["result"])
+        self.server.on_text("What time is it?", _client_call("call_1", "get_local_time", {}))
+        scenario = self._scenario(
+            client_functions={"get_local_time": EvalClientFunction(result="It is 4:17.")}
+        )
+
+        result = await EvalScriptSession.from_scenario(scenario, self.server.url).run()
+
+        self.assertTrue(result.passed, f"failures: {[str(f) for f in result.failures]}")
+        self.assertEqual([r["result"] for r in self._results_sent()], ["It is 4:17."])
+
+
 class TestBotUnavailableBeforeReady(unittest.IsolatedAsyncioTestCase):
     """A bot that refuses the run, or never answers, before ``bot-ready``."""
 
@@ -3720,8 +4052,6 @@ from pipecat.evals.scenario import EvalSimulationMetric, EvalSimulationScenario 
 from pipecat.evals.session import EvalSession, EvalSessionParams  # noqa: E402
 from pipecat.evals.simulation_session import EvalSimulationSession  # noqa: E402
 from pipecat.frames.frames import FunctionCallFromLLM  # noqa: E402
-from pipecat.services.llm_service import LLMService  # noqa: E402
-from pipecat.services.settings import LLMSettings  # noqa: E402
 
 
 class _ScriptedPersonaLLM(LLMService):
@@ -3799,6 +4129,43 @@ class TestSimulationIntegration(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.server.stop()
+
+    async def test_the_harness_answers_the_bots_client_calls_for_the_persona(self):
+        self.server.greeting = _reply("Hello! How can I help?")
+        self.server.on_text("What time is it here?", _client_call("call_1", "get_local_time", {}))
+        # The bot settles the call with the client's answer, then reads it out.
+        self.server.on_call_result = lambda msg: [
+            _rtvi("llm-function-call-stopped", {"tool_call_id": "call_1", "cancelled": False}),
+            *_reply(f"It's {msg['data']['result']['time']}."),
+        ]
+        persona = _ScriptedPersonaLLM(
+            {
+                "Hello! How can I help?": "What time is it here?",
+                "It's 4:17.": ("end_call", {"success": True, "reason": "I got the time"}),
+            }
+        )
+        simulation = EvalSimulationScenario(
+            name="time",
+            persona="A traveler.",
+            goal="Find out the local time.",
+            simulator={"service": "scripted"},
+            success="the bot said it is 4:17",
+            client_functions={"get_local_time": EvalClientFunction(result={"time": "4:17"})},
+            max_turns=5,
+            max_duration_s=10.0,
+        )
+
+        result = await EvalSimulationSession(
+            simulation, self.server.url, persona_llm=persona, judge=_YesJudge()
+        ).run()
+
+        self.assertIsNone(result.error, result.debug_log)
+        self.assertEqual(result.ended_by, "end_call")
+        self.assertEqual(persona.seen, ["Hello! How can I help?", "It's 4:17."])
+        answers = [
+            m["data"] for m in self.server.received if m["type"] == "llm-function-call-result"
+        ]
+        self.assertEqual([a["result"] for a in answers], [{"time": "4:17"}])
 
     async def test_text_simulation_runs_to_end_call(self):
         self.server.greeting = [

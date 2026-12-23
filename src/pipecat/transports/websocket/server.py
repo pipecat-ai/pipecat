@@ -27,6 +27,7 @@ from pipecat.audio.utils import pcm_to_wav
 from pipecat.frames.frames import (
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
@@ -626,6 +627,10 @@ class SingleClientWebsocketServerTransport(BaseTransport):
 
     async def _on_client_disconnected(self, websocket):
         """Handle client disconnection events."""
+        # Before anything that awaits, so the reset reaches RTVIProcessor ahead
+        # of a replacement client's messages.
+        if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame)
         if self._output:
             await self._output.set_client_connection(None)
             await self._emit_client_disconnected(websocket)

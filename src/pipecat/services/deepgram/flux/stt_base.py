@@ -66,20 +66,73 @@ class FluxFatalError(Exception):
 def language_to_deepgram_flux_language(language: Language) -> str:
     """Convert a Pipecat Language to a Deepgram Flux language code.
 
-    Only honored by the ``flux-general-multi`` model. Locale variants
-    (e.g. ``Language.EN_GB``) fall back to the base code.
+    Only honored by multilingual Flux models. ``flux-general-multi-v1.5``
+    supports 55 languages; ``flux-general-multi-v1.0`` accepts only de, en,
+    es, fr, hi, it, ja, nl (including nl-BE), pt and ru, and Deepgram rejects
+    any other hint with a 400. Locale variants (e.g. ``Language.EN_GB``) fall back to the
+    base code, except Chinese and Flemish, which Flux takes by region.
     """
     LANGUAGE_MAP = {
+        Language.AF: "af",
+        Language.AR: "ar",
+        Language.BE: "be",
+        Language.BG: "bg",
+        Language.BN: "bn",
+        Language.BS: "bs",
+        Language.CA: "ca",
+        Language.CS: "cs",
+        Language.DA: "da",
         Language.DE: "de",
+        Language.EL: "el",
         Language.EN: "en",
         Language.ES: "es",
+        Language.ET: "et",
+        Language.FA: "fa",
+        Language.FI: "fi",
         Language.FR: "fr",
+        Language.GL: "gl",
+        Language.GU: "gu",
+        Language.HE: "he",
         Language.HI: "hi",
+        Language.HR: "hr",
+        Language.HU: "hu",
+        Language.ID: "id",
         Language.IT: "it",
         Language.JA: "ja",
+        Language.KN: "kn",
+        Language.KO: "ko",
+        Language.LT: "lt",
+        Language.LV: "lv",
+        Language.MK: "mk",
+        Language.MR: "mr",
+        Language.MS: "ms",
+        Language.NB: "no",
         Language.NL: "nl",
+        Language.NL_BE: "nl-BE",
+        Language.NO: "no",
+        Language.PL: "pl",
         Language.PT: "pt",
+        Language.RO: "ro",
         Language.RU: "ru",
+        Language.SK: "sk",
+        Language.SL: "sl",
+        Language.SR: "sr",
+        Language.SV: "sv",
+        Language.TA: "ta",
+        Language.TE: "te",
+        Language.TH: "th",
+        Language.TL: "tl",
+        Language.TR: "tr",
+        Language.UK: "uk",
+        Language.VI: "vi",
+        Language.XH: "xh",
+        Language.ZU: "zu",
+        # Flux has no bare Chinese code: Mandarin is zh-CN / zh-TW, Cantonese zh-HK.
+        Language.YUE: "zh-HK",
+        Language.ZH: "zh-CN",
+        Language.ZH_CN: "zh-CN",
+        Language.ZH_HK: "zh-HK",
+        Language.ZH_TW: "zh-TW",
     }
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
 
@@ -165,8 +218,11 @@ class DeepgramFluxSTTSettings(STTSettings):
             records. Turning it on via ``STTUpdateSettingsFrame`` applies to the
             live connection. Flux keeps it on for the rest of a connection once
             enabled, so turning it off is applied by reconnecting.
-        language_hints: Languages to bias transcription toward. Only honored by the
-            ``flux-general-multi`` model. An empty list clears any active hints;
+        language_hints: Languages to bias transcription toward. Only honored by
+            ``flux-general-multi`` and its versioned names (e.g.
+            ``flux-general-multi-v1.5``); see
+            :func:`language_to_deepgram_flux_language` for the languages each
+            version accepts. An empty list clears any active hints;
             ``None``/``NOT_GIVEN`` means no hints (auto-detect). Can be updated
             mid-stream via ``STTUpdateSettingsFrame``.
     """
@@ -457,6 +513,10 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
                 "the endpoint may not accept the current connection settings"
             ) from None
 
+    def _is_multilingual_model(self) -> bool:
+        """Whether the configured model is ``flux-general-multi``, at any version."""
+        return str(self._settings.model).startswith(self._MULTILINGUAL_MODEL)
+
     def _build_query_string(self) -> str:
         """Build query string from current settings and init-only connection config."""
         params = [
@@ -497,15 +557,15 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         for tag_value in self._tag:
             params.append(urlencode({"tag": tag_value}))
 
-        # Add language_hint parameters (only valid on flux-general-multi)
+        # Add language_hint parameters (only valid on multilingual models)
         hints = self._settings.language_hints
         if hints and is_given(hints):
-            if self._settings.model == self._MULTILINGUAL_MODEL:
+            if self._is_multilingual_model():
                 for code in _prepare_language_hints(hints):
                     params.append(urlencode({"language_hint": code}))
             else:
                 logger.warning(
-                    f"language_hints only supported on {self._MULTILINGUAL_MODEL}; "
+                    f"language_hints only supported on {self._MULTILINGUAL_MODEL} models; "
                     f"ignoring hints for model {self._settings.model!r}"
                 )
 
@@ -686,9 +746,9 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
             message["thresholds"] = thresholds
 
         if "language_hints" in fields:
-            if self._settings.model != self._MULTILINGUAL_MODEL:
+            if not self._is_multilingual_model():
                 logger.warning(
-                    f"language_hints only supported on {self._MULTILINGUAL_MODEL}; "
+                    f"language_hints only supported on {self._MULTILINGUAL_MODEL} models; "
                     f"skipping Configure update for model {self._settings.model!r}"
                 )
             else:
@@ -699,6 +759,10 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
                     message["language_hints"] = []
                 else:
                     message["language_hints"] = _prepare_language_hints(hints)
+
+        if len(message) == 1:
+            # Every changed field was skipped, so there is nothing to configure.
+            return
 
         self._configure_in_flight = True
         self._configure_sent_at = time.monotonic()
@@ -842,7 +906,13 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         established and ready to receive audio data for transcription processing.
         """
         request_id = data.get("request_id")
-        logger.info(f"{self}: Connected to Flux - ready to stream audio ({request_id=})")
+        # A bare model name is served by whichever version Deepgram points it
+        # at; Flux may name that version in the optional `model_info`.
+        try:
+            model = data["model_info"][0]["name"]
+        except (KeyError, IndexError, TypeError):
+            model = self._settings.model
+        logger.info(f"{self}: Connected to Flux - ready to stream audio ({request_id=}, {model=})")
         # Notify connection is established
         self._connection_established_event.set()
 
@@ -976,13 +1046,14 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         """Extract the primary detected language from a TurnInfo payload.
 
         On ``flux-general-multi`` the language is read from TurnInfo's
-        ``languages`` field. On ``flux-general-en`` the field is absent, so we
-        fall back to ``Language.EN`` to match the model's fixed language.
+        ``languages`` field. On ``flux-general-en`` (at any version) the field
+        is absent, so we fall back to ``Language.EN`` to match the model's
+        fixed language.
         """
         codes = data.get("languages") or []
         if codes:
             return _code_to_pipecat_language(codes[0])
-        if self._settings.model == "flux-general-en":
+        if str(self._settings.model).startswith("flux-general-en"):
             return Language.EN
         return None
 

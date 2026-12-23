@@ -182,6 +182,7 @@ SERVICES = [
     ("assemblyai.stt", "AssemblyAISTTService", {}),
     ("aws.stt", "AWSTranscribeSTTService", {"region": "us-east-1", "aws_access_key_id": "test-id"}),
     ("gladia.stt", "GladiaSTTService", {}),
+    ("inworld.stt", "InworldSTTService", {}),
     ("meta.stt", "MetaSTTService", {}),
     ("openai.stt", "OpenAIRealtimeSTTService", {}),
     ("soniox.stt", "SonioxSTTService", {}),

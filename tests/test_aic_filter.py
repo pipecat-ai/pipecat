@@ -31,8 +31,8 @@ from tests.aic_helpers import (  # noqa: E402
     wait_until,
 )
 
-BYPASS = aic_sdk.ProcessorParameter.Bypass
-ENHANCEMENT_LEVEL = aic_sdk.ProcessorParameter.EnhancementLevel
+BYPASS = aic_sdk.EnhancerParameter.Bypass
+ENHANCEMENT_LEVEL = aic_sdk.EnhancerParameter.EnhancementLevel
 
 # Samples in the fake model's 10 ms block at 16 kHz.
 BLOCK = 160
@@ -83,7 +83,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
     # --- Start ---------------------------------------------------------------
 
-    async def test_start_downloads_model_and_creates_processor(self):
+    async def test_start_downloads_model_and_creates_enhancer(self):
         await self.start_filter()
 
         model_path = str(self.model_dir / "test-model.aicmodel")
@@ -91,10 +91,10 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sdk.loads, [model_path])
         model = self.sdk.models[0]
         self.assertEqual(self.sdk.configs, [FakeConfig(SAMPLE_RATE, BLOCK, model)])
-        self.assertEqual(len(self.sdk.processors), 1)
-        self.assertIs(self.sdk.processor.model, model)
-        self.assertEqual(self.sdk.processor.license_key, "test-key")
-        self.assertIs(self.sdk.processor.config, self.sdk.configs[0])
+        self.assertEqual(len(self.sdk.enhancers), 1)
+        self.assertIs(self.sdk.enhancer.model, model)
+        self.assertEqual(self.sdk.enhancer.license_key, "test-key")
+        self.assertIs(self.sdk.enhancer.config, self.sdk.configs[0])
 
     async def test_start_loads_model_from_path(self):
         model_path = self.model_dir / "local.aicmodel"
@@ -120,7 +120,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
     async def test_start_without_enhancement_level_keeps_model_default(self):
         await self.start_filter()
 
-        context = self.sdk.processor.context
+        context = self.sdk.enhancer.context
         self.assertEqual(context.values(BYPASS), [0.0])
         self.assertEqual(context.values(ENHANCEMENT_LEVEL), [])
         self.assertEqual(len(self.logs.matching("using the model's default behavior")), 1)
@@ -128,7 +128,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
     async def test_start_applies_enhancement_level(self):
         await self.start_filter(enhancement_level=0.65)
 
-        context = self.sdk.processor.context
+        context = self.sdk.enhancer.context
         self.assertEqual(context.values(BYPASS), [0.0])
         self.assertEqual(context.values(ENHANCEMENT_LEVEL), [0.65])
         self.assertEqual(self.logs.matching("using the model's default behavior"), [])
@@ -136,7 +136,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
     async def test_unsupported_enhancement_level_is_tried_once(self):
         self.sdk.parameter_errors = [(ENHANCEMENT_LEVEL, aic_sdk.ParameterOutOfRangeError("range"))]
         audio_filter = await self.start_filter(enhancement_level=0.65)
-        first = self.sdk.processor
+        first = self.sdk.enhancer
 
         audio = samples(BLOCK)
         self.assertEqual(await audio_filter.filter(audio.tobytes()), enhanced(audio))
@@ -149,10 +149,10 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(first.context.values(ENHANCEMENT_LEVEL), [0.65])
         self.assertEqual(first.context.values(BYPASS), [0.0, 1.0, 0.0])
-        self.assertEqual(self.sdk.processor.context.values(ENHANCEMENT_LEVEL), [])
+        self.assertEqual(self.sdk.enhancer.context.values(ENHANCEMENT_LEVEL), [])
 
-    async def test_processor_creation_failure_raises_and_passes_audio_through(self):
-        self.sdk.errors["ProcessorAsync"] = RuntimeError("SDK init failed")
+    async def test_enhancer_creation_failure_raises_and_passes_audio_through(self):
+        self.sdk.errors["Enhancer"] = RuntimeError("SDK init failed")
         audio_filter = self.create_filter()
 
         with self.assertRaises(RuntimeError):
@@ -160,7 +160,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
         audio = samples(BLOCK).tobytes()
         self.assertEqual(await audio_filter.filter(audio), audio)
-        self.assertEqual(self.sdk.processors, [])
+        self.assertEqual(self.sdk.enhancers, [])
 
     # --- Control frames ------------------------------------------------------
 
@@ -169,7 +169,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
         await audio_filter.process_frame(FilterEnableFrame(enable=False))
 
-        context = self.sdk.processor.context
+        context = self.sdk.enhancer.context
         self.assertEqual(context.values(BYPASS), [0.0, 1.0])
         self.assertEqual(context.values(ENHANCEMENT_LEVEL), [0.7, 0.7])
 
@@ -179,7 +179,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         await audio_filter.process_frame(FilterEnableFrame(enable=False))
         await audio_filter.process_frame(FilterEnableFrame(enable=True))
 
-        context = self.sdk.processor.context
+        context = self.sdk.enhancer.context
         self.assertEqual(context.values(BYPASS), [0.0, 1.0, 0.0])
         self.assertEqual(context.values(ENHANCEMENT_LEVEL), [0.7, 0.7, 0.7])
 
@@ -189,11 +189,11 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         await audio_filter.process_frame(FilterEnableFrame(enable=False))
         await audio_filter.start(SAMPLE_RATE)
 
-        self.assertEqual(self.sdk.processor.context.values(BYPASS), [1.0])
+        self.assertEqual(self.sdk.enhancer.context.values(BYPASS), [1.0])
 
     async def test_enable_frame_parameter_failure_is_logged(self):
         audio_filter = await self.start_filter(enhancement_level=0.5)
-        first = self.sdk.processor
+        first = self.sdk.enhancer
         self.sdk.parameter_errors = [(BYPASS, RuntimeError("boom"))]
 
         await audio_filter.process_frame(FilterEnableFrame(enable=False))
@@ -206,7 +206,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         self.sdk.parameter_errors = []
         await audio_filter.stop()
         await audio_filter.start(SAMPLE_RATE)
-        self.assertEqual(self.sdk.processor.context.values(BYPASS), [1.0])
+        self.assertEqual(self.sdk.enhancer.context.values(BYPASS), [1.0])
 
     # --- Filtering -----------------------------------------------------------
 
@@ -221,7 +221,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await audio_filter.filter(audio.tobytes()), enhanced(audio))
 
-        blocks = self.sdk.processor.blocks
+        blocks = self.sdk.enhancer.blocks
         self.assertEqual(len(blocks), 3)
         for i, block in enumerate(blocks):
             np.testing.assert_array_equal(block, normalized(audio[i * BLOCK : (i + 1) * BLOCK]))
@@ -241,11 +241,11 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await audio_filter.filter(audio[480:].tobytes()), b"")
 
-        self.assertEqual(len(self.sdk.processor.blocks), 3)
+        self.assertEqual(len(self.sdk.enhancer.blocks), 3)
 
     async def test_stop_ends_session_and_releases_model(self):
         audio_filter = await self.start_filter()
-        first = self.sdk.processor
+        first = self.sdk.enhancer
 
         await audio_filter.stop()
 
@@ -256,11 +256,11 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         # The model was released, so starting again loads it again.
         await audio_filter.start(SAMPLE_RATE)
         self.assertEqual(len(self.sdk.loads), 2)
-        self.assertIsNot(self.sdk.processor, first)
+        self.assertIsNot(self.sdk.enhancer, first)
 
     async def test_stop_releases_model_when_ending_session_fails(self):
         audio_filter = await self.start_filter()
-        self.sdk.processor.terminate_error = RuntimeError("terminate failed")
+        self.sdk.enhancer.terminate_error = RuntimeError("terminate failed")
 
         await audio_filter.stop()
 
@@ -287,7 +287,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
     async def test_processing_error_is_raised_and_later_audio_passes_through(self):
         audio_filter = await self.start_filter()
-        self.sdk.processor.fail(aic_sdk.ProcessingNotAllowedError("license rejected"), 2)
+        self.sdk.enhancer.fail(aic_sdk.ProcessingNotAllowedError("license rejected"), 2)
 
         # Three blocks and 50 samples: the first block is enhanced, the second fails.
         with self.assertRaises(aic_sdk.ProcessingNotAllowedError):
@@ -295,7 +295,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
 
         later = samples(100, start=530).tobytes()
         self.assertEqual(await audio_filter.filter(later), later)
-        self.assertEqual(len(self.sdk.processor.blocks), 2)
+        self.assertEqual(len(self.sdk.enhancer.blocks), 2)
 
         # Starting again enhances again, without the audio buffered before the error.
         await audio_filter.start(SAMPLE_RATE)
@@ -308,7 +308,7 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         taps = []
         audio_filter.set_pre_process_tap(lambda block, sample_rate: taps.append(sample_rate))
         await audio_filter.start(SAMPLE_RATE)
-        self.sdk.processor.fail(aic_sdk.ProcessingNotAllowedError("license rejected"))
+        self.sdk.enhancer.fail(aic_sdk.ProcessingNotAllowedError("license rejected"))
         audio = samples(BLOCK)
 
         with self.assertRaises(aic_sdk.ProcessingNotAllowedError):
@@ -318,13 +318,13 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
         # Passing through: neither the SDK nor the tap sees audio.
         self.assertEqual(await audio_filter.filter(audio.tobytes()), audio.tobytes())
         self.assertEqual(taps, [SAMPLE_RATE])
-        self.assertEqual(len(self.sdk.processor.blocks), 1)
+        self.assertEqual(len(self.sdk.enhancer.blocks), 1)
 
         await audio_filter.stop()
         await audio_filter.start(SAMPLE_RATE)
 
         self.assertEqual(await audio_filter.filter(audio.tobytes()), enhanced(audio))
-        self.assertEqual(len(self.sdk.processor.blocks), 1)
+        self.assertEqual(len(self.sdk.enhancer.blocks), 1)
         self.assertEqual(taps, [SAMPLE_RATE, SAMPLE_RATE])
 
     async def test_start_stop_cycles_at_each_sample_rate(self):
@@ -337,53 +337,65 @@ class TestAICFilter(unittest.IsolatedAsyncioTestCase):
                 audio = samples(sample_rate // 100)
                 self.assertEqual(await audio_filter.filter(audio.tobytes()), enhanced(audio))
                 await audio_filter.stop()
-                self.assertTrue(self.sdk.processor.terminated)
+                self.assertTrue(self.sdk.enhancer.terminated)
                 self.assertEqual(await audio_filter.filter(audio.tobytes()), audio.tobytes())
 
         self.assertEqual([c.sample_rate for c in self.sdk.configs], rates)
         self.assertEqual([c.block_size for c in self.sdk.configs], [160, 240, 480])
 
     async def test_concurrent_filter_calls(self):
-        """Concurrent calls each enhance their own block, also when processing yields."""
+        """Concurrent calls keep the blocks in order, also when a call holds several blocks."""
+        audio_filter = await self.start_filter()
+        # 1.5 blocks per call, so some calls hold two blocks.
+        audio = samples(30 * BLOCK)
+        chunks = np.split(audio, 20)
 
-        async def yield_to_loop():
-            await asyncio.sleep(0)
+        results = await asyncio.gather(*(audio_filter.filter(c.tobytes()) for c in chunks))
 
-        for hook in (None, yield_to_loop):
-            with self.subTest(yields=hook is not None):
-                self.sdk.process_hook = hook
-                audio_filter = await self.start_filter()
-                audio = samples(BLOCK)
+        self.assertEqual(b"".join(results), enhanced(audio))
+        blocks = np.split(audio, 30)
+        for processed, block in zip(self.sdk.enhancer.blocks, blocks, strict=True):
+            np.testing.assert_array_equal(processed, normalized(block))
+        await audio_filter.stop()
 
-                results = await asyncio.gather(
-                    *(audio_filter.filter(audio.tobytes()) for _ in range(20))
-                )
+    async def test_enhancer_runs_off_the_event_loop(self):
+        audio_filter = await self.start_filter()
 
-                self.assertEqual(results, [enhanced(audio)] * 20)
-                self.assertEqual(len(self.sdk.processor.blocks), 20)
-                await audio_filter.stop()
+        await audio_filter.filter(samples(BLOCK).tobytes())
+        await audio_filter.stop()
+
+        threads = {thread for _, thread in self.sdk.enhancer.calls}
+        self.assertEqual(len(threads), 1)
+        self.assertIsNot(threads.pop(), threading.current_thread())
 
     async def test_stop_while_a_block_is_processed(self):
-        started = asyncio.Event()
+        """stop() waits for the running block without blocking the loop, then ends the session."""
+        processing = threading.Event()
+        release = threading.Event()
 
-        async def yield_to_loop():
-            started.set()
-            await asyncio.sleep(0)
+        def hold_processing():
+            processing.set()
+            release.wait(5)
 
-        self.sdk.process_hook = yield_to_loop
+        self.sdk.process_hook = hold_processing
         audio_filter = await self.start_filter()
         audio = samples(BLOCK)
 
-        async def stop_once_processing():
-            await started.wait()
-            await audio_filter.stop()
+        filter_task = asyncio.create_task(audio_filter.filter(audio.tobytes()))
+        await wait_until(processing.is_set, "the block to be processed")
+        stop_task = asyncio.create_task(audio_filter.stop())
+        await asyncio.sleep(0.05)
+        self.assertFalse(stop_task.done())
+        self.assertFalse(self.sdk.enhancer.terminated)
 
-        result, _ = await asyncio.gather(
-            audio_filter.filter(audio.tobytes()), stop_once_processing()
-        )
+        release.set()
+        result = await filter_task
+        await stop_task
 
         self.assertEqual(result, enhanced(audio))
-        self.assertTrue(self.sdk.processor.terminated)
+        self.assertEqual(
+            [name for name, _ in self.sdk.enhancer.calls], ["process", "terminate_session"]
+        )
 
     # --- Pre-process tap -----------------------------------------------------
 

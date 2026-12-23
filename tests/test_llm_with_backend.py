@@ -38,6 +38,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -119,7 +120,14 @@ class _RealtimeFrontend(_TextFrontend):
     """A frontend that announces itself as speech-to-speech."""
 
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
-        return LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
+        return LLMServiceMetadataFrame(service_name=self.name, kind=LLMServiceKind.REALTIME)
+
+
+class _AudioInputFrontend(_TextFrontend):
+    """A frontend that announces itself as hearing the user's audio and answering in text."""
+
+    def service_metadata_frame(self) -> LLMServiceMetadataFrame:
+        return LLMServiceMetadataFrame(service_name=self.name, kind=LLMServiceKind.AUDIO_INPUT)
 
 
 class _DelegatingFrontend(_TextFrontend):
@@ -196,7 +204,8 @@ def _bound(
     connector: BackendConnector | None = None, *, realtime: bool = False
 ) -> BackendConnector:
     connector = connector or BackendConnector()
-    connector.bind(ConnectorContext(backend_name="backend", frontend_is_realtime=realtime))
+    kind = LLMServiceKind.REALTIME if realtime else LLMServiceKind.CASCADE
+    connector.bind(ConnectorContext(backend_name="backend", frontend_kind=kind))
     return connector
 
 
@@ -1416,10 +1425,11 @@ async def test_turn_completion_turned_on_after_an_early_delegation_is_left_alone
     assert "".join(_texts(down)).strip() == "You're welcome."
 
 
-def test_predictive_delegation_needs_a_text_frontend():
-    with pytest.raises(ValueError, match="text frontend"):
+@pytest.mark.parametrize("frontend_class", [_RealtimeFrontend, _AudioInputFrontend])
+def test_predictive_delegation_needs_a_text_frontend(frontend_class):
+    with pytest.raises(ValueError, match="takes the user's turn as text"):
         LLMWithBackend(
-            frontend=_RealtimeFrontend(),
+            frontend=frontend_class(),
             backend="backend",
             connector=BackendConnector(request_strategy=ExplicitBackendRequestStrategy()),
             predictive_delegation=PredictiveDelegation(_ScriptedClassifier(after=0.0)),

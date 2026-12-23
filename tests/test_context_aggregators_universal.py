@@ -6,9 +6,11 @@
 
 import asyncio
 import contextlib
+import functools
 import io
 import json
 import unittest
+from dataclasses import dataclass
 
 from loguru import logger
 
@@ -18,6 +20,7 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    DataFrame,
     EndFrame,
     ErrorFrame,
     Frame,
@@ -30,9 +33,12 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMAssistantPushAggregationFrame,
+    LLMCancelFunctionCallsFrame,
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextRealtimeAttachFrame,
+    LLMContextRealtimeMessageWrittenFrame,
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -42,6 +48,7 @@ from pipecat.frames.frames import (
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
     LLMRunFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -72,6 +79,7 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
 from pipecat.processors.aggregators.llm_response_universal import (
     AssistantBackchannelMessage,
     AssistantThoughtMessage,
@@ -86,7 +94,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     UserTurnStoppedMessage,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.turns.empty_user_turn import DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT
 from pipecat.turns.user_mute import (
     FirstSpeechUserMuteStrategy,
@@ -237,6 +245,26 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             expected_down_frames=expected_down_frames,
         )
         assert context.messages[0]["content"] == "Hi there!"
+
+    async def test_llm_messages_update_cancels_the_calls_it_removes(self):
+        context = LLMContext(
+            messages=[
+                {"role": "tool", "content": "IN_PROGRESS", "tool_call_id": "1"},
+                async_tool_messages.build_started_message("2"),
+                {"role": "tool", "content": "done", "tool_call_id": "3"},
+            ]
+        )
+        pipeline = Pipeline([LLMUserAggregator(context)])
+        down_frames, _ = await run_test(
+            pipeline,
+            frames_to_send=[LLMMessagesUpdateFrame(messages=[])],
+            expected_down_frames=[
+                SpeechControlParamsFrame,
+                SpeechControlParamsFrame,
+                LLMCancelFunctionCallsFrame,
+            ],
+        )
+        assert down_frames[-1].tool_call_ids == ["1", "2"]
 
     async def test_llm_messages_append_run(self):
         context = LLMContext()
@@ -2328,8 +2356,51 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         payload = async_tool_messages.parse_message(context.messages[-1])
         assert payload is not None and payload.kind == "final"
 
-    async def test_async_function_call_after_context_rebuild_is_deferred(self):
-        """A placeholder the context no longer holds cannot take the result in place."""
+    async def test_context_update_cancels_the_calls_it_removes(self):
+        """A replaced context leaves a call's result nowhere to go, sync or async."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+            ),
+            FunctionCallInProgressFrame(
+                function_name="lookup",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=False,
+            ),
+            SleepFrame(),
+            LLMMessagesUpdateFrame(messages=[{"role": "developer", "content": "Fresh start."}]),
+            SleepFrame(),
+            # Results already on their way when the calls were cancelled.
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"sky": "clear"},
+            ),
+            FunctionCallResultFrame(
+                function_name="lookup",
+                tool_call_id="2",
+                arguments={},
+                result={"answer": 42},
+            ),
+        ]
+        _, up_frames = await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMCancelFunctionCallsFrame],
+        )
+        assert up_frames[0].tool_call_ids == ["1", "2"]
+        assert context.messages == [{"role": "developer", "content": "Fresh start."}]
+        assert not aggregator.has_function_calls_in_progress
+
+    async def test_cancel_of_a_removed_call_leaves_the_context_alone(self):
         context = LLMContext()
         aggregator = LLMAssistantAggregator(context)
         frames_to_send = [
@@ -2342,18 +2413,126 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             SleepFrame(),
             LLMMessagesUpdateFrame(messages=[{"role": "developer", "content": "Fresh start."}]),
             SleepFrame(),
-            FunctionCallResultFrame(
+            FunctionCallCancelFrame(function_name="lookup", tool_call_id="1"),
+        ]
+        await run_test(aggregator, frames_to_send=frames_to_send, expected_down_frames=[])
+        assert context.messages == [{"role": "developer", "content": "Fresh start."}]
+        assert not aggregator.has_function_calls_in_progress
+
+    async def _settle_after_an_edit_removes_the_sibling(self, late_frame):
+        """Settle call 2 after an edit removed call 1 of its group, then send ``late_frame``."""
+        context = LLMContext()
+        calls = [
+            FunctionCallInProgressFrame(
                 function_name="lookup",
+                tool_call_id=tool_call_id,
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            )
+            for tool_call_id in ("1", "2")
+        ]
+
+        def remove_first_call(messages):
+            return [
+                m
+                for m in messages
+                if m.get("tool_call_id") != "1"
+                and not any(call["id"] == "1" for call in m.get("tool_calls", []))
+            ]
+
+        await run_test(
+            LLMAssistantAggregator(context),
+            frames_to_send=[
+                *calls,
+                SleepFrame(),
+                LLMMessagesTransformFrame(transform=remove_first_call),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="2", arguments={}, result={"answer": 42}
+                ),
+                SleepFrame(),
+                late_frame,
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[LLMCancelFunctionCallsFrame, LLMContextFrame],
+        )
+        assert [m["role"] for m in context.messages] == ["assistant", "tool"]
+
+    async def test_a_removed_call_does_not_hold_its_group_until_its_cancel(self):
+        await self._settle_after_an_edit_removes_the_sibling(
+            FunctionCallCancelFrame(function_name="lookup", tool_call_id="1")
+        )
+
+    async def test_a_removed_call_does_not_hold_its_group_until_its_result(self):
+        await self._settle_after_an_edit_removes_the_sibling(
+            FunctionCallResultFrame(
+                function_name="lookup", tool_call_id="1", arguments={}, result={"answer": 1}
+            )
+        )
+
+    async def test_result_of_a_removed_call_releases_the_run_the_edit_asked_for(self):
+        """The edit's run waits for the queued result, which is then dropped."""
+        context = LLMContext()
+        messages = [{"role": "user", "content": "Fresh start."}]
+        await run_test(
+            LLMAssistantAggregator(context),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="lookup",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                SleepFrame(),
+                LLMMessagesUpdateFrame(messages=messages, run_llm=True),
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="1", arguments={}, result={"answer": 42}
+                ),
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[LLMCancelFunctionCallsFrame, LLMContextFrame],
+        )
+        assert context.messages == messages
+
+    async def test_context_edit_keeping_a_call_leaves_it_running(self):
+        """A call whose messages survive the edit is not cancelled and settles in place."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
                 tool_call_id="1",
                 arguments={},
-                result={"answer": 42},
+                cancel_on_interruption=True,
+            ),
+            SleepFrame(),
+            LLMMessagesTransformFrame(
+                transform=lambda messages: [
+                    {"role": "developer", "content": "Fresh start."},
+                    *messages,
+                ]
+            ),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"sky": "clear"},
                 run_llm=False,
             ),
         ]
-        await run_test(aggregator, frames_to_send=frames_to_send, expected_down_frames=[])
-        payload = async_tool_messages.parse_message(context.messages[-1])
-        assert payload is not None and payload.kind == "final"
-        assert payload.tool_call_id == "1"
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[],
+        )
+        assert context.messages[-1] == {
+            "role": "tool",
+            "content": '{"sky": "clear"}',
+            "tool_call_id": "1",
+        }
 
     async def test_intermediate_update_keeps_the_call_deferred(self):
         context = LLMContext()
@@ -2480,6 +2659,49 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
 
+    async def test_an_update_asking_to_run_waits_for_the_bot_to_stop_speaking(self):
+        edits = {
+            "update": lambda: LLMMessagesUpdateFrame(messages=[], run_llm=True),
+            "transform": lambda: LLMMessagesTransformFrame(transform=lambda m: m, run_llm=True),
+        }
+        for name, edit in edits.items():
+            with self.subTest(edit=name):
+                aggregator = LLMAssistantAggregator(LLMContext())
+                await run_test(
+                    aggregator,
+                    frames_to_send=[BotStartedSpeakingFrame(), edit(), SleepFrame()],
+                    expected_down_frames=[BotStartedSpeakingFrame],
+                    expected_up_frames=[],
+                )
+
+                aggregator = LLMAssistantAggregator(LLMContext())
+                await run_test(
+                    aggregator,
+                    frames_to_send=[
+                        BotStartedSpeakingFrame(),
+                        edit(),
+                        SleepFrame(),
+                        BotStoppedSpeakingFrame(),
+                    ],
+                    expected_down_frames=[BotStartedSpeakingFrame, BotStoppedSpeakingFrame],
+                    expected_up_frames=[LLMContextFrame],
+                )
+
+    async def test_updates_queued_together_run_inference_once(self):
+        """A burst of edits is one run, whatever the last one asks."""
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                SleepFrame(),
+                LLMMessagesUpdateFrame(messages=[], run_llm=True),
+                LLMMessagesTransformFrame(transform=lambda messages: messages, run_llm=True),
+                LLMMessagesTransformFrame(transform=lambda messages: messages),
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[LLMContextFrame],
+        )
+
     async def test_an_append_asking_to_run_while_the_user_speaks_is_settled_by_the_turns_run(self):
         """The run the user's turn brings sees the context as it stands, so nothing is owed after it."""
         context = LLMContext()
@@ -2531,6 +2753,26 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_up_frames=[LLMContextFrame],
         )
         assert len(context.get_messages()) == 2
+
+    async def test_a_transform_that_raises_releases_the_run_an_earlier_append_asked_for(self):
+        """The append waits for the transform queued behind it, which then fails."""
+
+        def raising_transform(messages):
+            raise ValueError("The transform failed.")
+
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        note = {"role": "developer", "content": "Note."}
+        frames_to_send = [
+            LLMMessagesAppendFrame(messages=[note], run_llm=True),
+            LLMMessagesTransformFrame(transform=raising_transform),
+            SleepFrame(),
+        ]
+        _, up_frames = await run_test(aggregator, frames_to_send=frames_to_send)
+
+        self.assertEqual(context.get_messages(), [note])
+        self.assertEqual(len([f for f in up_frames if isinstance(f, LLMContextFrame)]), 1)
+        self.assertEqual(len([f for f in up_frames if isinstance(f, ErrorFrame)]), 1)
 
     async def test_appends_queued_together_run_inference_once(self):
         """A burst of messages is one run, whatever the last one asks."""
@@ -2596,6 +2838,44 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             expected_down_frames=[UserStartedSpeakingFrame],
             expected_up_frames=[],
         )
+
+    async def test_function_call_cancel_run_llm_with_a_quiet_edit_queued_behind_it(self):
+        """The cancellation's run goes out with an edit that asks for none itself.
+
+        The cancellation is a system frame, so it is handled while the edit
+        still waits in the aggregator's queue.
+        """
+        for queued_edit in (
+            LLMMessagesUpdateFrame(messages=[{"role": "developer", "content": "Note."}]),
+            LLMMessagesTransformFrame(transform=lambda messages: messages),
+            LLMMessagesAppendFrame(messages=[{"role": "developer", "content": "Note."}]),
+        ):
+            with self.subTest(queued_edit=type(queued_edit).__name__):
+                aggregator = _ParkableAssistantAggregator(LLMContext())
+                frames_to_send = [
+                    FunctionCallInProgressFrame(
+                        function_name="get_weather",
+                        tool_call_id="1",
+                        arguments={"location": "Los Angeles"},
+                        cancel_on_interruption=False,
+                    ),
+                    SleepFrame(),
+                    _ParkFrame(),
+                    WaitUntilFrame(condition=aggregator.parked.is_set),
+                    queued_edit,
+                    WaitUntilFrame(
+                        condition=functools.partial(aggregator.has_queued_frame, type(queued_edit))
+                    ),
+                    FunctionCallCancelFrame(
+                        function_name="get_weather", tool_call_id="1", run_llm=True
+                    ),
+                    WaitUntilFrame(condition=aggregator.cancellation_handled.is_set),
+                    WaitUntilFrame(condition=aggregator.resume),
+                    SleepFrame(),
+                ]
+                _, up_frames = await run_test(aggregator, frames_to_send=frames_to_send)
+
+                self.assertEqual(len([f for f in up_frames if isinstance(f, LLMContextFrame)]), 1)
 
     async def test_function_call_cancel_run_llm_waits_for_group(self):
         """Inference runs once, on whichever call in the group settles last."""
@@ -4002,7 +4282,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             [
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=recommended,
                 ),
                 _transcription(),
@@ -4025,7 +4305,9 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         started, _ = await _run_user_turns(
             pair.user(),
             [
-                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                ),
                 UserStartedSpeakingFrame(),
                 SleepFrame(),
                 VADUserStartedSpeakingFrame(),
@@ -4050,7 +4332,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             [
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=ExternalUserTurnStrategies(),
                 ),
                 UserStartedSpeakingFrame(),
@@ -4140,6 +4422,305 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.get_messages(), [message])
         self.assertTrue(any(isinstance(f, LLMContextFrame) for f in up_frames))
 
+    async def test_an_update_and_a_transform_go_on_to_the_service(self):
+        context, pair = self._build_pair(realtime_service_mode=True)
+        context.add_message({"role": "user", "content": "Hello."})
+
+        down_frames, _ = await run_test(
+            Pipeline([pair.user()]),
+            frames_to_send=[
+                LLMMessagesUpdateFrame(messages=[], run_llm=True),
+                LLMMessagesTransformFrame(transform=lambda messages: [], run_llm=True),
+            ],
+        )
+
+        edits = (LLMMessagesUpdateFrame, LLMMessagesTransformFrame)
+        self.assertEqual([type(f) for f in down_frames if isinstance(f, edits)], list(edits))
+        self.assertFalse(any(isinstance(f, LLMContextFrame) for f in down_frames))
+        self.assertEqual(context.get_messages(), [{"role": "user", "content": "Hello."}])
+
+    async def test_an_edit_on_its_way_to_the_assistant_aggregator_survives_an_interruption(self):
+        """An edit waiting in a processor's queue, as behind the bot's speech, isn't dropped."""
+        fresh = {"role": "developer", "content": "Start over."}
+        for edit in (
+            LLMMessagesAppendFrame(messages=[fresh]),
+            LLMMessagesUpdateFrame(messages=[fresh]),
+            LLMMessagesTransformFrame(transform=lambda messages: [fresh]),
+        ):
+            with self.subTest(edit=type(edit).__name__):
+                context, pair = self._build_pair(realtime_service_mode=True)
+                busy = _ParkingProcessor()
+
+                await run_test(
+                    Pipeline([pair.user(), busy, pair.assistant()]),
+                    frames_to_send=[
+                        _ParkFrame(),
+                        WaitUntilFrame(condition=busy.parked.is_set),
+                        edit,
+                        WaitUntilFrame(
+                            condition=functools.partial(busy.has_queued_frame, type(edit))
+                        ),
+                        InterruptionFrame(),
+                        SleepFrame(),
+                    ],
+                )
+
+                self.assertEqual(context.get_messages(), [fresh])
+
+    async def test_the_assistant_applies_the_patch_a_frame_carries(self):
+        """The patch keeps a reply the context gained after the service handled the update."""
+        context, pair = self._build_pair(realtime_service_mode=True)
+        question = {"role": "user", "content": "What's the weather?"}
+        context.add_message(question)
+        fresh = {"role": "developer", "content": "Start over."}
+        update = LLMMessagesUpdateFrame(messages=[fresh])
+        update.realtime_patch = LLMContextRealtimePatch.from_diff(
+            context.get_messages(), update.messages
+        )
+        note = {"role": "developer", "content": "The order has shipped."}
+        append = LLMMessagesAppendFrame(messages=[note])
+        append.realtime_patch = LLMContextRealtimePatch(appends=append.messages)
+        reply = {"role": "assistant", "content": "It's sunny."}
+        context.add_message(reply)
+
+        await run_test(pair.assistant(), frames_to_send=[update, append])
+
+        self.assertEqual(context.get_messages(), [fresh, reply, note])
+        self.assertTrue(context.has_applied_realtime_patch(update.realtime_patch))
+        self.assertTrue(context.has_applied_realtime_patch(append.realtime_patch))
+
+    async def test_the_assistant_warns_about_an_edit_a_realtime_service_never_handled(self):
+        """An edit with no patch from the service is made in the context, with a warning."""
+        context, pair = self._build_pair(realtime_service_mode=True)
+        warnings = self._capture_context_only_warnings()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        await run_test(pair.assistant(), frames_to_send=[LLMMessagesAppendFrame(messages=[note])])
+
+        self.assertEqual(context.get_messages(), [note])
+        (warning,) = warnings
+        self.assertIn("LLMMessagesAppendFrame", warning)
+        self.assertIn("carries no patch from the realtime LLM service", warning)
+        self.assertIn("RealtimeContextSync", warning)
+
+    async def test_the_assistant_warns_for_a_kind_that_keeps_its_own_conversation(self):
+        """The warning follows the kind the service announces in its metadata."""
+        note = {"role": "developer", "content": "The order has shipped."}
+        for kind, warnings_expected in (
+            (LLMServiceKind.REALTIME, 1),
+            (LLMServiceKind.AUDIO_INPUT, 0),
+        ):
+            with self.subTest(kind=kind):
+                context, pair = self._build_pair()
+                warnings = self._capture_context_only_warnings()
+
+                await run_test(
+                    pair.assistant(),
+                    frames_to_send=[
+                        LLMServiceMetadataFrame(service_name="FakeLLM", kind=kind),
+                        LLMMessagesAppendFrame(messages=[note]),
+                    ],
+                )
+
+                self.assertEqual(context.get_messages(), [note])
+                self.assertEqual(len(warnings), warnings_expected)
+
+    async def test_the_assistant_applies_an_edit_with_no_patch_quietly_with_a_cascade_llm(self):
+        context, pair = self._build_pair()
+        warnings = self._capture_context_only_warnings()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        await run_test(pair.assistant(), frames_to_send=[LLMMessagesAppendFrame(messages=[note])])
+
+        self.assertEqual(context.get_messages(), [note])
+        self.assertEqual(warnings, [])
+
+    def _capture_context_only_warnings(self) -> list[str]:
+        warnings: list[str] = []
+        handler_id = logger.add(
+            warnings.append,
+            level="WARNING",
+            format="{message}",
+            filter=lambda record: "changes the context only" in record["message"],
+        )
+        self.addCleanup(logger.remove, handler_id)
+        return warnings
+
+    async def _run_spoken_exchange(self, *, provider_item_ids: bool):
+        """Run a user turn and a bot reply as a realtime service reports them.
+
+        Returns the context and the frames that left the pair in each direction.
+        """
+        context, pair = self._build_pair(realtime_service_mode=True)
+
+        def stamped(frame, item_id):
+            if provider_item_ids:
+                frame.llm_provider_item_id = item_id
+            return frame
+
+        reply = TTSTextFrame("It's sunny.", text_type=TextType.SENTENCE)
+        down_frames, up_frames = await run_test(
+            Pipeline([pair.user(), pair.assistant()]),
+            frames_to_send=[
+                stamped(TranscriptionFrame("What's the", "", "now"), "item_A"),
+                stamped(TranscriptionFrame("weather?", "", "now"), "item_B"),
+                LLMFullResponseStartFrame(),
+                stamped(reply, "item_C"),
+                LLMFullResponseEndFrame(),
+            ],
+        )
+        return context, down_frames, up_frames
+
+    async def test_each_half_tells_a_realtime_service_the_provider_items_of_a_message_it_writes(
+        self,
+    ):
+        context, down_frames, up_frames = await self._run_spoken_exchange(provider_item_ids=True)
+
+        user_message, assistant_message = context.get_messages()
+        (from_user,) = [
+            f for f in down_frames if isinstance(f, LLMContextRealtimeMessageWrittenFrame)
+        ]
+        self.assertIs(from_user.message, user_message)
+        self.assertEqual(from_user.provider_item_ids, ["item_A", "item_B"])
+        (from_assistant,) = [
+            f for f in up_frames if isinstance(f, LLMContextRealtimeMessageWrittenFrame)
+        ]
+        self.assertIs(from_assistant.message, assistant_message)
+        self.assertEqual(from_assistant.provider_item_ids, ["item_C"])
+
+    async def test_a_message_written_from_text_with_no_provider_item_is_not_reported(self):
+        context, down_frames, up_frames = await self._run_spoken_exchange(provider_item_ids=False)
+
+        self.assertEqual(len(context.get_messages()), 2)
+        self.assertFalse(
+            any(
+                isinstance(f, LLMContextRealtimeMessageWrittenFrame)
+                for f in [*down_frames, *up_frames]
+            )
+        )
+
+    async def test_a_realtime_service_is_sent_the_context_each_time_it_announces_itself(self):
+        announcement = LLMServiceMetadataFrame(
+            service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+        )
+        for realtime_service_mode in (None, True):
+            with self.subTest(realtime_service_mode=realtime_service_mode):
+                context, pair = self._build_pair(realtime_service_mode=realtime_service_mode)
+
+                down_frames, _ = await run_test(
+                    Pipeline([pair.user()]),
+                    frames_to_send=[announcement, announcement],
+                )
+
+                attach_frames = [
+                    f for f in down_frames if isinstance(f, LLMContextRealtimeAttachFrame)
+                ]
+                self.assertEqual(len(attach_frames), 2)
+                for attach_frame in attach_frames:
+                    self.assertIs(attach_frame.context, context)
+                self.assertFalse(any(isinstance(f, LLMContextFrame) for f in down_frames))
+
+    async def test_only_a_service_that_keeps_its_own_conversation_is_sent_the_context(self):
+        cases = {
+            "an audio-input service": (
+                None,
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", kind=LLMServiceKind.AUDIO_INPUT
+                ),
+            ),
+            "a cascade LLM": (None, LLMServiceMetadataFrame(service_name="FakeLLM")),
+            "a realtime service with realtime mode off": (
+                False,
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                ),
+            ),
+        }
+        for case, (realtime_service_mode, announcement) in cases.items():
+            with self.subTest(case):
+                _, pair = self._build_pair(realtime_service_mode=realtime_service_mode)
+
+                down_frames, _ = await run_test(
+                    Pipeline([pair.user()]), frames_to_send=[announcement]
+                )
+
+                self.assertFalse(
+                    any(isinstance(f, LLMContextRealtimeAttachFrame) for f in down_frames)
+                )
+
+    async def test_audio_input_metadata_turns_on_late_transcript_handling_alone(self):
+        context, pair = self._build_pair()
+        recommended = ExternalUserTurnStrategies()
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        started, _ = await _run_user_turns(
+            pair.user(),
+            [
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM",
+                    kind=LLMServiceKind.AUDIO_INPUT,
+                    user_turn_strategies=recommended,
+                ),
+                _transcription(),
+                LLMMessagesAppendFrame(messages=[note]),
+            ],
+            pipeline=Pipeline([pair.user(), pair.assistant()]),
+        )
+
+        # The service hears the user's audio, so a transcript arrives late: it starts no
+        # user turn, and the stop strategy doesn't wait for one.
+        self.assertEqual(started, [])
+        self.assertFalse(recommended.stop[0].wait_for_transcript)
+        # The service reads the context on each run, so the user aggregator applies a
+        # context edit itself.
+        self.assertIn(note, context.get_messages())
+
+    async def test_an_audio_input_service_gets_the_user_message_when_its_response_starts(self):
+        context, pair = self._build_pair()
+
+        await run_test(
+            Pipeline([pair.user(), pair.assistant()]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", kind=LLMServiceKind.AUDIO_INPUT
+                ),
+                TranscriptionFrame(text="Hello!", user_id="", timestamp="now"),
+                SleepFrame(),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Hi there!"),
+                LLMFullResponseEndFrame(),
+                SleepFrame(),
+            ],
+        )
+
+        self.assertEqual(
+            [(m["role"], m["content"]) for m in context.get_messages()],
+            [("user", "Hello!"), ("assistant", "Hi there!")],
+        )
+
+    async def test_an_audio_input_service_has_its_context_edits_applied_at_once(self):
+        context, pair = self._build_pair()
+        context.add_message({"role": "user", "content": "Hello."})
+        fresh = {"role": "developer", "content": "Start over."}
+        note = {"role": "developer", "content": "The order has shipped."}
+
+        down_frames, _ = await run_test(
+            Pipeline([pair.user()]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(
+                    service_name="FakeAudioInputLLM", kind=LLMServiceKind.AUDIO_INPUT
+                ),
+                LLMMessagesUpdateFrame(messages=[fresh]),
+                LLMMessagesTransformFrame(transform=lambda messages: [*messages, note]),
+                LLMMessagesAppendFrame(messages=[{"role": "user", "content": "Hi."}], run_llm=True),
+            ],
+        )
+
+        edits = (LLMMessagesAppendFrame, LLMMessagesUpdateFrame, LLMMessagesTransformFrame)
+        self.assertFalse(any(isinstance(f, edits) for f in down_frames))
+        self.assertEqual(len([f for f in down_frames if isinstance(f, LLMContextFrame)]), 1)
+        self.assertEqual(context.get_messages(), [fresh, note, {"role": "user", "content": "Hi."}])
+
     async def test_interruption_writes_assistant_immediately(self):
         _, pair = self._build_pair(realtime_service_mode=True)
         user, assistant = pair
@@ -4217,7 +4798,9 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         started, _ = await _run_user_turns(
             pair.user(),
             [
-                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True),
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                ),
                 *self._trailing_write_frames(),
             ],
             pipeline=Pipeline([pair.user(), pair.assistant()]),
@@ -4241,7 +4824,7 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             [
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=recommended,
                 ),
                 UserStartedSpeakingFrame(),
@@ -4266,12 +4849,12 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
             [
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=first,
                 ),
                 LLMServiceMetadataFrame(
                     service_name="FakeRealtimeLLM",
-                    is_realtime_service=True,
+                    kind=LLMServiceKind.REALTIME,
                     user_turn_strategies=second,
                 ),
                 UserStartedSpeakingFrame(),
@@ -4291,7 +4874,9 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
         _, up_frames = await run_test(
             assistant,
             frames_to_send=[
-                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True)
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                )
             ],
         )
         errors = [f for f in up_frames if isinstance(f, ErrorFrame)]
@@ -4301,6 +4886,52 @@ class TestRealtimeServiceModeAggregator(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@dataclass
+class _ParkFrame(DataFrame):
+    """Parks a `_ParkableAssistantAggregator` when it is processed."""
+
+
+class _ParkingProcessor(FrameProcessor):
+    """Stops at a `_ParkFrame` until an interruption, so frames sent meanwhile wait in its queue."""
+
+    def __init__(self):
+        super().__init__()
+        self.parked = asyncio.Event()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, _ParkFrame):
+            self.parked.set()
+            await asyncio.Event().wait()
+        await self.push_frame(frame, direction)
+
+
+class _ParkableAssistantAggregator(LLMAssistantAggregator):
+    """Stops processing queued frames at a `_ParkFrame`, until a test resumes it.
+
+    Frames sent meanwhile wait in its queue, and system frames are still
+    handled, so a test can have a system frame overtake a queued frame.
+    """
+
+    def __init__(self, context: LLMContext):
+        super().__init__(context)
+        self.parked = asyncio.Event()
+        self.cancellation_handled = asyncio.Event()
+        self._resumed = asyncio.Event()
+
+    def resume(self) -> bool:
+        self._resumed.set()
+        return True
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        if isinstance(frame, _ParkFrame):
+            self.parked.set()
+            await self._resumed.wait()
+        await super().process_frame(frame, direction)
+        if isinstance(frame, FunctionCallCancelFrame):
+            self.cancellation_handled.set()
 
 
 class _QueueCapturingAssistantAggregator(LLMAssistantAggregator):

@@ -28,6 +28,7 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     InterruptionFrame,
+    LLMCancelFunctionCallsFrame,
     LLMContextFrame,
     LLMSetToolsFrame,
     LLMUpdateSettingsFrame,
@@ -37,10 +38,9 @@ from pipecat.processors.aggregators.llm_context import NOT_GIVEN, LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import (
     FunctionCallParams,
-    FunctionCallRegistryItem,
-    FunctionCallRunnerItem,
     LLMService,
 )
+from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_mute.function_call_user_mute_strategy import FunctionCallUserMuteStrategy
 from pipecat.turns.user_stop.llm_turn_completion.llm_extension import LLMTurnCompletionLLMExtension
@@ -77,6 +77,13 @@ class MockLLMService(LLMService):
         self._setup = frame_processor_setup(
             pipeline_worker=SimpleNamespace(app_resources=None, worker_runner=None)
         )
+
+
+async def _wait_until(predicate, timeout: float = 5):
+    """Wait for ``predicate`` to hold, failing if it doesn't in time."""
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.005)
 
 
 async def _set_up(service: LLMService):
@@ -775,6 +782,38 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(frames[-2].run_llm)
         self.assertIsInstance(frames[-1], BackgroundWorkFinishedFrame)
 
+    async def test_cancel_frame_cancels_the_listed_calls(self):
+        """Each listed call is cancelled, sync or async, and ids not running are ignored."""
+        service, frames = await self._service()
+        cancelled = []
+        rolled_back = []
+
+        @service.event_handler("on_function_calls_cancelled")
+        async def on_cancelled(service, function_calls):
+            cancelled.extend(f.tool_call_id for f in function_calls)
+
+        async def slow(params: FunctionCallParams):
+            try:
+                await asyncio.sleep(self.HANDLER_DURATION)
+            except asyncio.CancelledError:
+                rolled_back.append(params.tool_call_id)
+                raise
+
+        service.register_function("slow", slow, cancel_on_interruption=False)
+        await self._run_call(service, "slow")
+        await asyncio.sleep(self.TIMEOUT)
+        await service.process_frame(
+            LLMCancelFunctionCallsFrame(tool_call_ids=["call_1", "unknown"]),
+            FrameDirection.DOWNSTREAM,
+        )
+        await asyncio.sleep(self.SETTLE)
+
+        self.assertEqual(rolled_back, ["call_1"])
+        self.assertEqual(cancelled, ["call_1"])
+        cancel_frames = [f for f in frames if isinstance(f, FunctionCallCancelFrame)]
+        self.assertEqual([f.tool_call_id for f in cancel_frames], ["call_1"])
+        self.assertFalse(cancel_frames[0].run_llm)
+
     async def test_sequential_runner_survives_a_timeout(self):
         """A cancelled call must not take the sequential runner down with it."""
         service, frames = await self._service(
@@ -891,36 +930,47 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         """
         service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
         cancelled = []
+        entered = asyncio.Event()
+        timed_out = asyncio.Event()
+        create_task = service.create_task
+        held_back = []
 
         @service.event_handler("on_function_calls_cancelled")
         async def on_cancelled(service, function_calls):
             cancelled.extend(f.tool_call_id for f in function_calls)
 
-        async def quick(params: FunctionCallParams):
-            pass
+        async def finish(params: FunctionCallParams):
+            entered.set()
+            await timed_out.wait()
+            await params.result_callback({"ok": True})
 
-        service.register_function("quick", quick)
-        runner_item = FunctionCallRunnerItem(
-            registry_item=FunctionCallRegistryItem(
-                function_name="quick", handler=quick, cancel_on_interruption=True
-            ),
-            function_name="quick",
-            tool_call_id="call_1",
-            arguments={},
-            context=LLMContext(),
-            in_progress_sent=True,
+        def hold_back_cancellation(coroutine, *args, **kwargs):
+            """Run the deadline's cancellation only once the handler has finished."""
+            if held_back:
+                return create_task(coroutine, *args, **kwargs)
+
+            async def once_the_handler_is_gone():
+                await _wait_until(lambda: service.running_function_calls() == [])
+                await coroutine
+
+            held_back.append(coroutine)
+            timed_out.set()
+            return create_task(once_the_handler_is_gone(), *args, **kwargs)
+
+        service.register_function("finish", finish)
+        await self._run_call(service, "finish")
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        # The deadline is armed before the handler starts, so the next task the
+        # service creates is the one cancelling the call.
+        with patch.object(service, "create_task", side_effect=hold_back_cancellation):
+            await _wait_until(lambda: cancelled == ["call_1"])
+
+        self.assertEqual(
+            [type(frame) for frame in frames],
+            [FunctionCallsStartedFrame, FunctionCallInProgressFrame, FunctionCallCancelFrame],
         )
-
-        # No task is tracked for this call, exactly as when the handler beat
-        # the timeout to the finish.
-        self.assertEqual(service.running_function_calls(), [])
-        await service._timeout_function_call(runner_item)
-        # Event handlers run in their own task.
-        await asyncio.sleep(self.TIMEOUT)
-
-        self.assertEqual([type(frame) for frame in frames], [FunctionCallCancelFrame])
+        self.assertEqual(frames[-1].tool_call_id, "call_1")
         self.assertTrue(frames[-1].run_llm)
-        self.assertEqual(cancelled, ["call_1"])
 
     async def test_cancelling_the_sequential_runner_cancels_its_call(self):
         """A runner going away takes the call it was running with it."""
@@ -1228,6 +1278,33 @@ class TestFunctionCallError(unittest.IsolatedAsyncioTestCase):
         results = [f for f in frames if isinstance(f, FunctionCallResultFrame)]
         self.assertEqual([f.tool_call_id for f in results], ["call_1", "call_2"])
         self.assertEqual(results[-1].result, {"ok": True})
+
+
+class TestSetSystemInstruction(unittest.IsolatedAsyncioTestCase):
+    """Coverage for `LLMService.set_system_instruction`."""
+
+    def test_replaces_the_prompt_and_keeps_appended_text(self):
+        service = MockLLMService(system_instruction="APP")
+        service.append_system_instruction("GUIDE")
+        service.set_system_instruction("AGENT")
+        self.assertEqual(service.settings.system_instruction, "AGENT\n\nGUIDE")
+
+    async def test_a_settings_frame_replaces_it(self):
+        service = MockLLMService()
+        service.set_system_instruction("AGENT")
+        await _update_settings(service, LLMSettings(system_instruction="NEW"))
+        self.assertEqual(service.settings.system_instruction, "NEW")
+
+    def test_reaches_the_session_properties_of_a_realtime_service(self):
+        for instruction in ("AGENT", None):
+            with self.subTest(instruction=instruction):
+                service = OpenAIRealtimeLLMService(
+                    api_key="test",
+                    settings=OpenAIRealtimeLLMService.Settings(system_instruction="APP"),
+                )
+                service.set_system_instruction(instruction)
+                self.assertEqual(service.settings.system_instruction, instruction)
+                self.assertEqual(service.settings.session_properties.instructions, instruction)
 
 
 class TestAppendSystemInstruction(unittest.IsolatedAsyncioTestCase):

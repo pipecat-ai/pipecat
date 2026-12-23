@@ -18,6 +18,7 @@ import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     CancelFrame,
+    ClientDisconnectedFrame,
     ClientFunctionCallResultFrame,
     EndFrame,
     EndWorkerFrame,
@@ -85,6 +86,8 @@ class RTVIProcessor(FrameProcessor):
         self._bot_ready = False
         self._client_ready = False
         self._client_ready_id = ""
+        # The participant that sent client-ready, on transports that tag senders.
+        self._client_id: str | None = None
         # Default to 0.0.0 to indicate unknown version.
         self._client_version = [0, 0, 0]
         self._llm_skip_tts: bool = False  # Keep in sync with llm_service.py's configuration.
@@ -110,7 +113,8 @@ class RTVIProcessor(FrameProcessor):
     def client_version(self) -> list[int]:
         """The negotiated client protocol version as [major, minor, patch].
 
-        Defaults to [0, 0, 0] until the client sends a ``client-ready`` message.
+        Defaults to [0, 0, 0] until the client sends a ``client-ready`` message, and
+        returns to it when that client disconnects.
         """
         return self._client_version
 
@@ -240,6 +244,9 @@ class RTVIProcessor(FrameProcessor):
             await self.push_frame(frame, direction)
         elif isinstance(frame, InputTransportMessageFrame):
             await self._handle_transport_message(frame)
+        elif isinstance(frame, ClientDisconnectedFrame):
+            await self._handle_client_disconnected(frame)
+            await self.push_frame(frame, direction)
         # All other system frames
         elif isinstance(frame, SystemFrame):
             await self.push_frame(frame, direction)
@@ -265,7 +272,9 @@ class RTVIProcessor(FrameProcessor):
     async def _start(self, frame: StartFrame):
         """Start the RTVI processor tasks."""
         if not self._message_task:
-            self._message_queue = asyncio.Queue()
+            self._message_queue: asyncio.Queue[
+                tuple[RTVI.Message | ClientDisconnectedFrame, str | None]
+            ] = asyncio.Queue()
             self._message_task = self.create_task(self._message_task_handler())
         await self._call_event_handler("on_bot_started")
 
@@ -287,8 +296,31 @@ class RTVIProcessor(FrameProcessor):
         """Handle incoming transport messages."""
         while True:
             message, user_id = await self._message_queue.get()
-            await self._handle_message(message, user_id)
+            if isinstance(message, ClientDisconnectedFrame):
+                self._reset_client(message.client_id)
+            else:
+                await self._handle_message(message, user_id)
             self._message_queue.task_done()
+
+    async def _handle_client_disconnected(self, frame: ClientDisconnectedFrame):
+        """Clear the negotiated client once the messages it already sent are handled."""
+        if self._message_task:
+            await self._message_queue.put((frame, None))
+        else:
+            self._reset_client(frame.client_id)
+
+    def _reset_client(self, client_id: str | None):
+        """Forget the negotiated client if ``client_id`` is the one that sent ``client-ready``.
+
+        Another participant leaving keeps the negotiated client. When either
+        side has no id, the transport has a single client, so it resets.
+        """
+        if client_id is not None and self._client_id is not None and client_id != self._client_id:
+            return
+        self._client_ready = False
+        self._client_ready_id = ""
+        self._client_id = None
+        self._client_version = [0, 0, 0]
 
     async def _handle_transport_message(self, frame: InputTransportMessageFrame):
         """Handle an incoming transport message frame."""
@@ -328,7 +360,7 @@ class RTVIProcessor(FrameProcessor):
                                     "Invalid 'about' data in client-ready message, ignoring."
                                 )
                         data = RTVI.ClientReadyData(version=version, about=about)
-                    await self._handle_client_ready(message.id, data)
+                    await self._handle_client_ready(message.id, data, user_id)
                 case "disconnect-bot":
                     await self.push_frame(EndWorkerFrame())
                 case "client-message":
@@ -403,7 +435,9 @@ class RTVIProcessor(FrameProcessor):
             await self._send_error_response(message.id, f"Exception processing message: {e}")
             logger.warning(f"Exception processing message: {e}")
 
-    async def _handle_client_ready(self, request_id: str, data: RTVI.ClientReadyData | None):
+    async def _handle_client_ready(
+        self, request_id: str, data: RTVI.ClientReadyData | None, user_id: str | None = None
+    ):
         """Handle the client-ready message from the client."""
         version = data.version if data else None
         logger.debug(f"Received client-ready: version {version}")
@@ -449,6 +483,7 @@ class RTVIProcessor(FrameProcessor):
         await self.push_frame(InputTransportStartAudioStreamingFrame())
 
         self._client_ready_id = request_id
+        self._client_id = user_id
         await self.set_client_ready()
 
     async def _handle_audio_buffer(self, chunks: list[str], sample_rate: int, num_channels: int):

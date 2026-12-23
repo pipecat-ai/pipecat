@@ -33,6 +33,7 @@ from pipecat.frames.frames import (
     LLMMessagesAppendFrame,
     LLMMessagesTransformFrame,
     LLMMessagesUpdateFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
@@ -183,7 +184,7 @@ async def test_first_context_connects_and_sends_create():
     create = captured["messages"][0]
     assert create == {
         "type": "create",
-        "model": "omnio-v1-preview",
+        "model": "omnio-v1",
         "voice": "Emma",
         "instructions": "Be brief.",
         "tools": [
@@ -1392,7 +1393,7 @@ def test_metadata_recommends_external_turns_without_interruptions_or_transcript_
 
     assert isinstance(frame, LLMServiceMetadataFrame)
     assert frame.service_name == service.name
-    assert frame.is_realtime_service is False
+    assert frame.kind is LLMServiceKind.CASCADE
     [start] = frame.user_turn_strategies.start
     [stop] = frame.user_turn_strategies.stop
     assert isinstance(start, ExternalUserTurnStartStrategy)

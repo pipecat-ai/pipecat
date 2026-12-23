@@ -42,7 +42,11 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
-from pipecat.services.deepgram.flux.stt_base import DeepgramFluxSTTSettings, FluxFatalError
+from pipecat.services.deepgram.flux.stt_base import (
+    DeepgramFluxSTTSettings,
+    FluxFatalError,
+    language_to_deepgram_flux_language,
+)
 from pipecat.services.whisper.utils import extract_deepgram_probability
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import (
@@ -103,13 +107,15 @@ def _unsupported_updates(warnings: list[str]) -> list[str]:
 class _FakeFlux:
     """A local Deepgram Flux WebSocket endpoint.
 
-    Confirms each connection with ``Connected`` and records the JSON messages
-    received on it. With ``refusal`` it refuses every handshake with HTTP 400,
-    giving the reason in the ``dg-error`` header as Deepgram does.
+    Confirms each connection with ``Connected``, adding the fields in
+    ``connected``, and records the JSON messages received on it. With
+    ``refusal`` it refuses every handshake with HTTP 400, giving the reason in
+    the ``dg-error`` header as Deepgram does.
     """
 
-    def __init__(self, refusal: str | None = None):
+    def __init__(self, refusal: str | None = None, connected: dict | None = None):
         self.refusal = refusal
+        self.connected = connected or {}
         self.connections = []
         self.received: list[list[dict]] = []
         self.events: list[tuple[str, int]] = []
@@ -127,7 +133,8 @@ class _FakeFlux:
         self.received.append([])
         self.events.append(("open", index))
         try:
-            await websocket.send(json.dumps({"type": "Connected", "request_id": "test"}))
+            connected = {"type": "Connected", "request_id": "test", **self.connected}
+            await websocket.send(json.dumps(connected))
             async for message in websocket:
                 if isinstance(message, str):
                     self.received[index].append(json.loads(message))
@@ -611,18 +618,6 @@ async def test_min_confidence_is_applied_to_results_as_they_arrive(transport):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", _TRANSPORTS)
-async def test_extract_deepgram_probability_averages_the_turns_word_confidences(transport):
-    words = [{"word": "hello", "confidence": 0.5}, {"word": "there", "confidence": 1.0}]
-    async with _flux(transport) as (endpoint, session):
-        await endpoint.send(_turn_info("EndOfTurn", words=words))
-        await _eventually(lambda: session.transcriptions)
-
-    frame = next(f for f in session.down.frames if isinstance(f, TranscriptionFrame))
-    assert extract_deepgram_probability(frame) == 0.75
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("transport", _TRANSPORTS)
 async def test_language_is_reported_as_unsupported(transport):
     with _warnings() as warnings:
         async with _flux(transport) as (endpoint, session):
@@ -815,6 +810,19 @@ async def test_empty_update_pushes_nothing():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+async def test_the_transcription_probability_is_the_mean_word_confidence(transport):
+    """end_of_turn_confidence is about the turn ending, not the words."""
+    words = [{"word": "hello", "confidence": 0.5}, {"word": "there", "confidence": 1.0}]
+    async with _flux(transport) as (endpoint, session):
+        await endpoint.send(_turn_info("EndOfTurn", words=words, end_of_turn_confidence=0.9))
+        await _eventually(lambda: session.transcriptions)
+
+    [frame] = [f for f in session.down.frames if isinstance(f, TranscriptionFrame)]
+    assert extract_deepgram_probability(frame) == 0.75
+
+
+@pytest.mark.asyncio
 async def test_flux_turn_detection_proposes_both_turn_edges():
     """Flux's turn edges go to the external turn strategies."""
     async with _flux() as (server, session):
@@ -897,3 +905,147 @@ async def test_vad_force_turn_endpoint_suppresses_turn_proposals():
     assert session.transcriptions == [("hello there", True)]
     assert session.proposals() == []
     assert session.proposals(FrameDirection.UPSTREAM) == []
+
+
+# ---------------------------------------------------------------------------
+# Model versions and languages
+#
+# A model name may carry a version (`flux-general-multi-v1.5`); the bare name
+# is served by whichever version Deepgram currently points it at.
+# ---------------------------------------------------------------------------
+
+
+_ENGLISH_MODELS = ["flux-general-en", "flux-general-en-v1.0", "flux-general-en-v1.5"]
+_MULTILINGUAL_MODELS = ["flux-general-multi", "flux-general-multi-v1.0", "flux-general-multi-v1.5"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("model", _ENGLISH_MODELS + _MULTILINGUAL_MODELS)
+async def test_the_model_is_requested_as_named(transport, model):
+    settings = DeepgramFluxSTTSettings(model=model)
+    async with _flux(transport, settings=settings) as (endpoint, session):
+        assert endpoint.query(0)["model"] == [model]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("model", _MULTILINGUAL_MODELS)
+async def test_a_multilingual_model_sends_language_hints(transport, model):
+    settings = DeepgramFluxSTTSettings(model=model, language_hints=[Language.ES, Language.ZH_CN])
+    async with _flux(transport, settings=settings) as (endpoint, session):
+        await session.update(language_hints=[Language.KO])
+        await _eventually(lambda: _configures(endpoint.received[0]))
+
+        assert endpoint.query(0)["language_hint"] == ["es", "zh-CN"]
+        assert _configures(endpoint.received[0]) == [_configure(language_hints=["ko"])]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize("model", _ENGLISH_MODELS)
+async def test_an_english_model_drops_language_hints(transport, model):
+    settings = DeepgramFluxSTTSettings(model=model, language_hints=[Language.ES])
+    with _warnings() as warnings:
+        async with _flux(transport, settings=settings) as (endpoint, session):
+            await session.update(language_hints=[Language.KO])
+            await session.sync(endpoint)
+
+            assert "language_hint" not in endpoint.query(0)
+            assert _configures(endpoint.received[0]) == []
+
+    dropped = [w for w in warnings if "language_hints only supported" in w]
+    assert len(dropped) == 2  # at connect, and for the update
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _TRANSPORTS)
+@pytest.mark.parametrize(
+    "model,detected,language",
+    [(model, None, Language.EN) for model in _ENGLISH_MODELS]
+    + [(model, None, None) for model in _MULTILINGUAL_MODELS]
+    + [(model, "es", Language.ES) for model in _MULTILINGUAL_MODELS],
+)
+async def test_the_transcription_reports_the_model_language(transport, model, detected, language):
+    """An English model is always English; a multilingual one reports what Flux detected."""
+    turn = _turn_info("EndOfTurn", **({"languages": [detected]} if detected else {}))
+    settings = DeepgramFluxSTTSettings(model=model)
+    async with _flux(transport, settings=settings) as (endpoint, session):
+        await endpoint.send(turn)
+        await _eventually(lambda: session.transcriptions)
+
+    [frame] = [f for f in session.down.frames if isinstance(f, TranscriptionFrame)]
+    assert frame.language == language
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_info,logged",
+    [
+        ([{"uuid": "x", "name": "flux-general-en-v1.0"}], "flux-general-en-v1.0"),
+        (None, "flux-general-en"),
+        ([], "flux-general-en"),
+        ([{"uuid": "x"}], "flux-general-en"),
+        (["flux-general-en-v1.0"], "flux-general-en"),
+    ],
+)
+async def test_the_connection_logs_the_model_flux_reports_serving(model_info, logged):
+    """Without usable ``model_info``, the configured model is logged instead."""
+    connected = {} if model_info is None else {"model_info": model_info}
+    messages = []
+    handler = logger.add(lambda m: messages.append(m.record["message"]), level="INFO")
+    try:
+        async with _flux(endpoint=_FakeFlux(connected=connected)) as (_, session):
+            assert session.connections == 1
+    finally:
+        logger.remove(handler)
+
+    [message] = [m for m in messages if "Connected to Flux" in m]
+    assert f"model='{logged}'" in message
+
+
+@pytest.mark.parametrize(
+    "language,code",
+    [
+        (Language.ZH_CN, "zh-CN"),
+        (Language.ZH_TW, "zh-TW"),
+        (Language.ZH_HK, "zh-HK"),
+        (Language.ZH, "zh-CN"),
+        (Language.YUE, "zh-HK"),
+        (Language.NB, "no"),
+        (Language.NL_BE, "nl-BE"),
+        (Language.XH, "xh"),
+        (Language.PL, "pl"),
+        (Language.EN_GB, "en"),
+    ],
+)
+def test_flux_language_codes(language, code):
+    assert language_to_deepgram_flux_language(language) == code
+
+
+# The languages flux-general-multi-v1.5 supports, as Deepgram's docs list them.
+_FLUX_V1_5_CODES = (
+    "af ar be bn bs bg ca zh-HK zh-CN hr cs da nl en et fi nl-BE fr gl de el gu he hi hu id it "
+    "ja kn ko lv lt mk ms mr no fa pl pt ro ru sr sk sl es sv tl ta te th tr uk vi xh zu"
+).split()
+
+
+@pytest.mark.asyncio
+async def test_every_multilingual_language_is_reported_and_hinted_as_flux_names_it():
+    """Each language Flux detects comes back as the code Flux takes as a hint."""
+    settings = DeepgramFluxSTTSettings(model="flux-general-multi-v1.5")
+    messages = []
+    handler = logger.add(lambda m: messages.append(m.record["message"]))
+    try:
+        async with _flux(settings=settings) as (server, session):
+            for code in _FLUX_V1_5_CODES:
+                await server.send(_turn_info("EndOfTurn", languages=[code]))
+            await _eventually(lambda: len(session.transcriptions) == len(_FLUX_V1_5_CODES))
+
+        frames = [f for f in session.down.frames if isinstance(f, TranscriptionFrame)]
+        hints = [language_to_deepgram_flux_language(f.language) for f in frames]
+    finally:
+        logger.remove(handler)
+
+    assert hints == _FLUX_V1_5_CODES
+    assert not any("not verified" in m or "Unmapped" in m for m in messages)

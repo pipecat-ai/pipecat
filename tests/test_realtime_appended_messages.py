@@ -23,13 +23,17 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
+from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
 SESSION_UPDATED = {"type": "session.updated", "event_id": "ev_session", "session": {}}
+
 RESPONSE = {"id": "resp_1", "object": "realtime.response", "status": "completed", "output": []}
+
 RESPONSE_DONE = {"type": "response.done", "event_id": "ev_done", "response": RESPONSE}
 
 
@@ -77,6 +81,10 @@ class OpenAIProtocolAppendedMessageTests:
     """
 
     module: str
+    # The content type the service's API takes for an assistant message's text.
+    assistant_content_type = "output_text"
+    # The role of the item the service makes for a system or a developer message.
+    system_message_item_role = "system"
 
     def _build_service(self):
         raise NotImplementedError
@@ -104,6 +112,12 @@ class OpenAIProtocolAppendedMessageTests:
         self.socket.sent.clear()
         self.pushed.clear()
 
+    async def _api_reports_item(self, item: dict):
+        """Have the API report an item it added to the conversation."""
+        await self.socket.receive(
+            {"type": "conversation.item.added", "event_id": "ev_added", "item": item}
+        )
+
     async def _append(self, role: str) -> dict:
         await self.service.process_frame(
             LLMMessagesAppendFrame(messages=[{"role": role, "content": "Hello!"}]),
@@ -112,11 +126,11 @@ class OpenAIProtocolAppendedMessageTests:
         (event,) = self.socket.sent
         return event["item"]
 
-    async def test_an_appended_assistant_message_goes_in_as_output_text(self):
+    async def test_an_appended_assistant_message_goes_in_as_the_assistants_text(self):
         item = await self._append("assistant")
 
         self.assertEqual(item["role"], "assistant")
-        self.assertEqual(item["content"][0]["type"], "output_text")
+        self.assertEqual(item["content"][0]["type"], self.assistant_content_type)
 
     async def test_an_appended_user_message_goes_in_as_input_text(self):
         item = await self._append("user")
@@ -124,13 +138,20 @@ class OpenAIProtocolAppendedMessageTests:
         self.assertEqual(item["role"], "user")
         self.assertEqual(item["content"][0]["type"], "input_text")
 
+    async def test_an_appended_system_or_developer_message_gets_the_services_item_role(self):
+        for role in ("system", "developer"):
+            with self.subTest(role=role):
+                self.socket.sent.clear()
+                item = await self._append(role)
+
+                self.assertEqual(item["role"], self.system_message_item_role)
+                self.assertEqual(item["content"][0]["type"], "input_text")
+
     async def test_an_appended_assistant_message_does_not_start_a_response(self):
         item = await self._append("assistant")
 
         # The API reports every item it adds, this one included.
-        await self.socket.receive(
-            {"type": "conversation.item.added", "event_id": "ev_added", "item": item}
-        )
+        await self._api_reports_item(item)
 
         self.assertFalse(any(isinstance(f, LLMFullResponseStartFrame) for f in self.pushed))
 
@@ -148,6 +169,36 @@ class TestGrokRealtimeAppendedMessages(
     OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
 ):
     module = "pipecat.services.xai.realtime.llm"
+    # Grok doesn't answer a "system" item that a conversation ends on.
+    system_message_item_role = "user"
 
     def _build_service(self):
         return GrokRealtimeLLMService(api_key="test")
+
+
+class TestAzureVoiceLiveAppendedMessages(
+    OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
+):
+    module = "pipecat.services.azure.voice_live.llm"
+    assistant_content_type = "text"
+
+    def _build_service(self):
+        return AzureVoiceLiveLLMService(
+            api_key="test", endpoint="https://my-resource.services.ai.azure.com"
+        )
+
+    async def _api_reports_item(self, item: dict):
+        await self.socket.receive(
+            {"type": "conversation.item.created", "event_id": "ev_created", "item": item}
+        )
+
+
+class TestInworldRealtimeAppendedMessages(
+    OpenAIProtocolAppendedMessageTests, unittest.IsolatedAsyncioTestCase
+):
+    module = "pipecat.services.inworld.realtime.llm"
+    # With a Gemini model, Inworld fails on a conversation that holds only "system" items.
+    system_message_item_role = "user"
+
+    def _build_service(self):
+        return InworldRealtimeLLMService(api_key="test")

@@ -183,28 +183,28 @@ class ServiceRegistry:
             # Bots build transports with create_transport(), which needs no transport
             # imports; only the hand-built Daily flows import Daily classes.
             client_package="@pipecat-ai/daily-transport",
-            client_package_version="^1.6.9",
+            client_package_version="^1.9.0",
         ),
         ServiceDefinition(
             value="livekit",
             label="LiveKit (WebRTC)",
             package="pipecat-ai[livekit]",
             client_package="@pipecat-ai/livekit-transport",
-            client_package_version="^1.0.0",
+            client_package_version="^1.2.1",
         ),
         ServiceDefinition(
             value="smallwebrtc",
             label="SmallWebRTC",
             package="pipecat-ai[webrtc]",
             client_package="@pipecat-ai/small-webrtc-transport",
-            client_package_version="^1.10.8",
+            client_package_version="^1.12.1",
         ),
         ServiceDefinition(
             value="websocket",
             label="WebSocket",
             package="pipecat-ai[websocket]",
             client_package="@pipecat-ai/websocket-transport",
-            client_package_version="^1.7.2",
+            client_package_version="^1.9.1",
         ),
     ]
 
@@ -415,6 +415,14 @@ class ServiceRegistry:
             include_params=["api_key"],
         ),
         ServiceDefinition(
+            value="inworld_stt",
+            label="Inworld",
+            package="pipecat-ai[inworld]",
+            class_name=["InworldSTTService"],
+            env_prefix="INWORLD",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
             value="meta_stt",
             label="Meta",
             package="pipecat-ai[meta]",
@@ -477,6 +485,14 @@ class ServiceRegistry:
             class_name=["SarvamSTTService"],
             env_prefix="SARVAM",
             include_params=["api_key"],
+        ),
+        ServiceDefinition(
+            value="plivo_stt",
+            label="Plivo",
+            package="pipecat-ai[plivo]",
+            class_name=["PlivoSTTService"],
+            env_prefix="PLIVO",
+            include_params=["auth_id", "auth_token"],
         ),
         ServiceDefinition(
             value="sarvam_realtime_stt",
