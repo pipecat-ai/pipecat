@@ -777,13 +777,24 @@ class CartesiaTTSService(WebsocketTTSService):
                 continue
             ctx_id = msg.get("context_id")
             if msg.get("type") == "error":
+                if ctx_id and not self.audio_context_available(ctx_id):
+                    # Error for a context that has already ended. Reporting it
+                    # would clear the playing context's ownership (a later
+                    # interruption would then cancel its playback) and could
+                    # satisfy upstream first-turn-failure handling with no
+                    # evidence this turn failed. Drop it, as before.
+                    logger.trace(f"{self}: dropping error for ended context {ctx_id}: {msg}")
+                    continue
                 # Connection-level errors (auth, rate limit) carry no
                 # context_id; report them instead of dropping or crashing.
-                if ctx_id and self.audio_context_available(ctx_id):
+                # An error naming a live context stops that context the way
+                # it always has.
+                if ctx_id:
                     await self.push_frame(TTSStoppedFrame(context_id=ctx_id))
                 await self.stop_all_metrics()
                 await self.push_error(error_msg=f"Error: {msg}")
-                self.reset_active_audio_context()
+                if ctx_id and self.get_active_audio_context_id() == ctx_id:
+                    self.reset_active_audio_context()
                 continue
             if not ctx_id or not self.audio_context_available(ctx_id):
                 continue
