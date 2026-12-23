@@ -420,6 +420,9 @@ class Call:
         )
         self.started = asyncio.Event()
         self.ended = asyncio.Event()
+        self.turn_events: list[tuple[str, ...]] = []
+        for name in ("on_aside", "on_eager_end_of_turn", "on_turn_resumed"):
+            self.converse.stt().add_event_handler(name, self._turn_event_handler(name))
 
         @self.worker.event_handler("on_pipeline_started")
         async def on_pipeline_started(worker, frame):
@@ -428,6 +431,12 @@ class Call:
         @self.worker.event_handler("on_pipeline_finished")
         async def on_pipeline_finished(worker, frame):
             self.ended.set()
+
+    def _turn_event_handler(self, name: str):
+        async def handler(service, *transcript):
+            self.turn_events.append((name, *transcript))
+
+        return handler
 
     @property
     def session(self) -> FakeSession:
@@ -564,6 +573,11 @@ async def test_withdrawn_prediction_is_never_spoken(start_call):
         call.session.commit("Book a table for four on Friday")
         await call.until_sent("Friday it is.")
 
+        assert call.turn_events == [
+            ("on_eager_end_of_turn", "Book a table"),
+            ("on_turn_resumed",),
+            ("on_eager_end_of_turn", "Book a table for four on Friday"),
+        ]
         assert len(call.session.replies) == 1
         assert call.messages == [{"role": "user", "content": "Book a table for four on Friday"}]
 
@@ -1416,6 +1430,22 @@ async def test_backchannel_leaves_the_bot_talking(start_call):
 
         [backchannel] = call.pushed(UserBackchannelFrame)
         assert backchannel.text == "Mm-hmm."
+        assert call.turn_events == []
+        assert not call.pushed(UserStartedSpeakingFrame)
+        assert call.messages == [{"role": "assistant", "content": STORY}]
+
+
+@pytest.mark.asyncio
+async def test_aside_over_the_bot_is_reported(start_call):
+    async with start_call() as call:
+        session = await call.greet(heard="Once upon")
+        session.event("turn.backchannel", text="Mm-hmm.", at_ms=1000)
+        session.commit("Mm-hmm.", kind="aside")
+        session.noise("Close the window", "aside")
+        session.noise("Close the door", "dropped")
+        await call.finish()
+
+        assert call.turn_events == [("on_aside", "Close the window")]
         assert not call.pushed(UserStartedSpeakingFrame)
         assert call.messages == [{"role": "assistant", "content": STORY}]
 

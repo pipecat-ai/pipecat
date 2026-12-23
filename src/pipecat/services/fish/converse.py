@@ -195,21 +195,30 @@ class FishAudioConverse:
     turn detection of its own. Keep the turn strategies the service recommends:
     Fish Audio stops speaking for a turn even if a start strategy such as
     ``MinWordsUserTurnStartStrategy`` ignores it, and the reply is then left
-    unfinished. While the bot talks, a cough, an "mhm" or words meant for
-    somebody else don't interrupt it. While an answer is still on its way, or a
-    function call is running, only a turn cancels it. Fish Audio can take a cough
-    or an "mhm" for one, and sometimes words meant for somebody else. Register a
-    function that must finish with ``cancel_on_interruption=False``. Once the bot
-    has announced such a function, any words open a turn, and its result waits for
-    that turn to end. If they were meant for somebody else, the LLM can then ask
-    the user to repeat them instead of telling the result.
+    unfinished.
 
-    The voice reads the LLM's words as written and acknowledges the user on its
-    own. Ask the LLM to write only the words to say, without markup, emoji,
-    colons, semicolons or spaced dashes, and not to open every reply with an
-    acknowledgment such as "Sure". Ask it to keep replies under about 700
-    characters too, because Fish Audio can skip parts of a longer one, or lose or
-    garble the answer that follows when it is interrupted.
+    While the bot talks, a cough, an "mhm" or an aside, which is speech meant for
+    somebody else, doesn't interrupt it. The event handlers of :meth:`stt` report
+    asides and predicted ends of turn::
+
+        @converse.stt().event_handler("on_aside")
+        async def on_aside(service, transcript):
+            logger.info(f"Said to somebody else: {transcript}")
+
+    While an answer is still on its way, or a function call is running, only a turn
+    cancels it. Fish Audio can take a cough or an "mhm" for one, and sometimes an
+    aside. Register a function that must finish with
+    ``cancel_on_interruption=False``. Once the bot has announced such a function,
+    any words open a turn, and its result waits for that turn to end. If they were
+    an aside, the LLM can then ask the user to repeat them instead of telling the
+    result.
+
+    The voice reads the LLM's words as written, so ask the LLM to write only the
+    words to say, without markup, emoji, colons, semicolons or spaced dashes. In
+    English the voice acknowledges the user on its own, so ask the LLM not to open
+    every reply with an acknowledgment such as "Sure". Ask it to keep replies under
+    about 700 characters too, because Fish Audio can skip parts of a longer one, or
+    lose or garble the answer that follows when it is interrupted.
     """
 
     def __init__(
@@ -271,6 +280,14 @@ class FishAudioConverseSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTSer
     be a noise, or words meant for somebody else, closes without a transcription.
 
     Get it from :meth:`FishAudioConverse.stt`.
+
+    Event handlers available (in addition to the base events):
+
+    - on_aside(service, transcript): Somebody said something that isn't meant
+      for the bot
+    - on_eager_end_of_turn(service, transcript): Fish Audio predicted the end of
+      the user's turn (with ``enable_eager_end_of_turn``)
+    - on_turn_resumed(service): The user went on after a predicted end of turn
     """
 
     Settings = FishAudioConverseSTTSettings
@@ -322,8 +339,14 @@ class FishAudioConverseSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTSer
         # The user turn that is open, and the words heard in it so far.
         self._turn_id: str | None = None
         self._turn_text = ""
+        # The last acknowledgment heard. Fish Audio can report it as an aside too.
+        self._acknowledgment = ""
         # The call is ending, so nothing answers the user any more.
         self._ending = False
+
+        self._register_event_handler("on_aside")
+        self._register_event_handler("on_eager_end_of_turn")
+        self._register_event_handler("on_turn_resumed")
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -611,7 +634,7 @@ class FishAudioConverseSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTSer
             case "turn.eager":
                 await self._handle_eager(event)
             case "turn.resumed":
-                await self._cancel_eager_end_of_turn()
+                await self._handle_turn_resumed()
             case "turn.committed":
                 await self._handle_committed(event)
             case "turn.dropped":
@@ -690,11 +713,20 @@ class FishAudioConverseSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTSer
         await self._push_eager_end_of_turn(
             event["text"], user_id=self._user_id, language=language, result=event
         )
+        await self._call_event_handler("on_eager_end_of_turn", event["text"])
+
+    async def _handle_turn_resumed(self):
+        if self.eager_end_of_turn_pending:
+            await self._cancel_eager_end_of_turn()
+            await self._call_event_handler("on_turn_resumed")
 
     async def _handle_committed(self, event: dict[str, Any]):
         text = event["text"]
         if event["kind"] != "turn" or not text:
             await self._handle_no_turn(event)
+            if text and text != self._acknowledgment:
+                await self._call_event_handler("on_aside", text)
+            self._acknowledgment = ""
             return
 
         await self._open_turn(event)
@@ -728,10 +760,10 @@ class FishAudioConverseSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTSer
         await self._converse.tts()._resume()
 
     async def _handle_backchannel(self, event: dict[str, Any]):
-        if event["text"]:
-            await self.push_frame(
-                UserBackchannelFrame(event["text"], self._user_id, time_now_iso8601())
-            )
+        text = event["text"]
+        if text:
+            self._acknowledgment = text
+            await self.push_frame(UserBackchannelFrame(text, self._user_id, time_now_iso8601()))
 
     async def _end_turn_cut_short(self):
         """End a turn whose session closed, with the words heard so far."""
