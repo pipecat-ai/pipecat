@@ -74,6 +74,17 @@ _NOT_A_UNIT_BEFORE = {
 _METERS_OR_GRAMS = re.compile(r"\d([mg])\Z")
 
 
+# The words beside "9:30" that make it a clock time. Without one it may be a verse, a
+# score or a length ("John 3:16", "ran it in 9:58").
+_BEFORE_TIME = frozenset(
+    {"at", "by", "from", "to", "until", "till", "since", "before", "after", "around", "about"}
+)
+# "a" and "p" start "a.m." and "p.m.".
+_AFTER_TIME = frozenset({"am", "pm", "a", "p", "to", "until", "till"})
+# The words after it that make it something else whatever comes before.
+_AFTER_NOT_TIME = frozenset({"ratio", "aspect", "long", "hours", "minutes", "seconds"})
+
+
 class English(SpokenLanguage):
     """English, which writes every category but abbreviations."""
 
@@ -181,8 +192,8 @@ class English(SpokenLanguage):
     def is_sure(self, category: TransformCategory, context: Context) -> bool:
         """Whether English is sure enough to say what was found.
 
-        It isn't for a number after "version" ("version 2.10"), a time beside
-        "ratio" or "aspect" ("16:10 aspect ratio"), or "5m" and "5g" before a word
+        It isn't for a number after "version" ("version 2.10"), a time
+        without a cue such as "at" or "pm" ("John 3:16") unless it is a range, or "5m" and "5g" before a word
         that makes them million or the network generation ("5m users",
         "5g networks").
         """
@@ -190,8 +201,9 @@ class English(SpokenLanguage):
         after = (context.after or "").lower()
         if category is TransformCategory.NUMBERS and before in {"version", "v", "ver"}:
             return False
-        if category is TransformCategory.TIMES and after in {"ratio", "aspect"}:
-            return False
+        if category is TransformCategory.TIMES:
+            is_time = context.is_range or before in _BEFORE_TIME or after in _AFTER_TIME
+            return is_time and after not in _AFTER_NOT_TIME
         if category is TransformCategory.UNITS:
             unit = _METERS_OR_GRAMS.search(context.written)
             return unit is None or after not in _NOT_A_UNIT_BEFORE[unit[1]]

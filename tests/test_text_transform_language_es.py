@@ -235,6 +235,10 @@ CASES = {
     "normalize_times": [
         (Language.ES, "La llamada es a las 14:30", "La llamada es a las catorce y treinta"),
         (Language.ES, "Abre a la 1:00", "Abre a la una en punto"),
+        # Without a cue it may not be a time.
+        (Language.ES, "Lee Juan 3:16", "Lee Juan 3:16"),
+        (Language.ES, "Dura 1:30 horas", "Dura 1:30 horas"),
+        (Language.ES, "Sale a las 9:30 horas", "Sale a las nueve y treinta horas"),
         (Language.ES_MX, "Abre a las 9:00 a. m.", "Abre a las 9:00 a. m."),
         (Language.ES, "Abre de 9:00 a 17:30", "Abre de nueve en punto a diecisiete y treinta"),
         (Language.ES_MX, "Cierra a las 21:05", "Cierra a las veintiuna y cinco"),

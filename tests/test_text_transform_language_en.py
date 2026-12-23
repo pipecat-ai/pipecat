@@ -113,6 +113,11 @@ CASES = {
         (Language.EN, "At 9:00 a man called", "At nine o'clock a man called"),
         (Language.EN, "Mixed 3:1 and 25:00", "Mixed 3:1 and 25:00"),
         (Language.EN, "A 16:10 aspect ratio", "A 16:10 aspect ratio"),
+        # Without a cue it may not be a time.
+        (Language.EN, "Read John 3:16", "Read John 3:16"),
+        (Language.EN, "He ran it in 9:58", "He ran it in 9:58"),
+        (Language.EN, "It takes about 1:30 hours", "It takes about 1:30 hours"),
+        (Language.EN, "Doors open 7:30 pm", "Doors open seven thirty pm"),
         (Language.EN, "Open 9:00-17:30", "Open nine o'clock to seventeen thirty"),
     ],
     "expand_ordinals": [

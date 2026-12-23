@@ -144,6 +144,16 @@ def _feminine(one: str, other: str) -> Noun:
     return Noun(one, other, Gender.FEMININE)
 
 
+# The words beside "9:30" that make it a clock time ("a las 9:30", "9:30 pm"). Without
+# one it may be a verse, a score or a length ("Juan 3:16").
+_ARTICLES_OF_HOURS = frozenset({"la", "las"})
+_BEFORE_TIME = frozenset({"a", "de", "desde", "hasta", "sobre"})
+# "a" and "p" start "a. m." and "p. m.", and "a" joins two times ("9:00 a 17:30").
+_AFTER_TIME = frozenset({"am", "pm", "a", "p"})
+# A length, unless an article says otherwise ("a las 9:30 horas").
+_AFTER_LENGTH = frozenset({"horas", "minutos", "segundos"})
+
+
 class Spanish(SpokenLanguage):
     """Spanish, which writes every category but abbreviations, by region."""
 
@@ -265,8 +275,13 @@ class Spanish(SpokenLanguage):
 
         It isn't for "mi" after a space and before a noun, where it is "my" rather than
         miles ("En 2020 mi padre"), or for a number before a noun whose gender it would
-        have to agree with ("21 personas", "200 personas").
+        have to agree with ("21 personas", "200 personas"), or for a time without a cue
+        such as "las" or "pm" ("Juan 3:16") unless it is a range.
         """
+        if category is TransformCategory.TIMES:
+            before, after = (context.before or "").lower(), (context.after or "").lower()
+            is_time = context.is_range or before in _BEFORE_TIME or after in _AFTER_TIME
+            return before in _ARTICLES_OF_HOURS or (is_time and after not in _AFTER_LENGTH)
         if category is TransformCategory.NUMBERS and not context.is_range:
             return not (self.precedes_noun(context.after) and self._agrees(context.written))
         if category is TransformCategory.UNITS and _SPACED_MI.search(context.written):

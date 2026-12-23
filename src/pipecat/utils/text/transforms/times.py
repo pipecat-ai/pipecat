@@ -85,7 +85,9 @@ async def normalize_times(
     separator the language writes (``":"``, or ``"."`` in some). Two times
     joined by a dash are a range, its dash read as the language's range word
     (``"9:00-17:00"`` is ``"nine o'clock to seventeen hundred"``). A time on the hour
-    before "am" or "pm" (``"9:00 am"``) is left as written.
+    before "am" or "pm" (``"9:00 am"``) is left as written, and so is what a language isn't
+    sure is a time: English and Spanish read one beside a cue such as "at", "las" or "pm",
+    and leave ``"John 3:16"``.
 
     Args:
         text: Input text possibly containing clock times.
