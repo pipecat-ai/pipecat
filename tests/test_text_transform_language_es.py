@@ -15,7 +15,13 @@ import pytest
 
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms.languages import Spanish
-from tests.text_transform_language_helpers import TRANSFORMS, case_params, categories_with_cases
+from tests.text_transform_language_helpers import (
+    DEFAULT_FORMATTER,
+    FULL_FORMATTER,
+    TRANSFORMS,
+    case_params,
+    categories_with_cases,
+)
 
 CASES = {
     "expand_numbers": [
@@ -103,6 +109,12 @@ CASES = {
         (Language.ES, "De 1-2 £", "De una a dos libras"),
         (Language.ES, "De 21-31 €", "De veintiuno a treinta y un euros"),
         (Language.ES, "Baja -5 €", "Baja menos cinco euros"),
+        (Language.ES, "Baja de 5 € -2 €", "Baja de cinco euros menos dos euros"),
+        (Language.ES, "De 5 €–10 €", "De cinco euros a diez euros"),
+        # A symbol belongs to the amount before it, unless it touches the next number.
+        (Language.ES, "Son 2€ 3 veces", "Son dos euros 3 veces"),
+        (Language.ES, "El plan 1 $20", "El plan 1 veinte dólares"),
+        (Language.ES, "Son $ 5", "Son cinco dólares"),
         (Language.ES, "Son US$5", "Son cinco dólares"),
         # "$" is the dollar in the United States, and the peso where the peso is
         # the currency.
@@ -185,11 +197,96 @@ CASES = {
     ],
 }
 
+# Sentences a bot commonly says: as written, by default, and with every option on.
+EVERYDAY = [
+    (
+        "El total es 42,50 €.",
+        "El total es cuarenta y dos euros con cincuenta céntimos.",
+        "El total es cuarenta y dos euros con cincuenta céntimos.",
+    ),
+    (
+        "El café cuesta 2 € y el té 3 €.",
+        "El café cuesta dos euros y el té tres euros.",
+        "El café cuesta dos euros y el té tres euros.",
+    ),
+    (
+        "El plan cuesta 10 € al mes durante 12 meses.",
+        "El plan cuesta diez euros al mes durante 12 meses.",
+        "El plan cuesta diez euros al mes durante doce meses.",
+    ),
+    ("Son 12 € 3 meses.", "Son doce euros 3 meses.", "Son doce euros tres meses."),
+    ("Son 100 US$ 3 meses.", "Son cien dólares 3 meses.", "Son cien dólares tres meses."),
+    (
+        "Cuesta entre 10-20 €.",
+        "Cuesta entre diez a veinte euros.",
+        "Cuesta entre diez a veinte euros.",
+    ),
+    (
+        "Cuesta 10€-20€ por persona.",
+        "Cuesta diez euros a veinte euros por persona.",
+        "Cuesta diez euros a veinte euros por persona.",
+    ),
+    (
+        "Cuesta 10 € - 20 € por persona.",
+        "Cuesta diez euros a veinte euros por persona.",
+        "Cuesta diez euros a veinte euros por persona.",
+    ),
+    (
+        "Los precios son:\n1. Café: 2 €\n2. Té: 3 €\n3. Zumo: 4 €",
+        "Los precios son:\n1. Café: dos euros\n2. Té: tres euros\n3. Zumo: cuatro euros",
+        "Los precios son:\nuno. Café: dos euros\ndos. Té: tres euros\ntres. Zumo: cuatro euros",
+    ),
+    (
+        "Total: 12 €\n2 cafés y 1 té",
+        "Total: doce euros\n2 cafés y 1 té",
+        "Total: doce euros\ndos cafés y uno té",
+    ),
+    (
+        "Tu saldo es de -15,20 €.",
+        "Tu saldo es de menos quince euros con veinte céntimos.",
+        "Tu saldo es de menos quince euros con veinte céntimos.",
+    ),
+    (
+        "La casa cuesta 250.000 €.",
+        "La casa cuesta doscientos cincuenta mil euros.",
+        "La casa cuesta doscientos cincuenta mil euros.",
+    ),
+    (
+        "Ganó 2 millones €\n3 veces.",
+        "Ganó dos millones de euros\n3 veces.",
+        "Ganó dos millones de euros\ntres veces.",
+    ),
+    (
+        "Hace 25 °C y faltan 10 km.",
+        "Hace veinticinco grados Celsius y faltan diez kilómetros.",
+        "Hace veinticinco grados Celsius y faltan diez kilómetros.",
+    ),
+    (
+        "Tienes un 20 % de descuento.",
+        "Tienes un veinte por ciento de descuento.",
+        "Tienes un veinte por ciento de descuento.",
+    ),
+    (
+        "Su cita es el 15/07/2026 a las 9:30.",
+        "Su cita es el quince de julio de dos mil veintiséis a las 9:30.",
+        "Su cita es el quince de julio de dos mil veintiséis a las nueve y treinta.",
+    ),
+    ("Es la 2.ª vez que llama.", "Es la 2.ª vez que llama.", "Es la segunda vez que llama."),
+    ("Su código es 004512.", "Su código es 004512.", "Su código es 004512."),
+]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("transform", "language", "written", "spoken"), case_params(CASES))
 async def test_case(transform, language, written, spoken):
     assert await TRANSFORMS[transform](written, "*", language) == spoken
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("written", "by_default", "in_full"), EVERYDAY)
+async def test_everyday_sentence(written, by_default, in_full):
+    assert await DEFAULT_FORMATTER(written, "*", Language.ES) == by_default
+    assert await FULL_FORMATTER(written, "*", Language.ES) == in_full
 
 
 def test_every_category_spanish_writes_has_cases():
