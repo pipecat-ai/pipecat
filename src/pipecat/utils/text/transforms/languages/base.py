@@ -453,6 +453,7 @@ class SpokenLanguage:
                 regional variants (``Language.ES_MX`` for ``Language.ES``).
         """
         self.region = region
+        """The region of the text, for a method that says something by region."""
 
     def problems(self) -> list[str]:
         """What the language lacks to write the categories it claims, in this region.
@@ -527,7 +528,8 @@ class SpokenLanguage:
     def is_sure(self, category: TransformCategory, context: Context) -> bool:
         """Whether the language is sure enough of what was found to say it.
 
-        Every transform asks before saying anything, a range included; what the
+        Every transform but ``email_to_speech`` asks before saying what it found, a
+        range included (a minus sign before it is said either way); what the
         language isn't sure of is left as written for the TTS service to read, and the
         numbers in a date or an ordinal left that way aren't read on their own. Answer
         ``False`` only where a reading is likely wrong, since the text is then left
