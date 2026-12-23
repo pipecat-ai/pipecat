@@ -98,8 +98,8 @@ def expand_numbers(
     ``"1.234,5"`` in Spanish is ``"mil doscientos treinta y cuatro coma cinco"``.
     Text in any other language is left unchanged, and text whose language is
     unknown is read as English. A number is spelled on its own, without knowing the
-    noun after it, so in Spanish it doesn't agree with one (``"21 personas"`` is
-    ``"veintiuno personas"``). The transforms that know the noun (currency, units)
+    gender of the noun after it, so Spanish leaves one that would agree with it as
+    written (``"21 personas"``). The transforms that know the noun (currency, units)
     spell their own numbers in agreement.
 
     Decimals are read as the whole part followed by their fractional digits, one at a

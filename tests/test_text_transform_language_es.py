@@ -32,6 +32,13 @@ CASES = {
         # Before "mil", "uno" shortens.
         (Language.ES, "Unos 21.000 habitantes", "Unos veintiún mil habitantes"),
         (Language.ES, "Hace -5 grados", "Hace menos cinco grados"),
+        # A number that would agree with the noun after it is left as written.
+        (Language.ES, "Hay 21 personas", "Hay 21 personas"),
+        (Language.ES, "Hay 200 personas", "Hay 200 personas"),
+        (Language.ES_MX, "Tome 1 tableta", "Tome 1 tableta"),
+        (Language.ES, "El 1 de mayo", "El uno de mayo"),
+        (Language.ES, "Somos 21", "Somos veintiuno"),
+        (Language.ES, "Son 1,5 litros", "Son uno coma cinco litros"),
         (Language.ES, "Solo ,5", "Solo cero coma cinco"),
         (Language.ES, "Versión 1.2.3", "Versión 1.2.3"),
         (Language.ES_AR, "Mide 3,5 metros", "Mide tres coma cinco metros"),
@@ -300,7 +307,7 @@ EVERYDAY = [
     (
         "Total: 12 €\n2 cafés y 1 té",
         "Total: doce euros\n2 cafés y 1 té",
-        "Total: doce euros\ndos cafés y uno té",
+        "Total: doce euros\ndos cafés y 1 té",
     ),
     (
         "Tu saldo es de -15,20 €.",

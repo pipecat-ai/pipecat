@@ -108,7 +108,7 @@ _SCALES_WITHOUT_ONE = frozenset({"mil"})
 
 _SPACED_MI = re.compile(r"\d\s+mi\Z", re.IGNORECASE)
 
-# The words that often follow an ordinal without being its noun ("1.º de mayo", "quedó
+# The words that often follow a number or an ordinal without being its noun ("1.º de mayo", "quedó
 # 3.º y ganó"), before which it keeps its full form.
 _NOT_ORDINAL_NOUNS = frozenset(
     {
@@ -264,11 +264,23 @@ class Spanish(SpokenLanguage):
         """Whether Spanish is sure enough to say what was found.
 
         It isn't for "mi" after a space and before a noun, where it is "my" rather than
-        miles ("En 2020 mi padre").
+        miles ("En 2020 mi padre"), or for a number before a noun whose gender it would
+        have to agree with ("21 personas", "200 personas").
         """
+        if category is TransformCategory.NUMBERS and not context.is_range:
+            return not (self.precedes_noun(context.after) and self._agrees(context.written))
         if category is TransformCategory.UNITS and _SPACED_MI.search(context.written):
             return not self.precedes_noun(context.after)
         return super().is_sure(category, context)
+
+    def _agrees(self, written: str) -> bool:
+        """Whether a number, as written, is said differently before a noun ("21", "200")."""
+        whole = written.replace(self.group, "")
+        if not whole.isdigit():
+            # A decimal doesn't agree.
+            return False
+        said = self.cardinal(int(whole))
+        return any(self.count(int(whole), gender) != said for gender in Gender)
 
     def cardinal(self, n: int) -> str:
         """Spell a whole number ("veintiún mil")."""
