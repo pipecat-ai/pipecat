@@ -22,7 +22,7 @@ from pipecat.expressive.expression import (
 _SPEED_TAGS = {SLOW_DELIVERY: "speaking slowly", FAST_DELIVERY: "speaking quickly"}
 # The tag that sets the pace back. A pace a tag sets lasts past the input it
 # is sent in, until another tag changes it.
-_NORMAL_PACE_TAG = "[normal pace]"
+_NORMAL_PACE_TAG = "normal pace"
 
 # The tags in Fish Audio's S2 emotion reference, sorted into sounds made at one
 # point and deliveries that last. Multi-word deliveries, such as "soft tone",
@@ -71,6 +71,10 @@ class FishAudioS2ExpressionAdapter(BaseExpressionAdapter):
     sentence or at the end of one. Emphasis is an ``[emphasis]`` tag
     before the stressed words, and a pause is a break or a long break, which
     is approximate.
+
+    The adapter writes ``[excited]`` as ``<tag excited/>``, and the service sends
+    Fish Audio the brackets. That sets its tags apart from brackets in the LLM's
+    own text, which word tracking has to follow.
     """
 
     def capabilities(self) -> ExpressionCapabilities:
@@ -109,24 +113,29 @@ class FishAudioS2ExpressionAdapter(BaseExpressionAdapter):
         """Prefix tags where the delivery changes, and emphasis before stressed words."""
         tags = delivery_tags(delivery, _SPEED_TAGS)
         previous = delivery_tags(previous_delivery, _SPEED_TAGS)
-        prefix = "".join(f"[{tag}]" for tag in tags) if tags and tags != previous else ""
+        prefix = "".join(_tag(tag) for tag in tags) if tags and tags != previous else ""
         if _has_speed(previous_delivery or []) and not _has_speed(delivery):
-            prefix = _NORMAL_PACE_TAG + prefix
+            prefix = _tag(_NORMAL_PACE_TAG) + prefix
         if EMPHASIS_DELIVERY in delivery:
-            prefix += "[emphasis]"
+            prefix += _tag("emphasis")
         return f"{prefix} {text}" if prefix else text
 
     def format_end(self, delivery: list[str]) -> str:
         """Set the pace back after a request that ends in a speed delivery."""
-        return f" {_NORMAL_PACE_TAG}" if _has_speed(delivery) else ""
+        return f" {_tag(_NORMAL_PACE_TAG)}" if _has_speed(delivery) else ""
 
     def format_sound(self, name: str) -> str:
         """Format a tag."""
-        return f"[{name}]"
+        return _tag(name)
 
     def format_pause(self, duration_ms: int) -> str:
         """Format a break under a second, otherwise a long break."""
-        return "[break]" if duration_ms < 1000 else "[long-break]"
+        return _tag("break" if duration_ms < 1000 else "long-break")
+
+
+def _tag(name: str) -> str:
+    """A tag, as the markup that the service sends in brackets."""
+    return f"<tag {name}/>"
 
 
 def _has_speed(delivery: list[str]) -> bool:

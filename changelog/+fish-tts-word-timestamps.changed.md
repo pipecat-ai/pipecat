@@ -1,0 +1,1 @@
+- ⚠️ `FishAudioTTSService` now reports each word as it is spoken, so an interrupted reply keeps only the words the user heard in the LLM context. It now pushes one `TTSTextFrame` per word instead of one per sentence. It uses Fish Audio's timestamped endpoint, `/v1/tts/live/with-timestamp`.
