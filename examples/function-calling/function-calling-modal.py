@@ -61,6 +61,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         settings=ModalLLMService.Settings(
             model=os.environ["MODAL_MODEL"],
             system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Respond to what the user said in a creative, helpful, and brief way.",
+            # If your model reasons by default, turn it off for faster replies.
+            # Not every model accepts "none".
+            # extra={"reasoning_effort": "none"},
         ),
     )
 

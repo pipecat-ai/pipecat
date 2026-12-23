@@ -30,6 +30,16 @@ class ModalLLMService(OpenAILLMService):
     This service extends OpenAILLMService to connect to Modal's OpenAI-compatible
     inference gateway while maintaining full compatibility with OpenAI's interface
     and functionality.
+
+    Some models reason by default, which delays the reply. On a model that
+    accepts it, a ``reasoning_effort`` of ``"none"`` turns reasoning off::
+
+        ModalLLMService(
+            settings=ModalLLMService.Settings(
+                model="my-endpoint.us-west.modal.direct",
+                extra={"reasoning_effort": "none"},
+            ),
+        )
     """
 
     # Modal's inference servers don't support the "developer" message role.
