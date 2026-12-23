@@ -339,6 +339,22 @@ async def test_llm_text_processor_keeps_a_code_that_names_no_language():
     assert seen and set(seen) == {"xx-YY"}
 
 
+@pytest.mark.asyncio
+async def test_a_price_left_as_written_keeps_its_abbreviation():
+    class _Mixing(Spanish):
+        categories = Spanish.categories | {TransformCategory.ABBREVIATIONS}
+        currency_codes = {"EUR": Currency.EURO}
+        abbreviations = {"EUR": "euros"}
+
+    formatter = VoiceFormatter(expand_abbreviations=True, expand_numbers=True)
+    register_language(_Mixing)
+    try:
+        assert await formatter("Son 1,500 EUR", "*", Language.ES) == "Son 1,500 EUR"
+        assert await formatter("Pago en EUR", "*", Language.ES) == "Pago en euros"
+    finally:
+        register_language(Spanish)
+
+
 # Every language
 
 
