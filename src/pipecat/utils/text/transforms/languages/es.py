@@ -283,19 +283,27 @@ class Spanish(SpokenLanguage):
             is_time = context.is_range or before in _BEFORE_TIME or after in _AFTER_TIME
             return before in _ARTICLES_OF_HOURS or (is_time and after not in _AFTER_LENGTH)
         if category is TransformCategory.NUMBERS and not context.is_range:
-            return not (self.precedes_noun(context.after) and self._agrees(context.written))
+            return not (
+                self.precedes_noun(context.after) and self._agrees(context.written, context.after)
+            )
         if category is TransformCategory.UNITS and _SPACED_MI.search(context.written):
             return not self.precedes_noun(context.after)
         return super().is_sure(category, context)
 
-    def _agrees(self, written: str) -> bool:
-        """Whether a number, as written, is said differently before a noun ("21", "200")."""
+    def _agrees(self, written: str, noun: str | None) -> bool:
+        """Whether a number, as written, may be said differently before *noun*.
+
+        "21" and "200" may, before a noun whose gender isn't known. "200" isn't before
+        "euros", which is masculine.
+        """
         whole = written.replace(self.group, "")
         if not whole.isdigit():
             # A decimal doesn't agree.
             return False
         said = self.cardinal(int(whole))
-        return any(self.count(int(whole), gender) != said for gender in Gender)
+        units = [currency.unit for currency in self.currency_names.values()]
+        genders = {u.gender for u in units if noun in (u.one, u.other)} or set(Gender)
+        return any(self.count(int(whole), gender) != said for gender in genders)
 
     def cardinal(self, n: int) -> str:
         """Spell a whole number ("veintiún mil")."""

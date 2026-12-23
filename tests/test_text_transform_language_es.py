@@ -36,6 +36,8 @@ CASES = {
         (Language.ES, "Hay 21 personas", "Hay 21 personas"),
         (Language.ES, "Hay 200 personas", "Hay 200 personas"),
         (Language.ES_MX, "Tome 1 tableta", "Tome 1 tableta"),
+        (Language.ES, "Cuesta 1.500 euros", "Cuesta mil quinientos euros"),
+        (Language.ES, "Cuesta 21 euros o 200 libras", "Cuesta 21 euros o 200 libras"),
         (Language.ES, "El 1 de mayo", "El uno de mayo"),
         (Language.ES, "Somos 21", "Somos veintiuno"),
         (Language.ES, "Son 1,5 litros", "Son uno coma cinco litros"),
