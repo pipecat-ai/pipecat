@@ -18,9 +18,11 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     STTUpdateSettingsFrame,
+    TranscriptionFinalizedFrame,
     TranscriptionFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.google.stt import GoogleSTTService
@@ -50,6 +52,8 @@ class FakeStream:
         self.client = client
         self.config: cloud_speech.RecognitionConfig | None = None
         self.chunks = 0
+        self.closed = asyncio.Event()
+        self.release_close: asyncio.Event | None = None
         self.responses: asyncio.Queue = asyncio.Queue()
         self.reader = asyncio.ensure_future(self.read(requests))
 
@@ -66,6 +70,9 @@ class FakeStream:
                 self.chunks += 1
                 for item in self.client.reply(self):
                     self.responses.put_nowait(item)
+        self.closed.set()
+        if self.release_close is not None:
+            await self.release_close.wait()
         for item in self.client.on_close(self):
             self.responses.put_nowait(item)
         self.responses.put_nowait(None)
@@ -413,3 +420,243 @@ async def test_google_stt_keeps_the_utterance_on_one_stream_across_a_settings_up
     assert {f.language for f in downstream if isinstance(f, InterimTranscriptionFrame)} == {
         Language.EN_US
     }
+
+
+@pytest.mark.asyncio
+async def test_google_finalize_on_vad_stop_half_closes_and_confirms_after_all_finals():
+    """A half-closed stream may yield multiple finals; finalize confirms only when it ends."""
+
+    def on_close(stream):
+        return [
+            response(transcript="first part", is_final=True),
+            response(transcript="second part", is_final=True),
+        ]
+
+    client = FakeSpeechClient(on_close=on_close)
+    service = make_service(client, finalize_on_vad_stop=True)
+
+    downstream, _ = await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(start_secs=0.2),
+            audio(),
+            SleepFrame(sleep=0.05),
+            VADUserStoppedSpeakingFrame(stop_secs=0.4),
+            SleepFrame(sleep=0.1),
+        ],
+    )
+
+    events = [
+        f
+        for f in downstream
+        if isinstance(
+            f,
+            (VADUserStoppedSpeakingFrame, TranscriptionFrame, TranscriptionFinalizedFrame),
+        )
+    ]
+    assert isinstance(events[0], VADUserStoppedSpeakingFrame)
+    assert isinstance(events[1], TranscriptionFrame)
+    assert events[1].text == "first part"
+    assert events[1].finalized is False
+    assert isinstance(events[2], TranscriptionFrame)
+    assert events[2].text == "second part"
+    assert events[2].finalized is False
+    assert isinstance(events[3], TranscriptionFinalizedFrame)
+    assert len(events) == 4
+
+
+@pytest.mark.asyncio
+async def test_google_finalize_on_vad_stop_confirms_when_final_already_arrived():
+    """When Google already sent the final before VAD stop, closing emits TranscriptionFinalizedFrame."""
+    client = FakeSpeechClient(
+        reply=lambda stream: (
+            [response(transcript="already done", is_final=True)] if stream.chunks == 1 else []
+        )
+    )
+    service = make_service(client, finalize_on_vad_stop=True)
+
+    downstream, _ = await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(start_secs=0.2),
+            audio(),
+            SleepFrame(sleep=0.05),
+            VADUserStoppedSpeakingFrame(stop_secs=0.4),
+            SleepFrame(sleep=0.1),
+        ],
+    )
+
+    finals = [f for f in downstream if isinstance(f, TranscriptionFrame)]
+    finalized_markers = [f for f in downstream if isinstance(f, TranscriptionFinalizedFrame)]
+    assert [f.text for f in finals] == ["already done"]
+    assert finals[0].finalized is False
+    assert len(finalized_markers) == 1
+
+
+@pytest.mark.asyncio
+async def test_google_finalize_on_vad_stop_drains_old_stream_while_new_stream_runs():
+    """New audio opens a second stream while the first closed stream is still draining.
+
+    Only the latest closed stream confirms finalization; an older stream finishing
+    after a newer VAD stop must not confirm.
+    """
+    stream_gates: list[asyncio.Event] = []
+
+    class GatedSpeechClient(FakeSpeechClient):
+        async def streaming_recognize(self, requests=None, **kwargs):
+            stream = await super().streaming_recognize(requests=requests, **kwargs)
+            gate = asyncio.Event()
+            stream.release_close = gate
+            stream_gates.append(gate)
+            return stream
+
+    def on_close(stream):
+        idx = client.streams.index(stream)
+        return [response(transcript=f"turn-{idx + 1}", is_final=True)]
+
+    client = GatedSpeechClient(on_close=on_close)
+    service = make_service(client, finalize_on_vad_stop=True)
+
+    async def release_in_stale_first_order():
+        # Wait until both streams have been half-closed.
+        while len(client.streams) < 2:
+            await asyncio.sleep(0.01)
+        await client.streams[0].closed.wait()
+        await client.streams[1].closed.wait()
+        # Release the older stream first: it must push its text but NOT finalize.
+        stream_gates[0].set()
+        await asyncio.sleep(0.05)
+        # Now release the latest closed stream: it pushes text AND confirms finalization.
+        stream_gates[1].set()
+
+    releaser = asyncio.create_task(release_in_stale_first_order())
+    try:
+        downstream, _ = await run_test(
+            service,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(start_secs=0.2),
+                audio(),
+                SleepFrame(sleep=0.05),
+                VADUserStoppedSpeakingFrame(stop_secs=0.4),
+                SleepFrame(sleep=0.05),
+                VADUserStartedSpeakingFrame(start_secs=0.2),
+                audio(),
+                SleepFrame(sleep=0.05),
+                VADUserStoppedSpeakingFrame(stop_secs=0.4),
+                SleepFrame(sleep=0.2),
+            ],
+        )
+    finally:
+        await releaser
+
+    assert len(client.streams) == 2
+    assert [s.chunks for s in client.streams] == [1, 1]
+    events = [
+        f for f in downstream if isinstance(f, (TranscriptionFrame, TranscriptionFinalizedFrame))
+    ]
+    assert len(events) == 3
+    assert isinstance(events[0], TranscriptionFrame) and events[0].text == "turn-1"
+    assert events[0].finalized is False
+    assert isinstance(events[1], TranscriptionFrame) and events[1].text == "turn-2"
+    assert events[1].finalized is False
+    assert isinstance(events[2], TranscriptionFinalizedFrame)
+
+
+@pytest.mark.asyncio
+async def test_google_finalize_on_vad_stop_does_not_confirm_after_vad_restart():
+    """If the user starts speaking again before the closed stream finishes, do not finalize."""
+    gate = asyncio.Event()
+
+    class GatedSpeechClient(FakeSpeechClient):
+        async def streaming_recognize(self, requests=None, **kwargs):
+            stream = await super().streaming_recognize(requests=requests, **kwargs)
+            if len(self.streams) == 1:
+                stream.release_close = gate
+            return stream
+
+    client = GatedSpeechClient(
+        on_close=lambda stream: (
+            [response(transcript="late final", is_final=True)]
+            if stream is client.streams[0]
+            else []
+        )
+    )
+    service = make_service(client, finalize_on_vad_stop=True)
+
+    async def release_after_restart():
+        await asyncio.sleep(0.12)
+        gate.set()
+
+    releaser = asyncio.create_task(release_after_restart())
+    try:
+        downstream, _ = await run_test(
+            service,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(start_secs=0.2),
+                audio(),
+                SleepFrame(sleep=0.03),
+                VADUserStoppedSpeakingFrame(stop_secs=0.4),
+                SleepFrame(sleep=0.03),
+                # User resumes speaking before stream 0 finishes draining.
+                VADUserStartedSpeakingFrame(start_secs=0.2),
+                audio(),
+                SleepFrame(sleep=0.15),
+            ],
+        )
+    finally:
+        await releaser
+
+    finals = [f for f in downstream if isinstance(f, TranscriptionFrame)]
+    finalized_markers = [f for f in downstream if isinstance(f, TranscriptionFinalizedFrame)]
+    assert [f.text for f in finals] == ["late final"]
+    assert finals[0].finalized is False
+    assert finalized_markers == []
+
+
+@pytest.mark.asyncio
+async def test_google_finalize_on_vad_stop_ignores_vad_stop_without_active_stream():
+    """VAD stop before any audio arrives does not open a stream or emit a finalized marker."""
+    client = FakeSpeechClient()
+    service = make_service(client, finalize_on_vad_stop=True)
+
+    downstream, _ = await run_test(
+        service,
+        frames_to_send=[
+            VADUserStoppedSpeakingFrame(stop_secs=0.4),
+            SleepFrame(sleep=0.05),
+        ],
+    )
+
+    assert client.streams == []
+    assert not any(isinstance(f, TranscriptionFinalizedFrame) for f in downstream)
+
+
+@pytest.mark.asyncio
+async def test_google_finalize_on_vad_stop_streaming_limit_does_not_confirm_finalize():
+    """A 4-minute streaming-limit rollover must not emit TranscriptionFinalizedFrame."""
+
+    def on_close(stream):
+        if stream is not client.streams[0]:
+            return []
+        return [response(transcript="before rollover", is_final=True)]
+
+    client = FakeSpeechClient(on_close=on_close)
+    service = make_service(client, finalize_on_vad_stop=True)
+
+    with patch.object(GoogleSTTService, "STREAMING_LIMIT", 150):
+        downstream, _ = await run_test(
+            service,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(start_secs=0.2),
+                audio(),
+                SleepFrame(sleep=0.25),
+                audio(),
+                SleepFrame(sleep=0.1),
+            ],
+        )
+
+    assert len(client.streams) == 2
+    finals = [f for f in downstream if isinstance(f, TranscriptionFrame)]
+    assert [f.text for f in finals] == ["before rollover"]
+    assert finals[0].finalized is False
+    assert not any(isinstance(f, TranscriptionFinalizedFrame) for f in downstream)
