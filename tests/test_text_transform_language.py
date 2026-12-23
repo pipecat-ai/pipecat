@@ -358,6 +358,30 @@ async def test_transforms_handle_any_text_in_every_language(transform):
             assert isinstance(await TRANSFORMS[transform](text, "*", language), str)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", [Language.EN, Language.ES])
+@pytest.mark.parametrize(
+    "text", ["{}", "{} km", "{} kg/h", "{}°C", "{}%", "${}", "{} €", "5-{} km"]
+)
+@pytest.mark.parametrize(
+    "transform", [name for name in TRANSFORMS if not name.startswith("VoiceFormatter")]
+)
+async def test_a_number_too_long_to_say_keeps_its_digits(transform, text, language):
+    digits = "1" * 5000
+
+    assert digits in await TRANSFORMS[transform](text.format(digits), "*", language)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", [Language.EN, Language.ES])
+async def test_the_longest_number_said_has_24_digits(language):
+    transform = expand_numbers(digit_cutoff=None)
+
+    assert not any(c.isdigit() for c in await transform("1" * 24, "*", language))
+    for length in (25, 28, 40):
+        assert await transform("1" * length, "*", language) == "1" * length
+
+
 # Registering a language
 
 

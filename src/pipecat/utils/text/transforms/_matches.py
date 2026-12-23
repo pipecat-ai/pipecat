@@ -27,6 +27,11 @@ def _suffix_pattern(marks: frozenset[str]) -> re.Pattern[str]:
     return re.compile(rf"(?:{alternation(marks)})([^\W\d_]+)")
 
 
+# The most digits a match may have. num2words raises for a longer number in some
+# languages (from 28 digits in Spanish).
+_MAX_DIGITS = 24
+
+
 def is_period_ordinal(spoken: "SpokenLanguage", text: str, end: int) -> bool:
     """Whether the number ending at *end* is written as an ordinal with a period mark.
 
@@ -63,8 +68,10 @@ def is_sure_at(
 
     Returns:
         What :meth:`~pipecat.utils.text.transforms.languages.SpokenLanguage.is_sure`
-        answers.
+        answers, or ``False`` for a number too long to say.
     """
+    if sum(c.isdigit() for c in text[start:end]) > _MAX_DIGITS:
+        return False
     # Imported here: the languages import this package's helpers.
     from pipecat.utils.text.transforms.languages.base import Context
 

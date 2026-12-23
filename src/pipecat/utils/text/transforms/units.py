@@ -159,7 +159,8 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
     degree = _degree_tail("[CFcf]") if reads_degrees else "(?!)"
     degree_with_scale = _degree_tail("([CFcf])") if reads_degrees else "(?!)"
     # A number as it is written before a unit, and as part of a range.
-    number = rf"\d+(?:{d}\d+)?"
+    # It starts at its first digit, so a long run of digits is tried only once.
+    number = rf"(?<!\d)\d+(?:{d}\d+)?"
     grouped = rf"\d[\d{g}]*(?:{d}\d+)?"
 
     # What follows the number of a quantity that expand_units will rewrite: a
