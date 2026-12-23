@@ -249,9 +249,9 @@ def _ensure_utf8_output():
     The CLI prints check marks, arrows and box drawing characters. On Windows,
     a stream redirected to a file or pipe uses the ANSI code page (e.g. cp1252),
     which can't encode them, so printing would raise ``UnicodeEncodeError``
-    part way through a command. Both streams switch so that output redirected
-    to one file shares one encoding. Same handling as the dev runner's
-    ``main()`` in ``pipecat.runner.run``.
+    part way through a command. Both streams are switched because they can be
+    redirected to the same file, which should use a single encoding. The dev
+    runner's ``main()`` in ``pipecat.runner.run`` does the same.
     """
     for stream in (sys.stdout, sys.stderr):
         if not isinstance(stream, io.TextIOWrapper):
