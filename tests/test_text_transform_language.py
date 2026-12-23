@@ -606,6 +606,8 @@ def marked():
         (expand_numbers(digit_cutoff=None), "3. talo, 2026. talo", "3. talo, 2026. talo"),
         (expand_numbers(digit_cutoff=None), "Sija 2. Hei 3.", "Sija <2>. Hei <3>."),
         (expand_numbers(digit_cutoff=None), "15.07.2026 ja 15/07/2026", "15.07.2026 ja 15/07/2026"),
+        (expand_numbers(digit_cutoff=None), "01-05 päivää", "01-05 päivää"),
+        (expand_numbers(digit_cutoff=None), "004512'n ja 0", "004512'n ja <0>"),
         (normalize_dates, "05.03.2026'lla", "<5/3/2026>[lla:]"),
         (normalize_times, "14.30'lla, 9:05", "<14h30>[lla:], <9h05>"),
         (expand_ordinals, "3. kerta ja 4. talo", "<3th+> kerta ja 4. talo"),

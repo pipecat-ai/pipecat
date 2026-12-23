@@ -39,6 +39,11 @@ _NEGATIVE_NUMBER_RE = minus_before(r"\d")
 _DATE_RE = re.compile(r"\b(?:\d{1,2}([/.-])\d{1,2}\1\d{4}|\d{4}-\d{2}-\d{2})\b")
 
 
+def _has_leading_zero(whole: str) -> bool:
+    """Whether a whole number is written with a leading zero ("004512"), as codes are."""
+    return len(whole) > 1 and whole.startswith("0")
+
+
 @dataclass(frozen=True)
 class _NumberPatterns:
     number: re.Pattern[str]
@@ -102,8 +107,10 @@ def expand_numbers(
     ``"zero point five"``).
 
     Some numbers are left as written for the TTS service: the parts of a numeric date
-    (``"15/07/2026"``, which ``normalize_dates`` reads), and a number written as an
-    ordinal with a period (``"3. kerta"``, which ``expand_ordinals`` reads).
+    (``"15/07/2026"``, which ``normalize_dates`` reads), a number written as an ordinal
+    with a period (``"3. kerta"``, which ``expand_ordinals`` reads), and a number with a
+    leading zero (``"004512"``), a code rather than a quantity, unless it is above
+    *digit_cutoff* and read digit-by-digit.
 
     Args:
         digit_cutoff: Numbers larger than this value are read digit-by-digit,
@@ -133,6 +140,9 @@ def expand_numbers(
                 result += f" {spoken.point} " + " ".join(frac_str)
             return result
 
+        if _has_leading_zero(whole_str):
+            return match.group(0)
+
         # Reading the fraction one digit at a time keeps trailing zeros audible,
         # which also keeps a decimal agreeing with the plural unit expand_units
         # picks for it ("1.0 kilometers").
@@ -142,6 +152,8 @@ def expand_numbers(
         # A range the language is sure of has its dash read as the range word; each
         # number is then read on its own.
         end = match.end(2)
+        if _has_leading_zero(match.group(1)) or _has_leading_zero(match.group(2)):
+            return match.group(0)
         if not is_sure_at(
             spoken, TransformCategory.NUMBERS, match.string, match.start(), end, is_range=True
         ):

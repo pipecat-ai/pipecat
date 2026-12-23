@@ -29,12 +29,15 @@ CASES = {
         (Language.EN, "Update to version 2.10", "Update to version 2.10"),
         (Language.EN, "I have 5 100 things", "I have 5 100 things"),
         (Language.EN, "It takes 2-3 days", "It takes two-three days"),
-        # A date that isn't one is left whole.
+        # A code or a date that isn't one is left whole.
+        (Language.EN, "Room 007, code 004512", "Room 007, code 004512"),
+        (Language.EN, "Got 0 of 10, 0.5 left", "Got zero of ten, zero point five left"),
         (Language.EN, "Due 13/45/2026", "Due 13/45/2026"),
         (Language.EN, "I have 3. then 4", "I have three. then four"),
     ],
     "expand_numbers(digit_cutoff=2025)": [
         (Language.EN, "Code 2030", "Code 2 0 3 0"),
+        (Language.EN, "Code 004512", "Code 0 0 4 5 1 2"),
     ],
     "expand_percentages": [
         (Language.EN, "Up 12.5%", "Up twelve point five percent"),
