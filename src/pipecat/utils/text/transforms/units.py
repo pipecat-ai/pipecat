@@ -13,6 +13,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import (
+    SPACES,
     alternation,
     missing_zero,
     say_minus,
@@ -104,16 +105,16 @@ def _degree_tail(scale: str) -> str:
 
 
 # Text before a quantity's number that makes the number part of something longer: a
-# letter or digit ("Q3", "2023100"), a separator ("1.500", "05/10/2023", ".5"), or a
-# digit and a space, which groups thousands in Spanish ("10 000"). A minus sign or a
-# range's dash is a word by the time units are read.
-_CONTINUES = re.compile(r"(?:[\w.,/:\-–−]|\d[ \u00a0\u202f])\Z")
+# letter or digit ("Q3", "2023100"), a separator ("1.500", "05/10/2023", ".5"), or one
+# to three digits and a space, which groups thousands in Spanish ("10 000"). A minus
+# sign or a range's dash is a word by the time units are read.
+_CONTINUES = re.compile(rf"(?:[\w.,/:\-–−]|(?<!\d)\d{{1,3}}{SPACES})\Z")
 
 
 def _continues(text: str, pos: int) -> bool:
     """Whether the number at *pos* is part of something longer."""
-    # The pattern spans at most two characters, so only those are searched.
-    return _CONTINUES.search(text, max(0, pos - 2), pos) is not None
+    # The pattern spans at most four characters, so only those are searched.
+    return _CONTINUES.search(text, max(0, pos - 4), pos) is not None
 
 
 # Time units skipped in capitals, where they collide with acronyms ("the Q3 HR report").

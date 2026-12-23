@@ -34,6 +34,12 @@ CASES = {
         (Language.EN, "Version 1.2.3", "Version 1.2.3"),
         (Language.EN, "Update to version 2.10", "Update to version 2.10"),
         (Language.EN, "I have 5 100 things", "I have 5 100 things"),
+        # A year can't start a number grouped with spaces.
+        (
+            Language.EN,
+            "In 2023 150 people joined",
+            "In two thousand and twenty-three one hundred and fifty people joined",
+        ),
         (Language.EN, "It takes 2-3 days", "It takes two-three days"),
         # A code or a date that isn't one is left whole.
         (Language.EN, "Room 007, code 004512", "Room 007, code 004512"),
@@ -49,6 +55,8 @@ CASES = {
         (Language.EN, "Up 12.5%", "Up twelve point five percent"),
         (Language.EN, "Down -3%", "Down minus three percent"),
         (Language.EN, "Up 12,5%", "Up 12,5%"),
+        (Language.EN, "In 2023 100% renewed", "In 2023 one hundred percent renewed"),
+        (Language.EN, "Up 10 000%", "Up 10 000%"),
     ],
     "expand_percentages(read_trailing_zeros=True)": [
         (Language.EN, "Up 1.10%", "Up one point one zero percent"),

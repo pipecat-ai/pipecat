@@ -51,6 +51,7 @@ CASES = {
         (Language.ES, "Baja un -3 %", "Baja un menos tres por ciento"),
         (Language.ES, "Solo ,5 %", "Solo cero coma cinco por ciento"),
         (Language.ES, "De 5-10 %", "De 5 a diez por ciento"),
+        (Language.ES, "En 2023 100 % de ellos", "En 2023 cien por ciento de ellos"),
         (Language.ES, "Un 21.000 %", "Un veintiún mil por ciento"),
         (Language.ES_AR, "Sube un 12,5 %", "Sube un doce coma cinco por ciento"),
         (Language.ES_MX, "Sube un 12.5 %", "Sube un doce punto cinco por ciento"),
@@ -70,6 +71,8 @@ CASES = {
             "Cuesta mil doscientos treinta y cuatro euros con cincuenta céntimos",
         ),
         (Language.ES, "Son 10 000 €", "Son diez mil euros"),
+        # A year can't start a number grouped with spaces.
+        (Language.ES, "En 2023 500 € más", "En 2023 quinientos euros más"),
         (Language.ES, "Recaudó 2,5 millones €", "Recaudó dos coma cinco millones de euros"),
         (Language.ES, "Recaudó 1 millón €", "Recaudó un millón de euros"),
         # The symbol is written before or after the amount.
@@ -149,6 +152,7 @@ CASES = {
         (Language.ES, "De 21-31 mi", "De veintiuna a treinta y una millas"),
         # Thousands grouped with a space are left whole.
         (Language.ES, "Son 10 000 km", "Son 10 000 kilómetros"),
+        (Language.ES, "En 2023 200 mi", "En 2023 doscientas millas"),
         (Language.ES_MX, "Faltan 2.5 km", "Faltan 2.5 kilómetros"),
     ],
     "email_to_speech": [
