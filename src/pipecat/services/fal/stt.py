@@ -27,6 +27,7 @@ from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
+from pipecat.utils.types import assert_given
 
 
 def language_to_fal_language(language: Language) -> str:
@@ -322,8 +323,10 @@ class FalSTTService(SegmentedSTTService):
 
             data_uri = f"data:audio/x-wav;base64,{base64.b64encode(audio).decode()}"
             payload: dict = {"audio_url": data_uri}
-            if self._settings.language is not None:
-                payload["language"] = self._settings.language
+            # A settings update can land while the request is in flight.
+            language = assert_given(self._settings.language)
+            if language is not None:
+                payload["language"] = language
             if self._task is not None:
                 payload["task"] = self._task
             if self._chunk_level is not None:
@@ -349,13 +352,13 @@ class FalSTTService(SegmentedSTTService):
             if response and "text" in response:
                 text = response["text"].strip()
                 if text:  # Only yield non-empty text
-                    await self._handle_transcription(text, True, self._settings.language)
+                    await self._handle_transcription(text, True, language)
                     logger.debug(f"Transcription: [{text}]")
                     yield TranscriptionFrame(
                         text,
                         self._user_id,
                         time_now_iso8601(),
-                        Language(self._settings.language),
+                        self._frame_language(language),
                         result=response,
                     )
 
