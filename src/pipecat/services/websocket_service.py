@@ -102,10 +102,11 @@ WS_CLOSE_TIMEOUT = 2.0
 # working connection it returns immediately.
 WS_SEND_TIMEOUT = 5.0
 
-# Default ceiling, in seconds, on opening a connection, from DNS lookup to the
-# end of the websocket handshake. A stalled network costs each reconnect attempt
-# this much, and a live conversation is silent meanwhile.
-WS_OPEN_TIMEOUT = 5.0
+# Ceiling, in seconds, on opening a connection while reconnecting, from DNS lookup
+# to the end of the websocket handshake. A stalled network costs each attempt this
+# much, and a live conversation is silent meanwhile. A first connection gets the
+# longer websockets default, since its server may still be starting up.
+WS_RECONNECT_OPEN_TIMEOUT = 5.0
 
 
 class _BoundedConnection(ClientConnection):
@@ -231,7 +232,6 @@ class WebsocketService(ABC):
         reconnect_on_error: bool = True,
         ws_close_timeout: float = WS_CLOSE_TIMEOUT,
         ws_send_timeout: float | None = WS_SEND_TIMEOUT,
-        ws_open_timeout: float | None = WS_OPEN_TIMEOUT,
         **kwargs,
     ):
         """Initialize the websocket service.
@@ -254,11 +254,6 @@ class WebsocketService(ABC):
                 and the send raises ``ConnectionClosedError``. Applied to
                 connections opened through :meth:`_websocket_connect`. Pass
                 ``None`` to wait indefinitely.
-            ws_open_timeout: Maximum time, in seconds, to wait for a connection
-                to open, including the websocket handshake. Applied to
-                connections opened through :meth:`_websocket_connect`. Increase
-                it for servers that are slow to accept a connection. Pass
-                ``None`` to wait indefinitely.
             **kwargs: Additional arguments (unused, for compatibility).
         """
         self._reconnect_backoff_min_wait = reconnect_backoff_min_wait
@@ -266,7 +261,6 @@ class WebsocketService(ABC):
         self._reconnect_on_error = reconnect_on_error
         self._ws_close_timeout = ws_close_timeout
         self._ws_send_timeout = ws_send_timeout
-        self._ws_open_timeout = ws_open_timeout
         self._reconnect_in_progress: bool = False
         # True while the receive loop runs. The loop owns the connection then:
         # a dropped one is the loop's to reopen.
@@ -334,11 +328,12 @@ class WebsocketService(ABC):
         """Open a websocket connection with the service's timeouts applied.
 
         Wraps :func:`websockets.asyncio.client.connect`, defaulting
-        ``close_timeout`` to ``ws_close_timeout`` and ``open_timeout`` to
-        ``ws_open_timeout``, and bounding each send by ``ws_send_timeout``. Pass
-        ``close_timeout`` or ``open_timeout`` explicitly to override it for a
-        service whose peer needs something different. Failed handshakes hold
-        back the next ones, as the class describes.
+        ``close_timeout`` to ``ws_close_timeout`` and bounding each send by
+        ``ws_send_timeout``. A reconnect also defaults ``open_timeout`` to
+        ``WS_RECONNECT_OPEN_TIMEOUT``. Pass ``close_timeout`` or
+        ``open_timeout`` explicitly to override it for a service whose peer
+        needs something different. Failed handshakes hold back the next ones,
+        as the class describes.
 
         Args:
             uri: The websocket URI to connect to.
@@ -353,7 +348,8 @@ class WebsocketService(ABC):
         """
         self._check_connect_allowed()
         kwargs.setdefault("close_timeout", self._ws_close_timeout)
-        kwargs.setdefault("open_timeout", self._ws_open_timeout)
+        if self._reconnect_in_progress:
+            kwargs.setdefault("open_timeout", WS_RECONNECT_OPEN_TIMEOUT)
         kwargs.setdefault("create_connection", _BoundedConnection)
         try:
             websocket = await websocket_connect(uri, **kwargs)
