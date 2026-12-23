@@ -23,7 +23,9 @@ from pipecat.utils.text.transforms._amount import (
 from pipecat.utils.text.transforms._matches import (
     is_period_ordinal,
     is_sure_at,
+    number_separators,
     say_matches,
+    unread_prices,
 )
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
@@ -55,12 +57,11 @@ class _NumberPatterns:
 def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
     """Build the patterns for numbers written the way *spoken* writes them."""
     d = re.escape(spoken.decimal)
-    # A dot next to a number continues it in every language, and so does the
-    # language's decimal separator: a dotted sequence such as a version ("1.2.3") or
-    # an IP address is not a decimal, and neither is a number written with the other
-    # convention's separators ("3.5" in Spain). A clock time ("9:05") or ratio
-    # ("3:1") is not two numbers. No part of any of them matches.
-    joined = re.escape("".join(dict.fromkeys("." + spoken.decimal))) + ":"
+    # A dotted sequence such as a version ("1.2.3") or an IP address is not a decimal,
+    # and neither is a number written with the other convention's separators ("3.5" in
+    # Spain). A clock time ("9:05") or ratio ("3:1") is not two numbers. No part of any
+    # of them matches.
+    joined = re.escape(number_separators(spoken)) + ":"
     # A number grouped with spaces ("10 000") is left whole rather than read as two.
     number = (
         rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?\b"
@@ -97,8 +98,8 @@ def expand_numbers(
     ``"1.234,5"`` in Spanish is ``"mil doscientos treinta y cuatro coma cinco"``.
     Text in any other language is left unchanged, and text whose language is
     unknown is read as English. A number is spelled on its own, without knowing the
-    noun after it, so in Spanish it doesn't agree with one (``"21 personas"`` is
-    ``"veintiuno personas"``). The transforms that know the noun (currency, units)
+    gender of the noun after it, so Spanish leaves one that would agree with it as
+    written (``"21 personas"``). The transforms that know the noun (currency, units)
     spell their own numbers in agreement.
 
     Decimals are read as the whole part followed by their fractional digits, one at a
@@ -108,8 +109,9 @@ def expand_numbers(
 
     Some numbers are left as written for the TTS service: the parts of a numeric date
     (``"15/07/2026"``, which ``normalize_dates`` reads), a number written as an ordinal
-    with a period (``"3. kerta"``, which ``expand_ordinals`` reads), and a number with a
-    leading zero (``"004512"``), a code rather than a quantity, unless it is above
+    with a period (``"3. kerta"``, which ``expand_ordinals`` reads), an amount of money
+    ``expand_currency`` left in a language that mixes separators (``"$1,500"`` in
+    Spanish), and a number with a leading zero (``"004512"``), a code rather than a quantity, unless it is above
     *digit_cutoff* and read digit-by-digit.
 
     Args:
@@ -170,12 +172,12 @@ def expand_numbers(
         text = patterns.missing_zero.sub("0", text)
         text = patterns.range.sub(lambda m: _range(m, spoken), text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
-        dates = [m.span() for m in _DATE_RE.finditer(text)]
+        left_whole = [m.span() for m in _DATE_RE.finditer(text)] + unread_prices(spoken, text)
 
         def _say(match: re.Match) -> str:
-            in_date = any(start <= match.start() < end for start, end in dates)
+            is_left = any(start <= match.start() < end for start, end in left_whole)
             is_ordinal = not match.group(2) and is_period_ordinal(spoken, text, match.end())
-            return match.group(0) if in_date or is_ordinal else _num_to_words(match, spoken)
+            return match.group(0) if is_left or is_ordinal else _num_to_words(match, spoken)
 
         return say_matches(
             patterns.number,

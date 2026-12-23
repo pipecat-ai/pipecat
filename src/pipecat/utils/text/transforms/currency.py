@@ -22,7 +22,12 @@ from pipecat.utils.text.transforms._amount import (
     ungroup,
     word_after,
 )
-from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
+from pipecat.utils.text.transforms._matches import (
+    is_sure_at,
+    may_be_thousands,
+    number_separators,
+    say_matches,
+)
 from pipecat.utils.text.transforms.languages import (
     Currency,
     CurrencyName,
@@ -33,16 +38,55 @@ from pipecat.utils.text.transforms.languages import (
     write_in_language,
 )
 
+# The currencies written "$". A name after the amount says which it is ("$20 dólares" in
+# Mexico, where "$" alone is the peso).
+_DOLLAR_SIGN = "$"
+_DOLLAR_SIGN_CURRENCIES = frozenset({Currency.DOLLAR, Currency.PESO})
+
+# The word between two amounts ("$10 y $20").
+_ONE_WORD = re.compile(r"\s+([^\W\d_]+)\s+")
+
 
 @dataclass(frozen=True)
 class _CurrencyPatterns:
     amount: re.Pattern[str]
+    amount_named: re.Pattern[str]
     range: re.Pattern[str]
     shared_symbol_range: re.Pattern[str]
     negative: re.Pattern[str]
     amount_after: re.Pattern[str] | None
     range_after: re.Pattern[str] | None
     negative_after: re.Pattern[str] | None
+
+
+@cache
+def _names(spoken: SpokenLanguage) -> dict[str, Currency]:
+    """The currency each name written after an amount is, by the name in lowercase.
+
+    A name is a noun's form ("pesos") or a code without a symbol ("USD").
+    """
+    named = spoken.currency_names
+    symbols = tuple(spoken.currency_symbols)
+    nouns = {form.lower(): c for c, n in named.items() for form in (n.unit.one, n.unit.other)}
+    codes = {
+        code.lower(): c
+        for code, c in spoken.currency_codes.items()
+        if c in named and not code.endswith(symbols)
+    }
+    return {**nouns, **codes}
+
+
+def _name_after(spoken: SpokenLanguage) -> str:
+    """Regex for the currency's name written again after an amount ("$500 pesos").
+
+    A code right before a number belongs to that number ("$5 USD 10").
+    """
+    names = _names(spoken)
+    codes = [code for code in spoken.currency_codes if code.lower() in names]
+    nouns = names.keys() - {code.lower() for code in codes}
+    linker = rf"(?:{re.escape(spoken.currency_linker)}{SPACES}+)?" if spoken.currency_linker else ""
+    name = rf"{alternation(nouns)}|(?-i:{alternation(codes)})(?!\s*\d)"
+    return rf"(?P<named>{SPACES}+{linker}(?P<name>{name})(?!\w))?"
 
 
 def _not_a_suffix(spoken: SpokenLanguage) -> str:
@@ -69,9 +113,7 @@ def _not_a_suffix(spoken: SpokenLanguage) -> str:
 def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     """Build the patterns for amounts written the way *spoken* writes them."""
     d, g = re.escape(spoken.decimal), re.escape(spoken.group)
-    # A dot next to an amount continues it in every language, and so does the
-    # language's decimal separator.
-    joined = re.escape("".join(dict.fromkeys("." + spoken.decimal)))
+    joined = re.escape(number_separators(spoken))
     named = spoken.currency_names
     symbols = alternation(s for s, c in spoken.currency_symbols.items() if c in named)
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
@@ -113,6 +155,8 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
         re.IGNORECASE,
     )
 
+    amount_named = re.compile(amount.pattern + _name_after(spoken), re.IGNORECASE)
+
     # An amount followed by a dash (unspaced, or with a space on both sides) and
     # another amount is a range. A dash before the second amount's symbol with a
     # space only on its left ("$10 -$5") is a minus sign instead.
@@ -138,7 +182,9 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     negative = minus_before(rf"{start}\s*{d}?\d")
 
     if not spoken.symbol_after:
-        return _CurrencyPatterns(amount, range_, shared_symbol_range, negative, None, None, None)
+        return _CurrencyPatterns(
+            amount, amount_named, range_, shared_symbol_range, negative, None, None, None
+        )
 
     # An amount written before its symbol or code ("42,50 €", "42,50€", "500 US$"),
     # with any scale words between ("2,5 millones €"). It must start a number, so no
@@ -150,7 +196,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     amount_after = re.compile(
         rf"(?<![\w.,:]){NOT_AFTER_SPACE_GROUP}({whole}|(?={d}\d))(?!\d)"
         rf"(?:{point}(\d+))?(?<=\d)(?![.,]\d){NOT_BEFORE_SPACE_GROUP}"
-        rf"(?:\s+(?i:({scale_word}(?:\s+{scale_word})*)))?\s?({after})"
+        rf"(?:\s+(?i:({scale_word}(?:\s+{scale_word})*)))?\s?({after})(?i:{_name_after(spoken)})"
     )
     # A range of them writes the symbol after the second amount ("10-20 €") or after
     # both ("10 €-20 €"): the dash becomes the language's range word. The second amount
@@ -161,7 +207,14 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     )
     negative_after = minus_before(rf"{number}\s?{after}")
     return _CurrencyPatterns(
-        amount, range_, shared_symbol_range, negative, amount_after, range_after, negative_after
+        amount,
+        amount_named,
+        range_,
+        shared_symbol_range,
+        negative,
+        amount_after,
+        range_after,
+        negative_after,
     )
 
 
@@ -172,15 +225,35 @@ def _currency_of(spoken: SpokenLanguage, written: str) -> Currency:
     return written_as.get(written) or written_as[written.rstrip(".")]
 
 
+def _currency_named(
+    spoken: SpokenLanguage, written: str, whole: str, name: str | None
+) -> Currency | None:
+    """The currency *name* gives an amount written with *written*, or ``None``.
+
+    It gives one when it repeats the amount's own currency, or says which currency a
+    "$" is. A singular counts only after one: "a $5 pound of coffee" names no currency.
+    """
+    named = _names(spoken).get(name.lower()) if name else None
+    if name is None or named is None:
+        return None
+    noun = spoken.currency_names[named].unit
+    is_singular = name.lower() == noun.one.lower() != noun.other.lower()
+    if is_singular and ungroup(whole, spoken.group) != "1":
+        return None
+    own = _currency_of(spoken, written)
+    which_dollar = written == _DOLLAR_SIGN and {own, named} <= _DOLLAR_SIGN_CURRENCIES
+    return named if named is own or which_dollar else None
+
+
 def _say_amount(
     spoken: SpokenLanguage,
-    written: str,
+    which: Currency,
     whole_str: str,
     frac_str: str | None,
     scale: str | None = None,
 ) -> tuple[str, Noun]:
-    """Say an amount of the currency *written* ("$" or "Rs.") is, and the noun it ends with."""
-    currency = spoken.currency_names[_currency_of(spoken, written)]
+    """Say an amount of a currency, and the noun it ends with."""
+    currency = spoken.currency_names[which]
     # An amount without a leading zero ("$.99") has no whole part.
     whole = int(ungroup(whole_str, spoken.group) or "0")
     if not scale:
@@ -249,10 +322,55 @@ def _keep_code_apart(match: re.Match, spoken: str) -> str:
 def _write_currency(spoken: SpokenLanguage, text: str) -> str:
     patterns = _patterns(spoken)
 
-    def say(match: re.Match) -> tuple[str, Noun]:
+    def say_named(
+        match: re.Match, written: str, whole: str, fraction: str | None, scale: str | None
+    ) -> tuple[str, Noun | None]:
+        name = match["name"]
+        currency = _currency_named(spoken, written, whole, name)
+        if name and currency is None:
+            # A word that names another currency, or something else, is kept.
+            said, _ = _say_amount(spoken, _currency_of(spoken, written), whole, fraction, scale)
+            return said + match["named"], None
+        if currency is None:
+            currency = range_currency(match, written) or _currency_of(spoken, written)
+        return _say_amount(spoken, currency, whole, fraction, scale)
+
+    def range_currency(match: re.Match, written: str) -> Currency | None:
+        # The first amount of a range takes the name after the second ("$10 a $20 dólares").
+        joined = re.compile(rf"\s+{re.escape(spoken.to)}\s+").match(match.string, match.end())
+        second = patterns.amount_named.match(match.string, joined.end()) if joined else None
+        if second is None or second.group(1) != written:
+            return None
+        return _currency_named(spoken, written, second.group(2), second["name"])
+
+    def is_unclear_dollar(match: re.Match) -> bool:
+        # A "$" beside one that a name makes another currency may be either
+        # ("entre $10 y $20 dólares" in Mexico, where "$" alone is the peso).
+        if match["name"] or match.group(1) != _DOLLAR_SIGN:
+            return False
+        joined = _ONE_WORD.match(match.string, match.end())
+        if joined is None or joined[1] == spoken.to:
+            return False
+        second = patterns.amount_named.match(match.string, joined.end())
+        if second is None or second.group(1) != _DOLLAR_SIGN:
+            return False
+        named = _currency_named(spoken, _DOLLAR_SIGN, second.group(2), second["name"])
+        return named not in (None, _currency_of(spoken, _DOLLAR_SIGN))
+
+    def say(match: re.Match) -> str | tuple[str, Noun | None]:
         scale = match.group(4) or match.group(5)
-        said, noun = _say_amount(spoken, match.group(1), match.group(2), match.group(3), scale)
+        if not scale and may_be_thousands(spoken, match.group(2), match.group(3)):
+            return match.group(0)
+        if is_unclear_dollar(match):
+            return match.group(0)
+        said, noun = say_named(match, match.group(1), match.group(2), match.group(3), scale)
         return _keep_code_apart(match, said), noun
+
+    def say_after(match: re.Match) -> str | tuple[str, Noun | None]:
+        whole, fraction, scale, written = match.group(1, 2, 3, 4)
+        if not scale and may_be_thousands(spoken, whole, fraction):
+            return match.group(0)
+        return say_named(match, written, whole, fraction, scale)
 
     text = patterns.shared_symbol_range.sub(lambda m: _repeat_symbol(m, spoken), text)
 
@@ -269,7 +387,7 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
 
     text = patterns.range.sub(range_word, text)
     text = say_minus(patterns.negative, text, spoken.minus)
-    text = say_matches(patterns.amount, say, text, spoken, TransformCategory.CURRENCY)
+    text = say_matches(patterns.amount_named, say, text, spoken, TransformCategory.CURRENCY)
     if patterns.amount_after and patterns.range_after and patterns.negative_after:
 
         def range_after(m: re.Match) -> str:
@@ -287,7 +405,7 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         text = say_minus(patterns.negative_after, text, spoken.minus)
         text = say_matches(
             patterns.amount_after,
-            lambda m: _say_amount(spoken, m.group(4), m.group(1), m.group(2), m.group(3)),
+            say_after,
             text,
             spoken,
             TransformCategory.CURRENCY,

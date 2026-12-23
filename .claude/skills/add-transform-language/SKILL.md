@@ -67,10 +67,12 @@ Override a method only where the language differs from the base class's default.
 | A range of percentages said whole, the percent word once | `say_percent_range` |
 | Amounts with scale words ("2 millones") | `say_scaled_amount` |
 | Word order of a percentage, the percent word first | `say_percent` |
-| Ordinals that agree, or shorten before a noun | `say_ordinal` |
-| A reading the language isn't sure of without a cue: "5m" before "users", a number after "version", an ordinal mark not before one of the nouns ordinals are written with | `is_sure`, given what was written, the word before and after, and any suffix; answer `False` only where a reading is likely wrong, citing the source of the cue |
+| Ordinals that agree, or shorten before a noun | `say_ordinal`, and `precedes_noun` for the words after an ordinal that aren't its noun |
+| A reading the language isn't sure of without a cue: "5m" before "users", a number after "version", "9:30" without a word such as "at", an ordinal mark not before one of the nouns ordinals are written with | `is_sure`, given what was written, the word before and after, and any suffix; answer `False` only where a reading is likely wrong, citing the source of the cue |
 | Unit abbreviations of the language's own ("seg" for seconds) | `unit_abbreviations` |
 | "m", "g", "l" or "V" isn't a word of the language, so it may follow a space ("5 V") | `spaced_units` |
+| Numbers often written with the other convention's separators ("3,5" where the decimal is a point, "$1,500" where it is a comma), to leave them whole | `mixes_separators` |
+| A word between an amount and its currency's name in the text ("$5 millones de pesos") | `currency_linker` |
 | Amounts of money grouped with spaces ("1 234,50 €"), or written with another decimal separator ("2.50 €") | `space_grouped_amounts`, `alternate_decimal` |
 | Ranges of plain numbers read only before certain nouns ("2-3 días") | `is_sure`, where `context.is_range` |
 | How an email domain's parts are said ("com") | `EmailWords(domains=...)` |

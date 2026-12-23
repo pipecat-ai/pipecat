@@ -57,7 +57,7 @@ def _write_ordinals(spoken: SpokenLanguage, text: str) -> str:
     def say(match: re.Match, n: int | None, mark: str) -> str:
         if n is None:
             return match.group(0)
-        before_noun = word_after(match.string, match.end()) is not None
+        before_noun = spoken.precedes_noun(word_after(match.string, match.end()))
         return spoken.say_ordinal(n, spoken.ordinal_marks[mark], before_noun)
 
     text = say_matches(

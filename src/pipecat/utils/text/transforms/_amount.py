@@ -97,11 +97,17 @@ def word_before(text: str, pos: int) -> str | None:
 SPACES = "[ \u00a0\u202f]"
 """Regex class for the spaces that group a number's thousands ("10 000")."""
 
-NOT_AFTER_SPACE_GROUP = rf"(?!(?<=\d{SPACES})\d{{3}}(?!\d))"
-"""Lookahead: not three digits after a digit and a space, a group of thousands."""
+# One to three digits, the most a group has: the year in "2023 100%" starts none. A
+# lookbehind has a fixed width, so each length is its own.
+_GROUP_DIGITS = [rf"(?<!\d)\d{{{n}}}" for n in (1, 2, 3)]
+_AFTER_GROUP = "|".join(rf"(?<={digits})" for digits in _GROUP_DIGITS)
+_AFTER_GROUP_AND_SPACE = "|".join(rf"(?<={digits}{SPACES})" for digits in _GROUP_DIGITS)
 
-NOT_BEFORE_SPACE_GROUP = rf"(?!{SPACES}\d{{3}}(?!\d))"
-"""Lookahead: not followed by another group of thousands after a space."""
+NOT_AFTER_SPACE_GROUP = rf"(?!(?:{_AFTER_GROUP_AND_SPACE})\d{{3}}(?!\d))"
+"""Lookahead: not three digits after a group of digits and a space, a group of thousands."""
+
+NOT_BEFORE_SPACE_GROUP = rf"(?!(?:{_AFTER_GROUP}){SPACES}\d{{3}}(?!\d))"
+"""Lookahead, right after a number: not followed by a group of thousands after a space."""
 
 
 def ungroup(number: str, group: str) -> str:

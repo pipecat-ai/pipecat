@@ -32,6 +32,13 @@ CASES = {
         # Before "mil", "uno" shortens.
         (Language.ES, "Unos 21.000 habitantes", "Unos veintiún mil habitantes"),
         (Language.ES, "Hace -5 grados", "Hace menos cinco grados"),
+        # A number that would agree with the noun after it is left as written.
+        (Language.ES, "Hay 21 personas", "Hay 21 personas"),
+        (Language.ES, "Hay 200 personas", "Hay 200 personas"),
+        (Language.ES_MX, "Tome 1 tableta", "Tome 1 tableta"),
+        (Language.ES, "El 1 de mayo", "El uno de mayo"),
+        (Language.ES, "Somos 21", "Somos veintiuno"),
+        (Language.ES, "Son 1,5 litros", "Son uno coma cinco litros"),
         (Language.ES, "Solo ,5", "Solo cero coma cinco"),
         (Language.ES, "Versión 1.2.3", "Versión 1.2.3"),
         (Language.ES_AR, "Mide 3,5 metros", "Mide tres coma cinco metros"),
@@ -39,6 +46,11 @@ CASES = {
         (Language.ES_US, "Son 1,000 personas", "Son mil personas"),
         # A number written in the other convention is left whole.
         (Language.ES, "Mide 3.5 metros", "Mide 3.5 metros"),
+        (Language.ES_MX, "Mide 3,5 metros", "Mide 3,5 metros"),
+        (Language.ES_MX, "Son 1.234,56 metros", "Son 1.234,56 metros"),
+        # An amount that may be thousands is left whole; a number alone is a decimal.
+        (Language.ES, "Son $1,500 y 1,500 €", "Son $1,500 y 1,500 €"),
+        (Language.ES, "Pesa 1,500", "Pesa uno coma cinco cero cero"),
         # A date that isn't one is left whole.
         (Language.ES, "El 31/02/2026", "El 31/02/2026"),
     ],
@@ -51,6 +63,7 @@ CASES = {
         (Language.ES, "Baja un -3 %", "Baja un menos tres por ciento"),
         (Language.ES, "Solo ,5 %", "Solo cero coma cinco por ciento"),
         (Language.ES, "De 5-10 %", "De 5 a diez por ciento"),
+        (Language.ES, "En 2023 100 % de ellos", "En 2023 cien por ciento de ellos"),
         (Language.ES, "Un 21.000 %", "Un veintiún mil por ciento"),
         (Language.ES_AR, "Sube un 12,5 %", "Sube un doce coma cinco por ciento"),
         (Language.ES_MX, "Sube un 12.5 %", "Sube un doce punto cinco por ciento"),
@@ -70,6 +83,8 @@ CASES = {
             "Cuesta mil doscientos treinta y cuatro euros con cincuenta céntimos",
         ),
         (Language.ES, "Son 10 000 €", "Son diez mil euros"),
+        # A year can't start a number grouped with spaces.
+        (Language.ES, "En 2023 500 € más", "En 2023 quinientos euros más"),
         (Language.ES, "Recaudó 2,5 millones €", "Recaudó dos coma cinco millones de euros"),
         (Language.ES, "Recaudó 1 millón €", "Recaudó un millón de euros"),
         # The symbol is written before or after the amount.
@@ -123,9 +138,39 @@ CASES = {
         (Language.ES_MX, "Cuesta $42.50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
         (Language.ES_MX, "Cuesta US$42.50", "Cuesta cuarenta y dos dólares con cincuenta centavos"),
         (Language.ES_AR, "Cuesta $42,50", "Cuesta cuarenta y dos pesos con cincuenta centavos"),
+        # The currency's name after the amount isn't said twice.
+        (Language.ES_MX, "Cuesta $500 pesos", "Cuesta quinientos pesos"),
+        (Language.ES_MX, "Cuesta $1 peso", "Cuesta un peso"),
+        (Language.ES_MX, "Son $5 millones de pesos", "Son cinco millones de pesos"),
+        (Language.ES_MX, "Cuesta $20.50 pesos", "Cuesta veinte pesos con cincuenta centavos"),
+        (Language.ES_MX, "Cuesta $500 MXN", "Cuesta quinientos pesos"),
+        (Language.ES, "Cuesta 20 € euros", "Cuesta veinte euros"),
+        # It says which currency a "$" is, in a range too.
+        (Language.ES_MX, "Cuesta $20 dólares", "Cuesta veinte dólares"),
+        (Language.ES_MX, "Cuesta $20 USD", "Cuesta veinte dólares"),
+        (Language.ES, "Cuesta $20 pesos", "Cuesta veinte pesos"),
+        (Language.ES_MX, "De $10-20 dólares", "De diez dólares a veinte dólares"),
+        (Language.ES_MX, "De $10 a $20 USD", "De diez dólares a veinte dólares"),
+        # The first "$" may be either currency.
+        (Language.ES_MX, "Entre $10 y $20 dólares", "Entre $10 y veinte dólares"),
+        (Language.ES_MX, "Entre $10 y $20 pesos", "Entre diez pesos y veinte pesos"),
+        (Language.ES_MX, "Son 20 USD o USD 30", "Son veinte dólares o treinta dólares"),
+        (Language.ES, "Cuesta $1,500 pesos", "Cuesta $1,500 pesos"),
         # An amount written in the other convention is left whole.
         (Language.ES, "Cuesta $42.50", "Cuesta $42.50"),
         (Language.ES_MX, "Son 42,50 €", "Son 42,50 €"),
+        (Language.ES_MX, "Cuesta $42,50", "Cuesta $42,50"),
+        (Language.ES_MX, "Son $2,5 millones", "Son $2,5 millones"),
+        # Three digits after the decimal separator may be thousands.
+        (Language.ES, "Cuesta $1,500", "Cuesta $1,500"),
+        (Language.ES, "Cuesta 1,500 €", "Cuesta 1,500 €"),
+        (Language.ES_MX, "Cuesta $1.500", "Cuesta $1.500"),
+        (Language.ES, "Cuesta $0,005", "Cuesta cero coma cero cero cinco dólares"),
+        (
+            Language.ES,
+            "Son $1,234 millones",
+            "Son uno coma dos tres cuatro millones de dólares",
+        ),
     ],
     "expand_units": [
         # A whole number agrees with the unit; a decimal is left as written.
@@ -134,7 +179,12 @@ CASES = {
         (Language.ES, "Son 21 lb", "Son veintiuna libras"),
         (Language.ES, "Faltan 2,5 km", "Faltan 2,5 kilómetros"),
         (Language.ES, "Pesa 1,0 kg", "Pesa 1,0 kilogramos"),
+        (Language.ES, "Usa 200 g de harina", "Usa doscientos gramos de harina"),
+        (Language.ES, "Mide 1,75 m", "Mide 1,75 metros"),
+        (Language.ES, "Bebe 2 l de agua", "Bebe dos litros de agua"),
         (Language.ES, "Mide 1.500 km", "Mide 1.500 kilómetros"),
+        (Language.ES, "Hay 1.001 km", "Hay 1.001 kilómetros"),
+        (Language.ES, "Hay 10 001 km", "Hay 10 001 kilómetros"),
         (Language.ES, "Distancia:\n1 mi", "Distancia:\nuna milla"),
         # A round million takes "de" before the unit.
         (Language.ES, "Son 1000000 km", "Son un millón de kilómetros"),
@@ -149,6 +199,12 @@ CASES = {
         (Language.ES, "De 21-31 mi", "De veintiuna a treinta y una millas"),
         # Thousands grouped with a space are left whole.
         (Language.ES, "Son 10 000 km", "Son 10 000 kilómetros"),
+        (Language.ES, "En 2023 200 mi", "En 2023 doscientas millas"),
+        # "mi" before a noun is "my".
+        (Language.ES, "En 2020 mi padre se jubiló", "En 2020 mi padre se jubiló"),
+        (Language.ES, "A las 5 mi hermano llega", "A las 5 mi hermano llega"),
+        (Language.ES, "Está a 5 mi de aquí", "Está a cinco millas de aquí"),
+        (Language.ES, "Son 5-10 mi al norte", "Son cinco a diez millas al norte"),
         (Language.ES_MX, "Faltan 2.5 km", "Faltan 2.5 kilómetros"),
     ],
     "email_to_speech": [
@@ -168,6 +224,9 @@ CASES = {
             "El veintiuno de diciembre de mil novecientos noventa y nueve",
         ),
         (Language.ES, "El 05/13/2023", "El 05/13/2023"),
+        # Panama and Puerto Rico put the month first.
+        (Language.ES_PA, "El 05/10/2023", "El diez de mayo de dos mil veintitrés"),
+        (Language.ES_PR, "El 05/10/2023", "El diez de mayo de dos mil veintitrés"),
         # Spain says the first of the month "uno", Latin America "primero".
         (Language.ES, "El 01/01/2000", "El uno de enero de dos mil"),
         (Language.ES_MX, "El 01/01/2000", "El primero de enero de dos mil"),
@@ -176,12 +235,27 @@ CASES = {
     "normalize_times": [
         (Language.ES, "La llamada es a las 14:30", "La llamada es a las catorce y treinta"),
         (Language.ES, "Abre a la 1:00", "Abre a la una en punto"),
+        # Without a cue it may not be a time.
+        (Language.ES, "Lee Juan 3:16", "Lee Juan 3:16"),
+        (Language.ES, "Dura 1:30 horas", "Dura 1:30 horas"),
+        (Language.ES, "Sale a las 9:30 horas", "Sale a las nueve y treinta horas"),
+        (Language.ES_MX, "Abre a las 9:00 a. m.", "Abre a las 9:00 a. m."),
+        (Language.ES, "Abre de 9:00 a 17:30", "Abre de nueve en punto a diecisiete y treinta"),
         (Language.ES_MX, "Cierra a las 21:05", "Cierra a las veintiuna y cinco"),
         (Language.ES, "Abre de 9:00 - 17:30", "Abre de nueve en punto a diecisiete y treinta"),
     ],
     "expand_ordinals": [
         (Language.ES, "Vive en el 1.º piso", "Vive en el primer piso"),
+        (Language.ES, "Vive en el 3.er piso", "Vive en el tercer piso"),
+        (Language.ES_MX, "Vive en el 1er piso", "Vive en el primer piso"),
         (Language.ES, "Llegó 1.º", "Llegó primero"),
+        # Shortened only before its noun.
+        (Language.ES, "El 1.º de mayo", "El primero de mayo"),
+        (Language.ES, "Quedó 3.º y ganó", "Quedó tercero y ganó"),
+        (Language.ES, "Quedó 3.º ayer", "Quedó tercero ayer"),
+        (Language.ES, "Vive en el 11.º piso", "Vive en el undécimo piso"),
+        (Language.ES, "La 12.ª edición", "La duodécima edición"),
+        (Language.ES, "El 111.º aniversario", "El centésimo undécimo aniversario"),
         (Language.ES, "Es la 3.ª vez", "Es la tercera vez"),
         (Language.ES, "La 21.ª edición", "La vigésima primera edición"),
     ],
@@ -239,7 +313,7 @@ EVERYDAY = [
     (
         "Total: 12 €\n2 cafés y 1 té",
         "Total: doce euros\n2 cafés y 1 té",
-        "Total: doce euros\ndos cafés y uno té",
+        "Total: doce euros\ndos cafés y 1 té",
     ),
     (
         "Tu saldo es de -15,20 €.",
@@ -272,6 +346,15 @@ EVERYDAY = [
         "Su cita es el quince de julio de dos mil veintiséis a las nueve y treinta.",
     ),
     ("Es la 2.ª vez que llama.", "Es la 2.ª vez que llama.", "Es la segunda vez que llama."),
+    ("Cuesta $1,500.", "Cuesta $1,500.", "Cuesta $1,500."),
+    ("Cuesta US$1,500.", "Cuesta US$1,500.", "Cuesta US$1,500."),
+    ("Cuesta 1,500 USD.", "Cuesta 1,500 USD.", "Cuesta 1,500 USD."),
+    (
+        "Cuesta entre $10 y $20 pesos.",
+        "Cuesta entre $10 y veinte pesos.",
+        "Cuesta entre $10 y veinte pesos.",
+    ),
+    ("Pesa 3.5 kg.", "Pesa 3.5 kilogramos.", "Pesa 3.5 kilogramos."),
     ("Su código es 004512.", "Su código es 004512.", "Su código es 004512."),
 ]
 

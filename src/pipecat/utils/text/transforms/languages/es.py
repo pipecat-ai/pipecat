@@ -21,6 +21,7 @@ from num2words import num2words
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms.languages.base import (
     CURRENCY_SYMBOLS,
+    Context,
     Currency,
     CurrencyName,
     EmailWords,
@@ -64,6 +65,9 @@ _PESO_REGIONS = frozenset(
     }
 )
 
+# Regions that write a numeric date month first ("05/10/2023" is May 10), as CLDR has them.
+_MONTH_FIRST_REGIONS = frozenset({Language.ES_PA, Language.ES_PR})
+
 # Spain says the first of the month "uno"; Latin America "primero".
 _LATIN_AMERICA = frozenset(
     {
@@ -102,6 +106,20 @@ _SINGULAR_SCALES = {"millones": "millón", "billones": "billón"}
 # Said without a number when the amount is one ("$1 mil" is "mil dólares").
 _SCALES_WITHOUT_ONE = frozenset({"mil"})
 
+_SPACED_MI = re.compile(r"\d\s+mi\Z", re.IGNORECASE)
+
+# The words that often follow a number or an ordinal without being its noun ("1.º de mayo", "quedó
+# 3.º y ganó"), before which it keeps its full form.
+_NOT_ORDINAL_NOUNS = frozenset(
+    {
+        "a", "al", "ante", "con", "contra", "de", "del", "desde", "en", "entre", "hasta",
+        "para", "por", "sin", "sobre", "tras", "e", "ni", "o", "u", "y", "pero", "aunque",
+        "como", "cuando", "donde", "porque", "que", "si", "el", "la", "los", "las", "se",
+        "es", "era", "fue", "está", "ahora", "antes", "aún", "ayer", "después", "hoy", "luego",
+        "mañana", "más", "muy", "no", "también", "todavía", "ya",
+    }
+)  # fmt: skip
+
 _MONTH_NAMES = (
     "enero",
     "febrero",
@@ -126,18 +144,35 @@ def _feminine(one: str, other: str) -> Noun:
     return Noun(one, other, Gender.FEMININE)
 
 
+# The words beside "9:30" that make it a clock time ("a las 9:30", "9:30 pm"). Without
+# one it may be a verse, a score or a length ("Juan 3:16").
+_ARTICLES_OF_HOURS = frozenset({"la", "las"})
+_BEFORE_TIME = frozenset({"a", "de", "desde", "hasta", "sobre"})
+# "a" and "p" start "a. m." and "p. m.", and "a" joins two times ("9:00 a 17:30").
+_AFTER_TIME = frozenset({"am", "pm", "a", "p"})
+# A length, unless an article says otherwise ("a las 9:30 horas").
+_AFTER_LENGTH = frozenset({"horas", "minutos", "segundos"})
+
+
 class Spanish(SpokenLanguage):
     """Spanish, which writes every category but abbreviations, by region."""
 
     language = Language.ES
     categories = frozenset(TransformCategory) - {TransformCategory.ABBREVIATIONS}
 
+    # A bot may write "$1,500" or "$1.500" whatever the region.
+    mixes_separators = True
     minus = "menos"
     to = "a"
 
     percent = "por ciento"
 
-    currency_codes = {"US$": Currency.DOLLAR, "MX$": Currency.PESO}
+    currency_codes = {
+        "US$": Currency.DOLLAR,
+        "MX$": Currency.PESO,
+        "USD": Currency.DOLLAR,
+        "MXN": Currency.PESO,
+    }
     currency_names = {
         Currency.DOLLAR: CurrencyName(
             _masculine("dólar", "dólares"), _masculine("centavo", "centavos")
@@ -159,6 +194,7 @@ class Spanish(SpokenLanguage):
         "billon": "billón",
         "billones": "billones",
     }
+    currency_linker = "de"
     cents_joiner = "con"
     symbol_after = True
     # Spanish style groups thousands with a space as well: "1 234,50 €".
@@ -195,6 +231,8 @@ class Spanish(SpokenLanguage):
         Unit.SECOND: _masculine("segundo", "segundos"),
         Unit.DEGREE: _masculine("grado", "grados"),
     }
+    # Spanish writes a space before these too ("200 g", "1,75 m").
+    spaced_units = frozenset({Unit.METER, Unit.GRAM, Unit.LITER})
     per = "por"
     temperature_scales = {
         TemperatureScale.CELSIUS: "Celsius",
@@ -210,6 +248,8 @@ class Spanish(SpokenLanguage):
     ordinal_marks = {
         "º": Gender.MASCULINE,
         ".º": Gender.MASCULINE,
+        "er": Gender.MASCULINE,
+        ".er": Gender.MASCULINE,
         "ª": Gender.FEMININE,
         ".ª": Gender.FEMININE,
     }
@@ -227,7 +267,35 @@ class Spanish(SpokenLanguage):
             self.decimal, self.group, self.point = ",", ".", "coma"
         if region in _PESO_REGIONS:
             self.currency_symbols = {**CURRENCY_SYMBOLS, "$": Currency.PESO}
+        self.day_first = region not in _MONTH_FIRST_REGIONS
         self._first_day = "primero" if region in _LATIN_AMERICA else "uno"
+
+    def is_sure(self, category: TransformCategory, context: Context) -> bool:
+        """Whether Spanish is sure enough to say what was found.
+
+        It isn't for "mi" after a space and before a noun, where it is "my" rather than
+        miles ("En 2020 mi padre"), or for a number before a noun whose gender it would
+        have to agree with ("21 personas", "200 personas"), or for a time without a cue
+        such as "las" or "pm" ("Juan 3:16") unless it is a range.
+        """
+        if category is TransformCategory.TIMES:
+            before, after = (context.before or "").lower(), (context.after or "").lower()
+            is_time = context.is_range or before in _BEFORE_TIME or after in _AFTER_TIME
+            return before in _ARTICLES_OF_HOURS or (is_time and after not in _AFTER_LENGTH)
+        if category is TransformCategory.NUMBERS and not context.is_range:
+            return not (self.precedes_noun(context.after) and self._agrees(context.written))
+        if category is TransformCategory.UNITS and _SPACED_MI.search(context.written):
+            return not self.precedes_noun(context.after)
+        return super().is_sure(category, context)
+
+    def _agrees(self, written: str) -> bool:
+        """Whether a number, as written, is said differently before a noun ("21", "200")."""
+        whole = written.replace(self.group, "")
+        if not whole.isdigit():
+            # A decimal doesn't agree.
+            return False
+        said = self.cardinal(int(whole))
+        return any(self.count(int(whole), gender) != said for gender in Gender)
 
     def cardinal(self, n: int) -> str:
         """Spell a whole number ("veintiún mil")."""
@@ -300,9 +368,15 @@ class Spanish(SpokenLanguage):
             return f"{hours} en punto"
         return f"{hours} y {self.cardinal(minute)}"
 
+    def precedes_noun(self, following: str | None) -> bool:
+        """Whether the word after an ordinal is its noun ("1.º piso", not "1.º de mayo")."""
+        return following is not None and following.lower() not in _NOT_ORDINAL_NOUNS
+
     def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
         """Say an ordinal in agreement with its mark ("tercera", "primer piso")."""
         words = num2words(n, lang="es", to="ordinal")
+        # num2words misspells these two ("décimoprimero", "décimosegundo").
+        words = words.replace("décimoprimero", "undécimo").replace("décimosegundo", "duodécimo")
         if gender is Gender.FEMININE:
             # Every word agrees: "vigésima primera".
             return re.sub(r"o\b", "a", words)

@@ -34,6 +34,12 @@ CASES = {
         (Language.EN, "Version 1.2.3", "Version 1.2.3"),
         (Language.EN, "Update to version 2.10", "Update to version 2.10"),
         (Language.EN, "I have 5 100 things", "I have 5 100 things"),
+        # A year can't start a number grouped with spaces.
+        (
+            Language.EN,
+            "In 2023 150 people joined",
+            "In two thousand and twenty-three one hundred and fifty people joined",
+        ),
         (Language.EN, "It takes 2-3 days", "It takes two-three days"),
         # A code or a date that isn't one is left whole.
         (Language.EN, "Room 007, code 004512", "Room 007, code 004512"),
@@ -49,6 +55,8 @@ CASES = {
         (Language.EN, "Up 12.5%", "Up twelve point five percent"),
         (Language.EN, "Down -3%", "Down minus three percent"),
         (Language.EN, "Up 12,5%", "Up 12,5%"),
+        (Language.EN, "In 2023 100% renewed", "In 2023 one hundred percent renewed"),
+        (Language.EN, "Up 10 000%", "Up 10 000%"),
     ],
     "expand_percentages(read_trailing_zeros=True)": [
         (Language.EN, "Up 1.10%", "Up one point one zero percent"),
@@ -59,6 +67,15 @@ CASES = {
         (Language.EN, "It raised $2.5bn", "It raised two point five billion dollars"),
         (Language.EN, "Only ₹5 lakhs", "Only five lakh rupees"),
         (Language.EN, "From $10-20", "From ten dollars to twenty dollars"),
+        # The currency's name after the amount isn't said twice.
+        (Language.EN, "It costs $5 dollars", "It costs five dollars"),
+        (Language.EN, "It raised $5 million dollars", "It raised five million dollars"),
+        (Language.EN, "It costs $1.50 dollars", "It costs one dollar and fifty cents"),
+        (Language.EN, "Only £1 pound", "Only one pound"),
+        (Language.EN, "From $10-20 dollars", "From ten dollars to twenty dollars"),
+        # Another noun is kept.
+        (Language.EN, "A $5 pound of coffee", "A five dollars pound of coffee"),
+        (Language.EN, "Send €5 dollars", "Send five euros dollars"),
     ],
     "expand_units": [
         (Language.EN, "It has 5m users", "It has 5m users"),
@@ -67,6 +84,10 @@ CASES = {
         (Language.EN, "Add 2g of salt", "Add 2 grams of salt"),
         (Language.EN, "In 5 m or 5 V", "In 5 m or 5 V"),
         (Language.EN, "Only 1km left", "Only 1 kilometer left"),
+        (Language.EN, "It's 1,001 ft or 2,001 km", "It's 1,001 feet or 2,001 kilometers"),
+        (Language.EN, "Up to 1,001 km/h", "Up to 1,001 kilometers per hour"),
+        (Language.EN, "At 2,001°C", "At 2,001 degrees Celsius"),
+        (Language.EN, "Within +/-1 km", "Within +/-1 kilometer"),
         (Language.EN, "Run 5km at 100kph", "Run 5 kilometers at 100 kilometers per hour"),
         (Language.EN, "It's 25°C", "It's 25 degrees Celsius"),
     ],
@@ -84,8 +105,19 @@ CASES = {
         (Language.EN, "The call is at 9:05", "The call is at nine oh five"),
         (Language.EN, "Open 9:00 to 14:30", "Open nine o'clock to fourteen thirty"),
         (Language.EN, "Lands at 14:00", "Lands at fourteen hundred"),
+        # Not "nine o'clock am".
+        (Language.EN, "Open 9:00 am to 5:00 PM", "Open 9:00 am to 5:00 PM"),
+        (Language.EN, "Call at 9:00 a.m.", "Call at 9:00 a.m."),
+        (Language.EN, "Open 9:00-5:00 pm", "Open 9:00-5:00 pm"),
+        (Language.EN, "Call at 9:30 am", "Call at nine thirty am"),
+        (Language.EN, "At 9:00 a man called", "At nine o'clock a man called"),
         (Language.EN, "Mixed 3:1 and 25:00", "Mixed 3:1 and 25:00"),
         (Language.EN, "A 16:10 aspect ratio", "A 16:10 aspect ratio"),
+        # Without a cue it may not be a time.
+        (Language.EN, "Read John 3:16", "Read John 3:16"),
+        (Language.EN, "He ran it in 9:58", "He ran it in 9:58"),
+        (Language.EN, "It takes about 1:30 hours", "It takes about 1:30 hours"),
+        (Language.EN, "Doors open 7:30 pm", "Doors open seven thirty pm"),
         (Language.EN, "Open 9:00-17:30", "Open nine o'clock to seventeen thirty"),
     ],
     "expand_ordinals": [

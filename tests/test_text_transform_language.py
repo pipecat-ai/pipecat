@@ -238,6 +238,27 @@ async def test_tts_transforms_are_given_the_service_language():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["auto", "Auto", ""])
+async def test_an_automatic_language_is_given_as_unknown(language):
+    seen = []
+
+    async def record(text, text_type, language):
+        seen.append(language)
+        return text
+
+    tts = PushTextTTSService(
+        settings=TTSSettings(language=language),
+        text_transforms=[("*", record), ("*", expand_currency)],
+    )
+    requests = record_requests(tts)
+
+    await run_test(tts, frames_to_send=_speak(TTSSpeakFrame("It costs $21.")))
+
+    assert set(seen) == {None}
+    assert [r.strip() for r in requests] == ["It costs twenty-one dollars."]
+
+
+@pytest.mark.asyncio
 async def test_expressive_tts_transforms_are_given_the_service_language():
     tts = PushTextTTSService(
         settings=TTSSettings(language=Language.ES),
@@ -672,12 +693,14 @@ def test_registering_checks_the_new_categories(category, attributes, problem):
         register_language(language_class)
 
 
-def test_unregistering_a_language_restores_the_one_it_replaced():
+def test_registering_a_language_again_replaces_it():
     class _Override(Spanish):
         percent = "por cien"
 
     register_language(_Override)
     assert isinstance(spoken_language(Language.ES_MX), _Override)
 
+    # A class that isn't registered any more is not unregistered.
+    register_language(Spanish)
     unregister_language(_Override)
     assert type(spoken_language(Language.ES_MX)) is Spanish
