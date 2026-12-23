@@ -140,3 +140,57 @@ def _tag(name: str) -> str:
 
 def _has_speed(delivery: list[str]) -> bool:
     return any(name in _SPEED_TAGS for name in delivery)
+
+
+# The deliveries performed as a paired tag, by the tag's name.
+_PAIRED_TAGS = {
+    ExpressionDelivery.WHISPERING: "whisper",
+    ExpressionDelivery.SOFT: "soft",
+    "forceful": "forceful",
+    SLOW_DELIVERY: "slow",
+    FAST_DELIVERY: "fast",
+    EMPHASIS_DELIVERY: "emphasis",
+}
+
+
+class FishAudioPairedTagExpressionAdapter(FishAudioS2ExpressionAdapter):
+    """Formats expression tags for Fish Audio's S3 and Drama 3 models.
+
+    Part of expressive conversation (alpha). These models take the S2 bracket
+    tags, and paired tags that change only the words they wrap. Whispering, soft,
+    forceful, slow, fast and emphasis are written as paired tags, such as
+    ``<whisper>go on</whisper>``, so they need no tag to end them, and
+    everything else as a bracket tag.
+    """
+
+    def capabilities(self) -> ExpressionCapabilities:
+        """The S2 tags, and the deliveries only paired tags perform."""
+        capabilities = super().capabilities()
+        capabilities.delivery.append(ExpressionTerm(ExpressionDelivery.SOFT))
+        capabilities.delivery.append(ExpressionTerm("forceful"))
+        capabilities.service_vocabulary[ExpressionDelivery.LOUD] = ["forceful"]
+        return capabilities
+
+    def format_text(
+        self, text: str, delivery: list[str], previous_delivery: list[str] | None
+    ) -> str:
+        """Wrap the words in their paired tags, and prefix bracket tags where they change."""
+        words = text.rstrip()
+        spacing = text[len(words) :]
+        for name in delivery:
+            paired_tag = _PAIRED_TAGS.get(name)
+            if paired_tag:
+                words = f"<{paired_tag}>{words}</{paired_tag}>"
+        return super().format_text(
+            words + spacing,
+            _without_paired_tags(delivery),
+            _without_paired_tags(previous_delivery or []),
+        )
+
+    def format_end(self, delivery: list[str]) -> str:
+        """Write nothing, since a paired tag already ended the pace it set."""
+        return ""
+
+
+def _without_paired_tags(delivery: list[str]) -> list[str]:
+    return [name for name in delivery if name not in _PAIRED_TAGS]

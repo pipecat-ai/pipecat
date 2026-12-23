@@ -12,7 +12,10 @@ from pipecat.adapters.tts.services.azure_adapter import AzureHDExpressionAdapter
 from pipecat.adapters.tts.services.camb_adapter import CambExpressionAdapter
 from pipecat.adapters.tts.services.cartesia_adapter import CartesiaExpressionAdapter
 from pipecat.adapters.tts.services.elevenlabs_adapter import ElevenLabsAudioTagExpressionAdapter
-from pipecat.adapters.tts.services.fish_adapter import FishAudioS2ExpressionAdapter
+from pipecat.adapters.tts.services.fish_adapter import (
+    FishAudioPairedTagExpressionAdapter,
+    FishAudioS2ExpressionAdapter,
+)
 from pipecat.adapters.tts.services.gemini_adapter import Gemini38ExpressionAdapter
 from pipecat.adapters.tts.services.gradium_adapter import GradiumExpressionAdapter
 from pipecat.adapters.tts.services.inworld_adapter import (
@@ -38,6 +41,7 @@ ADAPTERS = [
     CambExpressionAdapter,
     CartesiaExpressionAdapter,
     ElevenLabsAudioTagExpressionAdapter,
+    FishAudioPairedTagExpressionAdapter,
     FishAudioS2ExpressionAdapter,
     Gemini38ExpressionAdapter,
     GradiumExpressionAdapter,
@@ -129,6 +133,7 @@ async def test_the_tagger_writes_each_core_name_the_service_performs_as_itself(a
         (CambExpressionAdapter, []),
         (CartesiaExpressionAdapter, []),
         (ElevenLabsAudioTagExpressionAdapter, ["light breath", "deep breath", "exhale"]),
+        (FishAudioPairedTagExpressionAdapter, ["light breath", "deep breath", "exhale"]),
         (FishAudioS2ExpressionAdapter, ["light breath", "deep breath", "exhale"]),
         (Gemini38ExpressionAdapter, ["light breath", "deep breath", "exhale"]),
         (GradiumExpressionAdapter, []),

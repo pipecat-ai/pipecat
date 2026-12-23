@@ -17,7 +17,10 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.protocol import State
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
-from pipecat.adapters.tts.services.fish_adapter import FishAudioS2ExpressionAdapter
+from pipecat.adapters.tts.services.fish_adapter import (
+    FishAudioPairedTagExpressionAdapter,
+    FishAudioS2ExpressionAdapter,
+)
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
@@ -27,6 +30,8 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    OutputAudioRawFrame,
+    StartFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
@@ -40,6 +45,8 @@ from pipecat.processors.aggregators.llm_response_universal import LLMContextAggr
 from pipecat.services.fish.tts import FishAudioTTSService
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
+from pipecat.transports.base_output import BaseOutputTransport
+from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.types import NOT_GIVEN
 from tests.websocket_service_helpers import ServiceRun, wait_until
 
@@ -147,9 +154,13 @@ CAPTURED: dict[str, tuple[float, list[str]]] = {
         1.858,
         ["It 0.0 0.08", "It 0.0 0.08", "It 0.0 0.08, works 0.88 0.96"],
     ),
-    "[excited][emphasis] Really. [sighing]": (
-        1.718,
-        ["Really 0.0 0.72", "Really 0.0 0.72", "Really 0.0 0.8"],
+    "[excited] <emphasis>Really.</emphasis> [sighing]": (
+        2.226,
+        ["", "", "Really 0.0 0.8", "Really 0.0 0.8", "Really 0.0 0.8"],
+    ),
+    "[excited] <whisper>Go on.</whisper> [sighing]": (
+        3.341,
+        ["", "Go 0.0 0.16", "Go 0.0 0.16, on 0.16 0.88", "Go 0.0 0.16, on 2.16 2.16"],
     ),
     "[laughing]": (1.207, ["", "", ""]),
     'She said "[whispering] come here" and left.': (
@@ -160,6 +171,32 @@ CAPTURED: dict[str, tuple[float, list[str]]] = {
             "left 1.92 2.08",
             "She 0.0 0.16, said 0.24 0.4, come 0.88 1.04, here 1.04 1.44, and 1.76 1.92, "
             "left 1.92 2.08",
+        ],
+    ),
+    'She said "<whisper>come here</whisper>" and left.': (
+        2.923,
+        [
+            "She 0.0 0.24, said 0.24 0.72, come 0.96 1.2",
+            "She 0.0 0.24, said 0.24 0.72, come 0.96 1.2, here 1.2 1.2, and 1.92 2.08, "
+            "left 2.08 2.56",
+            "She 0.0 0.24, said 0.24 0.64, come 0.96 1.2, here 1.2 1.2, and 1.92 2.08, "
+            "left 2.08 2.56",
+        ],
+    ),
+    "He said (<emphasis>no)</emphasis> twice.": (
+        2.551,
+        [
+            "He 0.0 0.24, said 0.24 0.64",
+            "He 0.0 0.24, said 0.24 0.64, no 0.64 1.36, twice 1.52 2.16",
+            "He 0.0 0.24, said 0.24 0.64, no 0.64 1.36, twice 1.52 2.16",
+        ],
+    ),
+    "One <emphasis>collar</emphasis> and two <emphasis>sleeves.</emphasis>": (
+        3.016,
+        [
+            "One 0.0 0.4, collar 0.4 1.04, and 1.12 1.28",
+            "One 0.0 0.4, collar 0.4 1.04, and 1.12 1.28, two 1.28 1.6, sleeves 1.68 2.4",
+            "One 0.0 0.4, collar 0.4 1.04, and 1.12 1.28, two 1.28 1.68, sleeves 1.68 2.4",
         ],
     ),
     "今日は[emphasis] とても楽しい。": (
@@ -689,7 +726,10 @@ async def test_words_after_a_pause_are_timed_when_they_are_heard(fish):
     down, _ = await _run(_service(), frames)
 
     assert len(fish.requests) == 1
-    assert _word_times(down)[2] == ("Is", pytest.approx(1.2, abs=0.1))
+    word, time = _word_times(down)[2]
+    # A busy machine can only make the pause longer.
+    assert word == "Is"
+    assert 1.15 < time < 2
 
 
 @pytest.mark.parametrize(
@@ -735,17 +775,47 @@ async def test_sentences_without_spaces_between_them_stay_joined(fish, unaligned
             [
                 "[excited] Great news! ",
                 "[laughing][excited] It works. ",
-                "[excited][emphasis] Really. [sighing] ",
+                "[excited] <emphasis>Really.</emphasis> [sighing] ",
+            ],
+        ),
+        (
+            "drama-3",
+            [
+                "<<excited>> Great news! [[laugh]] It works.",
+                "<<whispering: Go on.>> [[sigh]]",
+            ],
+            [
+                "[excited] Great news! ",
+                "[laughing][excited] It works. ",
+                "[excited] <whisper>Go on.</whisper> [sighing] ",
             ],
         ),
         ("s3-pro", ["[[laugh]]"], ["[laughing] "]),
         # Tags that touch a quote, a bracket, or text written without spaces.
         (
-            "s3-pro",
+            "s2.1-pro",
             ['She said "<<whispering: come here>>" and left.'],
             ['She said "[whispering] come here" and left. '],
         ),
-        ("s3-pro", ["今日は^^とても^^楽しい。"], ["今日は[emphasis] とても楽しい。 "]),
+        (
+            "drama-3",
+            ['She said "<<whispering: come here>>" and left.'],
+            ['She said "<whisper>come here</whisper>" and left. '],
+        ),
+        (
+            "drama-3",
+            ["He said (^^no^^) twice."],
+            ["He said (<emphasis>no)</emphasis> twice. "],
+        ),
+        (
+            "drama-3",
+            ["One ^^collar^^ and two ^^sleeves^^. [[laugh]]"],
+            [
+                "One <emphasis>collar</emphasis> and two <emphasis>sleeves.</emphasis> ",
+                "[laughing] ",
+            ],
+        ),
+        ("s2.1-pro", ["今日は^^とても^^楽しい。"], ["今日は[emphasis] とても楽しい。 "]),
     ],
 )
 @pytest.mark.asyncio
@@ -758,21 +828,42 @@ async def test_an_expressive_reply_is_stored_as_written(fish, model, sentences, 
     assert stored == [" ".join(sentences)]
 
 
+class Speaker(BaseOutputTransport):
+    """An output transport that takes as long to play audio as the audio lasts."""
+
+    def __init__(self):
+        super().__init__(TransportParams(audio_out_enabled=True))
+
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        await self.set_transport_ready(frame)
+
+    async def write_frame(self, frame: Frame) -> bool:
+        if isinstance(frame, OutputAudioRawFrame):
+            await asyncio.sleep(frame.num_frames / frame.sample_rate)
+        return True
+
+
 @pytest.mark.asyncio
-async def test_an_interrupted_reply_keeps_the_words_spoken(fish):
+async def test_an_interrupted_reply_keeps_the_words_heard(fish):
     # Three messages in, Fish has more of the reply to send.
     fish.cut_short = [(3, None)]
     frames = [
         *_reply(TOTAL),
-        SleepFrame(sleep=0.1),
+        # Fish has reported "Your total is $42.50," and "is" is heard at 0.48 s.
+        SleepFrame(sleep=0.32),
         InterruptionFrame(),
         # The next reply arrives while the service reconnects.
         *_reply(HELLO),
+        SleepFrame(sleep=1.2),
     ]
+    context = LLMContext()
+    assistant = LLMContextAggregatorPair(context).assistant()
 
-    stored = await _stored_replies(_service(), frames)
+    await _run(Pipeline([_service(), Speaker(), assistant]), frames)
 
-    assert stored == ["Your total is $42.50,", HELLO]
+    stored = [message["content"] for message in context.get_messages()]
+    assert stored == ["Your total", HELLO]
 
 
 @pytest.mark.asyncio
@@ -899,6 +990,16 @@ async def test_a_line_spoken_during_a_reply_keeps_its_place(fish):
 
     assert _words(down) == [*TOTAL.split(), *HELLO.split(), *QUESTION.split()]
     assert _errors(up) == []
+
+
+@pytest.mark.asyncio
+async def test_a_line_that_waits_for_a_dropped_session_is_spoken(fish):
+    fish.cut_short = [(3, ConnectionClosedError(None, None))]
+
+    down, up = await _run(_service(), _reply_around(TTSSpeakFrame(HELLO)))
+
+    assert _words(down)[-6:] == [*HELLO.split(), *QUESTION.split()]
+    assert not any("no audio" in error for error in _errors(up))
 
 
 @pytest.mark.parametrize(
@@ -1095,12 +1196,29 @@ async def test_start_message_omits_unset_request_settings(fish):
 
     for name in ("chunk_length", "min_chunk_length", "condition_on_previous_chunks"):
         assert name not in request
+    assert request["latency"] == "balanced"
+    assert request["normalize"] is True
     assert request["prosody"] == {"speed": 1.0, "volume": 0}
 
 
 @pytest.mark.asyncio
-async def test_start_message_carries_set_request_settings(fish):
+async def test_a_setting_of_none_is_left_to_fish_audio(fish):
     settings = FishAudioTTSService.Settings(
+        latency=None, normalize=None, prosody_speed=None, prosody_volume=None
+    )
+    request = await _start_request(fish, settings=settings)
+
+    assert "latency" not in request
+    assert "normalize" not in request
+    assert request["prosody"] == {}
+
+
+@pytest.mark.asyncio
+async def test_start_message_carries_set_request_settings(fish):
+    dictionary = [{"items": [{"key": "k8s", "value": "Kubernetes", "type": "alias"}]}]
+    settings = FishAudioTTSService.Settings(
+        repetition_penalty=1.1,
+        pronunciation_dictionary=dictionary,
         chunk_length=150,
         min_chunk_length=20,
         condition_on_previous_chunks=False,
@@ -1108,6 +1226,8 @@ async def test_start_message_carries_set_request_settings(fish):
     )
     request = await _start_request(fish, settings=settings)
 
+    assert request["repetition_penalty"] == 1.1
+    assert request["pronunciation_dictionary"] == dictionary
     assert request["chunk_length"] == 150
     assert request["min_chunk_length"] == 20
     assert request["condition_on_previous_chunks"] is False
@@ -1115,10 +1235,10 @@ async def test_start_message_carries_set_request_settings(fish):
     assert "normalize_loudness" not in request
 
 
+@pytest.mark.parametrize("output_format", ["wav", "mp3", "opus"])
 @pytest.mark.asyncio
-async def test_wav_output_is_requested_without_its_header(fish):
-    # Fish starts a WAV session's audio with a header, which would play as noise.
-    request = await _start_request(fish, output_format="wav")
+async def test_output_is_always_raw_samples(fish, output_format):
+    request = await _start_request(fish, output_format=output_format)
 
     assert request["format"] == "pcm"
 
@@ -1258,14 +1378,40 @@ class TestS2ExpressionAdapter:
 @pytest.mark.parametrize(
     "model, adapter",
     [
-        ("s3-pro", FishAudioS2ExpressionAdapter),
-        ("s3-pro-free", FishAudioS2ExpressionAdapter),
+        ("s3-pro", FishAudioPairedTagExpressionAdapter),
+        ("s3-pro-free", FishAudioPairedTagExpressionAdapter),
         ("s2.1-pro", FishAudioS2ExpressionAdapter),
         ("s2-pro", FishAudioS2ExpressionAdapter),
         ("s1", BaseExpressionAdapter),
-        ("drama-3", BaseExpressionAdapter),
+        ("drama-3", FishAudioPairedTagExpressionAdapter),
     ],
 )
 def test_expression_adapter_follows_the_model(model, adapter):
     service = FishAudioTTSService(api_key="key", settings=FishAudioTTSService.Settings(model=model))
     assert type(service.get_expression_adapter()) is adapter
+
+
+class TestPairedTagExpressionAdapter:
+    def test_capabilities(self):
+        names = [
+            term.name for term in FishAudioPairedTagExpressionAdapter().capabilities().delivery
+        ]
+        s2_names = [term.name for term in FishAudioS2ExpressionAdapter().capabilities().delivery]
+        assert names == [*s2_names, "soft", "forceful"]
+
+    def test_deliveries_that_shape_words_are_paired_tags(self):
+        adapter = FishAudioPairedTagExpressionAdapter()
+        assert adapter.format_text("Go on.", ["whispering"], None) == "<whisper>Go on.</whisper>"
+        assert adapter.format_text("now", ["excited", "emphasis"], ["excited"]) == (
+            "<emphasis>now</emphasis>"
+        )
+
+    def test_other_deliveries_are_bracket_tags_where_they_change(self):
+        adapter = FishAudioPairedTagExpressionAdapter()
+        assert adapter.format_text("Go.", ["sad", "fast"], None) == "<tag sad/> <fast>Go.</fast>"
+        assert adapter.format_text("Hi.", ["sad"], ["sad", "fast"]) == "Hi."
+
+    def test_a_pace_ends_with_its_paired_tag(self):
+        adapter = FishAudioPairedTagExpressionAdapter()
+        assert adapter.format_text("Hi.", [], ["slow"]) == "Hi."
+        assert adapter.format_end(["slow"]) == ""

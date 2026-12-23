@@ -20,11 +20,12 @@ from loguru import logger
 from pydantic import BaseModel
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
-from pipecat.adapters.tts.services.fish_adapter import FishAudioS2ExpressionAdapter
+from pipecat.adapters.tts.services.fish_adapter import (
+    FishAudioPairedTagExpressionAdapter,
+    FishAudioS2ExpressionAdapter,
+)
 from pipecat.frames.frames import (
     AggregatedTextFrame,
-    CancelFrame,
-    EndFrame,
     ErrorFrame,
     Frame,
     InterruptionFrame,
@@ -185,29 +186,44 @@ class FishAudioTTSSettings(TTSSettings):
             With "normal", an interruption early in a long sentence can leave that
             sentence out of the LLM context, because Fish Audio can send its audio
             before its word times.
-        normalize: Whether to normalize audio output. Defaults to True.
-        temperature: Controls randomness in speech generation (0.0-1.0).
-        top_p: Controls diversity via nucleus sampling (0.0-1.0).
+        normalize: Whether to spell out numbers, dates, units and symbols before
+            speaking them. Defaults to True.
+        temperature: Controls randomness in speech generation (0.0-1.0). No effect
+            on S3 models.
+        top_p: Controls diversity via nucleus sampling (0.0-1.0). No effect on S3
+            models.
+        repetition_penalty: Penalty for repeated sounds; values above 1.0 reduce
+            them. No effect on S3 models.
         prosody_speed: Speech speed multiplier (0.5-2.0). Defaults to 1.0.
         prosody_volume: Volume adjustment in dB (-20 to 20). Defaults to 0.
         prosody_normalize_loudness: Whether to normalize output loudness for a more
-            consistent perceived volume. Applies to the S2 family and drama-3.
-        chunk_length: Text segment size for processing (100-300).
-        min_chunk_length: Minimum characters before splitting into a new chunk (0-100).
+            consistent perceived volume. Off unless set.
+        chunk_length: Text segment size for processing (100-300). No effect on S3
+            models.
+        min_chunk_length: Minimum characters before splitting into a new chunk
+            (0-100). No effect on S3 models.
         condition_on_previous_chunks: Whether to use previously generated audio as
             context, for voice consistency across chunks.
+        pronunciation_dictionary: Up to 3 dictionaries, each a saved one,
+            ``{"id": ..., "version": ...}``, or inline rules, ``{"items": [...]}``.
+            An alias longer than its word makes the words after it be reported
+            early. Phoneme rules don't.
     """
 
     latency: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     normalize: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     temperature: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     top_p: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    repetition_penalty: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     prosody_speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     prosody_volume: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     prosody_normalize_loudness: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     chunk_length: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     min_chunk_length: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     condition_on_previous_chunks: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    pronunciation_dictionary: list[dict[str, Any]] | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
 
     @classmethod
     def from_mapping(cls, settings: Mapping[str, Any]) -> Self:
@@ -232,7 +248,9 @@ class FishAudioTTSService(WebsocketTTSService):
     Provides real-time text-to-speech synthesis using Fish Audio's WebSocket API.
     Supports various audio formats, customizable prosody controls, and streaming
     audio generation with interruption handling. Words are reported as they are
-    spoken, so an interrupted reply keeps only what was heard.
+    spoken, so an interrupted reply keeps what was heard. After a price, date or
+    URL, Fish Audio can time words early until the sentence ends, so a reply
+    interrupted there can keep a few words more.
 
     One connection serves the whole conversation, and each audio context is a
     Fish Audio session on it. A session counts toward the account's concurrency
@@ -300,8 +318,10 @@ class FishAudioTTSService(WebsocketTTSService):
                     Use ``settings=FishAudioTTSService.Settings(model=...)`` instead.
                     Will be removed in 2.0.0.
 
-            output_format: Audio output format. Defaults to "pcm".
-            sample_rate: Audio sample rate. If None, uses default.
+            output_format: Has no effect: Fish Audio is always asked for "pcm",
+                since audio frames carry raw samples.
+            sample_rate: Audio sample rate in Hz: 8000, 16000, 24000, 32000 or
+                44100. If None, uses the pipeline's output rate.
             params: Additional input parameters for voice customization.
 
                 .. deprecated:: 0.0.105
@@ -321,12 +341,14 @@ class FishAudioTTSService(WebsocketTTSService):
             normalize=True,
             temperature=None,
             top_p=None,
+            repetition_penalty=None,
             prosody_speed=1.0,
             prosody_volume=0,
             prosody_normalize_loudness=None,
             chunk_length=None,
             min_chunk_length=None,
             condition_on_previous_chunks=None,
+            pronunciation_dictionary=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -373,6 +395,7 @@ class FishAudioTTSService(WebsocketTTSService):
         self._api_key = api_key
         self._base_url = "wss://api.fish.audio/v1/tts/live/with-timestamp"
         self._s2_expression_adapter = FishAudioS2ExpressionAdapter()
+        self._paired_tag_expression_adapter = FishAudioPairedTagExpressionAdapter()
         self._websocket = None
         self._connect_lock = asyncio.Lock()
         self._receive_task = None
@@ -381,10 +404,9 @@ class FishAudioTTSService(WebsocketTTSService):
         # The last session that Fish ended, whose audio context may still be open.
         self._ended_session: _FishSession | None = None
 
-        # Init-only audio format config (not runtime-updatable).
         self._fish_sample_rate = 0  # Set in start()
-        # Audio frames carry raw samples, and a WAV session's audio starts with a header.
-        self._output_format = "pcm" if output_format == "wav" else output_format
+        if output_format != "pcm":
+            logger.warning(f"{self}: output_format {output_format!r} is ignored, using 'pcm'")
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -395,13 +417,15 @@ class FishAudioTTSService(WebsocketTTSService):
         return True
 
     def get_expression_adapter(self) -> BaseExpressionAdapter:
-        """The adapter for the model: bracket tags on S2 and S3 models, otherwise none.
+        """The adapter for the model: paired tags on S3 and Drama 3, bracket tags on S2.
 
         Returns:
             The expression adapter for the current model.
         """
         model = self._settings.model
-        if isinstance(model, str) and model.startswith(("s2", "s3")):
+        if isinstance(model, str) and model.startswith(("s3", "drama-3")):
+            return self._paired_tag_expression_adapter
+        if isinstance(model, str) and model.startswith("s2"):
             return self._s2_expression_adapter
         return super().get_expression_adapter()
 
@@ -437,24 +461,6 @@ class FishAudioTTSService(WebsocketTTSService):
         await super().setup(setup)
         self._fish_sample_rate = self.sample_rate
         await self._connect()
-
-    async def stop(self, frame: EndFrame):
-        """Stop the Fish Audio TTS service.
-
-        Args:
-            frame: The end frame.
-        """
-        await super().stop(frame)
-        await self._disconnect()
-
-    async def cancel(self, frame: CancelFrame):
-        """Cancel the Fish Audio TTS service.
-
-        Args:
-            frame: The cancel frame.
-        """
-        await super().cancel(frame)
-        await self._disconnect()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process a frame, reconnecting once an interruption has been passed on.
@@ -511,6 +517,21 @@ class FishAudioTTSService(WebsocketTTSService):
 
         await self._disconnect_websocket()
 
+    async def _close_connection_contexts(self):
+        """End the audio contexts of a connection that is being replaced.
+
+        When it dropped, only the last session's audio context was on it, and the
+        receive loop has ended that one. Text waiting for that session is spoken on
+        the new connection.
+        """
+        if not self._reconnect_in_progress:
+            await super()._close_connection_contexts()
+            return
+        session = self._ended_session
+        if session and self._turn_context_id == session.context_id:
+            self._turn_context_id = None
+            self._turn_context_id = self.create_context_id()
+
     async def _connect_websocket(self):
         # The next text can find the connection closed while an interruption reopens it.
         async with self._connect_lock:
@@ -549,29 +570,28 @@ class FishAudioTTSService(WebsocketTTSService):
 
     async def _start_session(self, context_id: str) -> _FishSession:
         """Start the session that speaks an audio context, with the current settings."""
-        prosody: dict[str, Any] = {
-            "speed": self._settings.prosody_speed,
-            "volume": self._settings.prosody_volume,
-        }
-        if self._settings.prosody_normalize_loudness is not None:
-            prosody["normalize_loudness"] = self._settings.prosody_normalize_loudness
-
         request: dict[str, Any] = {
             "text": "",
             "sample_rate": self._fish_sample_rate,
-            "latency": self._settings.latency,
-            "format": self._output_format,
-            "normalize": self._settings.normalize,
-            "prosody": prosody,
+            "format": "pcm",
+            "prosody": {},
             "reference_id": self._settings.voice,
         }
         # Fish applies its own defaults to whatever the request leaves out.
+        for name in ("speed", "volume", "normalize_loudness"):
+            value = getattr(self._settings, f"prosody_{name}")
+            if value is not None:
+                request["prosody"][name] = value
         for name in (
+            "latency",
+            "normalize",
             "temperature",
             "top_p",
+            "repetition_penalty",
             "chunk_length",
             "min_chunk_length",
             "condition_on_previous_chunks",
+            "pronunciation_dictionary",
         ):
             value = getattr(self._settings, name)
             if value is not None:
@@ -734,7 +754,6 @@ class FishAudioTTSService(WebsocketTTSService):
         if not session:
             return
         if msg["audio"]:
-            await self.stop_ttfb_metrics()
             frame = TTSAudioRawFrame(
                 msg["audio"], self.sample_rate, 1, context_id=session.context_id
             )
