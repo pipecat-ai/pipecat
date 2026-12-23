@@ -90,8 +90,8 @@ class VoiceFormatter:
                 default.
             normalize_dates: Expand date expressions to spoken form. Requires
                 ``num2words``.
-            normalize_times: Expand clock times to spoken form (e.g. ``"9:05"`` →
-                ``"nine oh five"``). Disabled by default.
+            normalize_times: Expand clock times to spoken form (e.g. ``"at 9:05"`` →
+                ``"at nine oh five"``). Disabled by default.
             expand_ordinals: Expand ordinals to spoken form (e.g. ``"3rd"`` →
                 ``"third"``, ``"1.º piso"`` → ``"primer piso"`` in Spanish).
                 Disabled by default.

@@ -568,7 +568,14 @@ class SpokenLanguage:
     # Numbers
 
     def cardinal(self, n: int) -> str:
-        """Spell a whole number ("forty-two")."""
+        """Spell a whole number ("forty-two").
+
+        Args:
+            n: The number, zero or more.
+
+        Returns:
+            The number in words, from num2words for the language.
+        """
         return num2words(n, lang=self.language.value)
 
     def count(self, n: int, gender: Gender | None) -> str:
@@ -576,6 +583,13 @@ class SpokenLanguage:
 
         Spells it as :meth:`cardinal` does; a language where a number agrees with
         its noun overrides this ("una libra").
+
+        Args:
+            n: The number, zero or more.
+            gender: The noun's gender, or ``None``.
+
+        Returns:
+            The number in words.
         """
         return self.cardinal(n)
 
@@ -584,6 +598,13 @@ class SpokenLanguage:
 
         A bare one is :attr:`PluralCategory.ONE`, and any other number, a decimal
         such as "1.0" included, is :attr:`PluralCategory.OTHER`.
+
+        Args:
+            n: The number's whole part.
+            fraction: The digits written after its decimal separator, or ``""``.
+
+        Returns:
+            The category, which picks the noun's form.
         """
         return PluralCategory.ONE if n == 1 and not fraction else PluralCategory.OTHER
 
@@ -592,6 +613,13 @@ class SpokenLanguage:
 
         ``spell_decimal(2, "05")`` is ``"two point zero five"``. Trailing zeros of
         *fraction* are read; strip them first to leave them out.
+
+        Args:
+            whole: The number's whole part.
+            fraction: The digits written after its decimal separator, or ``""``.
+
+        Returns:
+            The number in words.
         """
         words = self.cardinal(whole)
         if fraction:
@@ -600,7 +628,15 @@ class SpokenLanguage:
         return words
 
     def with_noun(self, number: str, noun: str) -> str:
-        """Put a number, spelled or as written, before its noun."""
+        """Put a number before its noun.
+
+        Args:
+            number: The number, spelled or as written.
+            noun: The noun, in the form the number takes.
+
+        Returns:
+            The two joined, with any word the language says between them.
+        """
         return f"{number} {noun}"
 
     def spell_quantity(self, whole: int, fraction: str, noun: Noun) -> str | None:
@@ -626,6 +662,13 @@ class SpokenLanguage:
 
         The number doesn't come right before its noun ("una a dos millas"), so it
         may be said differently from :meth:`spell_quantity`. Keeps the digits.
+
+        Args:
+            n: The range's first number.
+            noun: The noun after the second.
+
+        Returns:
+            The spelled number, or ``None`` to keep its digits.
         """
         return None
 
@@ -646,7 +689,15 @@ class SpokenLanguage:
     # Percentages
 
     def say_percent(self, whole: int, fraction: str) -> str:
-        """Say a percentage, given its whole part and the fraction digits to read."""
+        """Say a percentage ("twelve point five percent").
+
+        Args:
+            whole: The number's whole part.
+            fraction: The fraction digits to read, or ``""``.
+
+        Returns:
+            The spoken percentage.
+        """
         return f"{self.spell_decimal(whole, fraction)} {self.percent}"
 
     def say_percent_range(self, low: str, high: str, word: str) -> str | None:
@@ -724,6 +775,12 @@ class SpokenLanguage:
     def say_date(self, date: datetime) -> str:
         """Say a date ("May 10th, twenty twenty-three").
 
+        Args:
+            date: The date; its time is not used.
+
+        Returns:
+            The spoken date.
+
         Raises:
             NotImplementedError: A language that writes dates implements it.
         """
@@ -733,6 +790,13 @@ class SpokenLanguage:
 
     def say_time(self, hour: int, minute: int) -> str:
         """Say a clock time ("nine oh five").
+
+        Args:
+            hour: The hour, from 0 to 23.
+            minute: The minute, from 0 to 59.
+
+        Returns:
+            The spoken time.
 
         Raises:
             NotImplementedError: A language that writes times implements it.
