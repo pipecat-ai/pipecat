@@ -7,6 +7,8 @@
 """Modal LLM service implementation using OpenAI-compatible interface."""
 
 import os
+import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from loguru import logger
@@ -44,6 +46,7 @@ class ModalLLMService(OpenAILLMService):
         api_key: str | None = None,
         base_url: str | None = None,
         settings: Settings | None = None,
+        default_headers: Mapping[str, str] | None = None,
         **kwargs,
     ):
         """Initialize the Modal LLM service.
@@ -57,8 +60,13 @@ class ModalLLMService(OpenAILLMService):
                 the model, e.g. ``"https://inference.us-west.modal.direct/v1"`` for
                 a model of ``my-endpoint.us-west.modal.direct``. Set to a dedicated
                 Endpoint or self-hosted server URL to bypass the shared gateway.
+                The URL is fixed when the service is created, so changing the
+                model at runtime doesn't switch to another region's gateway.
             settings: Runtime-updatable settings. ``model`` is required: the
                 endpoint hostname, e.g. ``my-endpoint.us-west.modal.direct``.
+            default_headers: Additional HTTP headers to include in requests.
+                ``Modal-Routing-Affinity-Key`` defaults to a random ID per
+                service instance.
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
 
         Raises:
@@ -91,7 +99,20 @@ class ModalLLMService(OpenAILLMService):
             region = parts[-3] if len(parts) >= 4 and model.endswith(".modal.direct") else "us-west"
             base_url = f"https://inference.{region}.modal.direct/v1"
 
-        super().__init__(api_key=api_key, base_url=base_url, settings=default_settings, **kwargs)
+        # Modal routes requests that share this key to the same container, so each
+        # turn can reuse the prompt cache the earlier turns filled.
+        default_headers = {
+            "Modal-Routing-Affinity-Key": str(uuid.uuid4()),
+            **(default_headers or {}),
+        }
+
+        super().__init__(
+            api_key=api_key,
+            base_url=base_url,
+            settings=default_settings,
+            default_headers=default_headers,
+            **kwargs,
+        )
 
     def create_client(self, api_key=None, base_url=None, **kwargs):
         """Create OpenAI-compatible client for Modal inference.

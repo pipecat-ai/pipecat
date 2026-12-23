@@ -188,6 +188,28 @@ def test_model_reaches_the_request(service_factory):
     assert params["model"] == MODEL
 
 
+def test_affinity_key_defaults_to_an_id_per_service(service_factory):
+    """Each service instance routes its conversation with its own key."""
+    keys = []
+    for _ in range(2):
+        _, mock_create_client = service_factory(api_key="test-key", settings=_settings(model=MODEL))
+        headers = mock_create_client.call_args.kwargs["default_headers"]
+        keys.append(headers["Modal-Routing-Affinity-Key"])
+
+    assert all(keys)
+    assert keys[0] != keys[1]
+
+
+def test_default_headers_override_the_affinity_key(service_factory):
+    """The caller's headers are kept, and win over the random key."""
+    headers = {"X-Custom": "kept", "Modal-Routing-Affinity-Key": "conversation"}
+    _, mock_create_client = service_factory(
+        api_key="test-key", settings=_settings(model=MODEL), default_headers=headers
+    )
+
+    assert mock_create_client.call_args.kwargs["default_headers"] == headers
+
+
 def test_reasoning_tokens_read_from_top_level_usage(service_factory):
     """Modal reports reasoning as a top-level usage field, which the service reads."""
     service, _ = service_factory(api_key="test-key", settings=_settings(model=MODEL))
