@@ -608,7 +608,8 @@ class LLMContextSummarizationUtil:
                 continue
 
             role = msg.get("role", "unknown")
-            content = msg.get("content", "")
+            # A message that only makes tool calls can have a null content.
+            content = msg.get("content") or ""
 
             # Handle different content types
             if isinstance(content, str):
