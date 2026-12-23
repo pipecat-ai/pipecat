@@ -63,9 +63,15 @@ _DAY_FIRST_REGIONS = frozenset(
     }
 )
 
-# A unit written as one letter right after a number that also means something else:
-# "5m" is often million ("5m users"), "5g" the network generation.
-_ALSO_NOT_A_UNIT = re.compile(r"\d[mg]\Z")
+# The words after "5m" that make it million ("5m users"), and after "5g" that make it
+# the network generation. Before any other word they are meters and grams.
+_NOT_A_UNIT_BEFORE = {
+    "m": frozenset(
+        {"users", "people", "customers", "subscribers", "followers", "downloads", "views"}
+    ),
+    "g": frozenset({"network", "networks", "coverage", "connection", "signal", "phone", "phones"}),
+}
+_METERS_OR_GRAMS = re.compile(r"\d([mg])\Z")
 
 
 class English(SpokenLanguage):
@@ -176,10 +182,9 @@ class English(SpokenLanguage):
         """Whether English is sure enough to say what was found.
 
         It isn't for a number after "version" ("version 2.10"), a time beside
-        "ratio" or "aspect" ("16:10 aspect ratio"), or "5m" and "5g" before a word,
-        where they are often million and the network generation ("5m users",
-        "5g networks"); before "of" ("2g of salt") or nothing ("Run 5m") they are
-        units.
+        "ratio" or "aspect" ("16:10 aspect ratio"), or "5m" and "5g" before a word
+        that makes them million or the network generation ("5m users",
+        "5g networks").
         """
         before = (context.before or "").lower()
         after = (context.after or "").lower()
@@ -187,8 +192,9 @@ class English(SpokenLanguage):
             return False
         if category is TransformCategory.TIMES and after in {"ratio", "aspect"}:
             return False
-        if category is TransformCategory.UNITS and _ALSO_NOT_A_UNIT.search(context.written):
-            return after in {"", "of"}
+        if category is TransformCategory.UNITS:
+            unit = _METERS_OR_GRAMS.search(context.written)
+            return unit is None or after not in _NOT_A_UNIT_BEFORE[unit[1]]
         return super().is_sure(category, context)
 
     def say_date(self, date: datetime) -> str:
