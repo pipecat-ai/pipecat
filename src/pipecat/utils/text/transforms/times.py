@@ -20,6 +20,19 @@ from pipecat.utils.text.transforms.languages import (
 )
 
 
+# "am" or "pm" after a time, however it is written ("9:00 am", "9:00 a.m.").
+_AM_PM = re.compile(r"\s+[ap](?:m\b|\.\s?m\b)", re.IGNORECASE)
+
+
+def _is_hour_with_am_pm(match: re.Match, minute: str) -> bool:
+    """Whether a match ends with a time on the hour before "am" or "pm".
+
+    It is left as written: the words a language says on the hour, such as "o'clock",
+    don't go with "am".
+    """
+    return minute == "00" and _AM_PM.match(match.string, match.end()) is not None
+
+
 @cache
 def _patterns(separators: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
     """A clock time ("9:05", "14:30"), and a range of two, written with these separators.
@@ -44,9 +57,14 @@ def _write_times(spoken: SpokenLanguage, text: str) -> str:
         return spoken.say_time(h, m) if h <= 23 and m <= 59 else None
 
     def say(match: re.Match) -> str:
+        in_range = any(start <= match.start() < end for start, end in ranges_left)
+        if in_range or _is_hour_with_am_pm(match, match[2]):
+            return match.group(0)
         return said(match[1], match[2]) or match.group(0)
 
     def say_range(match: re.Match) -> str:
+        if _is_hour_with_am_pm(match, match[4]):
+            return match.group(0)
         # A range with a time that isn't one is left for each time to be read alone.
         first, second = said(match[1], match[2]), said(match[3], match[4])
         if first is None or second is None:
@@ -55,6 +73,7 @@ def _write_times(spoken: SpokenLanguage, text: str) -> str:
         return f"{first} {word} {second}"
 
     text = say_matches(time_range, say_range, text, spoken, TransformCategory.TIMES, is_range=True)
+    ranges_left = [m.span() for m in time_range.finditer(text) if _is_hour_with_am_pm(m, m[4])]
     return say_matches(time, say, text, spoken, TransformCategory.TIMES)
 
 
@@ -66,7 +85,8 @@ async def normalize_times(
     A time is hours and two-digit minutes, from ``0:00`` to ``23:59``, joined by a
     separator the language writes (``":"``, or ``"."`` in some). Two times
     joined by a dash are a range, its dash read as the language's range word
-    (``"9:00-17:00"`` is ``"nine o'clock to seventeen hundred"``).
+    (``"9:00-17:00"`` is ``"nine o'clock to seventeen hundred"``). A time on the hour
+    before "am" or "pm" (``"9:00 am"``) is left as written.
 
     Args:
         text: Input text possibly containing clock times.

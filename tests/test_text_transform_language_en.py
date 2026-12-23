@@ -105,6 +105,12 @@ CASES = {
         (Language.EN, "The call is at 9:05", "The call is at nine oh five"),
         (Language.EN, "Open 9:00 to 14:30", "Open nine o'clock to fourteen thirty"),
         (Language.EN, "Lands at 14:00", "Lands at fourteen hundred"),
+        # Not "nine o'clock am".
+        (Language.EN, "Open 9:00 am to 5:00 PM", "Open 9:00 am to 5:00 PM"),
+        (Language.EN, "Call at 9:00 a.m.", "Call at 9:00 a.m."),
+        (Language.EN, "Open 9:00-5:00 pm", "Open 9:00-5:00 pm"),
+        (Language.EN, "Call at 9:30 am", "Call at nine thirty am"),
+        (Language.EN, "At 9:00 a man called", "At nine o'clock a man called"),
         (Language.EN, "Mixed 3:1 and 25:00", "Mixed 3:1 and 25:00"),
         (Language.EN, "A 16:10 aspect ratio", "A 16:10 aspect ratio"),
         (Language.EN, "Open 9:00-17:30", "Open nine o'clock to seventeen thirty"),
