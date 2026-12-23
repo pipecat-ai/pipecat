@@ -110,11 +110,19 @@ def _degree_tail(scale: str) -> str:
 # sign or a range's dash is a word by the time units are read.
 _CONTINUES = re.compile(rf"(?:[\w.,/:\-–−]|(?<!\d)\d{{1,3}}{SPACES})\Z")
 
+# What puts three digits last in a number grouped in thousands ("1,001", "10 001").
+_GROUPED_BEFORE = re.compile(rf"(?:\d[.,]|(?<!\d)\d{{1,3}}{SPACES})\Z")
+
 
 def _continues(text: str, pos: int) -> bool:
     """Whether the number at *pos* is part of something longer."""
     # The pattern spans at most four characters, so only those are searched.
     return _CONTINUES.search(text, max(0, pos - 4), pos) is not None
+
+
+def _is_last_group(text: str, pos: int, whole: str) -> bool:
+    """Whether *whole*, written at *pos*, is the last group of a longer number."""
+    return len(whole) == 3 and _GROUPED_BEFORE.search(text, max(0, pos - 4), pos) is not None
 
 
 # Time units skipped in capitals, where they collide with acronyms ("the Q3 HR report").
@@ -231,8 +239,11 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         # or another expression ("05/10/2023 kg").
         number = match.group(1)
         whole, _, fraction = number.partition(spoken.decimal)
-        name = noun.form(spoken.plural_category(int(whole), fraction))
-        if not _continues(match.string, match.start(1)):
+        start = match.start(1)
+        # The "001" of "1,001" counts as a thousand and one, not as one.
+        count = int(whole) + (1000 if _is_last_group(match.string, start, whole) else 0)
+        name = noun.form(spoken.plural_category(count, fraction))
+        if not _continues(match.string, start):
             number = spoken.spell_quantity(int(whole), fraction, noun) or number
         return spoken.with_noun(number, name), noun
 
