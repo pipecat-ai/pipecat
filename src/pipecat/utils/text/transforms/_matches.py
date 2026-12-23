@@ -60,20 +60,27 @@ def _price_pattern(spoken: SpokenLanguage) -> re.Pattern[str]:
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
     return re.compile(
         rf"(?P<before>(?:(?<!\w)(?:{codes})|{symbols})\s?)?"
-        rf"(?<![\d.,])\d+(?:[.,]\d+)*(?!\d)"
+        rf"(?<![\d.,])(?P<amount>\d+(?:[.,]\d+)*)(?!\d)"
         rf"(?P<after>\s?(?:(?:{codes})(?!\w)|{symbols}))?"
     )
 
 
-def unread_prices(spoken: SpokenLanguage, text: str) -> list[tuple[int, int]]:
+def unread_prices(
+    spoken: SpokenLanguage, text: str, thousands_only: bool = False
+) -> list[tuple[int, int]]:
     """Where *text* has amounts of money still in digits, currency included.
 
     In a language that mixes separators, ``expand_currency`` leaves an amount it isn't
-    sure of as written, and so do the transforms after it.
+    sure of as written, and so do the transforms after it. With *thousands_only*, only
+    the amounts that may be thousands ("$1,500") are found.
     """
     if not spoken.mixes_separators:
         return []
-    return [m.span() for m in _price_pattern(spoken).finditer(text) if m["before"] or m["after"]]
+    found = [m for m in _price_pattern(spoken).finditer(text) if m["before"] or m["after"]]
+    if thousands_only:
+        parts = [m["amount"].partition(spoken.decimal) for m in found]
+        found = [m for m, p in zip(found, parts) if may_be_thousands(spoken, p[0], p[2])]
+    return [m.span() for m in found]
 
 
 def is_period_ordinal(spoken: SpokenLanguage, text: str, end: int) -> bool:

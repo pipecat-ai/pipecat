@@ -12,7 +12,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import alternation
-from pipecat.utils.text.transforms._matches import say_matches
+from pipecat.utils.text.transforms._matches import say_matches, unread_prices
 from pipecat.utils.text.transforms.languages import (
     Noun,
     SpokenLanguage,
@@ -28,7 +28,12 @@ def _pattern(spoken: SpokenLanguage) -> re.Pattern[str]:
 
 
 def _write_abbreviations(spoken: SpokenLanguage, text: str) -> str:
-    def say(match: re.Match) -> tuple[str, Noun | None]:
+    # The currency of an amount that may be thousands is left with it ("1,500 TL").
+    prices = unread_prices(spoken, text, thousands_only=True)
+
+    def say(match: re.Match) -> str | tuple[str, Noun | None]:
+        if any(start <= match.start() < end for start, end in prices):
+            return match[0]
         said = spoken.abbreviations[match[0]]
         return (said.one, said) if isinstance(said, Noun) else (said, None)
 
