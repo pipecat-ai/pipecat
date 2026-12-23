@@ -718,12 +718,12 @@ class GoogleSTTService(STTService):
             ]
             | None
         ) = None
+        self._pending_outputs: asyncio.Queue[asyncio.Queue[tuple[Any, ...] | None]] | None = None
+        self._output_task: asyncio.Task | None = None
         self._draining_tasks: set[asyncio.Task] = set()
 
         # Used for keep-alive logic
         self._stream_start_time = 0
-        self._last_audio_input = []
-        self._audio_input = []
         self._result_end_time = 0
         self._is_final_end_time = 0
         self._final_request_end_time = 0
@@ -1059,7 +1059,11 @@ class GoogleSTTService(STTService):
         self._active_request_queue = None
         self._latest_finalizing_stream_id = None
         self._pending_streams = asyncio.Queue()
+        self._pending_outputs = asyncio.Queue() if self._finalize_on_vad_stop else None
         self._draining_tasks = set()
+        self._output_task = (
+            self.create_task(self._emit_stream_outputs()) if self._finalize_on_vad_stop else None
+        )
         self._streaming_task = self.create_task(self._stream_audio())
 
         await self._call_event_handler("on_connected")
@@ -1074,10 +1078,16 @@ class GoogleSTTService(STTService):
         for task in list(self._draining_tasks):
             await self.cancel_task(task)
         self._draining_tasks.clear()
+
+        if self._output_task:
+            await self.cancel_task(self._output_task)
+            self._output_task = None
+
         self._active_stream_id = None
         self._active_request_queue = None
         self._latest_finalizing_stream_id = None
         self._pending_streams = None
+        self._pending_outputs = None
 
         await self._call_event_handler("on_disconnected")
 
@@ -1146,8 +1156,6 @@ class GoogleSTTService(STTService):
                 ):
                     logger.debug("Streaming limit reached, initiating graceful reconnection")
                     # Let the old stream close naturally while a fresh stream takes over
-                    self._last_audio_input = self._audio_input
-                    self._audio_input = []
                     self._restart_counter += 1
                     self._active_stream_id = None
                     self._active_request_queue = None
@@ -1160,36 +1168,129 @@ class GoogleSTTService(STTService):
                         self._enqueue_audio(queued)
                     break
 
-                self._audio_input.append(audio_data)
                 yield cloud_speech.StreamingRecognizeRequest(audio=audio_data)
 
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
             raise
 
+    def _requeue_unconsumed(self, stream_id: int, queue: asyncio.Queue[bytes | None]):
+        """Move any unconsumed audio chunks from a closed/failed stream onto a fresh stream."""
+        remaining: list[bytes] = []
+        saw_eof = False
+        while not queue.empty():
+            chunk = queue.get_nowait()
+            queue.task_done()
+            if chunk is None:
+                saw_eof = True
+                break
+            remaining.append(chunk)
+
+        if self._active_stream_id == stream_id:
+            self._active_stream_id = None
+            self._active_request_queue = None
+            # Unblock the failed stream's request generator if it is still waiting on this queue.
+            queue.put_nowait(None)
+            for chunk in remaining:
+                self._enqueue_audio(chunk)
+        elif remaining and self._active_request_queue is None:
+            for chunk in remaining:
+                self._enqueue_audio(chunk)
+            if saw_eof and self._active_request_queue is not None:
+                if self._latest_finalizing_stream_id == stream_id:
+                    self._latest_finalizing_stream_id = self._active_stream_id
+                closing_queue = self._active_request_queue
+                self._active_stream_id = None
+                self._active_request_queue = None
+                closing_queue.put_nowait(None)
+
+    async def _emit_result(
+        self,
+        result: cloud_speech.StreamingRecognitionResult,
+        primary_language: Language,
+    ):
+        """Push one transcription result downstream."""
+        transcript = result.alternatives[0].transcript
+        if result.is_final:
+            self._last_transcript_was_final = True
+            # Report usage before the transcription frame so tracing can attach
+            # it to the STT span the frame closes.
+            await self.emit_stt_usage_metrics()
+            await self.push_frame(
+                TranscriptionFrame(
+                    transcript,
+                    self._user_id,
+                    time_now_iso8601(),
+                    primary_language,
+                    result=result,
+                    finalized=not self._finalize_on_vad_stop,
+                )
+            )
+            await self._handle_transcription(
+                transcript,
+                is_final=True,
+                language=primary_language,
+            )
+        else:
+            self._last_transcript_was_final = False
+            await self.push_frame(
+                InterimTranscriptionFrame(
+                    transcript,
+                    self._user_id,
+                    time_now_iso8601(),
+                    primary_language,
+                    result=result,
+                )
+            )
+
+    async def _emit_stream_outputs(self):
+        """Release transcripts and finalizations in strict stream creation order."""
+        assert self._pending_outputs is not None
+        try:
+            while True:
+                stream_outputs = await self._pending_outputs.get()
+                while True:
+                    event = await stream_outputs.get()
+                    if event is None:
+                        break
+                    if event[0] == "result":
+                        _, result, primary_language = event
+                        await self._emit_result(result, primary_language)
+                    elif event[0] == "finalize":
+                        _, stream_id = event
+                        if stream_id == self._latest_finalizing_stream_id:
+                            self.confirm_finalize()
+                            await self._push_transcription_finalized()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
+
     async def _drain_stream(
         self,
         streaming_recognize,
         stream_id: int,
+        queue: asyncio.Queue[bytes | None],
         language_codes: list[str],
+        stream_outputs: asyncio.Queue[tuple[Any, ...] | None] | None = None,
     ):
         """Drain responses from one recognition stream and confirm finalization if latest."""
         try:
-            await self._process_responses(streaming_recognize, language_codes)
+            await self._process_responses(streaming_recognize, language_codes, stream_outputs)
         except asyncio.CancelledError:
             raise
         except Aborted:
-            pass
+            self._requeue_unconsumed(stream_id, queue)
         except Exception:
-            pass
+            self._requeue_unconsumed(stream_id, queue)
+            await asyncio.sleep(1)
         else:
-            if self._finalize_on_vad_stop and stream_id == self._latest_finalizing_stream_id:
-                self.confirm_finalize()
-                await self._push_transcription_finalized()
+            self._requeue_unconsumed(stream_id, queue)
+            if stream_outputs is not None:
+                stream_outputs.put_nowait(("finalize", stream_id))
         finally:
-            if self._active_stream_id == stream_id:
-                self._active_stream_id = None
-                self._active_request_queue = None
+            if stream_outputs is not None:
+                stream_outputs.put_nowait(None)
 
     async def _stream_audio(self):
         """Handle bi-directional streaming with Google STT."""
@@ -1205,22 +1306,25 @@ class GoogleSTTService(STTService):
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    if self._active_stream_id == stream_id:
-                        self._active_stream_id = None
-                        self._active_request_queue = None
+                    self._requeue_unconsumed(stream_id, queue)
                     await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
                     await asyncio.sleep(1)  # Brief delay before accepting the next stream
                     continue
 
                 if self._finalize_on_vad_stop:
+                    assert self._pending_outputs is not None
+                    stream_outputs: asyncio.Queue[tuple[Any, ...] | None] = asyncio.Queue()
+                    self._pending_outputs.put_nowait(stream_outputs)
                     drain_task = self.create_task(
-                        self._drain_stream(streaming_recognize, stream_id, language_codes),
+                        self._drain_stream(
+                            streaming_recognize, stream_id, queue, language_codes, stream_outputs
+                        ),
                         name=f"google_stt_stream_{stream_id}",
                     )
                     self._draining_tasks.add(drain_task)
                     drain_task.add_done_callback(self._draining_tasks.discard)
                 else:
-                    await self._drain_stream(streaming_recognize, stream_id, language_codes)
+                    await self._drain_stream(streaming_recognize, stream_id, queue, language_codes)
 
         except asyncio.CancelledError:
             raise
@@ -1247,7 +1351,10 @@ class GoogleSTTService(STTService):
         pass
 
     async def _process_responses(
-        self, streaming_recognize, language_codes: list[str] | None = None
+        self,
+        streaming_recognize,
+        language_codes: list[str] | None = None,
+        stream_outputs: asyncio.Queue[tuple[Any, ...] | None] | None = None,
     ):
         """Process streaming recognition responses."""
         active_language_codes = (
@@ -1262,45 +1369,15 @@ class GoogleSTTService(STTService):
                     if not result.alternatives:
                         continue
 
-                    transcript = result.alternatives[0].transcript
-                    if not transcript:
+                    if not result.alternatives[0].transcript:
                         continue
 
                     # Google's language codes are the values Language is built from.
                     primary_language = cast(Language, active_language_codes[0])
-
-                    if result.is_final:
-                        self._last_transcript_was_final = True
-                        # Report usage before the transcription frame so
-                        # tracing can attach it to the STT span the frame
-                        # closes.
-                        await self.emit_stt_usage_metrics()
-                        await self.push_frame(
-                            TranscriptionFrame(
-                                transcript,
-                                self._user_id,
-                                time_now_iso8601(),
-                                primary_language,
-                                result=result,
-                                finalized=not self._finalize_on_vad_stop,
-                            )
-                        )
-                        await self._handle_transcription(
-                            transcript,
-                            is_final=True,
-                            language=primary_language,
-                        )
+                    if stream_outputs is not None:
+                        stream_outputs.put_nowait(("result", result, primary_language))
                     else:
-                        self._last_transcript_was_final = False
-                        await self.push_frame(
-                            InterimTranscriptionFrame(
-                                transcript,
-                                self._user_id,
-                                time_now_iso8601(),
-                                primary_language,
-                                result=result,
-                            )
-                        )
+                        await self._emit_result(result, primary_language)
         except Aborted:
             # Handle stream abort due to inactivity (409 error).
             # This occurs when no audio is sent to the stream for 10+ seconds,

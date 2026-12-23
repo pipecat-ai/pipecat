@@ -584,7 +584,9 @@ async def test_google_finalize_on_vad_stop_does_not_confirm_after_vad_restart():
     service = make_service(client, finalize_on_vad_stop=True)
 
     async def release_after_restart():
-        await asyncio.sleep(0.12)
+        async with asyncio.timeout(2):
+            while len(client.streams) < 2:
+                await asyncio.sleep(0.01)
         gate.set()
 
     releaser = asyncio.create_task(release_after_restart())
@@ -660,3 +662,200 @@ async def test_google_finalize_on_vad_stop_streaming_limit_does_not_confirm_fina
     assert [f.text for f in finals] == ["before rollover"]
     assert finals[0].finalized is False
     assert not any(isinstance(f, TranscriptionFinalizedFrame) for f in downstream)
+
+
+@pytest.mark.asyncio
+async def test_google_finalize_on_vad_stop_preserves_order_when_newer_stream_finishes_first():
+    """Concurrent streams release transcripts and finalization in stream creation order."""
+    stream_gates: list[asyncio.Event] = []
+
+    class GatedSpeechClient(FakeSpeechClient):
+        async def streaming_recognize(self, requests=None, **kwargs):
+            stream = await super().streaming_recognize(requests=requests, **kwargs)
+            gate = asyncio.Event()
+            stream.release_close = gate
+            stream_gates.append(gate)
+            return stream
+
+    def on_close(stream):
+        idx = client.streams.index(stream)
+        return [response(transcript=f"turn-{idx + 1}", is_final=True)]
+
+    client = GatedSpeechClient(on_close=on_close)
+    service = make_service(client, finalize_on_vad_stop=True)
+
+    async def release_newer_first():
+        async with asyncio.timeout(2):
+            while len(client.streams) < 2:
+                await asyncio.sleep(0.01)
+            await client.streams[0].closed.wait()
+            await client.streams[1].closed.wait()
+        # Let stream 2 finish completely before stream 1 produces its final.
+        stream_gates[1].set()
+        await asyncio.sleep(0.05)
+        stream_gates[0].set()
+
+    releaser = asyncio.create_task(release_newer_first())
+    try:
+        downstream, _ = await run_test(
+            service,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(start_secs=0.2),
+                audio(),
+                SleepFrame(sleep=0.05),
+                VADUserStoppedSpeakingFrame(stop_secs=0.4),
+                SleepFrame(sleep=0.05),
+                VADUserStartedSpeakingFrame(start_secs=0.2),
+                audio(),
+                SleepFrame(sleep=0.05),
+                VADUserStoppedSpeakingFrame(stop_secs=0.4),
+                SleepFrame(sleep=0.2),
+            ],
+        )
+    finally:
+        await releaser
+
+    events = [
+        f for f in downstream if isinstance(f, (TranscriptionFrame, TranscriptionFinalizedFrame))
+    ]
+    assert len(events) == 3
+    assert isinstance(events[0], TranscriptionFrame) and events[0].text == "turn-1"
+    assert isinstance(events[1], TranscriptionFrame) and events[1].text == "turn-2"
+    assert isinstance(events[2], TranscriptionFinalizedFrame)
+
+
+@pytest.mark.asyncio
+async def test_google_preserves_unsent_audio_when_streaming_recognize_fails():
+    """Queued audio is retried on the next stream when streaming_recognize fails."""
+    received_chunks: list[list[bytes]] = []
+    attempts = 0
+
+    class RecordingStream(FakeStream):
+        def __init__(self, client, requests):
+            self.payloads: list[bytes] = []
+            super().__init__(client, requests)
+
+        async def read(self, requests):
+            async for request in requests:
+                if "streaming_config" in request:
+                    self.config = request.streaming_config.config
+                elif request.audio:
+                    self.chunks += 1
+                    self.payloads.append(request.audio)
+            self.closed.set()
+            self.responses.put_nowait(None)
+
+    class FailOnceClient(FakeSpeechClient):
+        async def streaming_recognize(self, requests=None, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient connect failure")
+            stream = RecordingStream(self, requests)
+            self.streams.append(stream)
+            received_chunks.append(stream.payloads)
+            return stream
+
+    client = FailOnceClient()
+    service = make_service(client)
+    chunk1 = InputAudioRawFrame(audio=b"\x01\x01" * 160, sample_rate=16000, num_channels=1)
+    chunk2 = InputAudioRawFrame(audio=b"\x02\x02" * 160, sample_rate=16000, num_channels=1)
+
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(delay, *args, **kwargs):
+        await real_sleep(0.01 if delay == 1 else delay, *args, **kwargs)
+
+    with patch.object(google_stt.asyncio, "sleep", side_effect=fast_sleep):
+        _, upstream = await run_test(
+            service,
+            frames_to_send=[chunk1, chunk2, SleepFrame(sleep=0.1)],
+        )
+
+    assert attempts == 2
+    assert any(isinstance(f, ErrorFrame) for f in upstream)
+    assert received_chunks == [[chunk1.audio, chunk2.audio]]
+
+
+@pytest.mark.asyncio
+async def test_google_preserves_unconsumed_audio_without_replaying_on_drain_error():
+    """On mid-stream failure, unconsumed queued audio is preserved without replaying sent audio."""
+    first_chunk_consumed = asyncio.Event()
+    allow_second_read = asyncio.Event()
+    received_chunks: list[list[bytes]] = []
+
+    class FailAfterFirstChunkStream:
+        def __init__(self, requests):
+            self.payloads: list[bytes] = []
+            self._requests = requests
+            self._reader = asyncio.ensure_future(self._consume_first())
+
+        async def _consume_first(self):
+            async for request in self._requests:
+                if request.audio:
+                    self.payloads.append(request.audio)
+                    first_chunk_consumed.set()
+                    await allow_second_read.wait()
+                    break
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await first_chunk_consumed.wait()
+            # Yield control so chunk2 is queued before raising mid-stream failure.
+            await real_sleep(0.05)
+            raise RuntimeError("mid-stream failure")
+
+    class RecordingStream(FakeStream):
+        def __init__(self, client, requests):
+            self.payloads: list[bytes] = []
+            super().__init__(client, requests)
+
+        async def read(self, requests):
+            async for request in requests:
+                if "streaming_config" in request:
+                    self.config = request.streaming_config.config
+                elif request.audio:
+                    self.chunks += 1
+                    self.payloads.append(request.audio)
+            self.closed.set()
+            self.responses.put_nowait(None)
+
+    class FailFirstDrainClient(FakeSpeechClient):
+        async def streaming_recognize(self, requests=None, **kwargs):
+            if not received_chunks:
+                stream = FailAfterFirstChunkStream(requests)
+                received_chunks.append(stream.payloads)
+                return stream
+            stream = RecordingStream(self, requests)
+            self.streams.append(stream)
+            received_chunks.append(stream.payloads)
+            return stream
+
+    client = FailFirstDrainClient()
+    service = make_service(client)
+    chunk1 = InputAudioRawFrame(audio=b"\x01\x01" * 160, sample_rate=16000, num_channels=1)
+    chunk2 = InputAudioRawFrame(audio=b"\x02\x02" * 160, sample_rate=16000, num_channels=1)
+
+    real_sleep = asyncio.sleep
+
+    async def fast_sleep(delay, *args, **kwargs):
+        await real_sleep(0.01 if delay == 1 else delay, *args, **kwargs)
+
+    try:
+        with patch.object(google_stt.asyncio, "sleep", side_effect=fast_sleep):
+            _, upstream = await run_test(
+                service,
+                frames_to_send=[
+                    chunk1,
+                    SleepFrame(sleep=0.02),
+                    chunk2,
+                    SleepFrame(sleep=0.15),
+                ],
+            )
+    finally:
+        allow_second_read.set()
+
+    assert any(isinstance(f, ErrorFrame) for f in upstream)
+    assert received_chunks == [[chunk1.audio], [chunk2.audio]]
