@@ -19,6 +19,7 @@ from typing import cast
 import websockets
 from loguru import logger
 from pydantic import BaseModel, Field
+from websockets.asyncio.server import ServerConnection
 from websockets.asyncio.server import serve as websocket_serve
 from websockets.protocol import State
 from websockets.typing import Origin
@@ -75,15 +76,15 @@ class SingleClientWebsocketServerCallbacks(BaseModel):
     """
 
     on_client_connected: Callable[
-        [websockets.WebSocketServerProtocol],  # pyright: ignore[reportAttributeAccessIssue]
+        [ServerConnection],
         Awaitable[None],
     ]
     on_client_disconnected: Callable[
-        [websockets.WebSocketServerProtocol],  # pyright: ignore[reportAttributeAccessIssue]
+        [ServerConnection],
         Awaitable[None],
     ]
     on_session_timeout: Callable[
-        [websockets.WebSocketServerProtocol],  # pyright: ignore[reportAttributeAccessIssue]
+        [ServerConnection],
         Awaitable[None],
     ]
     on_websocket_ready: Callable[[], Awaitable[None]]
@@ -123,7 +124,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
         self._params = params
         self._callbacks = callbacks
 
-        self._websocket: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
+        self._websocket: ServerConnection | None = None
 
         self._server_task = None
 
@@ -239,7 +240,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
             await self._callbacks.on_websocket_ready()
             await self._stop_server_event.wait()
 
-    async def _client_handler(self, websocket: websockets.WebSocketServerProtocol):  # pyright: ignore[reportAttributeAccessIssue]
+    async def _client_handler(self, websocket: ServerConnection):
         """Handle individual client connections and message processing."""
         logger.info(f"New client connection from {websocket.remote_address}")
 
@@ -301,7 +302,7 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
 
     async def _monitor_websocket(
         self,
-        websocket: websockets.WebSocketServerProtocol,  # pyright: ignore[reportAttributeAccessIssue]
+        websocket: ServerConnection,
         session_timeout: int,
     ):
         """Monitor WebSocket connection for session timeout."""
@@ -339,7 +340,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
         self._transport = transport
         self._params = params
 
-        self._websocket: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
+        self._websocket: ServerConnection | None = None
 
         # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
@@ -351,7 +352,7 @@ class SingleClientWebsocketServerOutputTransport(BaseOutputTransport):
 
     async def set_client_connection(
         self,
-        websocket: websockets.WebSocketServerProtocol | None,  # pyright: ignore[reportAttributeAccessIssue]
+        websocket: ServerConnection | None,
     ):
         """Set the active client WebSocket connection.
 
@@ -582,7 +583,7 @@ class SingleClientWebsocketServerTransport(BaseTransport):
         )
         self._input: SingleClientWebsocketServerInputTransport | None = None
         self._output: SingleClientWebsocketServerOutputTransport | None = None
-        self._websocket: websockets.WebSocketServerProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
+        self._websocket: ServerConnection | None = None
 
         # Register supported handlers. The user will only be able to register
         # these handlers.
