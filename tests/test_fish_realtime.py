@@ -1461,6 +1461,7 @@ async def test_an_event_it_cannot_read_leaves_the_session_running():
         (401, "invalid_api_key", ErrorCategory.AUTHENTICATION, "key is missing or invalid"),
         (402, "insufficient_credit", ErrorCategory.QUOTA, "out of API credit"),
         (403, "forbidden", ErrorCategory.AUTHORIZATION, "key does not have access"),
+        (429, "concurrency_limit", ErrorCategory.RATE_LIMIT, "limit of concurrent requests"),
         (503, "unavailable", ErrorCategory.SERVER, "Refused"),
     ],
 )

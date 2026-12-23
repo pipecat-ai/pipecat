@@ -49,6 +49,7 @@ _REFUSALS = {
     401: "the API key is missing or invalid",
     402: "the account is out of API credit, or the API key reached its spend limit",
     403: "the API key does not have access",
+    429: "the account is at its limit of concurrent requests",
 }
 
 # The settings of this service that a session update carries to a running session.
