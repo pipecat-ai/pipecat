@@ -1031,14 +1031,17 @@ class DeepgramSegmentedSTTService(SegmentedSTTService):
                     speaker=speaker,
                 )
         except aiohttp.ClientResponseError as e:
+            await self.stop_processing_metrics()
             # Its str() appends the request URL, whose query carries settings
             # such as keyterms; the message already names Deepgram's error.
             yield ErrorFrame(
                 error=f"{self} transcription error: {e.status} {e.message}", exception=e
             )
         except TimeoutError as e:
+            await self.stop_processing_metrics()
             # A connection timeout's str() is the request URL, query included,
             # and the total timeout's is empty; the type says which one it was.
             yield ErrorFrame(error=f"{self} transcription error: {type(e).__name__}", exception=e)
         except Exception as e:
+            await self.stop_processing_metrics()
             yield ErrorFrame(error=f"{self} transcription error: {e}", exception=e)
