@@ -93,6 +93,7 @@ IMPORTS = {
     "xai_llm": ["from pipecat.services.xai.llm import GrokLLMService"],
     "groq_llm": ["from pipecat.services.groq.llm import GroqLLMService"],
     "mistral_llm": ["from pipecat.services.mistral.llm import MistralLLMService"],
+    "modal_llm": ["from pipecat.services.modal.llm import ModalLLMService"],
     "nebius_llm": ["from pipecat.services.nebius.llm import NebiusLLMService"],
     "novita_llm": ["from pipecat.services.novita.llm import NovitaLLMService"],
     "nvidia_llm": ["from pipecat.services.nvidia.llm import NvidiaLLMService"],
