@@ -80,6 +80,8 @@ async def test_rejected_credentials_stop_further_attempts(logs, clock, server):
         first.drop()
 
         await logs.wait_for("abandoning reconnection")
+        # The handler runs in a task of its own, which may not have started yet.
+        await wait_until(lambda: run.usable_changes, "the usability change")
 
         (error,) = run.errors
         assert error.message == f"{run.service} reconnection attempt 1 failed: {refused(401)}"
