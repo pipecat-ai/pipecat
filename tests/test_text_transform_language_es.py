@@ -188,6 +188,11 @@ CASES = {
         # Thousands grouped with a space are left whole.
         (Language.ES, "Son 10 000 km", "Son 10 000 kilómetros"),
         (Language.ES, "En 2023 200 mi", "En 2023 doscientas millas"),
+        # "mi" before a noun is "my".
+        (Language.ES, "En 2020 mi padre se jubiló", "En 2020 mi padre se jubiló"),
+        (Language.ES, "A las 5 mi hermano llega", "A las 5 mi hermano llega"),
+        (Language.ES, "Está a 5 mi de aquí", "Está a cinco millas de aquí"),
+        (Language.ES, "Son 5-10 mi al norte", "Son cinco a diez millas al norte"),
         (Language.ES_MX, "Faltan 2.5 km", "Faltan 2.5 kilómetros"),
     ],
     "email_to_speech": [

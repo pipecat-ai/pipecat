@@ -21,6 +21,7 @@ from num2words import num2words
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms.languages.base import (
     CURRENCY_SYMBOLS,
+    Context,
     Currency,
     CurrencyName,
     EmailWords,
@@ -101,6 +102,8 @@ _SINGULAR_SCALES = {"millones": "millón", "billones": "billón"}
 
 # Said without a number when the amount is one ("$1 mil" is "mil dólares").
 _SCALES_WITHOUT_ONE = frozenset({"mil"})
+
+_SPACED_MI = re.compile(r"\d\s+mi\Z", re.IGNORECASE)
 
 # The words that often follow an ordinal without being its noun ("1.º de mayo", "quedó
 # 3.º y ganó"), before which it keeps its full form.
@@ -250,6 +253,16 @@ class Spanish(SpokenLanguage):
         if region in _PESO_REGIONS:
             self.currency_symbols = {**CURRENCY_SYMBOLS, "$": Currency.PESO}
         self._first_day = "primero" if region in _LATIN_AMERICA else "uno"
+
+    def is_sure(self, category: TransformCategory, context: Context) -> bool:
+        """Whether Spanish is sure enough to say what was found.
+
+        It isn't for "mi" after a space and before a noun, where it is "my" rather than
+        miles ("En 2020 mi padre").
+        """
+        if category is TransformCategory.UNITS and _SPACED_MI.search(context.written):
+            return not self.precedes_noun(context.after)
+        return super().is_sure(category, context)
 
     def cardinal(self, n: int) -> str:
         """Spell a whole number ("veintiún mil")."""
