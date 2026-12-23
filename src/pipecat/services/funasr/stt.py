@@ -22,7 +22,7 @@ from typing_extensions import override
 
 from pipecat.frames.frames import ErrorFrame, Frame, TranscriptionFrame
 from pipecat.services.settings import STTSettings
-from pipecat.services.stt_service import SegmentedSTTService
+from pipecat.services.stt_service import SegmentedSTTService, STTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
@@ -66,12 +66,7 @@ def language_to_funasr_language(language: Language | str | None) -> str:
 
 def funasr_language_to_frame_language(language: str | None) -> Language | None:
     """Map a FunASR language code back to a pipecat ``Language`` when possible."""
-    if language is None or language == "auto":
-        return None
-    try:
-        return Language(language)
-    except ValueError:
-        return None
+    return STTService._frame_language(language)
 
 
 @dataclass

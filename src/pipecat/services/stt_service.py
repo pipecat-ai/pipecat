@@ -424,6 +424,21 @@ class STTService(AIService):
         return Language(language)
 
     @staticmethod
+    def _frame_language(language: str | None) -> Language | None:
+        """Return a language code as a ``Language`` for transcription frames.
+
+        Args:
+            language: A language code, or ``None`` when there is no language.
+
+        Returns:
+            The matching ``Language``, or ``None`` for a missing or unknown code.
+        """
+        try:
+            return Language(language)
+        except ValueError:
+            return None
+
+    @staticmethod
     def _speaker_runs(
         transcript: str, words: list[tuple[str, _SpeakerT | None]]
     ) -> list[tuple[_SpeakerT, str]]:
