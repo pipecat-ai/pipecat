@@ -136,6 +136,17 @@ class TestDeserializeReturnsAList(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestArgumentsByName(unittest.IsolatedAsyncioTestCase):
+    async def test_serialize_takes_frame_by_name(self):
+        self.assertEqual(await _Serializer().serialize(frame=TextFrame("a")), [])
+        self.assertEqual(await _ListSerializer().serialize(frame=TextFrame("a b")), ["a", "b"])
+
+    async def test_deserialize_takes_data_by_name(self):
+        self.assertEqual(await _Serializer().deserialize(data="a"), [])
+        frames = await _ListSerializer().deserialize(data="a b")
+        self.assertEqual([f.text for f in frames], ["a", "b"])
+
+
 class TestShouldIgnoreFrame(unittest.TestCase):
     def setUp(self):
         self.serializer = _Serializer()
