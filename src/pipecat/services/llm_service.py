@@ -495,6 +495,9 @@ class LLMService(AIService, Generic[TAdapter]):
         # again or stops being advertised (see _sync_registered_tool_handlers).
         self._explicitly_unregistered_function_names: set[str | None] = set()
         self._function_call_tasks: dict[asyncio.Task | None, FunctionCallRunnerItem] = {}
+        # Sequential calls waiting for the runner. Cancellation has to reach
+        # them here: they are not in `_function_call_tasks` until they start.
+        self._queued_sequential_function_calls: list[FunctionCallRunnerItem] = []
         # Client function calls waiting for the client's answer, by tool call id.
         self._client_function_calls: dict[str, asyncio.Future] = {}
         self._sequential_runner_task: asyncio.Task | None = None
@@ -2297,6 +2300,7 @@ class LLMService(AIService, Generic[TAdapter]):
     async def _create_sequential_runner_task(self):
         if not self._sequential_runner_task:
             self._sequential_runner_queue = asyncio.Queue()
+            self._queued_sequential_function_calls = []
             self._sequential_runner_task = self.create_task(self._sequential_runner_handler())
 
     async def _cancel_sequential_runner_task(self):
@@ -2321,8 +2325,12 @@ class LLMService(AIService, Generic[TAdapter]):
     async def _sequential_runner_handler(self):
         while True:
             runner_item = await self._sequential_runner_queue.get()
+            if runner_item.settled:
+                self._drop_queued_sequential_function_call(runner_item)
+                continue
             task = self.create_task(self._run_function_call(runner_item))
             self._function_call_tasks[task] = runner_item
+            self._drop_queued_sequential_function_call(runner_item)
             # Since we run tasks sequentially we don't need to call
             # task.add_done_callback(self._function_call_task_finished).
             try:
@@ -2350,7 +2358,15 @@ class LLMService(AIService, Generic[TAdapter]):
     async def _run_sequential_function_calls(self, runner_items: Sequence[FunctionCallRunnerItem]):
         # Enqueue all function calls for background execution.
         for runner_item in runner_items:
+            self._queued_sequential_function_calls.append(runner_item)
             await self._sequential_runner_queue.put(runner_item)
+
+    def _drop_queued_sequential_function_call(self, runner_item: FunctionCallRunnerItem) -> None:
+        """Stop tracking a sequential call that has started or been cancelled."""
+        try:
+            self._queued_sequential_function_calls.remove(runner_item)
+        except ValueError:
+            pass
 
     async def _broadcast_function_call_in_progress(
         self, runner_item: FunctionCallRunnerItem, item: FunctionCallRegistryItem
@@ -2383,6 +2399,10 @@ class LLMService(AIService, Generic[TAdapter]):
             await self.broadcast_frame(BackgroundWorkStartedFrame, work_id=runner_item.tool_call_id)
 
     async def _run_function_call(self, runner_item: FunctionCallRunnerItem):
+        # A call cancelled before this task runs is already settled.
+        if runner_item.settled:
+            return
+
         # Re-resolve the registry item at execution time. The function may have
         # been unregistered between queuing and execution, in which case we
         # fall back to the missing-function handler so the call still terminates
@@ -2645,6 +2665,7 @@ class LLMService(AIService, Generic[TAdapter]):
         cancel-aware handlers run their cleanup, broadcasts a
         ``FunctionCallCancelFrame`` so the rest of the pipeline can settle the
         call, and notifies application code via ``on_function_calls_cancelled``.
+        Sequential calls still waiting to start are included.
 
         Args:
             predicate: Selects which in-flight calls to cancel.
@@ -2658,23 +2679,31 @@ class LLMService(AIService, Generic[TAdapter]):
         """
         cancelled_tasks = set()
         cancelled_items = []
+        running_to_cancel: list[tuple[asyncio.Task | None, FunctionCallRunnerItem]] = []
+        queued_to_cancel: list[FunctionCallRunnerItem] = []
         # Snapshot first: cancel_task awaits, during which done callbacks may
-        # mutate _function_call_tasks.
+        # mutate _function_call_tasks. Settle every selected call before any
+        # await, so the sequential runner cannot start a queued call that this
+        # cancellation is about to take.
         for task, runner_item in list(self._function_call_tasks.items()):
             # A call that reported its final result is over for the pipeline,
             # though its handler may still be running (e.g. cleaning up).
             if runner_item.result_delivered or not predicate(runner_item):
                 continue
+            runner_item.settled = True
+            running_to_cancel.append((task, runner_item))
 
+        for runner_item in list(self._queued_sequential_function_calls):
+            if runner_item.result_delivered or runner_item.settled or not predicate(runner_item):
+                continue
+            runner_item.settled = True
+            queued_to_cancel.append(runner_item)
+
+        for task, runner_item in running_to_cancel:
             name = runner_item.function_name
             tool_call_id = runner_item.tool_call_id
 
             logger.debug(f"{self} Cancelling function call [{name}:{tool_call_id}] ({reason})...")
-
-            # Settle before cancelling: a handler that catches its
-            # CancelledError and reports a result while unwinding must not be
-            # able to reopen a call the pipeline has stopped tracking.
-            runner_item.settled = True
 
             if task:
                 # We remove the callback because we are going to cancel the
@@ -2684,6 +2713,16 @@ class LLMService(AIService, Generic[TAdapter]):
                 await self.cancel_task(task)
                 cancelled_tasks.add(task)
 
+            cancelled_items.append(
+                await self._broadcast_function_call_cancelled(runner_item, run_llm=run_llm)
+            )
+            logger.debug(f"{self} Function call [{name}:{tool_call_id}] has been cancelled")
+
+        for runner_item in queued_to_cancel:
+            name = runner_item.function_name
+            tool_call_id = runner_item.tool_call_id
+            logger.debug(f"{self} Cancelling function call [{name}:{tool_call_id}] ({reason})...")
+            self._drop_queued_sequential_function_call(runner_item)
             cancelled_items.append(
                 await self._broadcast_function_call_cancelled(runner_item, run_llm=run_llm)
             )
@@ -2788,9 +2827,16 @@ class LLMService(AIService, Generic[TAdapter]):
 
         Returns:
             Each call's runner item: its name, ``tool_call_id``, arguments and
-            registry item.
+            registry item. Sequential calls still waiting to start are included.
         """
-        return list(self._function_call_tasks.values())
+        running = list(self._function_call_tasks.values())
+        running_ids = {item.tool_call_id for item in running}
+        queued = [
+            item
+            for item in self._queued_sequential_function_calls
+            if item.tool_call_id not in running_ids and not item.settled
+        ]
+        return running + queued
 
     async def cancel_function_call(self, tool_call_id: str, *, reason: str = "cancelled"):
         """Cancel the function call in flight with the given ``tool_call_id``.

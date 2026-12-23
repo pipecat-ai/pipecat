@@ -878,6 +878,91 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(isinstance(frame, FunctionCallResultFrame) for frame in frames))
         self.assertIsInstance(frames[-1], FunctionCallCancelFrame)
 
+    async def test_interruption_cancels_queued_sequential_function_calls(self):
+        """A sequential call still waiting its turn is cancelled with the running one."""
+        service, frames = await self._service(run_in_parallel=False)
+        ran = []
+        first_started = asyncio.Event()
+
+        async def slow(params: FunctionCallParams):
+            first_started.set()
+            await asyncio.sleep(self.HANDLER_DURATION)
+            await params.result_callback({"ok": True})
+
+        async def queued(params: FunctionCallParams):
+            ran.append(params.tool_call_id)
+            await params.result_callback({"ok": True})
+
+        service.register_function("slow", slow)
+        service.register_function("queued", queued)
+        await service.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name="slow",
+                    tool_call_id="call_1",
+                    arguments={},
+                    context=LLMContext(),
+                ),
+                FunctionCallFromLLM(
+                    function_name="queued",
+                    tool_call_id="call_2",
+                    arguments={},
+                    context=LLMContext(),
+                ),
+            ]
+        )
+        await first_started.wait()
+        await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await asyncio.sleep(self.SETTLE)
+
+        self.assertEqual(ran, [])
+        self.assertFalse(any(isinstance(frame, FunctionCallResultFrame) for frame in frames))
+        cancel_ids = [f.tool_call_id for f in frames if isinstance(f, FunctionCallCancelFrame)]
+        self.assertEqual(cancel_ids, ["call_1", "call_2"])
+
+    async def test_interruption_leaves_a_queued_async_sequential_call_running(self):
+        """An async sequential call still waiting its turn survives an interruption."""
+        service, frames = await self._service(run_in_parallel=False)
+        ran = []
+        first_started = asyncio.Event()
+
+        async def slow(params: FunctionCallParams):
+            first_started.set()
+            await asyncio.sleep(self.HANDLER_DURATION)
+            await params.result_callback({"ok": True})
+
+        async def queued(params: FunctionCallParams):
+            ran.append(params.tool_call_id)
+            await params.result_callback({"ok": True})
+
+        service.register_function("slow", slow)
+        service.register_function("queued", queued, cancel_on_interruption=False)
+        await service.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name="slow",
+                    tool_call_id="call_1",
+                    arguments={},
+                    context=LLMContext(),
+                ),
+                FunctionCallFromLLM(
+                    function_name="queued",
+                    tool_call_id="call_2",
+                    arguments={},
+                    context=LLMContext(),
+                ),
+            ]
+        )
+        await first_started.wait()
+        await service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        await asyncio.sleep(self.SETTLE)
+
+        self.assertEqual(ran, ["call_2"])
+        result_ids = [f.tool_call_id for f in frames if isinstance(f, FunctionCallResultFrame)]
+        self.assertEqual(result_ids, ["call_2"])
+        cancel_ids = [f.tool_call_id for f in frames if isinstance(f, FunctionCallCancelFrame)]
+        self.assertEqual(cancel_ids, ["call_1"])
+
     async def test_handler_finishing_within_the_deadline_is_untouched(self):
         service, frames = await self._service(function_call_timeout_secs=self.HANDLER_DURATION)
 
