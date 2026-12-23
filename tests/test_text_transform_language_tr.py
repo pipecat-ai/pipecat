@@ -10,7 +10,13 @@ import pytest
 
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms.languages import Turkish
-from tests.text_transform_language_helpers import TRANSFORMS, case_params, categories_with_cases
+from tests.text_transform_language_helpers import (
+    DEFAULT_FORMATTER,
+    FULL_FORMATTER,
+    TRANSFORMS,
+    case_params,
+    categories_with_cases,
+)
 
 TR = Language.TR
 
@@ -23,6 +29,8 @@ CASES = {
         (TR, "-5 derece", "eksi beş derece"),
         (TR, "2026'daki", "iki bin yirmi altıdaki"),
         (TR, "4'e bölün", "dörde bölün"),
+        (TR, "2'si, 3'ü", "ikisi, üçü"),
+        (TR, "2. gün, 2026. yıl", "2. gün, 2026. yıl"),
         (TR, "10'luk", "onluk"),
         (TR, "100'lük", "yüzlük"),
         (TR, "Sürüm 1.2.3", "Sürüm 1.2.3"),
@@ -32,6 +40,7 @@ CASES = {
     ],
     "expand_numbers(digit_cutoff=2025)": [
         (TR, "Kod 2030", "Kod 2 0 3 0"),
+        (TR, "2026'da", "2 0 2 6'da"),
     ],
     "expand_percentages": [
         (TR, "%18 KDV", "yüzde on sekiz KDV"),
@@ -61,6 +70,17 @@ CASES = {
         (TR, "25 TL'den", "yirmi beş Türk lirasından"),
         (TR, "25 TL'ye", "yirmi beş Türk lirasına"),
         (TR, "25 TL'm", "yirmi beş Türk liram"),
+        (TR, "250 TL'niz", "iki yüz elli Türk liranız"),
+        (TR, "25 TL'si", "yirmi beş Türk lirası"),
+        (TR, "25 TL'sinden", "yirmi beş Türk lirasından"),
+        (TR, "25 TL'yle", "yirmi beş Türk lirasıyla"),
+        (TR, "25 TL'ydi", "yirmi beş Türk lirasıydı"),
+        (TR, "25 TL'DEN", "yirmi beş Türk lirasından"),
+        (TR, "25,50 TL'ye", "yirmi beş Türk lirası elli kuruşa"),
+        (TR, "25,50 TL'nin", "yirmi beş Türk lirası elli kuruşun"),
+        (TR, "25,50 TL'si", "yirmi beş Türk lirası elli kuruşu"),
+        (TR, "5 €'u", "beş avroyu"),
+        (TR, "100 TL 3 taksit", "yüz Türk lirası 3 taksit"),
         (TR, "25,50 TL'm", "yirmi beş Türk lirası elli kuruşum"),
         (TR, "600 TL'dir", "altı yüz Türk lirasıdır"),
         (TR, "100 TL'lik", "yüz Türk liralık"),
@@ -88,6 +108,11 @@ CASES = {
         (TR, "10 kWh'ten", "on kilovat saatten"),
         (TR, "120 m²", "yüz yirmi metrekare"),
         (TR, "5V", "beş volt"),
+        (TR, "5 V", "beş volt"),
+        (TR, "5G ağ, 5M kişi", "5G ağ, 5M kişi"),
+        (TR, "3 GB'ye", "üç gigabayta"),
+        (TR, "3 GB'nin", "üç gigabaytın"),
+        (TR, "5 km'le", "beş kilometreyle"),
     ],
     "email_to_speech": [
         (TR, "ali@firma.com", "ali et firma nokta kom"),
@@ -98,6 +123,7 @@ CASES = {
         (TR, "Son ödeme tarihi 05.03.2026", "Son ödeme tarihi beş Mart iki bin yirmi altı"),
         (TR, "Son ödeme 05.03.2026", "Son ödeme 05.03.2026"),
         (TR, "Teslim 15.07.2026 tarihinde", "Teslim on beş Temmuz iki bin yirmi altı tarihinde"),
+        (TR, "15.07.2026 TARİHİNDE", "on beş Temmuz iki bin yirmi altı TARİHİNDE"),
         (TR, "05.03.2026'da", "beş Mart iki bin yirmi altıda"),
         (TR, "tarih 03/04/2026", "tarih üç Nisan iki bin yirmi altı"),
         (TR, "tarih 2026-12-31'de", "tarih otuz bir Aralık iki bin yirmi altıda"),
@@ -122,11 +148,20 @@ CASES = {
         (TR, "50. madde", "ellinci madde"),
         (TR, "XXI. yüzyılın", "yirmi birinci yüzyılın"),
         (TR, "Sıra 2. Peki?", "Sıra 2. Peki?"),
+        (TR, "2. gün", "ikinci gün"),
+        (TR, "3. haftasında", "üçüncü haftasında"),
+        # A capitalized noun may start the next sentence.
+        (TR, "3. Taksit ödenmedi", "üçüncü Taksit ödenmedi"),
+        (TR, "Taksit sayısı 3. Taksit tutarı", "Taksit sayısı 3. Taksit tutarı"),
         (TR, "2026. yıl", "2026. yıl"),
         (TR, "245. sokak", "iki yüz kırk beşinci sokak"),
     ],
     "expand_abbreviations": [
         (TR, "KDV'den", "katma değer vergisinden"),
+        (TR, "KDV'si", "katma değer vergisi"),
+        (TR, "KDV'siz", "katma değer vergisiz"),
+        (TR, "KDV'li", "katma değer vergili"),
+        (TR, "IBAN'ınız", "ibanınız"),
         (TR, "Dr. Yılmaz", "doktor Yılmaz"),
         (TR, "TBMM'de", "te be me mede"),
         (TR, "KDVSIZ", "KDVSIZ"),
@@ -149,11 +184,142 @@ CASES = {
     ],
 }
 
+# Sentences a bot commonly says: as written, by default, and with every option on.
+EVERYDAY = [
+    (
+        "Toplam tutar 1.250,75 TL.",
+        "Toplam tutar bin iki yüz elli Türk lirası yetmiş beş kuruş.",
+        "Toplam tutar bin iki yüz elli Türk lirası yetmiş beş kuruş.",
+    ),
+    (
+        "Hesabınızda 250 TL'niz var.",
+        "Hesabınızda iki yüz elli Türk liranız var.",
+        "Hesabınızda iki yüz elli Türk liranız var.",
+    ),
+    (
+        "Bunun 25 TL'si kargo ücreti.",
+        "Bunun yirmi beş Türk lirası kargo ücreti.",
+        "Bunun yirmi beş Türk lirası kargo ücreti.",
+    ),
+    (
+        "100 TL'ye kadar ücretsiz.",
+        "yüz Türk lirasına kadar ücretsiz.",
+        "yüz Türk lirasına kadar ücretsiz.",
+    ),
+    (
+        "25 TL'yle ödeyebilirsiniz.",
+        "yirmi beş Türk lirasıyla ödeyebilirsiniz.",
+        "yirmi beş Türk lirasıyla ödeyebilirsiniz.",
+    ),
+    (
+        "49,90 TL'ye alabilirsiniz.",
+        "kırk dokuz Türk lirası doksan kuruşa alabilirsiniz.",
+        "kırk dokuz Türk lirası doksan kuruşa alabilirsiniz.",
+    ),
+    (
+        "Fiyat 25,50 TL'dir.",
+        "Fiyat yirmi beş Türk lirası elli kuruştur.",
+        "Fiyat yirmi beş Türk lirası elli kuruştur.",
+    ),
+    (
+        "100 TL 3 taksit yapabiliriz.",
+        "yüz Türk lirası 3 taksit yapabiliriz.",
+        "yüz Türk lirası üç taksit yapabiliriz.",
+    ),
+    (
+        "Fiyatlar:\n1. Kahve: 50 TL\n2. Çay: 20 TL",
+        "Fiyatlar:\n1. Kahve: elli Türk lirası\n2. Çay: yirmi Türk lirası",
+        "Fiyatlar:\nbir. Kahve: elli Türk lirası\niki. Çay: yirmi Türk lirası",
+    ),
+    (
+        "Fiyat 10-20 TL arasında.",
+        "Fiyat on ile yirmi Türk lirası arasında.",
+        "Fiyat on ile yirmi Türk lirası arasında.",
+    ),
+    (
+        "Bakiyeniz -15,20 TL.",
+        "Bakiyeniz eksi on beş Türk lirası yirmi kuruş.",
+        "Bakiyeniz eksi on beş Türk lirası yirmi kuruş.",
+    ),
+    ("Ürün 5 $'a satılıyor.", "Ürün beş dolara satılıyor.", "Ürün beş dolara satılıyor."),
+    ("Kargo 10 €'yu geçmez.", "Kargo on avroyu geçmez.", "Kargo on avroyu geçmez."),
+    ("KDV'si %20.", "K D V'si yüzde yirmi.", "katma değer vergisi yüzde yirmi."),
+    (
+        "KDV'siz fiyat 100 TL.",
+        "K D V'siz fiyat yüz Türk lirası.",
+        "katma değer vergisiz fiyat yüz Türk lirası.",
+    ),
+    (
+        "%18 KDV dahildir.",
+        "yüzde on sekiz K D V dahildir.",
+        "yüzde on sekiz katma değer vergisi dahildir.",
+    ),
+    (
+        "%50'ye varan indirim var.",
+        "yüzde elliye varan indirim var.",
+        "yüzde elliye varan indirim var.",
+    ),
+    ("Paketiniz 3 GB'ye kadar.", "Paketiniz üç gigabayta kadar.", "Paketiniz üç gigabayta kadar."),
+    ("Paket 5 kg'ı geçmemeli.", "Paket beş kilogramı geçmemeli.", "Paket beş kilogramı geçmemeli."),
+    ("5 V adaptör kullanın.", "beş volt adaptör kullanın.", "beş volt adaptör kullanın."),
+    (
+        "Hava bugün 25 °C.",
+        "Hava bugün yirmi beş derece Santigrat.",
+        "Hava bugün yirmi beş derece Santigrat.",
+    ),
+    ("Mağaza 5 km uzakta.", "Mağaza beş kilometre uzakta.", "Mağaza beş kilometre uzakta."),
+    (
+        "Kargonuz 2-3 gün içinde gelir.",
+        "Kargonuz 2-3 gün içinde gelir.",
+        "Kargonuz iki ila üç gün içinde gelir.",
+    ),
+    ("Randevunuz saat 14:30'da.", "Randevunuz saat 14:30'da.", "Randevunuz saat on dört otuzda."),
+    (
+        "Mağaza 09:00-17:00 arası açık.",
+        "Mağaza 09:00-17:00 arası açık.",
+        "Mağaza dokuz ile on yedi arası açık.",
+    ),
+    (
+        "Son ödeme tarihi 05.03.2026.",
+        "Son ödeme tarihi beş Mart iki bin yirmi altı.",
+        "Son ödeme tarihi beş Mart iki bin yirmi altı.",
+    ),
+    (
+        "Garanti 2026'da bitiyor.",
+        "Garanti 2026'da bitiyor.",
+        "Garanti iki bin yirmi altıda bitiyor.",
+    ),
+    ("3. taksiti ödeyin.", "3. taksiti ödeyin.", "üçüncü taksiti ödeyin."),
+    ("Ofis 4. katta.", "Ofis 4. katta.", "Ofis dördüncü katta."),
+    ("Tedavinin 2. günü.", "Tedavinin 2. günü.", "Tedavinin ikinci günü."),
+    ("2. haftada arayın.", "2. haftada arayın.", "ikinci haftada arayın."),
+    ("3. Taksit ödenmedi.", "3. Taksit ödenmedi.", "üçüncü Taksit ödenmedi."),
+    (
+        "Taksit sayısı 3. Taksit tutarı 50 TL.",
+        "Taksit sayısı 3. Taksit tutarı elli Türk lirası.",
+        "Taksit sayısı üç. Taksit tutarı elli Türk lirası.",
+    ),
+    ("Müşteri numaranız 004512.", "Müşteri numaranız 004512.", "Müşteri numaranız 004512."),
+    ("IBAN'ınızı söyleyin.", "I B A N'ınızı söyleyin.", "ibanınızı söyleyin."),
+    (
+        "ali@firma.com.tr adresine yazın.",
+        "ali et firma nokta kom nokta te re adresine yazın.",
+        "ali et firma nokta kom nokta te re adresine yazın.",
+    ),
+]
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("transform", "language", "written", "spoken"), case_params(CASES))
 async def test_case(transform, language, written, spoken):
     assert await TRANSFORMS[transform](written, "*", language) == spoken
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("written", "by_default", "in_full"), EVERYDAY)
+async def test_everyday_sentence(written, by_default, in_full):
+    assert await DEFAULT_FORMATTER(written, "*", TR) == by_default
+    assert await FULL_FORMATTER(written, "*", TR) == in_full
 
 
 def test_every_category_turkish_writes_has_cases():

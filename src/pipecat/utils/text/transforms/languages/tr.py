@@ -13,6 +13,7 @@ an abbreviation with an apostrophe ("5'te", "25 TL'den"). A noun stays singular
 after a number ("beş kilometre").
 """
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -45,6 +46,11 @@ def _below_thousand(n: int) -> list[str]:
     return words + [w for w in (_TENS[tens], _ONES[ones]) if w]
 
 
+def _lower(text: str) -> str:
+    """Lowercase Turkish text, whose "I" and "İ" are the capitals of "ı" and "i"."""
+    return text.replace("I", "ı").replace("İ", "i").lower()
+
+
 # Vowel harmony
 
 _VOWELS = "aeıioöuü"
@@ -60,7 +66,7 @@ _FRONT_STEMS = ("saat",)
 def _last_vowel(word: str) -> str:
     if word.endswith(_FRONT_STEMS):
         return "e"
-    return next((c for c in reversed(word.lower()) if c in _VOWELS), "e")
+    return next((c for c in reversed(_lower(word)) if c in _VOWELS), "e")
 
 
 def _harmonize(stem: str, suffix: str) -> str:
@@ -82,11 +88,6 @@ def _harmonize(stem: str, suffix: str) -> str:
     return "".join(out)
 
 
-def _is_copula(suffix: str) -> bool:
-    """Whether a suffix is the copula "-dir" ("lirasıdır"), which takes no "n"."""
-    return suffix[:1] in "dt" and suffix[1:2] in "ıiuü" and suffix[2:3] == "r"
-
-
 def _soften(stem: str, suffix: str) -> str:
     """Voice the final t of "dört" before a vowel ("dörde", "dördü")."""
     if stem.endswith("dört") and suffix[:1] in _VOWELS:
@@ -94,22 +95,36 @@ def _soften(stem: str, suffix: str) -> str:
     return stem
 
 
+# The kinds of suffix that follow a noun differently, as written.
+_POSSESSOR = re.compile(r"[ıiuü]?m|n|[ıiuü]?[mn][ıiuü]z.*")  # "'m", "'niz": my, your
+_POSSESSIVE = re.compile(r"s([ıiuü])(?!z)(.*)")  # "'si", "'sinden": its
+_CASE = re.compile(r"[aeıiuü].*|[dt][ae].*")  # "'e", "'in", "'den"
+_GENITIVE = re.compile(r"[ıiuü]n(ki.*)?")
+_INSTRUMENTAL = ("la", "le")
+
+
+def _join(stem: str, suffix: str) -> str:
+    """Join a suffix to the word it follows, in harmony with it."""
+    return _soften(stem, suffix) + _harmonize(stem, suffix)
+
+
 @dataclass(frozen=True)
 class _Noun(Noun):
-    """A Turkish noun, and whether it is a possessive compound ("Türk lirası").
+    """A Turkish noun, and its head if it is a possessive compound ("Türk lirası").
 
     Parameters:
-        compound: Whether the noun ends in a possessive, which takes "n" before a
-            case suffix ("Türk lirasından") and gives way to "-lik" and a possessor
-            ("Türk liralık", "Türk liram").
+        head: The compound without its possessive ("Türk lira"), or ``None`` for any
+            other noun. The compound takes "n" before a case suffix ("Türk
+            lirasından"), and its head takes "-lik", "-siz" and a possessor ("Türk
+            liralık", "Türk liram").
     """
 
-    compound: bool = False
+    head: str | None = None
 
 
-def _noun(name: str, compound: bool = False) -> _Noun:
+def _noun(name: str, head: str | None = None) -> _Noun:
     # A Turkish noun keeps one form after any number.
-    return _Noun(name, name, compound=compound)
+    return _Noun(name, name, head=head)
 
 
 # The words that make a reading sure.
@@ -119,13 +134,14 @@ _DATE_CUES = frozenset({"tarih", "tarihi", "tarihinde", "tarihine"})
 # carry there ("katında", "sırada").
 _ORDINAL_NOUNS = (
     "kat", "taksit", "kez", "sıra", "seans", "ders", "madde", "sınıf", "sayfa",
-    "bölüm", "kademe", "yüzyıl", "sokak", "sokağ", "cadde",
+    "bölüm", "kademe", "yüzyıl", "sokak", "sokağ", "cadde", "gün", "hafta", "ay",
 )  # fmt: skip
 _ORDINAL_NOUN_ENDINGS = frozenset(
     {
         "", "ı", "i", "u", "ü", "a", "e", "ya", "ye", "da", "de", "ta", "te", "dan", "den",
         "tan", "ten", "ın", "in", "un", "ün", "nın", "nin", "ında", "inde", "unda", "ünde",
-        "ına", "ine", "ki", "daki", "deki", "taki", "teki", "ları", "leri",
+        "ına", "ine", "una", "üne", "sı", "si", "sında", "sinde", "sına", "sine", "sının",
+        "sinin", "ki", "daki", "deki", "taki", "teki", "ları", "leri",
         "lık", "lik", "luk", "lük",
     }
 )  # fmt: skip
@@ -138,7 +154,8 @@ _BETWEEN = frozenset({"arası", "arasında", "arasındaki", "aralığı", "aral�
 
 def _is_noun(word: str | None, nouns: tuple[str, ...]) -> bool:
     """Whether *word* is one of *nouns*, with or without a case ending ("katında")."""
-    return word is not None and any(
+    word = _lower(word or "")
+    return any(
         word.startswith(noun) and word[len(noun) :] in _ORDINAL_NOUN_ENDINGS for noun in nouns
     )
 
@@ -166,7 +183,7 @@ class Turkish(SpokenLanguage):
         "GBP": Currency.POUND,
     }
     currency_names = {
-        Currency.LIRA: CurrencyName(_noun("Türk lirası", compound=True), _noun("kuruş")),
+        Currency.LIRA: CurrencyName(_noun("Türk lirası", head="Türk lira"), _noun("kuruş")),
         Currency.DOLLAR: CurrencyName(_noun("dolar"), _noun("sent")),
         Currency.EURO: CurrencyName(_noun("avro"), _noun("sent")),
         Currency.POUND: CurrencyName(_noun("sterlin"), _noun("peni")),
@@ -221,6 +238,8 @@ class Turkish(SpokenLanguage):
         "lt": Unit.LITER,
         "gr": Unit.GRAM,
     }
+    # None of these letters is a Turkish word, so each may follow a space ("5 V").
+    spaced_units = frozenset({Unit.METER, Unit.GRAM, Unit.LITER, Unit.VOLT})
     per = ""
     temperature_scales = {
         TemperatureScale.CELSIUS: "Santigrat",
@@ -247,8 +266,8 @@ class Turkish(SpokenLanguage):
     # Titles and prose abbreviations are said in full, initialisms by their
     # Turkish letter names.
     abbreviations = {
-        "TL": _noun("Türk lirası", compound=True),
-        "KDV": _noun("katma değer vergisi", compound=True),
+        "TL": _noun("Türk lirası", head="Türk lira"),
+        "KDV": _noun("katma değer vergisi", head="katma değer vergi"),
         "Dr.": "doktor",
         "Prof.": "profesör",
         "Doç.": "doçent",
@@ -295,7 +314,7 @@ class Turkish(SpokenLanguage):
 
     def range_word(self, following: str | None) -> str:
         """Read a range's dash "ila", or "ile" before "arası" and its forms."""
-        return "ile" if following in _BETWEEN else "ila"
+        return "ile" if _lower(following or "") in _BETWEEN else "ila"
 
     def say_percent_range(self, low: str, high: str, word: str) -> str:
         """Say a range of percentages, its word once and first ("yüzde beş ila on")."""
@@ -307,17 +326,21 @@ class Turkish(SpokenLanguage):
         A dotted time ("14.30") needs "saat" before it or a suffix after it
         ("14.30'da"), a day-first date a "tarih" cue before or after it or a
         suffix, an ordinal ("3.") one of the nouns ordinals are written before ("3.
-        taksit"), and a range of plain numbers one of the nouns such ranges count
+        taksit"; capitalized, only where the ordinal starts the sentence, since "3." may
+        also end one), and a range of plain numbers one of the nouns such ranges count
         ("2-3 gün").
         """
-        before = (context.before or "").lower()
+        before = _lower(context.before or "")
         if category is TransformCategory.TIMES and "." in context.written:
             return context.suffix is not None or before in _TIME_CUES
         if category is TransformCategory.DATES and not context.written[:4].isdigit():
-            after = (context.after or "").lower()
+            after = _lower(context.after or "")
             return context.suffix is not None or before in _DATE_CUES or after in _DATE_CUES
         if category is TransformCategory.ORDINALS and context.written.endswith("."):
-            return _is_noun(context.after, _ORDINAL_NOUNS)
+            starts_sentence = context.before is None
+            return _is_noun(context.after, _ORDINAL_NOUNS) and (
+                starts_sentence or (context.after or "")[:1].islower()
+            )
         if category is TransformCategory.NUMBERS and context.is_range:
             return _is_noun(context.after, _RANGE_NOUNS)
         return super().is_sure(category, context)
@@ -360,26 +383,48 @@ class Turkish(SpokenLanguage):
     def attach_suffix(self, words: str, suffix: str, noun: Noun | None) -> str:
         """Join a suffix to what was said, in harmony with the spoken word.
 
-        A suffix is written for the written form ("TL'den", for "te le"), and is
-        said for the spoken one ("Türk lirasından"). A possessive compound takes
-        "n" before a case suffix, and drops its possessive before "-lik" and a
-        possessor ("Türk liralık", "Türk liram").
+        A suffix is written for the written form ("TL'ye", for "te le"), and is said for
+        the spoken one: the letter that links it to a vowel ("y", "n" or "s") is chosen
+        again ("Türk lirasına", "elli kuruşa"). A possessive compound takes "n" before a
+        case suffix, already has the possessive "-si", and gives its head to "-lik",
+        "-siz" and a possessor ("Türk liralık", "Türk liranız").
         """
-        if isinstance(noun, _Noun) and noun.compound:
-            head = words[:-2]  # "Türk lira", without the possessive
-            if suffix[:1] in "lm":
-                return head + _harmonize(head, suffix)
-            if _is_copula(suffix):
-                return words + _harmonize(words, suffix)
-            # A case suffix: the written buffer ("TL'ye", "TL'nin") gives way to the
-            # compound's "n".
-            core = suffix[1:] if suffix[:1] in "yn" and suffix[1:2] in _VOWELS else suffix
-            return words + "n" + _harmonize(words + "n", core)
-        stem = _soften(words, suffix)
-        if suffix[:1] == "m" and stem[-1] not in _VOWELS:
-            # A possessor after a consonant takes a vowel: "kuruşum".
-            suffix = "ı" + suffix
-        return stem + _harmonize(stem, suffix)
+        suffix = _lower(suffix)
+        if words[-1].isdigit():
+            # Digits left for the TTS service ("2 0 2 6") keep their suffix as written.
+            return f"{words}'{suffix}"
+        head = None
+        if isinstance(noun, _Noun) and noun.head:
+            # What was said, ending in the noun's head: "yirmi beş Türk lira".
+            head = words.removesuffix(noun.one) + noun.head
+
+        if _POSSESSOR.fullmatch(suffix):
+            stem = head or words
+            core = suffix.lstrip("ıiuü")
+            return _join(stem, core if stem[-1] in _VOWELS else f"ı{core}")
+
+        if possessive := _POSSESSIVE.fullmatch(suffix):
+            vowel, rest = possessive.groups()
+            if head:
+                return _join(words, rest)
+            link = "s" if words[-1] in _VOWELS else ""
+            return _join(words, f"{link}{vowel}{rest}")
+
+        if head and suffix[0] in "ls" and suffix not in _INSTRUMENTAL:
+            return _join(head, suffix)
+
+        # The suffix without the letter that linked it to the written form.
+        linked = suffix[0] == "y" or (suffix[0] == "n" and suffix[1] in _VOWELS)
+        core = suffix[1:] if linked and len(suffix) > 1 else suffix
+        if head and _CASE.fullmatch(core):
+            return _join(f"{words}n", core)
+        link = ""
+        if words[-1] in _VOWELS:
+            if _GENITIVE.fullmatch(core):
+                link = "n"
+            elif core[0] in _VOWELS or suffix[0] == "y" or core in _INSTRUMENTAL:
+                link = "y"
+        return _join(words, link + core)
 
 
 _MONTH_NAMES = (
