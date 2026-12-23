@@ -295,7 +295,10 @@ class RealtimeContextSync(BaseObject):
         The service asks the provider for one.
       - `on_delete_provider_item`: An update or a transform removed the
         messages a provider item stands for. The service deletes the item
-        from the provider's conversation.
+        from the provider's conversation. A function call whose items are
+        deleted gets no `on_send_function_call_result` or
+        `on_cancel_function_call` until an item is recorded for it again,
+        unless ``deleted_function_calls_need_results`` is True.
       - `on_insert_message`: An update or a transform inserted a message. The
         service creates a provider item for it after the item whose id it is
         given, or at the start of the conversation when that id is None, and
@@ -318,6 +321,7 @@ class RealtimeContextSync(BaseObject):
         removes_from_end_only: bool = False,
         inserts_after_an_item_only: bool = False,
         cannot_add_roles: Collection[str] = (),
+        deleted_function_calls_need_results: bool = False,
         **kwargs,
     ):
         """Initialize the context sync.
@@ -341,6 +345,10 @@ class RealtimeContextSync(BaseObject):
                 conversation can't gain once it is set up, such as
                 ``{"assistant"}``. An append, an update or a transform that
                 adds a message in one of them changes the context only.
+            deleted_function_calls_need_results: Whether the provider still
+                needs the result of a function call whose items an edit
+                deleted. When False, such a call gets neither its result nor
+                its cancellation.
             **kwargs: Additional arguments passed to the parent class.
         """
         super().__init__(**kwargs)
@@ -349,6 +357,7 @@ class RealtimeContextSync(BaseObject):
         self._removes_from_end_only = removes_from_end_only
         self._inserts_after_an_item_only = inserts_after_an_item_only
         self._cannot_add_roles = frozenset(cannot_add_roles)
+        self._deleted_function_calls_need_results = deleted_function_calls_need_results
         self._context: LLMContext | None = None
         # The context as an LLMContextRealtimeAttachFrame brought it, to work
         # out a change that passes before the session is seeded.
@@ -368,6 +377,7 @@ class RealtimeContextSync(BaseObject):
         # The items for something the user said that an update deleted before
         # an aggregator wrote the turn's message.
         self._deleted_user_speech_item_ids: set[str] = set()
+        self._deleted_function_call_ids: set[str] = set()
         # The context messages known to have no provider item: the ones the
         # service has handled and recorded none for, and the ones a patch
         # added to the context only.
@@ -440,6 +450,7 @@ class RealtimeContextSync(BaseObject):
         self._conversation_set_up = False
         self._provider_items = {}
         self._deleted_user_speech_item_ids = set()
+        self._deleted_function_call_ids = set()
         self._messages_without_provider_item = []
 
     def record_provider_item(self, item_id: str, message: LLMContextMessage):
@@ -472,6 +483,7 @@ class RealtimeContextSync(BaseObject):
             tool_call_id: The id of the function call.
         """
         self._provider_items[item_id] = tool_call_id
+        self._deleted_function_call_ids.discard(tool_call_id)
 
     def record_user_speech_provider_item(self, item_id: str):
         """Record a provider item for something the user said, ahead of the turn's message.
@@ -663,6 +675,8 @@ class RealtimeContextSync(BaseObject):
         Args:
             frame: The result the service is pushing downstream.
         """
+        if frame.tool_call_id in self._deleted_function_call_ids:
+            return
         properties = frame.properties
         result = (
             json.dumps(frame.result, ensure_ascii=False)
@@ -689,6 +703,8 @@ class RealtimeContextSync(BaseObject):
         Args:
             frame: The cancellation the service is pushing downstream.
         """
+        if frame.tool_call_id in self._deleted_function_call_ids:
+            return
         if not self._function_call_results_trigger_response:
             self._has_unanswered_content = True
         await self._call_event_handler("on_cancel_function_call", frame.tool_call_id, frame.run_llm)
@@ -818,7 +834,9 @@ class RealtimeContextSync(BaseObject):
 
         for item_id in item_ids:
             await self._call_event_handler("on_delete_provider_item", item_id)
-            del self._provider_items[item_id]
+            stands_for = self._provider_items.pop(item_id)
+            if isinstance(stands_for, str) and not self._deleted_function_calls_need_results:
+                self._deleted_function_call_ids.add(stands_for)
         self._deleted_user_speech_item_ids.update(user_speech_item_ids)
         # Where the messages inserted after each item end. Two insertions on
         # either side of a message the service made no item for are both to

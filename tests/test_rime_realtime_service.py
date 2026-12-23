@@ -1540,6 +1540,36 @@ async def test_update_removes_a_function_call_and_its_progress_from_provider_his
         assert service.is_usable
 
 
+@pytest.mark.asyncio
+async def test_update_removing_a_running_function_call_still_cancels_it_at_prism():
+    async def lookup(params):
+        await asyncio.Event().wait()
+
+    async with conversation(settings=RimeRealtimeLLMService.Settings(tools=[lookup])) as (
+        peer,
+        _,
+        worker,
+        context,
+        *_,
+    ):
+        response = await peer.start()
+        await emit_call(peer, response)
+        await peer.end(response)
+        await until(
+            lambda: any(
+                isinstance(m, dict) and m.get("tool_call_id") == "call-1"
+                for m in context.get_messages()
+            )
+        )
+        await worker.queue_frame(LLMMessagesUpdateFrame(messages=[]))
+        await until(lambda: sent(peer, "conversation.item.create"))
+        assert "item-call-1" in deleted_ids(peer)
+        assert [
+            (event["item"]["type"], event["item"]["call_id"], event["item"]["output"])
+            for event in sent(peer, "conversation.item.create")
+        ] == [("function_call_output", "call-1", "CANCELLED")]
+
+
 async def emit_call(peer, response, call_id="call-1", name="lookup"):
     await peer.emit(
         "response.function_call_arguments.done",

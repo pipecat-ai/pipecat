@@ -339,7 +339,10 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         # insertions of an update or a transform to Prism as their frames
         # pass, and says when the assistant aggregator wants a reply. It asks
         # this service to act through the `_on_context_sync_*` handlers.
-        self._context_sync = RealtimeContextSync(service_name=self.name)
+        # Prism's SDK still needs the result of a function call whose items an edit deleted.
+        self._context_sync = RealtimeContextSync(
+            service_name=self.name, deleted_function_calls_need_results=True
+        )
         self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
         self._context_sync.add_event_handler(
             "on_append_messages", self._on_context_sync_append_messages

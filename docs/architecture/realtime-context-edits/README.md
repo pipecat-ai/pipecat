@@ -144,7 +144,7 @@ reason.
     without a result for it. On Gemini Live, Ultravox and AWS Nova Sonic that goes for a call
     cancelled by anything but its own timeout, such as an interruption, though Gemini Live
     still answers an async tool's call, silently. The other services answer every cancelled
-    call with `"CANCELLED"`.
+    call that their provider still holds with `"CANCELLED"`.
   - Why: these three providers answer a function call's result by themselves. A result for a
     call that an interruption cancelled would have the model start speaking after the
     interruption, unprompted.
