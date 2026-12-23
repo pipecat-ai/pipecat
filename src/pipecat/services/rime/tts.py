@@ -715,7 +715,7 @@ class RimeHttpTTSService(TTSService):
         default_settings = self.Settings(
             model="coda",
             voice=None,
-            language="eng",
+            language=Language.EN,
             segment=None,
             speedAlpha=None,
             reduceLatency=None,
