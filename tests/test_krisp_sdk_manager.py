@@ -6,197 +6,195 @@
 
 """Unit tests for Krisp SDK Manager (singleton with reference counting)."""
 
-import sys
+import os
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
-# Mock krisp_audio module BEFORE any pipecat imports
-# This allows tests to run without krisp_audio installed
-mock_krisp_audio = MagicMock()
-mock_krisp_audio.SamplingRate.Sr8000Hz = 8000
-mock_krisp_audio.SamplingRate.Sr16000Hz = 16000
-mock_krisp_audio.SamplingRate.Sr24000Hz = 24000
-mock_krisp_audio.SamplingRate.Sr32000Hz = 32000
-mock_krisp_audio.SamplingRate.Sr44100Hz = 44100
-mock_krisp_audio.SamplingRate.Sr48000Hz = 48000
-mock_krisp_audio.FrameDuration.Fd10ms = "10ms"
-mock_krisp_audio.FrameDuration.Fd15ms = "15ms"
-mock_krisp_audio.FrameDuration.Fd20ms = "20ms"
-mock_krisp_audio.FrameDuration.Fd30ms = "30ms"
-mock_krisp_audio.FrameDuration.Fd32ms = "32ms"
-mock_krisp_audio.LogLevel.Off = 0
+# First: it imports Pipecat's Krisp modules with a stand-in krisp_audio.
+from tests.krisp_helpers import (  # isort: split
+    FakeKrispAudio,
+    FrameDuration,
+    SamplingRate,
+    fresh_krisp_instance,
+    install_fake_krisp,
+)
 
-# Mock getVersion to return a version object
-mock_version = MagicMock()
-mock_version.major = 1
-mock_version.minor = 0
-mock_version.patch = 0
-mock_krisp_audio.getVersion.return_value = mock_version
-
-# Install the mock in sys.modules before importing
-sys.modules["krisp_audio"] = mock_krisp_audio
-
-# Mock pipecat_ai_krisp package
-mock_pipecat_krisp = MagicMock()
-sys.modules["pipecat_ai_krisp"] = mock_pipecat_krisp
-sys.modules["pipecat_ai_krisp.audio"] = MagicMock()
-sys.modules["pipecat_ai_krisp.audio.krisp_processor"] = MagicMock()
-
-# Now we can safely import. The version patch is scoped to just the import so
-# it doesn't leak across the test session and corrupt importlib.metadata.version
-# for other tests (e.g. transformers' import-time dependency checks).
-with patch("importlib.metadata.version", return_value="0.0.0-dev"):
-    from pipecat.audio.krisp_instance import (
-        KRISP_SAMPLE_RATES,
-        KrispVivaSDKManager,
-        int_to_krisp_sample_rate,
-    )
+from pipecat.audio.krisp_instance import (
+    KRISP_FRAME_DURATIONS,
+    KRISP_SAMPLE_RATES,
+    int_to_krisp_frame_duration,
+    int_to_krisp_sample_rate,
+    krisp_sdk_uses_nanobind_bindings,
+)
 
 
 class TestKrispVivaSDKManager:
-    """Tests for KrispVivaSDKManager singleton."""
+    """Tests for KrispVivaSDKManager singleton.
+
+    Each test gets the manager of a fresh copy of the module, as a new process
+    has, on a fake SDK.
+    """
 
     def setup_method(self):
-        """Reset mocks and SDK state before each test."""
-        mock_krisp_audio.reset_mock()
-        mock_krisp_audio.globalInit.side_effect = None
-        mock_krisp_audio.getVersion.return_value = mock_version
-
-        # Ensure krisp_instance module uses THIS test's mock, not a stale
-        # reference cached from a different test file's sys.modules entry.
-        import pipecat.audio.krisp_instance as _ki
-
-        _ki.krisp_audio = mock_krisp_audio
-
-        # Reset the SDK manager state for clean tests
-        # We access internal state to ensure tests are isolated
-        with KrispVivaSDKManager._lock:
-            # Release any leftover references from previous tests
-            while KrispVivaSDKManager._reference_count > 0:
-                KrispVivaSDKManager._reference_count -= 1
-            KrispVivaSDKManager._initialized = False
+        self.krisp = FakeKrispAudio()
+        self.manager = fresh_krisp_instance(self.krisp).KrispVivaSDKManager
 
     def test_reference_counting(self):
         """Test that SDK manager properly tracks references."""
-        # Initial state
-        initial_count = KrispVivaSDKManager.get_reference_count()
-        assert initial_count == 0
+        assert self.manager.get_reference_count() == 0
+        assert not self.manager.is_initialized()
 
-        # Acquire first reference
-        KrispVivaSDKManager.acquire()
-        assert KrispVivaSDKManager.get_reference_count() == initial_count + 1
-        assert KrispVivaSDKManager.is_initialized()
+        self.manager.acquire()
+        assert self.manager.get_reference_count() == 1
+        assert self.manager.is_initialized()
+        assert len(self.krisp.global_inits) == 1
 
-        # Verify globalInit was called
-        mock_krisp_audio.globalInit.assert_called_once()
+        self.manager.acquire()
+        assert self.manager.get_reference_count() == 2
+        assert self.manager.is_initialized()
+        # The SDK is initialized only once.
+        assert len(self.krisp.global_inits) == 1
 
-        # Acquire second reference
-        KrispVivaSDKManager.acquire()
-        assert KrispVivaSDKManager.get_reference_count() == initial_count + 2
-        assert KrispVivaSDKManager.is_initialized()
+        self.manager.release()
+        assert self.manager.get_reference_count() == 1
+        assert self.manager.is_initialized()
 
-        # globalInit should NOT be called again
-        assert mock_krisp_audio.globalInit.call_count == 1
-
-        # Release first reference
-        KrispVivaSDKManager.release()
-        assert KrispVivaSDKManager.get_reference_count() == initial_count + 1
-        assert KrispVivaSDKManager.is_initialized()
-
-        # Release second reference
-        KrispVivaSDKManager.release()
-        assert KrispVivaSDKManager.get_reference_count() == initial_count
-
-        # The SDK stays initialized until the process exits
-        assert KrispVivaSDKManager.is_initialized()
-        mock_krisp_audio.globalDestroy.assert_not_called()
+        self.manager.release()
+        assert self.manager.get_reference_count() == 0
+        # The SDK stays initialized until the process exits.
+        assert self.manager.is_initialized()
 
     def test_multiple_acquire_release_cycles(self):
         """Test that the SDK is initialized once across acquire/release cycles."""
-        initial_count = KrispVivaSDKManager.get_reference_count()
+        for _ in range(3):
+            self.manager.acquire()
+            assert self.manager.get_reference_count() == 1
+            assert self.manager.is_initialized()
+            self.manager.release()
+            assert self.manager.get_reference_count() == 0
 
-        for i in range(3):
-            KrispVivaSDKManager.acquire()
-            assert KrispVivaSDKManager.get_reference_count() > initial_count
-            assert KrispVivaSDKManager.is_initialized()
-            KrispVivaSDKManager.release()
-            assert KrispVivaSDKManager.get_reference_count() == initial_count
+        assert len(self.krisp.global_inits) == 1
 
-        assert mock_krisp_audio.globalInit.call_count == 1
-        mock_krisp_audio.globalDestroy.assert_not_called()
+    def test_initializes_with_api_key(self):
+        """The first caller's API key initializes the SDK, with logging off."""
+        self.manager.acquire(api_key="first-key")
+        self.manager.acquire(api_key="second-key")
+
+        [init] = self.krisp.global_inits
+        assert len(init) == 5
+        assert init[:2] == ("", "first-key")
+        assert callable(init[2]) and callable(init[3])
+        assert init[4] is self.krisp.LogLevel.Off
+
+    def test_initializes_with_api_key_from_environment(self):
+        """Without an API key, KRISP_VIVA_API_KEY is used."""
+        with patch.dict(os.environ, {"KRISP_VIVA_API_KEY": "env-key"}):
+            self.manager.acquire()
+
+        assert [init[:2] for init in self.krisp.global_inits] == [("", "env-key")]
+
+    def test_initializes_sdk_without_license_key(self):
+        """An SDK whose globalInit() takes no license key is initialized without one."""
+        self.krisp.old_init_signature = True
+
+        self.manager.acquire(api_key="key")
+
+        [init] = self.krisp.global_inits
+        assert len(init) == 3
+        assert init[0] == ""
+        assert callable(init[1])
+        assert init[2] is self.krisp.LogLevel.Off
+        assert self.manager.is_initialized()
+        assert self.manager.get_reference_count() == 1
 
     def test_sdk_initialization_failure(self):
         """Test that SDK initialization failures are handled properly."""
-        mock_krisp_audio.globalInit.side_effect = Exception("SDK init failed")
+        self.krisp.init_error = Exception("SDK init failed")
 
         with pytest.raises(Exception, match="SDK init failed"):
-            KrispVivaSDKManager.acquire()
+            self.manager.acquire()
 
-        # Verify SDK is not initialized after failure
-        assert not KrispVivaSDKManager.is_initialized()
-        assert KrispVivaSDKManager.get_reference_count() == 0
+        assert not self.manager.is_initialized()
+        assert self.manager.get_reference_count() == 0
 
-        # Reset the side effect for other tests
-        mock_krisp_audio.globalInit.side_effect = None
+        # A later acquire tries again.
+        self.krisp.init_error = None
+        self.manager.acquire()
+        assert self.manager.is_initialized()
+        assert len(self.krisp.global_inits) == 1
 
     def test_release_without_acquire(self):
         """Test that release without acquire is safe."""
-        initial_count = KrispVivaSDKManager.get_reference_count()
+        self.manager.release()
 
-        # Release without acquire should be safe (no-op)
-        KrispVivaSDKManager.release()
+        assert self.manager.get_reference_count() == 0
+        assert not self.manager.is_initialized()
 
-        assert KrispVivaSDKManager.get_reference_count() == initial_count
-        mock_krisp_audio.globalDestroy.assert_not_called()
+        self.manager.acquire()
+        assert self.manager.get_reference_count() == 1
 
     def test_is_initialized_state(self):
         """Test is_initialized state transitions."""
-        # Initially not initialized
-        assert not KrispVivaSDKManager.is_initialized()
+        assert not self.manager.is_initialized()
 
-        # After acquire, should be initialized
-        KrispVivaSDKManager.acquire()
-        assert KrispVivaSDKManager.is_initialized()
+        self.manager.acquire()
+        assert self.manager.is_initialized()
 
-        # Releasing the last reference does not tear the SDK down
-        KrispVivaSDKManager.release()
-        assert KrispVivaSDKManager.is_initialized()
+        # Releasing the last reference does not tear the SDK down.
+        self.manager.release()
+        assert self.manager.is_initialized()
+
+
+class TestSDKVersion:
+    """Tests for the SDK version checks."""
+
+    def test_nanobind_bindings_version_gate(self):
+        for version, expected in [((1, 10, 9), False), ((1, 11, 0), True), ((2, 0, 0), True)]:
+            with install_fake_krisp(version=version):
+                assert krisp_sdk_uses_nanobind_bindings() is expected
 
 
 class TestSampleRateConversion:
-    """Tests for sample rate conversion utilities."""
+    """Tests for sample rate and frame duration conversion utilities."""
 
     def test_supported_sample_rates(self):
         """Test conversion of all supported sample rates."""
-        for rate_hz, krisp_enum in KRISP_SAMPLE_RATES.items():
-            result = int_to_krisp_sample_rate(rate_hz)
-            assert result == krisp_enum
+        for rate_hz in [8000, 16000, 24000, 32000, 44100, 48000]:
+            assert int_to_krisp_sample_rate(rate_hz) is SamplingRate(rate_hz)
+        assert sorted(KRISP_SAMPLE_RATES) == [8000, 16000, 24000, 32000, 44100, 48000]
 
     def test_unsupported_sample_rate(self):
         """Test that unsupported rates raise ValueError."""
         with pytest.raises(ValueError, match="Unsupported sample rate"):
-            int_to_krisp_sample_rate(22050)  # Not supported
+            int_to_krisp_sample_rate(22050)
 
         with pytest.raises(ValueError, match="Unsupported sample rate"):
-            int_to_krisp_sample_rate(96000)  # Not supported
+            int_to_krisp_sample_rate(96000)
 
     def test_sample_rate_error_message(self):
         """Test that error message includes helpful information."""
-        try:
+        with pytest.raises(ValueError) as error:
             int_to_krisp_sample_rate(11025)
-        except ValueError as e:
-            assert "11025" in str(e)
-            assert "Supported rates" in str(e)
-            # Should list at least some supported rates
-            assert "16000" in str(e)
 
-    def test_all_krisp_sample_rates_defined(self):
-        """Test that all expected sample rates are in KRISP_SAMPLE_RATES."""
-        expected_rates = [8000, 16000, 24000, 32000, 44100, 48000]
-        for rate in expected_rates:
-            assert rate in KRISP_SAMPLE_RATES
+        assert str(error.value) == (
+            "Unsupported sample rate: 11025 Hz. "
+            "Supported rates: 8000, 16000, 24000, 32000, 44100, 48000 Hz"
+        )
+
+    def test_supported_frame_durations(self):
+        for duration_ms in [10, 15, 20, 30, 32]:
+            assert int_to_krisp_frame_duration(duration_ms) is FrameDuration(duration_ms)
+        assert sorted(KRISP_FRAME_DURATIONS) == [10, 15, 20, 30, 32]
+
+    def test_unsupported_frame_duration(self):
+        with pytest.raises(ValueError) as error:
+            int_to_krisp_frame_duration(25)
+
+        assert str(error.value) == (
+            "Unsupported frame duration: 25 ms. Supported durations: 10, 15, 20, 30, 32 ms"
+        )
 
 
 if __name__ == "__main__":

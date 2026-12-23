@@ -30,7 +30,6 @@ import asyncio
 import unittest
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -46,11 +45,9 @@ from pipecat.frames.frames import (
     TextFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
-    TTSStartedFrame,
     TTSStoppedFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.tts_service import InterruptibleTTSService, TTSService
+from pipecat.services.tts_service import InterruptibleTTSService
 from pipecat.tests.utils import SleepFrame, run_test
 
 _SAMPLE_RATE = 16000
@@ -66,8 +63,8 @@ class MarkerFrame(DataFrame):
 class FakeInterruptibleTTSService(InterruptibleTTSService):
     """Minimal concrete InterruptibleTTSService for testing reconnect tracking.
 
-    Never actually opens a websocket; _connect/_disconnect are patched or
-    spied on in individual tests instead.
+    Never actually opens a websocket, and counts the times it connects: it
+    only connects to reconnect.
     """
 
     def __init__(self, **kwargs):
@@ -77,6 +74,11 @@ class FakeInterruptibleTTSService(InterruptibleTTSService):
             sample_rate=_SAMPLE_RATE,
             **kwargs,
         )
+        self.connects = 0
+
+    async def _connect(self):
+        await super()._connect()
+        self.connects += 1
 
     def can_generate_metrics(self) -> bool:
         return False
@@ -95,61 +97,38 @@ class FakeInterruptibleTTSService(InterruptibleTTSService):
             yield
 
 
+async def _reconnects(frames: list[Frame]) -> int:
+    """Run the frames through the service and return how many times it reconnected."""
+    tts = FakeInterruptibleTTSService()
+    await run_test(tts, frames_to_send=frames)
+    return tts.connects
+
+
 @pytest.mark.asyncio
 async def test_reconnects_when_bot_confirmed_speaking():
     """BotStartedSpeakingFrame confirms speech; interrupting must reconnect."""
-    tts = FakeInterruptibleTTSService()
+    reconnects = await _reconnects([BotStartedSpeakingFrame(), InterruptionFrame()])
 
-    reconnected = {"disconnect": False, "connect": False}
-
-    async def fake_disconnect():
-        reconnected["disconnect"] = True
-
-    async def fake_connect():
-        reconnected["connect"] = True
-
-    tts._disconnect = fake_disconnect
-    tts._connect = fake_connect
-
-    await tts.process_frame(BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-    assert tts._bot_speaking is True
-    assert tts._tts_started is False
-
-    with patch.object(TTSService, "_handle_interruption", new=AsyncMock()):
-        await tts._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-
-    assert reconnected == {"disconnect": True, "connect": True}
+    assert reconnects == 1
 
 
 @pytest.mark.asyncio
 async def test_reconnects_when_started_but_not_yet_confirmed():
     """run_tts invoked (TTSStartedFrame) but BotStartedSpeakingFrame hasn't
     arrived yet — the narrow race window _tts_started exists for. Interrupting
-    here must still reconnect, even though _bot_speaking is still False.
+    here must still reconnect.
     """
-    tts = FakeInterruptibleTTSService()
+    reconnects = await _reconnects(
+        [
+            TTSSpeakFrame("Hello."),
+            SleepFrame(sleep=0.1),
+            InterruptionFrame(),
+            # Consumed by the interruption it was needed for.
+            InterruptionFrame(),
+        ]
+    )
 
-    reconnected = {"disconnect": False, "connect": False}
-
-    async def fake_disconnect():
-        reconnected["disconnect"] = True
-
-    async def fake_connect():
-        reconnected["connect"] = True
-
-    tts._disconnect = fake_disconnect
-    tts._connect = fake_connect
-
-    await tts.push_frame(TTSStartedFrame())
-    assert tts._tts_started is True
-    assert tts._bot_speaking is False
-
-    with patch.object(TTSService, "_handle_interruption", new=AsyncMock()):
-        await tts._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-
-    assert reconnected == {"disconnect": True, "connect": True}
-    # Consumed by the interruption it was needed for.
-    assert tts._tts_started is False
+    assert reconnects == 1
 
 
 @pytest.mark.asyncio
@@ -157,23 +136,7 @@ async def test_no_reconnect_when_bot_never_spoke():
     """No TTSStartedFrame or BotStartedSpeakingFrame this turn — interrupting
     (e.g. the user talking over silence) must not reconnect.
     """
-    tts = FakeInterruptibleTTSService()
-
-    reconnected = {"disconnect": False, "connect": False}
-
-    async def fake_disconnect():
-        reconnected["disconnect"] = True
-
-    async def fake_connect():
-        reconnected["connect"] = True
-
-    tts._disconnect = fake_disconnect
-    tts._connect = fake_connect
-
-    with patch.object(TTSService, "_handle_interruption", new=AsyncMock()):
-        await tts._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-
-    assert reconnected == {"disconnect": False, "connect": False}
+    assert await _reconnects([InterruptionFrame()]) == 0
 
 
 @pytest.mark.asyncio
@@ -188,30 +151,18 @@ async def test_tts_started_cleared_on_new_turn():
     *next* turn (before it has invoked run_tts itself) would incorrectly
     reconnect because of the stale flag.
     """
-    tts = FakeInterruptibleTTSService()
+    reconnects = await _reconnects(
+        [
+            TTSSpeakFrame("Hello."),
+            SleepFrame(sleep=0.1),
+            # New turn begins without the previous one ever resolving _tts_started.
+            LLMFullResponseStartFrame(),
+            SleepFrame(sleep=0.1),
+            InterruptionFrame(),
+        ]
+    )
 
-    await tts.push_frame(TTSStartedFrame())
-    assert tts._tts_started is True
-
-    # New turn begins without the previous one ever resolving _tts_started.
-    await tts.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
-    assert tts._tts_started is False
-
-    reconnected = {"disconnect": False, "connect": False}
-
-    async def fake_disconnect():
-        reconnected["disconnect"] = True
-
-    async def fake_connect():
-        reconnected["connect"] = True
-
-    tts._disconnect = fake_disconnect
-    tts._connect = fake_connect
-
-    with patch.object(TTSService, "_handle_interruption", new=AsyncMock()):
-        await tts._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-
-    assert reconnected == {"disconnect": False, "connect": False}
+    assert reconnects == 0
 
 
 @pytest.mark.asyncio
@@ -265,37 +216,23 @@ async def test_silent_turn_resumes_frame_processing():
 
 
 @pytest.mark.asyncio
-async def test_reconnect_flags_track_full_turn_via_process_frame_and_push_frame():
-    """End-to-end sanity check through the public frame-processing API (not
-    direct attribute pokes): a normal turn with confirmed playback reconnects
-    on interruption, and after BotStoppedSpeakingFrame ends the turn cleanly,
-    a later interruption with no new speech does not reconnect.
+async def test_reconnect_flags_track_full_turn():
+    """A normal turn with confirmed playback, ended cleanly by
+    BotStoppedSpeakingFrame, leaves nothing for a later interruption with no
+    new speech to reconnect for.
     """
-    tts = FakeInterruptibleTTSService()
+    reconnects = await _reconnects(
+        [
+            LLMFullResponseStartFrame(),
+            TTSSpeakFrame("Hello."),
+            SleepFrame(sleep=0.1),
+            BotStartedSpeakingFrame(),
+            BotStoppedSpeakingFrame(),
+            InterruptionFrame(),
+        ]
+    )
 
-    calls = []
-
-    async def fake_disconnect():
-        calls.append("disconnect")
-
-    async def fake_connect():
-        calls.append("connect")
-
-    tts._disconnect = fake_disconnect
-    tts._connect = fake_connect
-
-    await tts.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
-    await tts.push_frame(TTSStartedFrame())
-    await tts.process_frame(BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-    await tts.process_frame(BotStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-
-    assert tts._bot_speaking is False
-    assert tts._tts_started is False
-
-    with patch.object(TTSService, "_handle_interruption", new=AsyncMock()):
-        await tts._handle_interruption(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-
-    assert calls == [], f"Should not reconnect after a clean, already-finished turn: {calls}"
+    assert reconnects == 0, "Should not reconnect after a clean, already-finished turn"
 
 
 class FakeStreamingInterruptibleTTSService(FakeInterruptibleTTSService):

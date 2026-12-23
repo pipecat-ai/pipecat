@@ -174,6 +174,30 @@ class TestUtilsString(unittest.IsolatedAsyncioTestCase):
             with self.subTest(language=language):
                 assert match_endofsentence("ໃຊ້ໄຟລ໌ນີ້", language=language) == 0
 
+    async def test_endofsentence_cjk_closing_marks(self):
+        """A closing quote or bracket stays with the sentence it closes."""
+        cases = [
+            # 『』 is the Japanese quote inside 「」; 〈〉 marks titles and quotes.
+            ("ja", "『終わりです。』彼はそう書いた。", "『終わりです。』"),
+            ("zh", "他说：〈我们走吧。〉大家都同意了。", "他说：〈我们走吧。〉"),
+            # A sentence inside full-width brackets doesn't end the one around it.
+            (
+                "ja",
+                "【お知らせです。】明日は休みです。来週です。",
+                "【お知らせです。】明日は休みです。",
+            ),
+            (
+                "ja",
+                "［注：例です。］〔参考です。〕次の文です。最後です。",
+                "［注：例です。］〔参考です。〕次の文です。",
+            ),
+            ("zh", "〖附录。〗这里是说明。下一句。", "〖附录。〗这里是说明。"),
+        ]
+        for language, text, first_sentence in cases:
+            for lang in (None, language):
+                with self.subTest(text=text, language=lang):
+                    assert match_endofsentence(text, language=lang) == len(first_sentence)
+
     async def test_endofsentence_cjk_with_lookahead(self):
         """Test sentence detection for CJK text with lookahead characters.
 

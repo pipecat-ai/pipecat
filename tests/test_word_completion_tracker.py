@@ -1421,7 +1421,7 @@ class TestWordCompletionTrackerMultiAttributeSsmlTag(unittest.TestCase):
 class TestWordCompletionTrackerRemainingText(unittest.TestCase):
     """Tests for get_remaining_tts_text() and get_remaining_llm_text().
 
-    These methods expose the unspoken suffix of tts_text / llm_text so that
+    These methods expose what tts_text has left to speak and llm_text left to record so that
     _force_complete_spoken_slots() can emit a TTSTextFrame for any words that the
     TTS provider dropped without sending a word-timestamp event.
     """
@@ -1547,8 +1547,9 @@ class TestWordCompletionTrackerAccumulatedText(unittest.TestCase):
     """Tests for get_accumulated_tts_text() and get_accumulated_llm_text().
 
     These methods return the prefix of tts_text / llm_text that has already been
-    consumed by word-timestamp events — the complement of get_remaining_tts_text()
-    and get_remaining_llm_text() which return the unspoken suffix.
+    consumed by word-timestamp events. The tts_text prefix is the complement of
+    get_remaining_tts_text(); a mark the last word took is in neither LLM accessor
+    until the provider reports it.
     """
 
     # ------------------------------------------------------------------ #
@@ -1764,7 +1765,7 @@ class TestUserFacingTextStrayAngleBracket(unittest.TestCase):
 
 class TestWordBelongsHereLiteralAngleBracketWord(unittest.TestCase):
     """End-to-end companion to
-    TestClassifyHopLiteralMatchHandlesStrayAngleBracket (test_text_segment_map.py):
+    TestLiteralAngleBracketWord (test_text_segment_map.py):
     a literal '<3' arriving as its own word-timestamp token, mid-stream, is
     recognized by literal matching and consumed normally -- not rejected as
     an unrecognized word, and not force-completing the frame.
@@ -2034,18 +2035,21 @@ class TestWordCompletionTrackerWithTransforms(unittest.TestCase):
         for word in words:
             tracker.add_word_and_check_complete(word)
 
-    # --- segment map construction ---
+    # --- tracking through the transform ---
 
-    def test_segment_map_built_when_alnum_differs(self):
-        """Segment map is created when tts_text and user_facing_text differ in alnum content."""
-        self.assertIsNotNone(self._tracker()._segment_map)
+    def test_transformed_text_is_tracked_to_the_end(self):
+        """Every word of a text whose alnum content differs from the TTS text is tracked."""
+        tracker = self._tracker()
+        self._advance(tracker, *_BILLING_WORDS)
+        self.assertTrue(tracker.is_complete)
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), _BILLING_UF)
 
-    def test_segment_map_always_built(self):
-        """A segment map is always built, regardless of whether alnum sequences differ."""
-        from pipecat.utils.context.text_segment_map import TextSegmentMap
-
+    def test_untransformed_text_is_tracked_word_by_word(self):
+        """Without a transform the user-facing cursor follows each word."""
         tracker = WordCompletionTracker("hello world")
-        self.assertIsInstance(tracker._segment_map, TextSegmentMap)
+        tracker.add_word_and_check_complete("hello")
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), "hello")
+        self.assertFalse(tracker.suppress_in_context())
 
     # --- suppress_in_context ---
 
@@ -2080,25 +2084,34 @@ class TestWordCompletionTrackerWithTransforms(unittest.TestCase):
         tracker.reset()
         self.assertFalse(tracker.suppress_in_context())
 
+    def test_suppress_false_when_force_completed_mid_segment(self):
+        """A frame ended inside the segment records the segment with the rest."""
+        tracker = self._tracker(llm_text=_BILLING_UF)
+        self._advance(tracker, "Your", "balance", "is", "five")
+        self.assertTrue(tracker.add_word_and_check_complete("Thanks"))
+        self.assertEqual(tracker.get_llm_consumed(), "$5, due on 3/15. Call us at 555-1234.")
+        self.assertFalse(tracker.suppress_in_context())
+
     # --- user-facing cursor alignment ---
 
     def test_user_facing_pos_held_during_transformed_segment(self):
-        """user_facing_pos must not advance while 'five' is in the transformed segment."""
+        """The user-facing cursor must not advance while 'five' is in the transformed segment."""
         tracker = self._tracker()
         self._advance(tracker, "Your", "balance", "is")
-        pos_after_seg1 = tracker._user_facing_pos
+        accumulated_after_seg1 = tracker.get_accumulated_user_facing_text()
         tracker.add_word_and_check_complete("five")
-        self.assertEqual(tracker._user_facing_pos, pos_after_seg1)
+        self.assertEqual(tracker.get_accumulated_user_facing_text(), accumulated_after_seg1)
 
     def test_user_facing_pos_jumps_when_segment_completes(self):
-        """user_facing_pos jumps to end of '$5,' after 'dollars,' is processed."""
+        """The user-facing cursor jumps to the end of '$5,' after 'dollars,' is processed."""
         tracker = self._tracker()
         self._advance(tracker, "Your", "balance", "is", "five")
-        pos_before = tracker._user_facing_pos
+        pos_before = len(tracker.get_accumulated_user_facing_text())
         tracker.add_word_and_check_complete("dollars,")
+        pos_after = len(tracker.get_accumulated_user_facing_text())
         expected = _BILLING_UF.index("$5,") + len("$5,")  # 16 + 3 = 19
-        self.assertEqual(tracker._user_facing_pos, expected)
-        self.assertGreater(tracker._user_facing_pos, pos_before)
+        self.assertEqual(pos_after, expected)
+        self.assertGreater(pos_after, pos_before)
 
     def test_accumulated_user_facing_after_transform_segment(self):
         """get_accumulated_user_facing_text() equals 'Your balance is $5,' after 'dollars,'."""
@@ -2990,7 +3003,9 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
 
     ``advance_by_alnums`` pulls trailing punctuation along with the word before it,
     so by the time the mark's own event arrives the llm cursor is already past it.
-    Both cursors have to stay in step, and the unspoken tail has to keep the mark.
+    Both cursors have to stay in step. Until the mark is reported, the text left to
+    speak keeps it, while the LLM text left to record does not: the word before it
+    already recorded it.
     """
 
     def test_mark_alone_leaves_the_two_remainders_in_step(self):
@@ -3011,18 +3026,19 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
         self.assertEqual(tracker.get_remaining_tts_text(), "and more text")
         self.assertEqual(tracker.get_remaining_llm_text(), "and more text")
 
-    def test_a_mark_not_yet_reported_stays_in_the_remainder(self):
-        """Ending the frame before the mark arrives: it is still unspoken.
+    def test_a_mark_not_yet_reported_is_left_to_speak_but_not_to_record(self):
+        """Ending the frame before the mark arrives: it is unspoken, but recorded.
 
-        Nothing has reported the mark, so it belongs to the text left to say, even
-        though the context already has it with ``done``.
+        Nothing has reported the mark, so it belongs to the text left to say. The
+        word before it already put it in the conversation context, so the LLM text
+        a caller ending the frame early records must not repeat it.
         """
         text = "It is done. Next sentence here."
         tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
         for word in ("It", "is", "done"):
             tracker.add_word_and_check_complete(word)
         self.assertEqual(tracker.get_remaining_tts_text(), ". Next sentence here.")
-        self.assertEqual(tracker.get_remaining_llm_text(), ". Next sentence here.")
+        self.assertEqual(tracker.get_remaining_llm_text(), "Next sentence here.")
 
     def test_a_mark_the_provider_spoke_is_not_owed_back(self):
         """The usual case: the mark arrives inside its word, so nothing is outstanding.
@@ -3037,7 +3053,15 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
         self.assertEqual(tracker.get_accumulated_llm_text(), "It is done.")
         self.assertEqual(tracker.get_remaining_llm_text(), "Next sentence here.")
 
-    def test_cjk_marks_reported_alone_keep_the_remainders_in_step(self):
+    def test_nothing_left_to_record_once_the_last_word_took_the_mark(self):
+        """Text a transform added after the LLM's text leaves the LLM side spent."""
+        tracker = WordCompletionTracker(
+            "Done. Over to you.", llm_text="Done.", user_facing_text="Done."
+        )
+        tracker.add_word_and_check_complete("Done")
+        self.assertIsNone(tracker.get_remaining_llm_text())
+
+    def test_cjk_marks_reported_alone_keep_the_cursors_in_step(self):
         """The token shape Cartesia reports for Japanese.
 
         One entry per character, so every mark arrives on its own, and the service
@@ -3062,7 +3086,7 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
         ):
             tracker.add_word_and_check_complete(word)
         self.assertEqual(tracker.get_remaining_tts_text(), "、ゼロ")
-        self.assertEqual(tracker.get_remaining_llm_text(), "、ゼロ")
+        self.assertEqual(tracker.get_remaining_llm_text(), "ゼロ")
         self.assertEqual(
             tracker.get_accumulated_llm_text(),
             "確認いたします…ゼロ、きゅう",
@@ -3071,64 +3095,16 @@ class TestPunctuationReportedOnItsOwn(unittest.TestCase):
     def test_cjk_frame_ended_before_the_mark_is_reported(self):
         """The provider stops reporting mid-turn, one character short of the mark.
 
-        The mark travelled with the character before it, so it is owed back to the
-        text left to say.
+        The mark travelled with the character before it, which recorded it, so the
+        text left to speak still holds the mark and the LLM text left to record
+        starts after it.
         """
         text = "確認いたします…ゼロ、いち"
         tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
         for word in ("確", "認", "い", "た", "し", "ま", "す"):
             tracker.add_word_and_check_complete(word)
         self.assertEqual(tracker.get_remaining_tts_text(), "…ゼロ、いち")
-        self.assertEqual(tracker.get_remaining_llm_text(), "…ゼロ、いち")
-
-
-class TestEndingAFrameEarly(unittest.TestCase):
-    """The LLM text a frame ended early records: from the attributed cursor on."""
-
-    def _end(self, tracker, how):
-        if how == "taken":
-            tracker.take_remaining_as_spoken()
-        else:
-            self.assertTrue(tracker.add_word_and_check_complete("Thanks"))
-
-    def test_a_mark_the_last_word_took_is_not_recorded_again(self):
-        """The mark is still left to say, but the context already has it."""
-        text = "Yeah, I can help."
-        for how in ("taken", "foreign word"):
-            with self.subTest(how=how):
-                tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
-                tracker.add_word_and_check_complete("Yeah")
-                self.assertEqual(tracker.get_llm_consumed(), "Yeah,")
-                self.assertEqual(tracker.get_remaining_llm_text(), ", I can help.")
-                self._end(tracker, how)
-                self.assertEqual(tracker.get_llm_consumed(), "I can help.")
-                self.assertFalse(tracker.suppress_in_context())
-
-    def test_a_frame_ended_inside_a_rewrite_records_the_whole_span(self):
-        for how in ("taken", "foreign word"):
-            with self.subTest(how=how):
-                tracker = WordCompletionTracker(
-                    "Your total is five dollars",
-                    llm_text="Your total is $5",
-                    user_facing_text="Your total is $5",
-                )
-                for word in ("Your", "total", "is", "five"):
-                    tracker.add_word_and_check_complete(word)
-                self.assertTrue(tracker.suppress_in_context())
-                self._end(tracker, how)
-                self.assertEqual(tracker.get_llm_consumed(), "$5")
-                self.assertFalse(tracker.suppress_in_context())
-
-    def test_nothing_left_to_record(self):
-        for how in ("taken", "foreign word"):
-            with self.subTest(how=how):
-                tracker = WordCompletionTracker(
-                    "Okay. Bye.", llm_text="Okay.", user_facing_text="Okay."
-                )
-                tracker.add_word_and_check_complete("Okay.")
-                self._end(tracker, how)
-                self.assertIsNone(tracker.get_llm_consumed())
-                self.assertTrue(tracker.suppress_in_context())
+        self.assertEqual(tracker.get_remaining_llm_text(), "ゼロ、いち")
 
 
 class TestWordCompletionTrackerMarkdownTokens(unittest.TestCase):

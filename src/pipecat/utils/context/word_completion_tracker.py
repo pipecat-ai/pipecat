@@ -115,8 +115,8 @@ class WordCompletionTracker:
         self._overflow_word: str | None = None  # the next frame's share
         self._llm_consumed: str | None = None  # LLM text the word stands for
 
-        # Set by take_remaining_as_spoken. The map is never advanced there, so its
-        # own is_complete would keep saying False; this flag is the answer instead.
+        # Set by _force_complete. The map is never advanced there, so its own
+        # is_complete would keep saying False; this flag is the answer instead.
         self._force_completed = False
 
         self._segment_map = TextSegmentMap(
@@ -224,8 +224,15 @@ class WordCompletionTracker:
         Returns:
             Always True -- the frame is finished.
         """
-        self._frame_word = self._tts_text[self._segment_map.raw_pos :]
-        self.take_remaining_as_spoken()
+        # The service's <...> markup is never spoken, so it isn't emitted either.
+        self._frame_word = strip_complete_markup(self._tts_text[self._segment_map.raw_pos :])
+        self._user_facing_pos = len(self._user_facing_text)
+        if self._llm_text is not None:
+            # The whole remainder is this frame's by definition, tags included.
+            self._llm_consumed = self._llm_text[self._llm_pos :]
+            self._llm_pos = len(self._llm_text)
+            self._llm_spoken_pos = len(self._llm_text)
+        self._force_completed = True
         self._overflow_word = word
         return True
 
@@ -233,16 +240,11 @@ class WordCompletionTracker:
         """Move the cursors to the end, for a caller that emits the remainder itself.
 
         The accumulated and remaining views then agree with the text that went out.
-        The frame is force-completed, and :meth:`get_llm_consumed` returns the LLM
-        text from the attributed cursor on, so a mark a word already took is not
-        recorded twice.
         """
         self._user_facing_pos = len(self._user_facing_text)
         if self._llm_text is not None:
-            self._llm_consumed = self._llm_text[self._llm_pos :]
             self._llm_pos = len(self._llm_text)
             self._llm_spoken_pos = len(self._llm_text)
-        self._force_completed = True
 
     def _record_llm_span(self, word: str, llm_pos_before: int, spoken_before: int) -> None:
         """Record which part of ``llm_text`` the word just added stands for.
@@ -315,8 +317,8 @@ class WordCompletionTracker:
 
         - **One step inside a rewritten span.** ``"$42.50"`` is spoken as five
           words, none of which the transcript should contain; the word that
-          finishes the span carries ``"$42.50"`` for all of them, as does the
-          remainder of a frame force-completed partway through it.
+          finishes the span carries ``"$42.50"`` for all of them. A frame
+          force-completed inside the span is finished too, and carries it.
         - **A word with no span of its own.** A provider reporting ``","`` on
           its own, after ``"Yeah"`` took the comma into its span, has nothing
           left to record. The context falls back to the spoken text when a word
@@ -327,7 +329,7 @@ class WordCompletionTracker:
         there are no spans at all, so nothing is suppressed and every word is
         recorded from its spoken text as usual.
         """
-        return (self._segment_map.in_transformed_segment and not self._force_completed) or (
+        return (not self._force_completed and self._segment_map.in_transformed_segment) or (
             self._llm_text is not None and not (self._llm_consumed or "").strip()
         )
 
@@ -435,12 +437,14 @@ class WordCompletionTracker:
         return remaining.strip() if strip else remaining
 
     def get_remaining_llm_text(self, strip: bool = True) -> str | None:
-        """Return what this frame still has left to speak, as the LLM wrote it.
+        """Return what this frame still has left to record, as the LLM wrote it.
 
         The companion to :meth:`get_remaining_tts_text` when ending a frame
-        early: that supplies the text to emit, this the text left to say (what
-        is recorded comes from :meth:`take_remaining_as_spoken`). None without
-        an ``llm_text``, or when nothing but whitespace is left.
+        early: that supplies the text to emit, this the text to record. It
+        starts past the text already credited to words, so a mark the last word
+        took is not recorded again, even before the provider reports it; until
+        then that mark is in neither this nor :meth:`get_accumulated_llm_text`. None
+        without an ``llm_text``, or when nothing but whitespace is left.
 
         Args:
             strip: Whether to trim surrounding whitespace. Pass False to keep the
@@ -448,7 +452,7 @@ class WordCompletionTracker:
         """
         if self._llm_text is None:
             return None
-        remaining = self._llm_text[self._llm_spoken_pos :]
+        remaining = self._llm_text[self._llm_pos :]
         if not remaining.strip():
             return None
         return remaining.strip() if strip else remaining

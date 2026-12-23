@@ -9,6 +9,7 @@ import unittest
 import warnings
 
 from pipecat.bus import (
+    AsyncQueueBus,
     BusAddWorkerMessage,
     BusCancelMessage,
     BusCancelWorkerMessage,
@@ -30,6 +31,27 @@ class StubTask(BaseWorker):
     async def _handle_worker_cancel(self, message):
         await super()._handle_worker_cancel(message)
         self._finished_event.set()
+
+
+class CaptureBus(AsyncQueueBus):
+    """A bus that records every message sent on it."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    async def send(self, message):
+        self.sent.append(message)
+        await super().send(message)
+
+
+async def add_root_and_child(runner: WorkerRunner):
+    """Add a root worker and its child, both registered with the runner."""
+    root = StubTask("root")
+    child = StubTask("child")
+    await root.add_workers(child, watch=False)
+    await runner.add_workers(root)
+    await runner.add_workers(child)
 
 
 class TestWorkerRunner(unittest.IsolatedAsyncioTestCase):
@@ -104,28 +126,14 @@ class TestWorkerRunner(unittest.IsolatedAsyncioTestCase):
 
     async def test_end_sends_end_task_message_to_root_tasks_only(self):
         """end() sends BusEndWorkerMessage only to root tasks (no parent)."""
-        runner = WorkerRunner(handle_sigint=False)
-        root = StubTask("root")
-        child = StubTask("child")
-        # Manually mark child as having root as parent
-        child._parent = root.name
-        await runner.add_workers(root)
-        await runner.add_workers(child)
-
-        sent = []
-        bus = runner.bus
-        original_send = bus.send
-
-        async def capture_send(message):
-            sent.append(message)
-            await original_send(message)
-
-        bus.send = capture_send
+        bus = CaptureBus()
+        runner = WorkerRunner(bus=bus, handle_sigint=False)
+        await add_root_and_child(runner)
 
         # Call end() directly — no need to run the full pipeline lifecycle
         await runner.end()
 
-        end_msgs = [m for m in sent if isinstance(m, BusEndWorkerMessage)]
+        end_msgs = [m for m in bus.sent if isinstance(m, BusEndWorkerMessage)]
         targets = {m.target for m in end_msgs}
         self.assertIn("root", targets)
         self.assertNotIn("child", targets)
@@ -133,31 +141,21 @@ class TestWorkerRunner(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_sends_cancel_task_message_to_root_tasks_only(self):
         """Cancelling reaches root tasks only, and carries the caller's reason.
 
-        ``cancel()`` signals shutdown; the messages go out as the runner
-        exits, which is why that step is driven here directly.
+        ``cancel()`` signals shutdown; the messages go out as the runner exits.
         """
-        runner = WorkerRunner(handle_sigint=False)
-        root = StubTask("root")
-        child = StubTask("child")
-        child._parent = root.name
-        await runner.add_workers(root)
-        await runner.add_workers(child)
+        bus = CaptureBus()
+        runner = WorkerRunner(bus=bus, handle_sigint=False)
+        await add_root_and_child(runner)
 
-        sent = []
-        bus = runner.bus
-        original_send = bus.send
+        @runner.event_handler("on_ready")
+        async def on_ready(runner):
+            await runner.cancel("stop now")
 
-        async def capture_send(message):
-            sent.append(message)
-            await original_send(message)
+        await asyncio.wait_for(runner.run(), timeout=5.0)
 
-        bus.send = capture_send
-
-        await runner.cancel("stop now")
-        # What ``run()`` does once the shutdown signal reaches it.
-        await runner._cancel_spawned_workers()
-
-        cancel_msgs = [m for m in sent if isinstance(m, BusCancelWorkerMessage)]
+        cancel_msgs = [
+            m for m in bus.sent if isinstance(m, BusCancelWorkerMessage) and m.source == runner.name
+        ]
         targets = {m.target for m in cancel_msgs}
         self.assertIn("root", targets)
         self.assertNotIn("child", targets)
