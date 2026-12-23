@@ -101,10 +101,8 @@ async def test_a_second_failure_holds_back_the_next_until_the_backoff_passes(clo
         assert run.error_messages == [
             f"Error connecting: {REFUSED}",
             f"Error connecting: {REFUSED}",
-            held_back(run, 1.0, 2),
-            held_back(run, 0.5, 2),
         ]
-        assert deferred(run) == [False, False, True, True]
+        assert deferred(run) == [False, False]
         assert connection.received == ["Turn 4."]
 
 
@@ -129,16 +127,16 @@ async def test_handshakes_stop_after_the_maximum_failures_in_a_row(logs, clock, 
             (refused, True),
             (refused, True),
             (refused, True),
-            (held_back(run, 2.0, 3), True),
             (gave_up(run), False),
             (refused, False),
             (f"Error connecting: {service} not connecting: gave up after 4 failed attempts", False),
         ]
-        assert deferred(run) == [False, False, False, True, False, False, True]
+        assert deferred(run) == [False, False, False, False, False, True]
         assert run.connection_errors == [gave_up(run)]
         assert run.usable_changes == [False]
         assert logs.matching("not speaking") == [
-            f"{service}: service is no longer usable, not speaking [Turn 5.]"
+            f"{service}: service is no longer usable, not speaking [Turn 4.]",
+            f"{service}: service is no longer usable, not speaking [Turn 5.]",
         ]
 
 
@@ -159,11 +157,7 @@ async def test_a_retry_after_holds_back_the_next_handshake(clock, server, retry_
         await connection.wait_received(1)
 
         assert server.handshake_times == [START, START + wait]
-        assert run.error_messages == [
-            f"Error connecting: {REFUSED}",
-            held_back(run, wait, 1),
-            held_back(run, 0.5, 1),
-        ]
+        assert run.error_messages == [f"Error connecting: {REFUSED}"]
         assert connection.received == ["Turn 3."]
 
 
@@ -255,10 +249,10 @@ async def test_disconnecting_and_connecting_again_keeps_the_count(clock, server)
 
 
 @pytest.mark.asyncio
-async def test_connect_held_back_lets_a_service_skip_connecting_quietly(clock, server):
-    """A service that checks first makes no handshake and reports nothing while held back."""
+async def test_text_sent_while_held_back_is_skipped_quietly(clock, server):
+    """Text makes no handshake and reports nothing while held back or after giving up."""
     server.refuse_every = Refusal()
-    async with running(server, tts(skip_when_held_back=True), clock) as run:
+    async with running(server, tts(), clock) as run:
         await run.send(TTSSpeakFrame("Turn 1."))
         await run.send(TTSSpeakFrame("Turn 2."))
         clock.advance(1)

@@ -351,8 +351,8 @@ class AssemblyAITTSService(WebsocketTTSService):
 
     async def _open_session(self):
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _close_session(self):
         if self._receive_task:
@@ -388,6 +388,8 @@ class AssemblyAITTSService(WebsocketTTSService):
             if self._websocket and self._websocket.state is State.OPEN:
                 return
 
+            # The last session may have ended without a disconnect to reset it.
+            self._reset_session_state()
             url = self._build_websocket_url()
             logger.debug(f"{self}: connecting to {url}")
             headers = {
@@ -735,16 +737,8 @@ class AssemblyAITTSService(WebsocketTTSService):
         Yields:
             Frame: None, as audio arrives via the WebSocket receive task.
         """
-        if self._reconnect_in_progress:
-            # The receive loop owns the connection until it reconnects.
-            yield ErrorFrame(error="AssemblyAI TTS is reconnecting; text not spoken")
-            yield TTSStoppedFrame(context_id=context_id)
-            return
-
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-            else:
+            if self._connection_open():
                 await self._renew_session_if_expiring()
 
             owner = self._requests.get(self._next_flush_id)
