@@ -41,6 +41,10 @@ def expand_numbers(
     quantities (e.g. ``"42"`` → ``"forty-two"``). Pass ``None`` to expand all
     numbers as words regardless of magnitude.
 
+    A number of three or more digits written with a leading zero is an identifier,
+    not a quantity, and is read digit-by-digit at any cutoff (``"0042"`` →
+    ``"0 0 4 2"``), so its zeros are kept.
+
     Decimals are read as the whole part followed by their fractional digits, one at a
     time, so every written digit is spoken (``"1.0"`` → ``"one point zero"``). A
     decimal written without its leading zero reads as if it had one (``".5"`` →
@@ -67,8 +71,12 @@ def expand_numbers(
         whole = int(whole_str)
         # Thousand separators mark a quantity ("5,000 people"), never an ID or a year.
         grouped = whole_str != match.group(1)
+        # Leading zeros on three or more digits mark an identifier ("PIN 0042", "007"):
+        # reading it as a quantity would drop the zeros. Two digits ("05") stay a
+        # quantity, since a day, month or hour is written that way.
+        identifier = len(whole_str) > 2 and whole_str.startswith("0") and not grouped
 
-        if digit_cutoff is not None and whole > digit_cutoff and not grouped:
+        if identifier or (digit_cutoff is not None and whole > digit_cutoff and not grouped):
             result = " ".join(whole_str)
             if frac_str:
                 result += " point " + " ".join(frac_str)
