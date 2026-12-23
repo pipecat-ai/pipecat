@@ -385,7 +385,13 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         self._reset_audio_buffer()
-        if (self._bot_speaking or self._tts_started) and self._client:
+        # _disconnecting stays set until the base class reconnects, which it does
+        # only for a settled connection.
+        if (
+            (self._bot_speaking or self._tts_started)
+            and self._client
+            and self._connection_settled()
+        ):
             logger.debug(
                 f"{self}: interruption detected, sending input_text.done and waiting for speech.completed"
             )

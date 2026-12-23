@@ -2862,9 +2862,18 @@ class InterruptibleTTSService(WebsocketTTSService):
         self._bot_speaking = False
         self._tts_started = False
         await super()._handle_interruption(frame, direction)
-        if should_reconnect and not keep_connection:
+        if should_reconnect and not keep_connection and self._connection_settled():
             await self._disconnect()
             await self._connect()
+
+    def _connection_settled(self) -> bool:
+        """Whether the connection is open and not being reconnected.
+
+        Only a settled connection can still deliver audio of an interrupted
+        turn. Otherwise the receive loop, or the next text, opens a new one, and
+        an interruption that connected as well would replace it.
+        """
+        return self._connection_open() and not self._reconnect_in_progress
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         """Push a frame downstream with TTS-specific handling.
