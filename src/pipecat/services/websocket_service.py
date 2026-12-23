@@ -7,6 +7,7 @@
 """Base websocket service with automatic reconnection and error handling."""
 
 import asyncio
+import random
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -100,6 +101,12 @@ WS_CLOSE_TIMEOUT = 2.0
 # once the peer has stopped taking data and the write buffers are full, so on a
 # working connection it returns immediately.
 WS_SEND_TIMEOUT = 5.0
+
+# Ceiling, in seconds, on opening a connection while reconnecting, from DNS lookup
+# to the end of the websocket handshake. A stalled network costs each attempt this
+# much, and a live conversation is silent meanwhile. A first connection gets the
+# longer websockets default, since its server may still be starting up.
+WS_RECONNECT_OPEN_TIMEOUT = 5.0
 
 
 class _BoundedConnection(ClientConnection):
@@ -209,15 +216,16 @@ class WebsocketService(ABC):
     failures count toward the same limit.
     """
 
-    # Failed handshakes in a row after which the service stops connecting.
-    _connect_max_failures = 4
+    # Failed handshakes in a row after which the service stops connecting: a
+    # first connect, then the five attempts to reconnect.
+    _connect_max_failures = 6
     # The longest wait, in seconds, a refused handshake's ``Retry-After`` gets.
     _connect_max_retry_after = 30.0
 
     def __init__(
         self,
         *,
-        reconnect_backoff_min_wait: float = 4.0,
+        reconnect_backoff_min_wait: float = 0.5,
         reconnect_backoff_max_wait: float = 10.0,
         reconnect_on_error: bool = True,
         ws_close_timeout: float = WS_CLOSE_TIMEOUT,
@@ -227,8 +235,10 @@ class WebsocketService(ABC):
         """Initialize the websocket service.
 
         Args:
-            reconnect_backoff_min_wait: Minimum time, in seconds, to wait between
-                reconnection attempts.
+            reconnect_backoff_min_wait: Time, in seconds, to wait after the first
+                failed reconnection attempt. The wait doubles after each later
+                one, and up to half of it is added at random so that sessions
+                dropped together don't reconnect together.
             reconnect_backoff_max_wait: Maximum time, in seconds, to wait between
                 reconnection attempts.
             reconnect_on_error: Whether to automatically reconnect on connection errors.
@@ -317,9 +327,11 @@ class WebsocketService(ABC):
 
         Wraps :func:`websockets.asyncio.client.connect`, defaulting
         ``close_timeout`` to ``ws_close_timeout`` and bounding each send by
-        ``ws_send_timeout``. Pass ``close_timeout`` explicitly to override it
-        for a service whose peer needs different closing behavior. Failed
-        handshakes hold back the next ones, as the class describes.
+        ``ws_send_timeout``. A reconnect also defaults ``open_timeout`` to
+        ``WS_RECONNECT_OPEN_TIMEOUT``. Pass ``close_timeout`` or
+        ``open_timeout`` explicitly to override it for a service whose peer
+        needs something different. Failed handshakes hold back the next ones,
+        as the class describes.
 
         Args:
             uri: The websocket URI to connect to.
@@ -334,6 +346,8 @@ class WebsocketService(ABC):
         """
         self._check_connect_allowed()
         kwargs.setdefault("close_timeout", self._ws_close_timeout)
+        if self._reconnect_in_progress:
+            kwargs.setdefault("open_timeout", WS_RECONNECT_OPEN_TIMEOUT)
         kwargs.setdefault("create_connection", _BoundedConnection)
         try:
             websocket = await websocket_connect(uri, **kwargs)
@@ -383,6 +397,15 @@ class WebsocketService(ABC):
                 f"{self._handshake_failures} failed attempts"
             )
 
+    def _reconnect_backoff(self, failures: int) -> float:
+        """The seconds to wait after ``failures`` failed attempts, before any jitter."""
+        return exponential_backoff_time(
+            failures,
+            min_wait=self._reconnect_backoff_min_wait,
+            max_wait=self._reconnect_backoff_max_wait,
+            multiplier=self._reconnect_backoff_min_wait,
+        )
+
     async def _record_connect_failure(self, error: Exception):
         """Count a failed handshake, then hold the next one back or give up.
 
@@ -400,11 +423,7 @@ class WebsocketService(ABC):
         if self._handshake_failures == 1:
             wait = 0.0
         else:
-            wait = exponential_backoff_time(
-                self._handshake_failures - 1,
-                min_wait=self._reconnect_backoff_min_wait,
-                max_wait=self._reconnect_backoff_max_wait,
-            )
+            wait = self._reconnect_backoff(self._handshake_failures - 1)
         retry_after = _retry_after(error)
         if retry_after is not None:
             wait = max(wait, min(retry_after, self._connect_max_retry_after))
@@ -465,7 +484,7 @@ class WebsocketService(ABC):
 
     async def _try_reconnect(
         self,
-        max_retries: int = 3,
+        max_retries: int = 5,
         report_error: ReportErrorCallback | None = None,
     ) -> bool:
         # Prevent concurrent reconnection attempts
@@ -502,12 +521,10 @@ class WebsocketService(ABC):
                 if not self._is_service_usable:
                     logger.error(f"{self} abandoning reconnection: the service is no longer usable")
                     return False
-                wait_time = exponential_backoff_time(
-                    attempt,
-                    min_wait=self._reconnect_backoff_min_wait,
-                    max_wait=self._reconnect_backoff_max_wait,
-                )
-                await asyncio.sleep(wait_time)
+                if attempt < max_retries:
+                    # Sessions dropped by the same outage spread out their attempts.
+                    wait_time = self._reconnect_backoff(attempt) * random.uniform(1.0, 1.5)
+                    await asyncio.sleep(min(wait_time, self._reconnect_backoff_max_wait))
             msg = f"{self} failed to reconnect after {max_retries} attempts"
             if last_exception:
                 msg += f": {last_exception}"

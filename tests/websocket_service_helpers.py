@@ -69,7 +69,7 @@ SAMPLE_RATE = 16000
 START = 1000.0
 
 # Failed handshakes in a row after which a websocket service stops connecting.
-MAX_CONNECT_FAILURES = 4
+MAX_CONNECT_FAILURES = 6
 
 # The message an EchoSTTService fails to handle, raising the text after it.
 FAIL_PREFIX = "error:"
@@ -113,10 +113,12 @@ class FakeClock:
 
     Time moves only through ``advance()`` and ``run_until()``. The delay of
     every sleep and timeout the module asks for is recorded in ``sleeps`` and
-    ``timeouts``.
+    ``timeouts``. Every random number the module draws falls ``jitter`` of the
+    way into its range, from 0 to 1, so a backoff has no jitter by default.
     """
 
     def __init__(self):
+        self.jitter = 0.0
         self.now = START
         self.sleeps: list[float] = []
         self.timeouts: list[float] = []
@@ -124,6 +126,10 @@ class FakeClock:
 
     def monotonic(self) -> float:
         return self.now
+
+    def uniform(self, low: float, high: float) -> float:
+        """The module's ``random.uniform()``."""
+        return low + (high - low) * self.jitter
 
     async def sleep(self, delay: float, result=None):
         """The module's ``asyncio.sleep()``."""
@@ -190,6 +196,7 @@ class FakeClock:
         with (
             patch(f"{module}.time", ModuleTime(self)),
             patch(f"{module}.asyncio", ModuleAsyncio(self)),
+            patch(f"{module}.random.uniform", self.uniform),
         ):
             yield self
 

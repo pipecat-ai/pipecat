@@ -117,26 +117,28 @@ async def test_handshakes_stop_after_the_maximum_failures_in_a_row(logs, clock, 
         await run.send(TTSSpeakFrame("Turn 3."))
         clock.advance(2)
         await run.send(TTSSpeakFrame("Turn 4."))
+        clock.advance(4)
         await run.send(TTSSpeakFrame("Turn 5."))
+        clock.advance(8)
+        await run.send(TTSSpeakFrame("Turn 6."))
+        await run.send(TTSSpeakFrame("Turn 7."))
         await run.send(InterruptionFrame())
 
         service = run.service
         refused = f"Error connecting: {REFUSED}"
-        assert server.handshake_times == [START, START, START + 1, START + 3]
+        assert server.handshake_times == [START + s for s in (0, 0, 1, 3, 7, 15)]
         assert [(e.message, e.usable) for e in run.errors] == [
-            (refused, True),
-            (refused, True),
-            (refused, True),
+            *[(refused, True)] * 5,
             (gave_up(run), False),
             (refused, False),
-            (f"Error connecting: {service} not connecting: gave up after 4 failed attempts", False),
+            (f"Error connecting: {service} not connecting: gave up after 6 failed attempts", False),
         ]
-        assert deferred(run) == [False, False, False, False, False, True]
+        assert deferred(run) == [False] * 7 + [True]
         assert run.connection_errors == [gave_up(run)]
         assert run.usable_changes == [False]
         assert logs.matching("not speaking") == [
-            f"{service}: service is no longer usable, not speaking [Turn 4.]",
-            f"{service}: service is no longer usable, not speaking [Turn 5.]",
+            f"{service}: service is no longer usable, not speaking [Turn 6.]",
+            f"{service}: service is no longer usable, not speaking [Turn 7.]",
         ]
 
 
@@ -206,21 +208,25 @@ async def test_making_the_service_usable_again_starts_the_count_over(clock, serv
         await run.send(TTSSpeakFrame("Turn 2."))
         clock.advance(2)
         await run.send(TTSSpeakFrame("Turn 3."))
+        clock.advance(4)
+        await run.send(TTSSpeakFrame("Turn 4."))
+        clock.advance(8)
+        await run.send(TTSSpeakFrame("Turn 5."))
 
         server.refuse_every = None
         server.refuse(Refusal())
         await run.service.set_usable(True)
-        await run.send(TTSSpeakFrame("Turn 4."))
-        await run.send(TTSSpeakFrame("Turn 5."))
+        await run.send(TTSSpeakFrame("Turn 6."))
+        await run.send(TTSSpeakFrame("Turn 7."))
         connection = await server.connection(0)
         await connection.wait_received(1)
 
-        assert server.handshake_times == [START, START, START + 1, START + 3, START + 3, START + 3]
+        assert server.handshake_times == [START + s for s in (0, 0, 1, 3, 7, 15, 15, 15)]
         refused = f"Error connecting: {REFUSED}"
-        assert connection.received == ["Turn 5."]
+        assert connection.received == ["Turn 7."]
         assert run.usable_changes == [False, True]
-        assert run.error_messages == [refused, refused, refused, gave_up(run), refused, refused]
-        assert deferred(run) == [False] * 6
+        assert run.error_messages == [refused] * 5 + [gave_up(run), refused, refused]
+        assert deferred(run) == [False] * 8
 
 
 @pytest.mark.asyncio
@@ -234,13 +240,19 @@ async def test_disconnecting_and_connecting_again_keeps_the_count(clock, server)
         await run.send(TTSUpdateSettingsFrame(delta=TTSSettings(voice="v3")))
         clock.advance(2)
         await run.send(TTSUpdateSettingsFrame(delta=TTSSettings(voice="v4")))
+        clock.advance(4)
+        await run.send(TTSUpdateSettingsFrame(delta=TTSSettings(voice="v5")))
+        clock.advance(8)
+        await run.send(TTSUpdateSettingsFrame(delta=TTSSettings(voice="v6")))
 
         refused = f"Error connecting: {REFUSED}"
-        assert server.handshake_times == [START, START, START + 1, START + 3]
+        assert server.handshake_times == [START + s for s in (0, 0, 1, 3, 7, 15)]
         assert run.error_messages == [
             refused,
             refused,
             held_back(run, 1.0, 2),
+            refused,
+            refused,
             refused,
             gave_up(run),
             refused,
@@ -259,18 +271,22 @@ async def test_text_sent_while_held_back_is_skipped_quietly(clock, server):
         await run.send(TTSSpeakFrame("Turn 3."))
         clock.advance(2)
         await run.send(TTSSpeakFrame("Turn 4."))
+        clock.advance(4)
+        await run.send(TTSSpeakFrame("Turn 5."))
+        clock.advance(8)
+        await run.send(TTSSpeakFrame("Turn 6."))
 
         server.refuse_every = None
         await run.service.set_usable(True)
-        await run.send(TTSSpeakFrame("Turn 5."))
+        await run.send(TTSSpeakFrame("Turn 7."))
         connection = await server.connection(0)
         await connection.wait_received(1)
 
         refused = f"Error connecting: {REFUSED}"
-        assert server.handshake_times == [START, START, START + 1, START + 3, START + 3]
-        assert run.error_messages == [refused, refused, refused, gave_up(run), refused]
-        assert deferred(run) == [False] * 5
-        assert connection.received == ["Turn 5."]
+        assert server.handshake_times == [START + s for s in (0, 0, 1, 3, 7, 15, 15)]
+        assert run.error_messages == [refused] * 5 + [gave_up(run), refused]
+        assert deferred(run) == [False] * 7
+        assert connection.received == ["Turn 7."]
 
 
 @pytest.mark.asyncio
@@ -279,23 +295,21 @@ async def test_receive_loop_reconnects_count_toward_the_limit(logs, clock, serve
     server.refuse_every = Refusal(503)
     make = lambda uri: EchoSTTService(uri, reconnect_backoff_min_wait=1.0)
     async with running(server, make, clock) as run:
-        await clock.run_until(lambda: len(run.connection_errors) == 4, "giving up")
+        await clock.run_until(lambda: len(run.connection_errors) == 6, "giving up")
 
         service = run.service
         attempt = lambda n: f"{service} reconnection attempt {n} failed: {REFUSED_503}"
-        assert server.handshake_times == [START, START, START + 1, START + 3]
+        assert server.handshake_times == [START + s for s in (0, 0, 1, 3, 7, 15)]
         assert [(e.message, e.usable) for e in run.errors] == [
             (f"Unable to connect: {REFUSED_503}", True),
-            (attempt(1), True),
-            (attempt(2), True),
+            *[(attempt(n), True) for n in range(1, 5)],
             (gave_up(run, REFUSED_503), False),
-            (attempt(3), False),
+            (attempt(5), False),
         ]
         assert run.connection_errors == [
-            attempt(1),
-            attempt(2),
+            *[attempt(n) for n in range(1, 5)],
             gave_up(run, REFUSED_503),
-            attempt(3),
+            attempt(5),
         ]
         assert logs.matching("abandoning reconnection") == [
             f"{service} abandoning reconnection: the service is no longer usable"
