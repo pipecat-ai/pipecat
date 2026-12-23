@@ -38,7 +38,10 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
       service to return a final transcript after VAD stop, adjusted by the
       VAD stop_secs. Short-circuited when the STT service emits a finalized
       transcript (TranscriptionFrame.finalized=True), since finalization
-      means STT has nothing more to send.
+      means STT has nothing more to send. When the only final in hand
+      predates the end of the resumed speech (see
+      ``_handle_vad_user_stopped_speaking``), the wait gets one extra STT
+      window past its expiry.
 
     Fallback: when a transcript arrives without a VAD stop event, the
     user_speech_timeout timer measures inactivity since the last transcript
@@ -221,24 +224,31 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
                     f"user_turn_stop_timeout parameter in the LLMUserAggregatorParams."
                 )
 
-        # user_speech_timeout is the policy floor and always runs. A prior
-        # fallback-mode run of the same timer is superseded here.
-        await self._restart_user_speech_timer()
-
         # A final that arrived while VAD reported speech, before the moment
         # the user actually stopped, belongs to speech the user had already
         # produced by then — it cannot cover speech that followed it. Demote
         # it so it does not short-circuit the STT safety net at this stop.
-        if (
+        # This runs before the timer-restart await so a fresh final arriving
+        # during that await is not cleared by the stale final's timestamp.
+        demoted = (
             self._finalized_while_speaking_at is not None
             and self._finalized_while_speaking_at < frame.timestamp - frame.stop_secs
-        ):
+        )
+        if demoted:
             self._transcript_finalized = False
+
+        # user_speech_timeout is the policy floor and always runs. A prior
+        # fallback-mode run of the same timer is superseded here.
+        await self._restart_user_speech_timer()
 
         # stt_timeout is a safety net. Short-circuit it if the transcript is
         # already finalized, or if the VAD stop_secs already covered it.
         self._stt_wait_done = False
         effective_stt_wait = max(0.0, self._stt_timeout - self._stop_secs)
+        if demoted:
+            # One extra STT window past the safety-net expiry: the resumed
+            # speech's final can legitimately arrive later than the p99.
+            effective_stt_wait += self._stt_timeout
         if self._transcript_finalized or effective_stt_wait <= 0:
             self._stt_wait_done = True
         else:

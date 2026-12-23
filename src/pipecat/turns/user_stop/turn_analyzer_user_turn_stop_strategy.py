@@ -45,6 +45,9 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
     received. Otherwise, an STT timeout is used as a fallback: the turn is
     released once ``ttfs_p99_latency`` has elapsed since the end of the user's
     speech (as reported by VAD, discounting its ``stop_secs`` silence window).
+    When the only final in hand predates the end of the resumed speech (see
+    ``_handle_vad_user_stopped_speaking``), that deadline is extended by one
+    extra STT window.
     """
 
     def __init__(
@@ -241,24 +244,29 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         # timer is armed.
         stt_deadline = frame.timestamp - frame.stop_secs + self._stt_timeout
 
+        # A final that arrived while VAD reported speech, before the moment
+        # the user actually stopped, belongs to speech the user had already
+        # produced by then — it cannot cover speech that followed it. Demote
+        # it so it does not release the turn at this stop; its text stays, so
+        # the STT safety-net timer can still release the turn if no newer
+        # transcript arrives. This runs before the analysis await so a fresh
+        # final arriving during inference (which leaves the stale timestamp
+        # untouched) is not cleared by the demotion. The demoted case gets
+        # one extra STT window on the deadline: the resumed speech's final
+        # can legitimately arrive later than the p99 from the end of speech.
+        if (
+            self._finalized_while_speaking_at is not None
+            and self._finalized_while_speaking_at < frame.timestamp - frame.stop_secs
+        ):
+            self._transcript_finalized = False
+            stt_deadline += self._stt_timeout
+
         state, prediction = await self._turn_analyzer.analyze_end_of_turn()
         await self._handle_prediction_result(prediction)
 
         # The user stopped speaking and the turn is complete, we now need to
         # wait for transcriptions.
         self._turn_complete = state == EndOfTurnState.COMPLETE
-
-        # A final that arrived while VAD reported speech, before the moment
-        # the user actually stopped, belongs to speech the user had already
-        # produced by then — it cannot cover speech that followed it. Demote
-        # it so it does not release the turn at this stop; its text stays, so
-        # the STT safety-net timer can still release the turn if no newer
-        # transcript arrives.
-        if (
-            self._finalized_while_speaking_at is not None
-            and self._finalized_while_speaking_at < frame.timestamp - frame.stop_secs
-        ):
-            self._transcript_finalized = False
 
         timeout = max(0, stt_deadline - time.time())
 
