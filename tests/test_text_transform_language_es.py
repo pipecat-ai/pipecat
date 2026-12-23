@@ -212,6 +212,9 @@ CASES = {
             "El veintiuno de diciembre de mil novecientos noventa y nueve",
         ),
         (Language.ES, "El 05/13/2023", "El 05/13/2023"),
+        # Panama and Puerto Rico put the month first.
+        (Language.ES_PA, "El 05/10/2023", "El diez de mayo de dos mil veintitrés"),
+        (Language.ES_PR, "El 05/10/2023", "El diez de mayo de dos mil veintitrés"),
         # Spain says the first of the month "uno", Latin America "primero".
         (Language.ES, "El 01/01/2000", "El uno de enero de dos mil"),
         (Language.ES_MX, "El 01/01/2000", "El primero de enero de dos mil"),

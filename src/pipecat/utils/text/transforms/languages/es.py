@@ -65,6 +65,9 @@ _PESO_REGIONS = frozenset(
     }
 )
 
+# Regions that write a numeric date month first ("05/10/2023" is May 10), as CLDR has them.
+_MONTH_FIRST_REGIONS = frozenset({Language.ES_PA, Language.ES_PR})
+
 # Spain says the first of the month "uno"; Latin America "primero".
 _LATIN_AMERICA = frozenset(
     {
@@ -252,6 +255,7 @@ class Spanish(SpokenLanguage):
             self.decimal, self.group, self.point = ",", ".", "coma"
         if region in _PESO_REGIONS:
             self.currency_symbols = {**CURRENCY_SYMBOLS, "$": Currency.PESO}
+        self.day_first = region not in _MONTH_FIRST_REGIONS
         self._first_day = "primero" if region in _LATIN_AMERICA else "uno"
 
     def is_sure(self, category: TransformCategory, context: Context) -> bool:
