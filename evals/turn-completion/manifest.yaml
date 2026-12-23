@@ -168,6 +168,11 @@ suite:
       data: {kwargs: {api_key: $CRUSOE_API_KEY}, model: openai/gpt-oss-120b, service: pipecat.services.crusoe.llm.CrusoeLLMService}
     scenarios: *all
   - bot: bot.py
+    name: deepgram/think-fast
+    runner_body:
+      data: {kwargs: {api_key: $DEEPGRAM_API_KEY}, model: think-fast, service: pipecat.services.deepgram.llm.DeepgramLLMService}
+    scenarios: *all
+  - bot: bot.py
     name: deepseek/deepseek-flash
     runner_body:
       data: {kwargs: {api_key: $DEEPSEEK_API_KEY}, model: deepseek-flash, service: pipecat.services.deepseek.llm.DeepSeekLLMService}
@@ -219,20 +224,20 @@ suite:
       data: {kwargs: {api_key: $NEBIUS_API_KEY}, model: nvidia/Nemotron-3_5-Lightning, service: pipecat.services.nebius.llm.NebiusLLMService, system_suffix: /no_think}
     scenarios: *all
   - bot: bot.py
-    name: novita/moonshotai/kimi-k2.5
+    name: novita/deepseek/deepseek-v4.1-flash
     runner_body:
-      data: {kwargs: {api_key: $NOVITA_API_KEY}, model: moonshotai/kimi-k2.5, service: pipecat.services.novita.llm.NovitaLLMService, tools: false}
-    scenarios: *no_tools
+      data: {kwargs: {api_key: $NOVITA_API_KEY}, model: deepseek/deepseek-v4.1-flash, service: pipecat.services.novita.llm.NovitaLLMService}
+    scenarios: *all
   - bot: bot.py
     name: novita/qwen/qwen3.8-flash
     runner_body:
       data: {developer_role: false, kwargs: {api_key: $NOVITA_API_KEY}, model: qwen/qwen3.8-flash, service: pipecat.services.novita.llm.NovitaLLMService, tools: false}
     scenarios: *no_tools
   - bot: bot.py
-    name: nvidia/nvidia/nemotron-3-super-120b-a12b
+    name: nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b
     concurrency: 2
     runner_body:
-      data: {kwargs: {api_key: $NVIDIA_API_KEY}, model: nvidia/nemotron-3-super-120b-a12b, service: pipecat.services.nvidia.llm.NvidiaLLMService, system_suffix: /no_think}
+      data: {kwargs: {api_key: $NVIDIA_API_KEY}, model: nvidia/nemotron-3.5-super-vl-120b-a12b, service: pipecat.services.nvidia.llm.NvidiaLLMService, system_suffix: /no_think}
     scenarios: *all
   - bot: bot.py
     name: nvidia/nvidia/nemotron-3.5-lightning-30b-a3b
@@ -285,11 +290,6 @@ suite:
     name: qwen/qwen-turbo
     runner_body:
       data: {kwargs: {api_key: $QWEN_API_KEY}, model: qwen-turbo, service: pipecat.services.qwen.llm.QwenLLMService}
-    scenarios: *all
-  - bot: bot.py
-    name: sambanova/Meta-Llama-3.3-70B-Instruct
-    runner_body:
-      data: {kwargs: {api_key: $SAMBANOVA_API_KEY}, model: Meta-Llama-3.3-70B-Instruct, service: pipecat.services.sambanova.llm.SambaNovaLLMService}
     scenarios: *all
   - bot: bot.py
     name: sambanova/gemma-4-31B-it

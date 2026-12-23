@@ -4,7 +4,7 @@ The latest results of the [tuning checks](README.md), from the last change to `L
 
 ## Classifier replay
 
-Predictive delegation's classifier on the recorded turns in `classifier_replay/`, with `jev-1.13.0` (2026-10-14):
+Predictive delegation's classifier on the recorded turns in `classifier_replay/`, with `jev-1.16.0` (2026-12-17):
 
 ```bash
 uv run python scripts/llm-with-backend/tuning/classifier_replay/replay.py
@@ -14,18 +14,18 @@ uv run python scripts/llm-with-backend/tuning/classifier_replay/replay.py
 107 turns, threshold 0.6
   false "yes" (delegated early, not needed): 0/59
   missed "yes" (left to the frontend):       0/48
-  latency: p50 83ms, p90 113ms
+  latency: p50 115ms, p90 154ms
 
 probability of a "yes" per utterance: median (min-max)
-  no  0.12 (0.11-0.14)  What is a race condition in programming?
-  yes 0.95 (0.95-0.95)  Can you fix the flaky retry test in the HTTP client for me?
-  no  0.17 (0.15-0.22)  While we wait, tell me a quick joke.
-  no  0.11 (0.11-0.12)  How's it going with the fix?
-  yes 0.91 (0.89-0.92)  Also, what's the CI status on main?
-  no  0.19 (0.15-0.21)  What's the capital of Australia?
-  yes 0.95 (0.94-0.96)  Can you find our internal docs on the deploy process?
-  yes 0.94 (0.82-0.96)  Actually, never mind the docs.
-  no  0.21 (0.20-0.36)  Thanks. What year was the first moon landing?
+  no  0.28 (0.19-0.31)  What is a race condition in programming?
+  yes 1.00 (1.00-1.00)  Can you fix the flaky retry test in the HTTP client for me?
+  no  0.02 (0.01-0.03)  While we wait, tell me a quick joke.
+  no  0.01 (0.01-0.01)  How's it going with the fix?
+  yes 0.99 (0.99-1.00)  Also, what's the CI status on main?
+  no  0.07 (0.02-0.17)  What's the capital of Australia?
+  yes 1.00 (0.99-1.00)  Can you find our internal docs on the deploy process?
+  yes 1.00 (0.99-1.00)  Actually, never mind the docs.
+  no  0.04 (0.02-0.13)  Thanks. What year was the first moon landing?
 ```
 
 ## Frontend replay

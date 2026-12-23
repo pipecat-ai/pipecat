@@ -12,6 +12,7 @@ and must keep working across a hub that bumps it.
 """
 
 import sqlite3
+import sys
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -205,6 +206,17 @@ class TestProjectVersion:
         assert project_pipecat_version(tmp_path) == "1.9.0"
 
 
+def _run_cli(monkeypatch, capsys) -> tuple[str, str]:
+    """Run ``pipecat --version`` through the console script; return its stdout and stderr."""
+    from pipecat.cli.main import run
+
+    monkeypatch.setattr(sys, "argv", ["pipecat", "--version"])
+    with pytest.raises(SystemExit):
+        run()
+    captured = capsys.readouterr()
+    return captured.out, captured.err
+
+
 class TestCliIntegration:
     """The notice is emitted by the console-script entry point.
 
@@ -212,32 +224,26 @@ class TestCliIntegration:
     bare `pipecat --help` eagerly, without invoking the callback at all.
     """
 
-    def test_warning_goes_to_stderr(self, tmp_path, capsys):
-        from pipecat.cli.main import _warn_about_stale_hub_index
-
+    def test_warning_goes_to_stderr(self, tmp_path, monkeypatch, capsys):
         _write_index(tmp_path, last_refresh_at=_ago(42))
-        _warn_about_stale_hub_index()
-        captured = capsys.readouterr()
-        assert "Context Hub" in captured.err
-        assert captured.out == ""
+        out, err = _run_cli(monkeypatch, capsys)
+        assert "Context Hub" in err
+        assert "Context Hub" not in out
 
-    def test_silent_without_an_index(self, capsys):
-        from pipecat.cli.main import _warn_about_stale_hub_index
-
-        _warn_about_stale_hub_index()
-        assert capsys.readouterr().err == ""
+    def test_silent_without_an_index(self, monkeypatch, capsys):
+        _, err = _run_cli(monkeypatch, capsys)
+        assert err == ""
 
     def test_a_failing_check_never_propagates(self, monkeypatch, capsys):
         """The notice must not be able to break a user's command."""
         import pipecat.cli.hub_status as hub_status
-        from pipecat.cli.main import _warn_about_stale_hub_index
 
         def _boom():
             raise RuntimeError("unexpected")
 
         monkeypatch.setattr(hub_status, "freshness_warning", _boom)
-        _warn_about_stale_hub_index()
-        assert capsys.readouterr().err == ""
+        _, err = _run_cli(monkeypatch, capsys)
+        assert err == ""
 
 
 class TestVersionMismatch:

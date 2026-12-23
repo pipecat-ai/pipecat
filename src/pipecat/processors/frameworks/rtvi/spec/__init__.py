@@ -330,6 +330,8 @@ MESSAGES: tuple[RTVIMessageSpec, ...] = (
             "arguments": {"city": "Lisbon"},
             "result": {"temperature": 21},
         },
+        details="The bot accepts it only for a call to a function it registered as a client"
+        " function, while that call is running; it ignores any other result.",
     ),
     _client(
         "raw-audio",
@@ -488,22 +490,26 @@ MESSAGES: tuple[RTVIMessageSpec, ...] = (
     ),
     _server(
         RTVI.UserAudioLevelMessage,
-        "How loud the user's audio is, from 0 (quiet) to 1 (loud), sent regularly while "
-        "the user's audio comes in.",
+        "How loud the user's audio is, from 0 (quiet) to 1 (loud), as the server's pipeline "
+        "receives it, sent regularly while the user's audio comes in.",
         {"value": 0.3},
         enabled_by="user_audio_level_enabled",
         details=(
-            "Sent every 0.15 seconds by default, the server's `audio_level_period_secs` setting."
+            "Sent every 0.15 seconds by default, the server's `audio_level_period_secs` setting. "
+            "The server measures the level, so it isn't the level a client measures on the "
+            "device, such as the one its transport reports for the microphone."
         ),
     ),
     _server(
         RTVI.BotAudioLevelMessage,
-        "How loud the bot's audio is, from 0 (quiet) to 1 (loud), sent regularly while "
-        "the bot speaks.",
+        "How loud the bot's audio is, from 0 (quiet) to 1 (loud), as the server's pipeline "
+        "produces it, sent regularly while the bot speaks.",
         {"value": 0.5},
         enabled_by="bot_audio_level_enabled",
         details=(
-            "Sent every 0.15 seconds by default, the server's `audio_level_period_secs` setting."
+            "Sent every 0.15 seconds by default, the server's `audio_level_period_secs` setting. "
+            "The server measures the level, so it isn't the level a client measures on the "
+            "device, such as the one its transport reports for the audio it plays."
         ),
     ),
     # -- Server to client: what the user said --
@@ -648,7 +654,9 @@ MESSAGES: tuple[RTVIMessageSpec, ...] = (
             "arguments": {"city": "Lisbon"},
         },
         details=_FUNCTION_CALL_REPORT_LEVELS
-        + " A client that runs the function itself answers with llm-function-call-result.",
+        + " A call to a function the client runs always carries its name and arguments,"
+        " whatever those settings say, and the client answers it with"
+        " llm-function-call-result.",
     ),
     _server(
         RTVI.LLMFunctionCallStoppedMessage,

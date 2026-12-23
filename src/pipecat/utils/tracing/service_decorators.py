@@ -1193,20 +1193,11 @@ def traced_gemini_live(operation: str) -> Callable:
                             tools = []
                             try:
                                 for tool in getattr(self, "_sent_tools", None) or []:
-                                    declarations = (
-                                        tool.get("function_declarations")
-                                        if isinstance(tool, dict)
-                                        else getattr(tool, "function_declarations", None)
-                                    )
-                                    tools.extend(declarations or [])
+                                    if isinstance(tool, dict):
+                                        tools.extend(tool.get("function_declarations") or [])
                                 if tools:
                                     operation_attrs["tools"] = tools
-                                    operation_attrs["tools_serialized"] = json.dumps(
-                                        tools,
-                                        default=lambda o: o.model_dump(
-                                            mode="json", exclude_none=True
-                                        ),
-                                    )
+                                    operation_attrs["tools_serialized"] = json.dumps(tools)
                             except Exception as e:
                                 logging.warning(f"Error serializing tools for tracing: {e}")
 

@@ -52,8 +52,8 @@ class GoogleImageGenSettings(ImageGenSettings):
         number_of_images: Number of images to generate per prompt.
         aspect_ratio: Aspect ratio of generated images, such as ``"1:1"`` or
             ``"16:9"``. ``None`` leaves the model's own default in place.
-        image_size: Resolution of generated images, one of ``"1K"``, ``"2K"``
-            or ``"4K"``. ``None`` leaves the model's own default in place.
+        image_size: Resolution of generated images, one of ``"1K"``, ``"2K"``,
+            ``"4K"`` or ``"8K"``. ``None`` leaves the model's own default in place.
             Supported sizes vary by model.
         negative_prompt: Text describing what not to include in generated images.
 
@@ -64,7 +64,7 @@ class GoogleImageGenSettings(ImageGenSettings):
 
     number_of_images: int | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     aspect_ratio: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    image_size: Literal["1K", "2K", "4K"] | str | None | NotGiven = field(
+    image_size: Literal["1K", "2K", "4K", "8K"] | str | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
     negative_prompt: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -94,13 +94,13 @@ class GoogleImageGenService(ImageGenService):
 
         Parameters:
             number_of_images: Number of images to generate (1-8). Defaults to 1.
-            model: Gemini image model to use. Defaults to "gemini-3.1-flash-image".
+            model: Gemini image model to use. Defaults to "gemini-nano-banana-3".
             negative_prompt: Ignored; Gemini image models do not accept a
                 negative prompt.
         """
 
         number_of_images: int = Field(default=1, ge=1, le=8)
-        model: str = Field(default="gemini-3.1-flash-image")
+        model: str = Field(default="gemini-nano-banana-3")
         negative_prompt: str | None = Field(default=None)
 
     def __init__(
@@ -129,7 +129,7 @@ class GoogleImageGenService(ImageGenService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="gemini-3.1-flash-image",
+            model="gemini-nano-banana-3",
             number_of_images=1,
             aspect_ratio="1:1",
             image_size=None,

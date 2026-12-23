@@ -20,6 +20,7 @@ from pipecat.audio.speech_segment_buffer import SpeechSegmentBuffer
 from pipecat.audio.utils import create_file_resampler, create_stream_resampler, pcm_to_wav
 from pipecat.frames.frames import (
     CancelFrame,
+    EagerTranscriptionFrame,
     EndFrame,
     ErrorFrame,
     Frame,
@@ -105,8 +106,9 @@ class STTService(AIService):
 
     ``text_transforms`` rewrite each transcript before the service pushes it,
     with the text type ``TranscriptionType.FINAL`` for a final transcript and
-    ``TranscriptionType.INTERIM`` for an interim one. Everything after the
-    service sees only the rewritten text, observers included, so a transform
+    ``TranscriptionType.INTERIM`` for an interim one. An eager transcript gets
+    ``TranscriptionType.FINAL`` too, as it predicts the final one. Everything after
+    the service sees only the rewritten text, observers included, so a transform
     can keep text such as a card number out of the context, the client and the
     logs. A transcription whose text a transform changed loses its ``result``,
     the provider's response with the text as heard.
@@ -814,7 +816,7 @@ class STTService(AIService):
             direction: The direction to push the frame.
         """
         if direction == FrameDirection.DOWNSTREAM and isinstance(
-            frame, (TranscriptionFrame, InterimTranscriptionFrame)
+            frame, (TranscriptionFrame, InterimTranscriptionFrame, EagerTranscriptionFrame)
         ):
             await self._transform_transcription(frame)
 
@@ -840,11 +842,13 @@ class STTService(AIService):
 
         await super().push_frame(frame, direction)
 
-    async def _transform_transcription(self, frame: TranscriptionFrame | InterimTranscriptionFrame):
+    async def _transform_transcription(
+        self, frame: TranscriptionFrame | InterimTranscriptionFrame | EagerTranscriptionFrame
+    ):
         """Rewrite a transcription's text with the text transforms that apply to it."""
         if not self._text_transforms:
             return
-        if isinstance(frame, TranscriptionFrame):
+        if isinstance(frame, (TranscriptionFrame, EagerTranscriptionFrame)):
             text_type = TranscriptionType.FINAL
         else:
             text_type = TranscriptionType.INTERIM
@@ -1274,8 +1278,25 @@ class SegmentedSTTService(STTService):
         self._speech_buffer.start()
         self._segment_count += 1
 
+    async def _handle_stt_mute(self, frame: STTMuteFrame):
+        """Mute or unmute transcription, dropping the audio kept from before speech."""
+        await super()._handle_stt_mute(frame)
+        # Outside a segment, the buffer holds the audio from before speech, which
+        # would open the next segment: a turn spoken entirely while muted would
+        # still be transcribed. A segment already under way keeps what was said
+        # before the mute.
+        if frame.mute and not self._speech_buffer.speaking:
+            self._speech_buffer.stop()
+
     async def _handle_user_stopped_speaking(self, frame: VADUserStoppedSpeakingFrame):
         segment = self._speech_buffer.stop()
+
+        # No audio was kept, e.g. the whole turn was spoken while muted. The
+        # trailing silence alone is nothing to transcribe, and with no segment
+        # queued for this turn, the one before it is still the latest.
+        if not segment:
+            self._segment_count -= 1
+            return
 
         # A service that can no longer work can't transcribe this segment.
         if not self.is_usable:
@@ -1359,12 +1380,16 @@ class SegmentedSTTService(STTService):
         Continuously buffers audio, growing the buffer while user is speaking and
         maintaining a small buffer when not speaking to account for VAD delay.
 
-        If the frame has a user_id, it is stored for later use in transcription.
+        If the service is muted, the frame is dropped. If the frame has a
+        user_id, it is stored for later use in transcription.
 
         Args:
             frame: The audio frame to process.
             direction: The direction of frame processing.
         """
+        if self._muted:
+            return
+
         # UserAudioRawFrame contains a user_id (e.g. Daily, Livekit)
         if isinstance(frame, UserAudioRawFrame):
             self._user_id = frame.user_id

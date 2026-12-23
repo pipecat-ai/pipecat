@@ -1,0 +1,1 @@
+- `GeminiTTSService` now documents January 30, 2027 as the date the Gemini API shuts `gemini-3.1-flash-tts-preview` down, the date Google now publishes.
