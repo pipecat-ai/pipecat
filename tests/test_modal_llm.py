@@ -6,13 +6,18 @@
 
 """Unit tests for Modal LLM service."""
 
+import json
 from unittest.mock import patch
 
 import pytest
-from openai.types import CompletionUsage
 
+from pipecat.frames.frames import LLMContextFrame, MetricsFrame
+from pipecat.metrics.metrics import LLMUsageMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.modal.llm import ModalLLMService
+from pipecat.tests.utils import run_test
+from tests.openai_http_helpers import answered_by, http
 
 MODEL = "my-endpoint.us-west.modal.direct"
 MODAL_ENV_VARS = (
@@ -210,25 +215,58 @@ def test_default_headers_override_the_affinity_key(service_factory):
     assert mock_create_client.call_args.kwargs["default_headers"] == headers
 
 
-def test_reasoning_tokens_read_from_top_level_usage(service_factory):
+async def _reported_usage(**usage):
+    """The token usage a service reports for a completion that Modal answers with `usage`."""
+
+    def handler(request):
+        chunk = {
+            "id": "1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": MODEL,
+            "choices": [],
+            "usage": usage,
+        }
+        return http.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    with answered_by("pipecat.services.openai.base_llm", handler):
+        service = ModalLLMService(api_key="test-key", settings=_settings(model=MODEL))
+
+    context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
+    down_frames, _ = await run_test(
+        service,
+        frames_to_send=[LLMContextFrame(context)],
+        pipeline_params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+    )
+    (tokens,) = [
+        data.value
+        for frame in down_frames
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, LLMUsageMetricsData)
+    ]
+    return tokens
+
+
+@pytest.mark.asyncio
+async def test_reasoning_tokens_read_from_top_level_usage():
     """Modal reports reasoning as a top-level usage field, which the service reads."""
-    service, _ = service_factory(api_key="test-key", settings=_settings(model=MODEL))
-    usage = CompletionUsage(
+    tokens = await _reported_usage(
         completion_tokens=45, prompt_tokens=24, total_tokens=69, reasoning_tokens=43
     )
-
-    tokens = service._token_usage(usage)
 
     assert tokens.reasoning_tokens == 43
     assert tokens.completion_tokens == 45
 
 
-def test_reasoning_tokens_unreported_when_absent(service_factory):
+@pytest.mark.asyncio
+async def test_reasoning_tokens_unreported_when_absent():
     """Usage without the field reads as not reported rather than zero."""
-    service, _ = service_factory(api_key="test-key", settings=_settings(model=MODEL))
-    usage = CompletionUsage(completion_tokens=2, prompt_tokens=24, total_tokens=26)
-
-    tokens = service._token_usage(usage)
+    tokens = await _reported_usage(completion_tokens=2, prompt_tokens=24, total_tokens=26)
 
     assert tokens.reasoning_tokens is None
 

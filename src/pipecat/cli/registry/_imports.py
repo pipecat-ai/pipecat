@@ -50,6 +50,7 @@ IMPORTS = {
     "google_stt": ["from pipecat.services.google.stt import GoogleSTTService"],
     "gradium_stt": ["from pipecat.services.gradium.stt import GradiumSTTService"],
     "groq_stt": ["from pipecat.services.groq.stt import GroqSTTService"],
+    "inworld_stt": ["from pipecat.services.inworld.stt import InworldSTTService"],
     "meta_stt": ["from pipecat.services.meta.stt import MetaSTTService"],
     "mistral_stt": ["from pipecat.services.mistral.stt import MistralSTTService"],
     "nvidia_stt": ["from pipecat.services.nvidia.stt import NvidiaSTTService"],
@@ -60,6 +61,7 @@ IMPORTS = {
     "openai_realtime_stt": ["from pipecat.services.openai.stt import OpenAIRealtimeSTTService"],
     "rime_stt": ["from pipecat.services.rime.stt import RimeSTTService"],
     "sarvam_stt": ["from pipecat.services.sarvam.stt import SarvamSTTService"],
+    "plivo_stt": ["from pipecat.services.plivo.stt import PlivoSTTService"],
     "sarvam_realtime_stt": ["from pipecat.services.sarvam.stt import SarvamRealtimeSTTService"],
     "smallest_stt": ["from pipecat.services.smallest.stt import SmallestSTTService"],
     "soniox_stt": ["from pipecat.services.soniox.stt import SonioxSTTService"],
@@ -175,6 +177,7 @@ IMPORTS = {
     "inworld_realtime": [
         "from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService"
     ],
+    "meta_realtime": ["from pipecat.services.meta.realtime.llm import MetaRealtimeLLMService"],
     "xai_realtime": [
         "from pipecat.services.xai.realtime.events import SessionProperties",
         "from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService",
@@ -185,6 +188,9 @@ IMPORTS = {
     ],
     "openai_live_realtime": ["from pipecat.services.openai.live.llm import OpenAILiveLLMService"],
     "rime_realtime": ["from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService"],
+    "soniox_omnio_realtime": [
+        "from pipecat.services.soniox.omnio.llm import SonioxOmnioLLMService"
+    ],
     "zoom_ai_realtime": [
         "from pipecat.services.zoom_ai.realtime.llm import ZoomAIRealtimeLLMService"
     ],

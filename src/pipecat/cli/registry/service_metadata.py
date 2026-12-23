@@ -109,6 +109,10 @@ EXCLUDED_SERVICES: dict[str, str] = {
         "Hears the user but replies with text, so it needs a TTS service and no STT; "
         "neither the cascade nor the realtime bot template fits that."
     ),
+    "GradiumMultiSpeakerTTSService": (
+        "Voices several characters from one LLM response, which needs a prompt "
+        "written for them; the bot templates write a single-voice assistant."
+    ),
 }
 
 
@@ -179,28 +183,28 @@ class ServiceRegistry:
             # Bots build transports with create_transport(), which needs no transport
             # imports; only the hand-built Daily flows import Daily classes.
             client_package="@pipecat-ai/daily-transport",
-            client_package_version="^1.6.9",
+            client_package_version="^1.9.0",
         ),
         ServiceDefinition(
             value="livekit",
             label="LiveKit (WebRTC)",
             package="pipecat-ai[livekit]",
             client_package="@pipecat-ai/livekit-transport",
-            client_package_version="^1.0.0",
+            client_package_version="^1.2.1",
         ),
         ServiceDefinition(
             value="smallwebrtc",
             label="SmallWebRTC",
             package="pipecat-ai[webrtc]",
             client_package="@pipecat-ai/small-webrtc-transport",
-            client_package_version="^1.10.8",
+            client_package_version="^1.12.1",
         ),
         ServiceDefinition(
             value="websocket",
             label="WebSocket",
             package="pipecat-ai[websocket]",
             client_package="@pipecat-ai/websocket-transport",
-            client_package_version="^1.7.2",
+            client_package_version="^1.9.1",
         ),
     ]
 
@@ -384,7 +388,7 @@ class ServiceRegistry:
             package="pipecat-ai[gladia]",
             class_name=["GladiaSTTService"],
             env_prefix="GLADIA",
-            include_params=["api_key", "region"],
+            include_params=["api_key", "url"],
         ),
         ServiceDefinition(
             value="google_stt",
@@ -408,6 +412,14 @@ class ServiceRegistry:
             package="pipecat-ai[groq]",
             class_name=["GroqSTTService"],
             env_prefix="GROQ",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
+            value="inworld_stt",
+            label="Inworld",
+            package="pipecat-ai[inworld]",
+            class_name=["InworldSTTService"],
+            env_prefix="INWORLD",
             include_params=["api_key"],
         ),
         ServiceDefinition(
@@ -473,6 +485,14 @@ class ServiceRegistry:
             class_name=["SarvamSTTService"],
             env_prefix="SARVAM",
             include_params=["api_key"],
+        ),
+        ServiceDefinition(
+            value="plivo_stt",
+            label="Plivo",
+            package="pipecat-ai[plivo]",
+            class_name=["PlivoSTTService"],
+            env_prefix="PLIVO",
+            include_params=["auth_id", "auth_token"],
         ),
         ServiceDefinition(
             value="sarvam_realtime_stt",
@@ -1261,6 +1281,15 @@ class ServiceRegistry:
             manual_config=True,
         ),
         ServiceDefinition(
+            value="meta_realtime",
+            label="Meta Muse Realtime Voice",
+            package="pipecat-ai[meta]",
+            class_name=["MetaRealtimeLLMService"],
+            env_prefix="META",
+            include_params=["api_key"],
+            manual_config=True,
+        ),
+        ServiceDefinition(
             value="xai_realtime",
             label="Grok Realtime",
             package="pipecat-ai[xai]",
@@ -1303,6 +1332,15 @@ class ServiceRegistry:
             package="pipecat-ai[rime]",
             class_name=["RimeRealtimeLLMService"],
             env_prefix="RIME",
+            include_params=[],
+            manual_config=True,
+        ),
+        ServiceDefinition(
+            value="soniox_omnio_realtime",
+            label="Soniox Omnio",
+            package="pipecat-ai[soniox]",
+            class_name=["SonioxOmnioLLMService"],
+            env_prefix="SONIOX",
             include_params=[],
             manual_config=True,
         ),
@@ -1460,6 +1498,14 @@ MANUAL_SERVICE_CONFIGS = {
         "    ),\n"
         ")"
     ),
+    "meta_realtime": (
+        "llm = MetaRealtimeLLMService(\n"
+        '    api_key=os.getenv("META_API_KEY"),\n'
+        "    settings=MetaRealtimeLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
     "openai_live_realtime": (
         "llm = OpenAILiveLLMService(\n"
         '    api_key=os.getenv("OPENAI_API_KEY"),\n'
@@ -1472,6 +1518,14 @@ MANUAL_SERVICE_CONFIGS = {
         "# The Rime SDK reads RIME_API_KEY from the environment.\n"
         "llm = RimeRealtimeLLMService(\n"
         "    settings=RimeRealtimeLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "soniox_omnio_realtime": (
+        "llm = SonioxOmnioLLMService(\n"
+        '    api_key=os.getenv("SONIOX_API_KEY"),\n'
+        "    settings=SonioxOmnioLLMService.Settings(\n"
         f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
         "    ),\n"
         ")"

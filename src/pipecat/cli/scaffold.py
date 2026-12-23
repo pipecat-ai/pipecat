@@ -9,12 +9,14 @@
 The scaffolder generates a runnable Pipecat project (``bot.py``, dependencies, config,
 optional client). It has three entry points, all used by ``pipecat init``:
 
-- :func:`scaffold_interactive` — the wizard, run when the developer chooses "scaffold a
-  runnable bot now" on interactive ``init``.
+- :func:`scaffold_interactive` — the wizard, run by interactive ``init``.
 - :func:`scaffold_quickstart` — the canned quickstart preset (``pipecat init quickstart``).
 - :func:`resolve_scaffold_config` + :func:`generate_scaffold` — flags/config-file driven,
   no prompts (``pipecat init . --bot-type web …``); the path coding agents and automation
   use. Split so the config is validated before any files are written.
+
+Each returns the :class:`ProjectGenerator` that wrote the project, so ``init`` prints its
+next steps last, after its own setup output.
 
 These were formerly the body of the standalone ``pipecat create`` command, which has been
 removed — ``pipecat init`` is now the single entry point.
@@ -57,18 +59,17 @@ def list_options_callback(value: bool):
     raise typer.Exit(0)
 
 
-def scaffold_interactive(dest: Path | None, derived_name: str | None, in_place: bool):
+def scaffold_interactive(dest: Path | None, project_name: str, in_place: bool) -> ProjectGenerator:
     """Run the interactive wizard and generate a project.
 
-    Used by ``pipecat init`` when the developer chooses to scaffold a runnable bot.
     ``dest`` is the resolved output location: the exact target directory when ``in_place``
     is True, otherwise the parent the ``<name>`` subfolder is created under (``None`` =
     current directory).
     """
-    config_result = ask_project_questions(default_name=derived_name)
+    config_result = ask_project_questions(project_name)
     generator = ProjectGenerator(config_result)
-    project_path = generator.generate(dest, in_place=in_place)
-    generator.print_next_steps(project_path, in_place=in_place)
+    generator.generate(dest, in_place=in_place)
+    return generator
 
 
 def resolve_scaffold_config(
@@ -204,21 +205,21 @@ def resolve_scaffold_config(
     return project_config
 
 
-def generate_scaffold(project_config, *, dest: Path | None, in_place: bool):
-    """Generate a project from an already-validated config and print next steps.
+def generate_scaffold(project_config, *, dest: Path | None, in_place: bool) -> ProjectGenerator:
+    """Generate a project from an already-validated config.
 
     The write half of non-interactive scaffolding; pair it with
     :func:`resolve_scaffold_config`, which validates first so a bad invocation fails
     without touching the directory.
     """
     generator = ProjectGenerator(project_config)
-    project_path = generator.generate(dest, non_interactive=True, in_place=in_place)
-    generator.print_next_steps(project_path, in_place=in_place)
+    generator.generate(dest, non_interactive=True, in_place=in_place)
+    return generator
 
 
 def scaffold_quickstart(
     output_dir: Path | None = None, *, dest: Path | None = None, in_place: bool = False
-):
+) -> ProjectGenerator:
     """Generate the canned quickstart project (no questions).
 
     Sets up a project with SmallWebRTC, Daily, Deepgram STT, OpenAI LLM, and Cartesia
@@ -254,9 +255,5 @@ def scaffold_quickstart(
 
     # Generate project
     generator = ProjectGenerator(project_config)
-    project_path = generator.generate(
-        dest if in_place else output_dir, non_interactive=True, in_place=in_place
-    )
-
-    # Show next steps
-    generator.print_next_steps(project_path, in_place=in_place)
+    generator.generate(dest if in_place else output_dir, non_interactive=True, in_place=in_place)
+    return generator

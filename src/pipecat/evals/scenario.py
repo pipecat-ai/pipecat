@@ -127,7 +127,7 @@ from pathlib import Path
 
 import yaml
 
-from pipecat.evals.scenario_config import EvalConfigured, describe_config
+from pipecat.evals.scenario_config import EvalClientFunction, EvalConfigured, describe_config
 from pipecat.evals.script import (
     FUNCTION_CALL_EVENTS,
     JUDGEABLE_EVENTS,
@@ -153,6 +153,7 @@ from pipecat.utils.yaml import include_loader
 __all__ = [
     "FUNCTION_CALL_EVENTS",
     "JUDGEABLE_EVENTS",
+    "EvalClientFunction",
     "EvalConfigured",
     "EvalKind",
     "EvalRubric",

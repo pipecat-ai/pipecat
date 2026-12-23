@@ -64,12 +64,31 @@ from pipecat.turns.user_turn_strategies import (
     UserTurnStrategies,
     UserTurnStrategiesParams,
 )
-from pipecat.utils import deprecation
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
 USER_TURN_STOP_TIMEOUT = 0.2
 TRANSCRIPTION_TIMEOUT = 0.1
+
+
+class EchoingVADStartStrategy(VADUserTurnStartStrategy):
+    """Pushes and broadcasts every VAD frame it sees before deciding on it."""
+
+    async def process_frame(self, frame: Frame):
+        if isinstance(frame, (VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame)):
+            await self.push_frame(frame)
+            await self.broadcast_frame(type(frame))
+        return await super().process_frame(frame)
+
+
+class EchoingSpeechTimeoutStopStrategy(SpeechTimeoutUserTurnStopStrategy):
+    """Pushes and broadcasts every VAD frame it sees before deciding on it."""
+
+    async def process_frame(self, frame: Frame):
+        if isinstance(frame, (VADUserStartedSpeakingFrame, VADUserStoppedSpeakingFrame)):
+            await self.push_frame(frame)
+            await self.broadcast_frame(type(frame))
+        return await super().process_frame(frame)
 
 
 class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
@@ -153,28 +172,50 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(TRANSCRIPTION_TIMEOUT + 0.1)
         self.assertTrue(should_stop)
 
-    async def test_update_strategies_does_not_accumulate_event_handlers(self):
-        # Regression: re-applying strategies (e.g. realtime mode re-installing the
-        # same instances, or repeated metadata broadcasts) must not accumulate
-        # duplicate controller event handlers on the strategy instances —
-        # _cleanup_strategies removes what _setup_strategies added.
-        start = VADUserTurnStartStrategy()
-        stop = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+    async def _turn_events(self, reapply: int) -> list[str]:
+        """The controller events one turn fires after re-applying its strategies."""
+        start = EchoingVADStartStrategy()
+        stop = EchoingSpeechTimeoutStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
         controller = UserTurnController(
             user_turn_strategies=UserTurnStrategies(start=[start], stop=[stop])
         )
         await controller.setup(frame_processor_setup(self.task_manager))
         await controller.start()
 
-        # Re-apply the same strategy instances several times.
-        for _ in range(3):
+        for _ in range(reapply):
             await controller.update_strategies(UserTurnStrategies(start=[start], stop=[stop]))
 
-        for strategy in (start, stop):
-            for name, handler in strategy._event_handlers.items():
-                self.assertLessEqual(
-                    len(handler.handlers), 1, f"{name} double-registered on {strategy}"
-                )
+        events: list[str] = []
+        for name in (
+            "on_push_frame",
+            "on_broadcast_frame",
+            "on_user_turn_started",
+            "on_user_turn_inference_triggered",
+            "on_user_turn_stopped",
+        ):
+
+            async def record(controller, *args, name=name):
+                events.append(name)
+
+            controller.add_event_handler(name, record)
+
+        await controller.process_frame(VADUserStartedSpeakingFrame())
+        await controller.process_frame(
+            TranscriptionFrame(text="Hello!", user_id="", timestamp="now")
+        )
+        await controller.process_frame(VADUserStoppedSpeakingFrame())
+        await asyncio.sleep(TRANSCRIPTION_TIMEOUT + 0.1)
+        await controller.cleanup()
+        return events
+
+    async def test_update_strategies_does_not_accumulate_event_handlers(self):
+        # Re-applying the same strategy instances (e.g. realtime mode
+        # re-installing them, or repeated metadata broadcasts) leaves a turn
+        # firing each controller event once, as it does with no re-applying.
+        expected = await self._turn_events(reapply=0)
+        self.assertIn("on_user_turn_started", expected)
+        self.assertIn("on_user_turn_stopped", expected)
+        self.assertEqual(await self._turn_events(reapply=3), expected)
 
     async def test_inference_triggered_fires_alongside_stopped(self):
         """Default strategies fire both inference-triggered and stopped, in order."""
@@ -1669,7 +1710,6 @@ class TestStartModeAll(unittest.IsolatedAsyncioTestCase):
     async def test_a_first_list_still_honors_a_stop_with_a_warning(self):
         blocking, other = DecidingStartStrategy(ProcessFrameResult.STOP), DecidingStartStrategy()
         await self._start([blocking, other], start_mode=StrategyMode.FIRST)
-        deprecation._warned_sites.clear()
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -1689,21 +1729,21 @@ class TestStartModeAll(unittest.IsolatedAsyncioTestCase):
             [WakePhraseUserTurnStartStrategy(phrases=["hey pipecat"])],
             start_mode=StrategyMode.FIRST,
         )
-        deprecation._warned_sites.clear()
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
+        with warnings.catch_warnings(record=True) as caught:
             await self.controller.process_frame(VADUserStartedSpeakingFrame())
+
+        self.assertEqual([w for w in caught if issubclass(w.category, DeprecationWarning)], [])
 
     async def test_a_wake_phrase_in_an_all_list_does_not_warn(self):
         await self._start(
             [VADUserTurnStartStrategy(), WakePhraseUserTurnStartStrategy(phrases=["hey pipecat"])]
         )
-        deprecation._warned_sites.clear()
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
+        with warnings.catch_warnings(record=True) as caught:
             await self.controller.process_frame(VADUserStartedSpeakingFrame())
+
+        self.assertEqual([w for w in caught if issubclass(w.category, DeprecationWarning)], [])
 
     async def test_each_turn_needs_its_own_decisions(self):
         first, last = DecidingStartStrategy(), DecidingStartStrategy()

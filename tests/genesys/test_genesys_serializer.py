@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     OutputTransportMessageUrgentFrame,
 )
 from pipecat.serializers.genesys import AudioHookChannel, GenesysAudioHookSerializer
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 class TestGenesysAudioHookSerializer:
@@ -90,7 +91,7 @@ class TestGenesysAudioHookSerializer:
     def test_create_closed_response(self):
         """Test creating a closed response message."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
 
         msg = serializer.create_closed_response()
 
@@ -101,7 +102,7 @@ class TestGenesysAudioHookSerializer:
     def test_create_closed_response_with_output_variables(self):
         """Test creating a closed response with custom output variables."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
 
         msg = serializer.create_closed_response(
             output_variables={
@@ -130,7 +131,7 @@ class TestGenesysAudioHookSerializer:
     def test_create_resume_request(self):
         """Test creating a resume request for Genesys."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_paused = True
+        serializer.create_opened_response(start_paused=True)
 
         msg = serializer.create_resume_request()
 
@@ -261,7 +262,7 @@ class TestGenesysAudioHookSerializer:
     async def test_handle_close_message(self, sample_close_message):
         """Test handling a close message returns closed frame."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
 
         [result] = await serializer.deserialize(json.dumps(sample_close_message))
 
@@ -273,7 +274,7 @@ class TestGenesysAudioHookSerializer:
     async def test_handle_close_message_includes_output_variables(self, sample_close_message):
         """Test that close response includes output variables when set."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
 
         # Set output variables before close
         serializer.set_output_variables(
@@ -316,7 +317,7 @@ class TestGenesysAudioHookSerializer:
     async def test_handle_paused_message(self, sample_paused_message):
         """Test that a paused message from Genesys pauses the session."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
         paused = []
         serializer.add_event_handler("on_paused", lambda s, message: paused.append(message))
 
@@ -331,7 +332,7 @@ class TestGenesysAudioHookSerializer:
     async def test_handle_resumed_message(self, sample_paused_message, sample_resumed_message):
         """Test that a resumed message from Genesys resumes the session."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
         resumed = []
         serializer.add_event_handler("on_resumed", lambda s, message: resumed.append(message))
 
@@ -347,7 +348,7 @@ class TestGenesysAudioHookSerializer:
     async def test_on_pause_is_deprecated_and_still_fires(self, sample_paused_message):
         """Test that on_pause warns when registered and fires when Genesys pauses."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
         paused = []
 
         with pytest.warns(DeprecationWarning, match="on_paused"):
@@ -362,7 +363,7 @@ class TestGenesysAudioHookSerializer:
     async def test_handle_discarded_message(self):
         """Test that a discarded message is accepted without changing state."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
         message = {
             "version": "2",
             "type": "discarded",
@@ -394,7 +395,9 @@ class TestGenesysAudioHookSerializer:
     ):
         """Test that audio stops in both directions between 'paused' and 'resumed'."""
         serializer = GenesysAudioHookSerializer()
-        serializer._sample_rate = 8000
+        await serializer.setup(
+            frame_processor_setup(audio_in_sample_rate=8000, audio_out_sample_rate=8000)
+        )
         caller_audio = b"\xff" * 160
         bot_audio = OutputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=8000, num_channels=1)
 
@@ -418,7 +421,9 @@ class TestGenesysAudioHookSerializer:
     ):
         """Bot audio held when Genesys pauses doesn't start the audio after it resumes."""
         serializer = GenesysAudioHookSerializer()
-        serializer._sample_rate = 8000
+        await serializer.setup(
+            frame_processor_setup(audio_in_sample_rate=8000, audio_out_sample_rate=8000)
+        )
         tone = b"".join(
             struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * n / 24000)))
             for n in range(480)
