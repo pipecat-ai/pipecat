@@ -1066,7 +1066,10 @@ class TTSService(AIService):
     async def reset_word_timestamps(self):
         """Reset word timestamp tracking."""
         self._word_timestamp_tracker.reset()
-        self._open_number.clear()
+        # _open_number is deliberately not cleared here: contexts are synthesized
+        # concurrently, so a held number belongs to its own context only. Each
+        # context pops its held number at its end, interruption, or removal;
+        # cancel()/cleanup() clear whatever remains.
 
     async def add_word_timestamps(
         self,

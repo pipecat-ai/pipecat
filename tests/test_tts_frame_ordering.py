@@ -959,6 +959,80 @@ async def test_flush_at_a_generation_boundary_closes_the_number():
     ]
 
 
+class _MockInterleavedContextsWSTTSService(TTSService):
+    """Two contexts: the second holds a number while the first one ends."""
+
+    def __init__(self, **kwargs):
+        super().__init__(
+            push_start_frame=True,
+            push_text_frames=False,
+            pause_frame_processing=False,
+            sample_rate=_SAMPLE_RATE,
+            **kwargs,
+        )
+        self._calls = 0
+
+    def can_generate_metrics(self) -> bool:
+        return False
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        self._calls += 1
+        call = self._calls
+
+        async def _deliver():
+            if call == 1:
+                await asyncio.sleep(0.1)
+                await self.add_word_timestamps([("alpha", 0.0)], context_id, pre_merge_tokens=True)
+            else:
+                await asyncio.sleep(0.01)
+                await self.add_word_timestamps(
+                    [("beta", 0.0), (" ", 0.1), ("2", 0.2)], context_id, pre_merge_tokens=True
+                )
+                # Continue the held number only after the first context ends.
+                await asyncio.sleep(0.5)
+                await self.add_word_timestamps(
+                    [("5", 0.3), (" ", 0.4)], context_id, pre_merge_tokens=True
+                )
+            await self.append_to_audio_context(
+                context_id,
+                TTSAudioRawFrame(
+                    audio=_FAKE_AUDIO,
+                    sample_rate=_SAMPLE_RATE,
+                    num_channels=1,
+                    context_id=context_id,
+                ),
+            )
+            await self.append_to_audio_context(context_id, TTSStoppedFrame(context_id=context_id))
+            await self.remove_audio_context(context_id)
+
+        self.create_task(_deliver(), name=f"mock_interleaved_{context_id}")
+        if False:
+            yield
+
+
+@pytest.mark.asyncio
+async def test_a_held_number_survives_another_context_ending():
+    """Context A's end-of-context reset must not drop context B's held number.
+
+    B's digit arrives while B is synthesizing; A ends (resetting word-timestamp
+    tracking) before B's next message continues the number. The joined word
+    keeps its digit timestamp — force-completion fallback would carry the
+    previous word's PTS instead.
+    """
+    down, _ = await run_test(
+        _MockInterleavedContextsWSTTSService(),
+        frames_to_send=[
+            TTSSpeakFrame(text="alpha", append_to_context=False),
+            TTSSpeakFrame(text="beta 25", append_to_context=False),
+        ],
+    )
+
+    text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in text_frames] == ["alpha", "beta", "25"]
+    pts = {f.text: f.pts for f in text_frames}
+    assert pts["25"] - pts["beta"] == seconds_to_nanoseconds(0.2)
+
+
 @pytest.mark.asyncio
 async def test_websocket_word_timestamps_verbatim_tokens():
     """WebSocket path: text, PTS order, and text-before-audio are all verified.
