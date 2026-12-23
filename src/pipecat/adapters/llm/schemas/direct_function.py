@@ -155,7 +155,8 @@ class BaseDirectFunctionWrapper:
             The arguments, with each enum value turned into its member.
 
         Raises:
-            ValueError: If a value isn't one of its enum's.
+            ValueError: If a value isn't one of its enum's, or a fixed-length
+                tuple argument doesn't hold as many values as its type declares.
         """
         return {
             name: self._from_json_value(value, self._arg_types.get(name))
@@ -185,8 +186,24 @@ class BaseDirectFunctionWrapper:
             if value is None or len(others) != 1:
                 return value
             return self._from_json_value(value, others[0])
-        if origin in (list, tuple, set) and args and isinstance(value, list):
-            return [self._from_json_value(item, args[0]) for item in value]
+        if origin in (list, tuple, set, frozenset) and args and isinstance(value, list):
+            if origin is tuple and args[1:] != (Ellipsis,):
+                # A fixed-length tuple declares a type per position, so the
+                # array has to hold exactly that many values: converting a
+                # longer or shorter one would silently drop or invent data.
+                positions = () if args == ((),) else args
+                if len(value) != len(positions):
+                    raise ValueError(
+                        f"Expected {len(positions)} values for a tuple argument, got {len(value)}"
+                    )
+                converted = [
+                    self._from_json_value(item, arg) for item, arg in zip(value, positions)
+                ]
+            else:
+                converted = [self._from_json_value(item, args[0]) for item in value]
+            # JSON only has arrays, so hand the function the collection type
+            # its parameter declares instead of the list the LLM sent.
+            return converted if origin is list else origin(converted)
         if origin is dict and len(args) == 2 and isinstance(value, dict):
             return {key: self._from_json_value(item, args[1]) for key, item in value.items()}
         if is_typeddict(type_hint) and isinstance(value, dict):
@@ -294,8 +311,20 @@ class BaseDirectFunctionWrapper:
         if origin is Union or origin is types.UnionType:
             return {"anyOf": [self._typehint_to_jsonschema(arg) for arg in args]}
 
+        # A fixed-length tuple declares a type per position, so describe each
+        # position and pin the length instead of describing every item with
+        # the first position's type.
+        if origin is tuple and args and args[1:] != (Ellipsis,):
+            positions = () if args == ((),) else args
+            return {
+                "type": "array",
+                "prefixItems": [self._typehint_to_jsonschema(arg) for arg in positions],
+                "minItems": len(positions),
+                "maxItems": len(positions),
+            }
+
         # Handle List, Tuple, Set with specific item types
-        if origin in (list, tuple, set) and args:
+        if origin in (list, tuple, set, frozenset) and args:
             return {"type": "array", "items": self._typehint_to_jsonschema(args[0])}
 
         # Handle Dict with specific key/value types
@@ -385,7 +414,8 @@ class DirectFunctionWrapper(BaseDirectFunctionWrapper):
             The result of the function call.
 
         Raises:
-            ValueError: If an argument isn't one of its enum's values.
+            ValueError: If an argument isn't one of its enum's values, or a
+                fixed-length tuple argument has the wrong number of values.
         """
         return await self.function(params=params, **self._from_json(args))
 
