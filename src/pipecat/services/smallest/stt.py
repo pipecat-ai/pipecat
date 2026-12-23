@@ -392,7 +392,6 @@ class SmallestSTTService(WebsocketSTTService):
 
             query_params = {
                 "model": self._settings.model,
-                "language": self._settings.language,
                 "encoding": self._encoding,
                 "sample_rate": str(self.sample_rate),
                 # Speakers are reported on the words, so diarization needs them.
@@ -420,6 +419,10 @@ class SmallestSTTService(WebsocketSTTService):
 
             if self._settings.external_session_id is not None:
                 query_params["external_session_id"] = self._settings.external_session_id
+
+            # Without a language, the server detects it.
+            if self._settings.language:
+                query_params["language"] = self._settings.language
 
             # Omitted unless set, so the server's endpointing-dependent default
             # (600ms/800ms) applies.
