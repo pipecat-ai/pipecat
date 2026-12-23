@@ -119,7 +119,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
         api_key: str,
         voice_id: str | None = None,
         url: str = "wss://api.neuphonic.com",
-        sample_rate: int | None = 22050,
+        sample_rate: int | None = None,
         encoding: str = "pcm_linear",
         params: InputParams | None = None,
         settings: Settings | None = None,
@@ -138,7 +138,8 @@ class NeuphonicTTSService(InterruptibleTTSService):
                     Will be removed in 2.0.0.
 
             url: WebSocket URL for the Neuphonic API.
-            sample_rate: Audio sample rate in Hz. Defaults to 22050.
+            sample_rate: Audio sample rate in Hz. Neuphonic offers 8000, 16000,
+                22050 and 24000. Defaults to the pipeline's output sample rate.
             encoding: Audio encoding format. Defaults to "pcm_linear".
             params: Additional input parameters for TTS configuration.
 
@@ -418,7 +419,7 @@ class NeuphonicHttpTTSService(TTSService):
         voice_id: str | None = None,
         aiohttp_session: aiohttp.ClientSession,
         url: str = "https://api.neuphonic.com",
-        sample_rate: int | None = 22050,
+        sample_rate: int | None = None,
         encoding: str | None = "pcm_linear",
         params: InputParams | None = None,
         settings: Settings | None = None,
@@ -436,7 +437,8 @@ class NeuphonicHttpTTSService(TTSService):
 
             aiohttp_session: Shared aiohttp session for HTTP requests.
             url: Base URL for the Neuphonic HTTP API.
-            sample_rate: Audio sample rate in Hz. Defaults to 22050.
+            sample_rate: Audio sample rate in Hz. Neuphonic offers 8000, 16000,
+                22050 and 24000. Defaults to the pipeline's output sample rate.
             encoding: Audio encoding format. Defaults to "pcm_linear".
             params: Additional input parameters for TTS configuration.
 

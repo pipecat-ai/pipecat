@@ -60,13 +60,13 @@ async def _requested_query(monkeypatch, **service_kwargs) -> dict[str, list[str]
 
 
 @pytest.mark.asyncio
-async def test_default_sample_rate_is_requested(monkeypatch):
+async def test_pipeline_sample_rate_is_requested_by_default(monkeypatch):
+    """The audio is labeled with the pipeline's rate, so that is the rate to ask for."""
     query = await _requested_query(monkeypatch)
-    assert query["sampling_rate"] == ["22050"]
+    assert query["sampling_rate"] == ["16000"]
 
 
 @pytest.mark.asyncio
-async def test_pipeline_sample_rate_is_requested_when_none_is_configured(monkeypatch):
-    """The audio is labeled with the pipeline's rate, so that is the rate to ask for."""
-    query = await _requested_query(monkeypatch, sample_rate=None)
-    assert query["sampling_rate"] == ["16000"]
+async def test_configured_sample_rate_is_requested(monkeypatch):
+    query = await _requested_query(monkeypatch, sample_rate=22050)
+    assert query["sampling_rate"] == ["22050"]
