@@ -216,10 +216,8 @@ class WebsocketService(ABC):
     failures count toward the same limit.
     """
 
-    # Attempts made to reopen a dropped connection before giving up.
-    _reconnect_max_attempts = 5
     # Failed handshakes in a row after which the service stops connecting: a
-    # first connect, then every reconnect attempt.
+    # first connect, then the five attempts to reconnect.
     _connect_max_failures = 6
     # The longest wait, in seconds, a refused handshake's ``Retry-After`` gets.
     _connect_max_retry_after = 30.0
@@ -486,12 +484,9 @@ class WebsocketService(ABC):
 
     async def _try_reconnect(
         self,
-        max_retries: int | None = None,
+        max_retries: int = 5,
         report_error: ReportErrorCallback | None = None,
     ) -> bool:
-        if max_retries is None:
-            max_retries = self._reconnect_max_attempts
-
         # Prevent concurrent reconnection attempts
         if self._reconnect_in_progress:
             logger.warning(f"{self} reconnect attempt aborted: already in progress")
