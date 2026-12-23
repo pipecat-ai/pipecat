@@ -25,7 +25,7 @@ from pipecat.utils.text.transforms._matches import (
     is_sure_at,
     number_separators,
     say_matches,
-    unclear_prices,
+    unread_prices,
 )
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
@@ -110,7 +110,8 @@ def expand_numbers(
     Some numbers are left as written for the TTS service: the parts of a numeric date
     (``"15/07/2026"``, which ``normalize_dates`` reads), a number written as an ordinal
     with a period (``"3. kerta"``, which ``expand_ordinals`` reads), an amount of money
-    that may be thousands (``"$1,500"`` in Spanish), and a number with a leading zero (``"004512"``), a code rather than a quantity, unless it is above
+    ``expand_currency`` left in a language that mixes separators (``"$1,500"`` in
+    Spanish), and a number with a leading zero (``"004512"``), a code rather than a quantity, unless it is above
     *digit_cutoff* and read digit-by-digit.
 
     Args:
@@ -171,7 +172,7 @@ def expand_numbers(
         text = patterns.missing_zero.sub("0", text)
         text = patterns.range.sub(lambda m: _range(m, spoken), text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
-        left_whole = [m.span() for m in _DATE_RE.finditer(text)] + unclear_prices(spoken, text)
+        left_whole = [m.span() for m in _DATE_RE.finditer(text)] + unread_prices(spoken, text)
 
         def _say(match: re.Match) -> str:
             is_left = any(start <= match.start() < end for start, end in left_whole)

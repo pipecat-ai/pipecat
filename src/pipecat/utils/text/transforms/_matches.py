@@ -60,23 +60,20 @@ def _price_pattern(spoken: SpokenLanguage) -> re.Pattern[str]:
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
     return re.compile(
         rf"(?P<before>(?:(?<!\w)(?:{codes})|{symbols})\s?)?"
-        rf"(?<![\d.,])(?P<whole>\d+){re.escape(spoken.decimal)}(?P<fraction>\d+)(?![.,]?\d)"
+        rf"(?<![\d.,])\d+(?:[.,]\d+)*(?!\d)"
         rf"(?P<after>\s?(?:(?:{codes})(?!\w)|{symbols}))?"
     )
 
 
-def unclear_prices(spoken: SpokenLanguage, text: str) -> list[tuple[int, int]]:
-    """Where *text* has amounts of money that may be thousands, currency included.
+def unread_prices(spoken: SpokenLanguage, text: str) -> list[tuple[int, int]]:
+    """Where *text* has amounts of money still in digits, currency included.
 
-    ``expand_currency`` leaves them as written, and so does every transform after it.
+    In a language that mixes separators, ``expand_currency`` leaves an amount it isn't
+    sure of as written, and so do the transforms after it.
     """
     if not spoken.mixes_separators:
         return []
-    return [
-        m.span()
-        for m in _price_pattern(spoken).finditer(text)
-        if (m["before"] or m["after"]) and may_be_thousands(spoken, m["whole"], m["fraction"])
-    ]
+    return [m.span() for m in _price_pattern(spoken).finditer(text) if m["before"] or m["after"]]
 
 
 def is_period_ordinal(spoken: SpokenLanguage, text: str, end: int) -> bool:

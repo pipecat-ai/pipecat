@@ -151,7 +151,9 @@ CASES = {
         (Language.ES, "Cuesta $20 pesos", "Cuesta veinte pesos"),
         (Language.ES_MX, "De $10-20 dólares", "De diez dólares a veinte dólares"),
         (Language.ES_MX, "De $10 a $20 USD", "De diez dólares a veinte dólares"),
-        (Language.ES_MX, "Pagué $500 y $20 dólares", "Pagué quinientos pesos y veinte dólares"),
+        # The first "$" may be either currency.
+        (Language.ES_MX, "Entre $10 y $20 dólares", "Entre $10 y veinte dólares"),
+        (Language.ES_MX, "Entre $10 y $20 pesos", "Entre diez pesos y veinte pesos"),
         (Language.ES_MX, "Son 20 USD o USD 30", "Son veinte dólares o treinta dólares"),
         (Language.ES, "Cuesta $1,500 pesos", "Cuesta $1,500 pesos"),
         # An amount written in the other convention is left whole.
@@ -343,6 +345,11 @@ EVERYDAY = [
     ("Cuesta $1,500.", "Cuesta $1,500.", "Cuesta $1,500."),
     ("Cuesta US$1,500.", "Cuesta US$1,500.", "Cuesta US$1,500."),
     ("Cuesta 1,500 USD.", "Cuesta 1,500 USD.", "Cuesta 1,500 USD."),
+    (
+        "Cuesta entre $10 y $20 pesos.",
+        "Cuesta entre $10 y veinte pesos.",
+        "Cuesta entre $10 y veinte pesos.",
+    ),
     ("Pesa 3.5 kg.", "Pesa 3.5 kilogramos.", "Pesa 3.5 kilogramos."),
     ("Su código es 004512.", "Su código es 004512.", "Su código es 004512."),
 ]

@@ -10,7 +10,7 @@ import re
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._matches import is_period_ordinal, unclear_prices
+from pipecat.utils.text.transforms._matches import is_period_ordinal, unread_prices
 from pipecat.utils.text.transforms.languages import spoken_language
 from pipecat.utils.text.transforms.ordinals import roman_value
 from pipecat.utils.text.transforms.text_transform import to_language
@@ -49,7 +49,7 @@ async def normalize_acronyms(
     found = to_language(language)
     spoken = spoken_language(found) if found else None
 
-    prices = unclear_prices(spoken, text) if spoken else []
+    prices = unread_prices(spoken, text) if spoken else []
 
     def space_out(match: re.Match) -> str:
         if any(start <= match.start() < end for start, end in prices):

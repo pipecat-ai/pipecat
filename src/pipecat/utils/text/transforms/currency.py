@@ -43,6 +43,9 @@ from pipecat.utils.text.transforms.languages import (
 _DOLLAR_SIGN = "$"
 _DOLLAR_SIGN_CURRENCIES = frozenset({Currency.DOLLAR, Currency.PESO})
 
+# The word between two amounts ("$10 y $20").
+_ONE_WORD = re.compile(r"\s+([^\W\d_]+)\s+")
+
 
 @dataclass(frozen=True)
 class _CurrencyPatterns:
@@ -340,9 +343,23 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
             return None
         return _currency_named(spoken, written, second.group(2), second["name"])
 
+    def is_unclear_dollar(match: re.Match) -> bool:
+        # A "$" beside one that a name makes another currency may be either
+        # ("entre $10 y $20 dólares" in Mexico, where "$" alone is the peso).
+        if match["name"] or match.group(1) != _DOLLAR_SIGN:
+            return False
+        joined = _ONE_WORD.match(match.string, match.end())
+        second = patterns.amount_named.match(match.string, joined.end()) if joined else None
+        if second is None or second.group(1) != _DOLLAR_SIGN or joined[1] == spoken.to:
+            return False
+        named = _currency_named(spoken, _DOLLAR_SIGN, second.group(2), second["name"])
+        return named not in (None, _currency_of(spoken, _DOLLAR_SIGN))
+
     def say(match: re.Match) -> str | tuple[str, Noun | None]:
         scale = match.group(4) or match.group(5)
         if not scale and may_be_thousands(spoken, match.group(2), match.group(3)):
+            return match.group(0)
+        if is_unclear_dollar(match):
             return match.group(0)
         said, noun = say_named(match, match.group(1), match.group(2), match.group(3), scale)
         return _keep_code_apart(match, said), noun
