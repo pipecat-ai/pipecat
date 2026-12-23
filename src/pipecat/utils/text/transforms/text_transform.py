@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import TypeVar
 
 from pipecat.transcriptions.language import Language
+from pipecat.utils.string import is_automatic_language
 from pipecat.utils.text.base_text_aggregator import TextType
 
 TextTransform = (
@@ -23,7 +24,7 @@ TextTransform = (
 A transform that also takes a ``language`` argument, ``(text, text_type, language)``,
 is given the language of the text: the TTS service's language, the language of the
 transcript, or the language set on the LLM text processor. It is ``None`` when the
-language is unknown, and the code as the source reported it (``"xx-YY"``) when that
+language is unknown or chosen by the provider (``"auto"``), and the code as the source reported it (``"xx-YY"``) when that
 code names no :class:`Language`.
 
 Where a transform is registered decides who sees the rewrite. On a TTS service it
@@ -73,12 +74,14 @@ async def apply_text_transform(
         language: The language of the text, or ``None`` when unknown. A language
             code ("es-AR"), as some STT services report it, is given to the
             transform as the :class:`Language` it names, and as given when it names
-            none.
+            none. An automatic selection (``"auto"`` or empty) is given as ``None``.
 
     Returns:
         The rewritten text.
     """
     if _accepts_language(transform):
+        if language is not None and is_automatic_language(language):
+            language = None
         language = to_language(language) or language
         return await transform(text, text_type, language=language)  # type: ignore[call-arg]
     return await transform(text, text_type)  # type: ignore[call-arg]

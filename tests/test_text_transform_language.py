@@ -238,6 +238,27 @@ async def test_tts_transforms_are_given_the_service_language():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["auto", "Auto", ""])
+async def test_an_automatic_language_is_given_as_unknown(language):
+    seen = []
+
+    async def record(text, text_type, language):
+        seen.append(language)
+        return text
+
+    tts = PushTextTTSService(
+        settings=TTSSettings(language=language),
+        text_transforms=[("*", record), ("*", expand_currency)],
+    )
+    requests = record_requests(tts)
+
+    await run_test(tts, frames_to_send=_speak(TTSSpeakFrame("It costs $21.")))
+
+    assert set(seen) == {None}
+    assert [r.strip() for r in requests] == ["It costs twenty-one dollars."]
+
+
+@pytest.mark.asyncio
 async def test_expressive_tts_transforms_are_given_the_service_language():
     tts = PushTextTTSService(
         settings=TTSSettings(language=Language.ES),
