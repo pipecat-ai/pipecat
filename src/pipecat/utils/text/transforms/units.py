@@ -94,7 +94,8 @@ _RATE_DENOMINATORS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
 # Units written with a letter or word that is also a common word, with how each is
 # written: only expanded right after a digit, as written, so "5m" but not "1 m
 # people" (where "m" is a word) or "1 in 5" (a preposition). Liters are also written
-# "L", and volts only "V".
+# "L", and volts only "V". A language where one isn't a word lets it follow a space too
+# (SpokenLanguage.spaced_units).
 _AMBIGUOUS_UNITS = {"in": ("in",), "m": ("m",), "g": ("g",), "l": ("l", "L"), "v": ("V",)}
 
 
@@ -154,6 +155,10 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
     ambiguous = named & set(_AMBIGUOUS_UNITS)
     unambiguous_units = alternation(u for u in named if u not in ambiguous)
     ambiguous_units = alternation(w for a in ambiguous for w in _AMBIGUOUS_UNITS[a])
+    # The ones the language also writes after a space ("5 V").
+    spaced_units = alternation(
+        w for a in ambiguous if units[a] in spoken.spaced_units for w in _AMBIGUOUS_UNITS[a]
+    )
     # Degrees are read only by a language that names them.
     reads_degrees = Unit.DEGREE in spoken.unit_names
     degree = _degree_tail("[CFcf]") if reads_degrees else "(?!)"
@@ -165,12 +170,12 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
 
     # What follows the number of a quantity that expand_units will rewrite: a
     # degree, a rate, an unambiguous unit, or an ambiguous unit written tight
-    # against the number.
+    # against the number, or after a space where the language allows it.
     attached = (
         rf"(?:\s*{degree}"
         rf"|\s*(?:{all_units})\s*/\s*(?:{per_units})\b"
         rf"|\s*(?:{unambiguous_units})\b"
-        rf"|(?:{ambiguous_units})\b)"
+        rf"|(?:\s*(?:{spaced_units})|(?:{ambiguous_units}))\b)"
     )
     quantity = grouped + attached
 
@@ -185,10 +190,12 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
         ),
         # Unambiguous units allow optional whitespace between the number and the unit.
         unit=re.compile(rf"({number})\s*{_NOT_ACRONYM_UNIT}({unambiguous_units})\b", re.IGNORECASE),
-        # Ambiguous units require the unit to follow the digit with no space, and
-        # match case-sensitively: "5M" (million) and "5G" (the network) are not
-        # meters or grams.
-        ambiguous_unit=re.compile(rf"({number})({ambiguous_units})\b"),
+        # Ambiguous units require the unit to follow the digit with no space, unless
+        # the language allows one, and match case-sensitively: "5M" (million) and "5G"
+        # (the network) are not meters or grams.
+        ambiguous_unit=re.compile(
+            rf"({number})(?:\s+(?=(?:{spaced_units})\b))?({ambiguous_units})\b"
+        ),
         # Degrees: "25°C", "25°c", "72 °F", "a 90° turn". The degree sign is not a
         # word, so a TTS engine may skip it or read the scale letter on its own
         # ("twenty-five C").

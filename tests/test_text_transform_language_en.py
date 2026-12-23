@@ -58,6 +58,7 @@ CASES = {
         (Language.EN, "It has 5m users", "It has 5m users"),
         (Language.EN, "Rolling out 5g networks", "Rolling out 5g networks"),
         (Language.EN, "Add 2g of salt", "Add 2 grams of salt"),
+        (Language.EN, "In 5 m or 5 V", "In 5 m or 5 V"),
         (Language.EN, "Only 1km left", "Only 1 kilometer left"),
         (Language.EN, "Run 5km at 100kph", "Run 5 kilometers at 100 kilometers per hour"),
         (Language.EN, "It's 25°C", "It's 25 degrees Celsius"),

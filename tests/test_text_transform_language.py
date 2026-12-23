@@ -527,10 +527,12 @@ class _Marked(SpokenLanguage):
     unit_names = {
         Unit.KILOMETER: Noun("<km>", "<kms>"),
         Unit.MINUTE: Noun("<min>", "<mins>"),
+        Unit.METER: Noun("<m>", "<ms>"),
         Unit.VOLT: Noun("<v>", "<vs>"),
         Unit.KILOWATT_HOUR: Noun("<kwh>", "<kwhs>"),
     }
     unit_abbreviations = {"mn": Unit.MINUTE}
+    spaced_units = frozenset({Unit.VOLT})
     per = "<per>"
     day_first = True
     date_separators = "./"
@@ -625,7 +627,13 @@ def marked():
         (expand_units, "10-15 km x ja 5 km", "10-15 km x ja <5> <kms>"),
         (expand_units, "5 km’ssa ja 2,5 km", "<5> <kms>[ssa:<km>] ja <2,5> <kms>"),
         (expand_units, "5 mn, 5 km/mn", "<5> <mins>, <5> <kms> <per> <min>"),
-        (expand_units, "5V, 5 V ja 5 kWh", "<5> <vs>, 5 V ja <5> <kwhs>"),
+        (expand_units, "5V, 5 V ja 5 kWh", "<5> <vs>, <5> <vs> ja <5> <kwhs>"),
+        (expand_units, "5 v, 5 m ja 5m", "5 v, 5 m ja <5> <ms>"),
+        (
+            expand_units,
+            "5-10 V, -5 V ja 5 Volvoa",
+            "5 <to> <10> <vs>, <minus> <5> <vs> ja 5 Volvoa",
+        ),
         # What another transform reads, or the language isn't sure of, is left whole.
         (expand_numbers(digit_cutoff=None), "3. talo, 2026. talo", "3. talo, 2026. talo"),
         (expand_numbers(digit_cutoff=None), "Sija 2. Hei 3.", "Sija <2>. Hei <3>."),

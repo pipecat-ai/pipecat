@@ -391,6 +391,11 @@ class SpokenLanguage:
     shares ("km", "kg", "°C"), lowercase, such as "seg" for seconds. An
     abbreviation for an hour, minute or second also ends a rate ("m/seg")."""
 
+    spaced_units: frozenset[Unit] = frozenset()
+    """The units among meters, grams, liters, volts and inches that may be written after
+    a space ("5 V"). Their abbreviations are also common words in some languages, so
+    without this they are read only right after the number ("5V")."""
+
     per: str
     """The word that joins a rate's units ("per"), or ``""`` for none."""
 
