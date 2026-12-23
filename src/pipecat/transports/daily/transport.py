@@ -22,12 +22,14 @@ import aiohttp
 from loguru import logger
 from pydantic import BaseModel
 
+from pipecat import version as pipecat_version
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
 from pipecat.frames.frames import (
     BotConnectedFrame,
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     DataFrame,
     EndFrame,
     Frame,
@@ -926,6 +928,8 @@ class DailyTransportClient(EventHandler):
         microphone_enabled = self._params.audio_out_enabled and self._params.microphone_out_enabled
 
         client_settings: dict[str, Any] = {
+            # Attributes the session to Pipecat in Daily's call logs.
+            "aboutClient": {"library": "pipecat-ai", "library_version": pipecat_version()},
             "inputs": {
                 "camera": {
                     "isEnabled": camera_enabled,
@@ -3267,6 +3271,7 @@ class DailyTransport(BaseTransport):
         id = participant["id"]
         logger.info(f"Participant left {id}")
         if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame, client_id=id)
             await self._input.remove_participant_video(id)
         await self._call_event_handler("on_participant_left", participant, reason)
         # Also call on_client_disconnected for compatibility with other transports

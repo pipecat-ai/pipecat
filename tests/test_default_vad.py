@@ -10,7 +10,7 @@ import unittest
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.audio.vad.vad_analyzer import VADParams
-from pipecat.frames.frames import STTMetadataFrame
+from pipecat.frames.frames import SpeechControlParamsFrame, STTMetadataFrame, VADParamsUpdateFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -22,6 +22,21 @@ from pipecat.tests.utils import run_test
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies, UserTurnStrategies
 
 
+def vad_params_announced(frames) -> list[VADParams]:
+    """The VAD params a running VAD analyzer announced, in order."""
+    return [
+        f.vad_params for f in frames if isinstance(f, SpeechControlParamsFrame) and f.vad_params
+    ]
+
+
+def external_turns_metadata() -> STTMetadataFrame:
+    return STTMetadataFrame(
+        service_name="some-stt",
+        ttfs_p99_latency=0.0,
+        user_turn_strategies=ExternalUserTurnStrategies(),
+    )
+
+
 class TestDefaultVAD(unittest.IsolatedAsyncioTestCase):
     def test_default_strategies_require_vad(self):
         self.assertTrue(UserTurnStrategies().requires_vad)
@@ -31,55 +46,52 @@ class TestDefaultVAD(unittest.IsolatedAsyncioTestCase):
 
     async def test_silero_used_when_no_analyzer_given(self):
         aggregator = LLMUserAggregator(LLMContext())
-        await run_test(Pipeline([aggregator]), frames_to_send=[])
-        self.assertIsNotNone(aggregator._vad_controller)
-        self.assertIsInstance(aggregator._vad_controller._vad_analyzer, SileroVADAnalyzer)
+        down, _ = await run_test(Pipeline([aggregator]), frames_to_send=[])
+        self.assertEqual(vad_params_announced(down), [SileroVADAnalyzer().params])
 
     async def test_no_default_vad_at_a_sample_rate_silero_does_not_support(self):
         aggregator = LLMUserAggregator(LLMContext())
-        await run_test(
+        down, _ = await run_test(
             Pipeline([aggregator]),
             frames_to_send=[],
             pipeline_params=PipelineParams(audio_in_sample_rate=24000),
         )
-        self.assertIsNone(aggregator._vad_controller)
+        self.assertEqual(vad_params_announced(down), [])
 
-    def test_users_analyzer_kept(self):
+    async def test_users_analyzer_kept(self):
         analyzer = SileroVADAnalyzer(params=VADParams(stop_secs=0.5))
         aggregator = LLMUserAggregator(
             LLMContext(), params=LLMUserAggregatorParams(vad_analyzer=analyzer)
         )
-        self.assertIs(aggregator._vad_controller._vad_analyzer, analyzer)
+        down, _ = await run_test(Pipeline([aggregator]), frames_to_send=[])
+        self.assertEqual(vad_params_announced(down), [analyzer.params])
 
     async def test_no_default_vad_for_strategies_without_vad(self):
         aggregator = LLMUserAggregator(
             LLMContext(),
             params=LLMUserAggregatorParams(user_turn_strategies=ExternalUserTurnStrategies()),
         )
-        await run_test(Pipeline([aggregator]), frames_to_send=[])
-        self.assertIsNone(aggregator._vad_controller)
+        down, _ = await run_test(Pipeline([aggregator]), frames_to_send=[])
+        self.assertEqual(vad_params_announced(down), [])
 
     async def test_default_vad_stops_when_service_recommends_external_turns(self):
         aggregator = LLMUserAggregator(LLMContext())
-        frame = STTMetadataFrame(
-            service_name="some-stt",
-            ttfs_p99_latency=0.0,
-            user_turn_strategies=ExternalUserTurnStrategies(),
+        update = VADParamsUpdateFrame(params=VADParams(stop_secs=0.3))
+        down, _ = await run_test(
+            Pipeline([aggregator]), frames_to_send=[external_turns_metadata(), update]
         )
-        await run_test(Pipeline([aggregator]), frames_to_send=[frame])
-        self.assertFalse(aggregator._vad_active)
+        # The analyzer announced its params on start, then stopped handling frames.
+        self.assertEqual(vad_params_announced(down), [SileroVADAnalyzer().params])
 
     async def test_users_vad_keeps_running_when_service_recommends_external_turns(self):
         aggregator = LLMUserAggregator(
             LLMContext(), params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer())
         )
-        frame = STTMetadataFrame(
-            service_name="some-stt",
-            ttfs_p99_latency=0.0,
-            user_turn_strategies=ExternalUserTurnStrategies(),
+        update = VADParamsUpdateFrame(params=VADParams(stop_secs=0.3))
+        down, _ = await run_test(
+            Pipeline([aggregator]), frames_to_send=[external_turns_metadata(), update]
         )
-        await run_test(Pipeline([aggregator]), frames_to_send=[frame])
-        self.assertTrue(aggregator._vad_active)
+        self.assertEqual(vad_params_announced(down)[-1], update.params)
 
 
 if __name__ == "__main__":
