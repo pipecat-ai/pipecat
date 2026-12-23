@@ -1306,6 +1306,8 @@ def traced_openai_realtime(operation: str) -> Callable:
     instructions, recorded when the session is created. Replies and tool calls
     are traced by :func:`traced_realtime_llm`.
 
+    The span records the session the decorated handler returns.
+
     Args:
         operation: The operation name. Only ``"llm_setup"`` is meaningful.
 
@@ -1349,10 +1351,13 @@ def traced_openai_realtime(operation: str) -> Callable:
                         fn_called = True
                         result = await func(self, *args, **kwargs)
 
-                        # The handler returns the session it sent.
-                        if operation == "llm_setup" and hasattr(result, "model_dump"):
+                        if operation == "llm_setup" and result is not None:
                             try:
-                                props_dict = result.model_dump()
+                                if hasattr(result, "model_dump"):
+                                    props_dict = result.model_dump()
+                                else:
+                                    props_dict = result
+
                                 operation_attrs = {"session_properties": props_dict}
 
                                 tools = props_dict.get("tools")
@@ -1372,7 +1377,7 @@ def traced_openai_realtime(operation: str) -> Callable:
                                     **operation_attrs,
                                 )
                             except Exception as e:
-                                logging.warning(f"Error processing session properties: {e}")
+                                logging.warning(f"Error recording the OpenAI Realtime session: {e}")
 
                         return result
 

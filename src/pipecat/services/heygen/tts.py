@@ -16,10 +16,8 @@ Provides two TTS services against HeyGen Voice:
 See https://developers.heygen.com/docs/voices/heygen-voice-speech.
 """
 
-import asyncio
 import base64
 import json
-import time
 from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -168,9 +166,29 @@ class HeyGenHttpTTSSettings(TTSSettings):
             clone in your workspace. A professional clone needs the
             ``heygen-voice-1`` model; the Turbo models refuse it.
         language: Language of the text. If ``None``, HeyGen detects it.
+        apply_text_normalization: Text normalization mode (``"auto"``, ``"on"`` or
+            ``"off"``). If ``None``, HeyGen uses ``"auto"``.
+        expressiveness_boost: Voice expressiveness from 0.0 to 1.0. If ``None``,
+            HeyGen chooses it.
+        speed: Speaking rate from 0.75 to 1.25. If ``None``, HeyGen uses the
+            voice's own rate.
+        pitch_shift: Pitch shift in semitones, from -4.0 to 4.0. If ``None``,
+            HeyGen keeps the voice's pitch.
+        pitch_variance: Pitch variation from 0.5 to 2.0, where 1.0 is the voice's
+            own variation. If ``None``, HeyGen keeps it.
+        seed: Generation seed from 0 to 4294967295, which makes a repeated
+            request sound the same on a best-effort basis. If ``None``, HeyGen
+            picks one at random.
     """
 
-    pass
+    apply_text_normalization: Literal["auto", "on", "off"] | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    expressiveness_boost: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    pitch_shift: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    pitch_variance: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    seed: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class HeyGenHttpTTSService(TTSService):
@@ -211,6 +229,12 @@ class HeyGenHttpTTSService(TTSService):
             model="heygen-voice-1-turbo",
             voice=_DEFAULT_VOICE_ID,
             language=None,
+            apply_text_normalization=None,
+            expressiveness_boost=None,
+            speed=None,
+            pitch_shift=None,
+            pitch_variance=None,
+            seed=None,
         )
 
         if settings is not None:
@@ -283,6 +307,17 @@ class HeyGenHttpTTSService(TTSService):
         language = assert_given(self._settings.language)
         if language in _LANGUAGES:
             payload["language"] = language
+        for name in (
+            "apply_text_normalization",
+            "expressiveness_boost",
+            "speed",
+            "pitch_shift",
+            "pitch_variance",
+            "seed",
+        ):
+            value = getattr(self._settings, name)
+            if value is not None:
+                payload[name] = value
 
         try:
             async with self._session.post(self._url, json=payload, headers=headers) as response:
@@ -446,8 +481,6 @@ class HeyGenTTSService(WebsocketTTSService):
         self._receive_task = None
         # HeyGen's synthesis rate, resolved in setup().
         self._synthesis_sample_rate = _FALLBACK_SAMPLE_RATE
-        # The monotonic time before which a refused handshake asked for no other.
-        self._connect_not_before = 0.0
         # Open contexts. A message that names any other context opens it at HeyGen.
         self._open_contexts: set[str] = set()
         self._word_clocks: dict[str, _WordClock] = {}
@@ -558,9 +591,6 @@ class HeyGenTTSService(WebsocketTTSService):
                 # The response holds the reason for the refusal.
                 if e.response.body:
                     error += f": {_error_detail(e.response.body.decode(errors='replace'))}"
-                retry_after = e.response.headers.get("Retry-After", "")
-                if retry_after.isdigit():
-                    self._connect_not_before = time.monotonic() + int(retry_after)
             await self.push_error(error_msg=f"Error connecting to HeyGen: {error}", exception=e)
             await self._call_event_handler("on_connection_error", error)
 
@@ -577,19 +607,6 @@ class HeyGenTTSService(WebsocketTTSService):
             self._websocket = None
             self._open_contexts.clear()
             await self._call_event_handler("on_disconnected")
-
-    async def _reconnect_websocket(self, attempt_number: int) -> bool:
-        """Reconnect, first waiting as long as the last refused handshake asked.
-
-        Every handshake spends HeyGen's rate limit, so one made before that time
-        is refused and only delays recovery.
-        """
-        delay = self._connect_not_before - time.monotonic()
-        if delay > 0:
-            await self._close_connection_contexts()
-            logger.debug(f"{self}: waiting {delay} s before reconnecting, as HeyGen asked")
-            await asyncio.sleep(delay)
-        return await super()._reconnect_websocket(attempt_number)
 
     def _get_websocket(self):
         if self._websocket:
@@ -733,12 +750,12 @@ class HeyGenTTSService(WebsocketTTSService):
             Frame: Nothing directly; audio arrives on the receive task.
         """
         try:
-            # A handshake during a reconnect, or before the time HeyGen asked for,
-            # spends the rate limit.
+            # A handshake during a reconnect, or while failed handshakes hold
+            # back another, spends the rate limit.
             if (
                 not self._is_connected
                 and not self._reconnect_in_progress
-                and time.monotonic() >= self._connect_not_before
+                and not self._connect_held_back
             ):
                 await self._connect()
             try:

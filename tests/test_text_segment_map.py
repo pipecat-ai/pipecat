@@ -6,51 +6,55 @@
 
 import unittest
 
-from pipecat.utils.context.text_segment_map import TextSegmentMap, _HopKind
+from pipecat.utils.context.text_segment_map import TextSegment, TextSegmentMap
 from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
 from pipecat.utils.text.alnum_utils import fold_for_matching
 
 
+def completed_segments(smap: TextSegmentMap, words: list[str]) -> list[TextSegment]:
+    """Speak *words* and return the segments they finish, in order."""
+    segments = []
+    for word in words:
+        smap.advance_word(word)
+        if smap.last_completed_segment is not None:
+            segments.append(smap.last_completed_segment)
+    return segments
+
+
+def spoken_segments(tts_text: str, original_text: str) -> list[TextSegment]:
+    """Speak every word of *tts_text* and return the segments that finish."""
+    return completed_segments(TextSegmentMap(tts_text, original_text), tts_text.split())
+
+
 class TestTextSegmentMapBuild(unittest.TestCase):
     def test_equal_texts_produce_unchanged_segments(self):
-        smap = TextSegmentMap("hello world", "hello world")
-        for seg in smap._segments:
+        segments = spoken_segments("hello world", "hello world")
+        self.assertEqual([s.original for s in segments], ["hello world"])
+        for seg in segments:
             self.assertFalse(seg.is_transformed)
 
     def test_currency_produces_transformed_segment(self):
-        smap = TextSegmentMap(
-            "forty two dollars and fifty cents",
-            "$42.50",
-        )
-        transformed = [s for s in smap._segments if s.is_transformed]
-        self.assertTrue(len(transformed) > 0)
+        segments = spoken_segments("forty two dollars and fifty cents", "$42.50")
+        transformed = [s for s in segments if s.is_transformed]
+        self.assertEqual([s.original for s in transformed], ["$42.50"])
 
     def test_segment_original_end_covers_full_text(self):
         original = "Your balance is $42.50"
-        smap = TextSegmentMap(
-            "Your balance is forty two dollars and fifty cents",
-            original,
-        )
-        last = smap._segments[-1]
-        self.assertEqual(last.original_end, len(original))
+        segments = spoken_segments("Your balance is forty two dollars and fifty cents", original)
+        self.assertEqual(segments[-1].original_end, len(original))
 
     def test_unchanged_prefix_segment(self):
-        smap = TextSegmentMap(
-            "Your balance is forty two dollars",
-            "Your balance is $42",
-        )
-        first = smap._segments[0]
+        segments = spoken_segments("Your balance is forty two dollars", "Your balance is $42")
+        first = segments[0]
         self.assertFalse(first.is_transformed)
         self.assertEqual(first.original, "Your balance is ")
 
     def test_tts_alnum_count_correct(self):
-        smap = TextSegmentMap("forty two", "$42")
-        seg = next(s for s in smap._segments if s.is_transformed)
+        seg = next(s for s in spoken_segments("forty two", "$42") if s.is_transformed)
         self.assertEqual(seg.tts_alnum_count, len("fortytwo"))
 
     def test_original_alnum_count_correct(self):
-        smap = TextSegmentMap("fifty percent", "50%")
-        seg = next(s for s in smap._segments if s.is_transformed)
+        seg = next(s for s in spoken_segments("fifty percent", "50%") if s.is_transformed)
         self.assertEqual(seg.original_alnum_count, 2)  # "50"
 
 
@@ -177,8 +181,7 @@ class TestTextSegmentMapReset(unittest.TestCase):
 
 class TestTextSegmentMapEqualTexts(unittest.TestCase):
     def test_all_segments_unchanged(self):
-        smap = TextSegmentMap("hello world", "hello world")
-        for seg in smap._segments:
+        for seg in spoken_segments("hello world", "hello world"):
             self.assertFalse(seg.is_transformed)
 
     def test_advance_works_for_equal_texts(self):
@@ -207,11 +210,11 @@ class TestTextSegmentMapTokenChangingReplacements(unittest.TestCase):
 
     def test_word_splitting_replacement_is_flagged_transformed(self):
         # "BODYPUMP" -> "body pump": same alnum content, different tokenization.
-        smap = TextSegmentMap(
+        segments = spoken_segments(
             "Try body pump on Monday morning.",
             "Try BODYPUMP on Monday morning.",
         )
-        seg = next(s for s in smap._segments if s.original == "BODYPUMP")
+        seg = next(s for s in segments if s.original == "BODYPUMP")
         self.assertTrue(
             seg.is_transformed,
             "a replacement that splits one word into several must be treated as transformed",
@@ -220,11 +223,11 @@ class TestTextSegmentMapTokenChangingReplacements(unittest.TestCase):
     def test_case_only_replacement_is_not_flagged_transformed(self):
         # "SQL" -> "sql": only case differs, so the word lines up with the
         # original and stays in an equal segment with the words around it.
-        smap = TextSegmentMap(
+        segments = spoken_segments(
             "Contact sql support today.",
             "Contact SQL support today.",
         )
-        seg = next(s for s in smap._segments if "SQL" in s.original)
+        seg = next(s for s in segments if "SQL" in s.original)
         self.assertEqual(seg.tts, "Contact sql support today.")
         self.assertFalse(seg.is_transformed)
 
@@ -243,28 +246,28 @@ class TestTextSegmentMapTokenChangingReplacements(unittest.TestCase):
 
     def test_hyphenated_single_token_replacement_is_not_flagged_transformed(self):
         # "BODYPUMP" -> "body-pump": still a single token on both sides.
-        smap = TextSegmentMap(
+        segments = spoken_segments(
             "Try body-pump on Monday morning.",
             "Try BODYPUMP on Monday morning.",
         )
-        seg = next(s for s in smap._segments if s.original == "BODYPUMP")
+        seg = next(s for s in segments if s.original == "BODYPUMP")
         self.assertFalse(seg.is_transformed)
 
     def test_different_length_replacement_is_already_flagged_transformed(self):
         # Control case: "HIIT" -> "hit" differs in alnum length, so it takes
         # the transformed/atomic path via the existing alnum-content check.
-        smap = TextSegmentMap(
+        segments = spoken_segments(
             "We run hit classes on Tuesday.",
             "We run HIIT classes on Tuesday.",
         )
-        seg = next(s for s in smap._segments if s.original == "HIIT")
+        seg = next(s for s in segments if s.original == "HIIT")
         self.assertTrue(seg.is_transformed)
 
     def test_acronym_letter_spacing_is_flagged_transformed(self):
         # "API" -> "A P I": same alnum content, but letter-spacing splits one
         # word into three -- the same word-count change as splitting replacements.
-        smap = TextSegmentMap("A P I launched", "API launched")
-        seg = next(s for s in smap._segments if s.original == "API")
+        segments = spoken_segments("A P I launched", "API launched")
+        seg = next(s for s in segments if s.original == "API")
         self.assertTrue(seg.is_transformed)
 
 
@@ -279,7 +282,8 @@ class TestTextSegmentMapSsmlPhonemeTag(unittest.TestCase):
         llm_text = "My name is Siobhan."
         tts_text = 'My name is <phoneme alphabet="ipa" ph="ʃəˈvɔːn">Siobhan</phoneme>.'
         smap = TextSegmentMap(tts_text, llm_text, llm_text)
-        seg = next(s for s in smap._segments if "Siobhan" in s.original)
+        segments = completed_segments(smap, ["My", "name", "is", "Siobhan."])
+        seg = next(s for s in segments if "Siobhan" in s.original)
         self.assertTrue(seg.is_transformed)
 
     def test_in_transformed_segment_true_for_leading_zero_alnum_fragment(self):
@@ -306,29 +310,29 @@ class TestTextSegmentMapStrayAngleBracket(unittest.TestCase):
 
     def test_unchanged_segment_with_stray_angle_bracket_not_flagged_transformed(self):
         text = "I love you <3 always"
-        smap = TextSegmentMap(text, text)
-        seg = smap._segments[0]
-        self.assertEqual(seg.tts, text)
-        self.assertFalse(seg.is_transformed)
+        segments = spoken_segments(text, text)
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0].tts, text)
+        self.assertFalse(segments[0].is_transformed)
 
 
-class TestClassifyHopLiteralMatchHandlesStrayAngleBracket(unittest.TestCase):
+class TestLiteralAngleBracketWord(unittest.TestCase):
     """A literal '<3' arriving as its own word-timestamp token (e.g. an emoticon
-    in ordinary text) is placed by _classify_hop's literal-matching strategies
-    (1/2) directly, character for character against the segment's raw
-    remaining text.
+    in ordinary text) is matched character for character against the text, so
+    the cursor lands right after it.
     """
 
-    def test_literal_angle_bracket_word_placed_via_literal_strategy(self):
-        hop = TextSegmentMap._classify_hop("<3 always", "<3")
-        self.assertEqual(hop.kind, _HopKind.PLACED)
-        # segment_advance == len(word) (offset 0 + len("<3")) is literal strategy's
-        # formula; the markup-stripped strategy would compute this differently
-        # (via raw_offset_after_clean_chars), so this pins down *which* strategy matched.
-        self.assertEqual(hop.segment_advance, len("<3"))
+    def test_literal_angle_bracket_word_is_placed_right_after_itself(self):
+        text = "I love you <3 always"
+        smap = TextSegmentMap(text, text)
+        for word in ("I", "love", "you"):
+            smap.advance_word(word)
+        self.assertTrue(smap.word_belongs_current_segment("<3"))
+        smap.advance_word("<3")
+        self.assertEqual(text[: smap.raw_pos], "I love you <3")
 
 
-class TestClassifyHopSkipsLeadingPunctuation(unittest.TestCase):
+class TestSkipsLeadingPunctuation(unittest.TestCase):
     """A word arriving right after punctuation the provider didn't repeat as its
     own token (e.g. the comma in "Yeah, I can") must still be placed -- the
     segment's leading punctuation run has to be skipped, not just its leading
@@ -336,9 +340,12 @@ class TestClassifyHopSkipsLeadingPunctuation(unittest.TestCase):
     """
 
     def test_word_after_comma_and_space_is_placed(self):
-        hop = TextSegmentMap._classify_hop(", I can do that. ", "I")
-        self.assertEqual(hop.kind, _HopKind.PLACED)
-        self.assertEqual(hop.segment_advance, len(", I"))
+        text = "Yeah, I can do that."
+        smap = TextSegmentMap(text, text)
+        smap.advance_word("Yeah")
+        self.assertTrue(smap.word_belongs_current_segment("I"))
+        smap.advance_word("I")
+        self.assertEqual(text[: smap.raw_pos], "Yeah, I")
 
     def test_full_sentence_advances_word_by_word(self):
         smap = TextSegmentMap("Yeah, I can do that.", "Yeah, I can do that.")
@@ -352,25 +359,32 @@ class TestClassifyHopSkipsLeadingPunctuation(unittest.TestCase):
     def test_tag_name_is_not_matched_as_a_spoken_word(self):
         """The punctuation skip must stop at '<' rather than scanning into a
         tag's name, or a tag name arriving as its own word-timestamp token would
-        be PLACED as if it were spoken content and consume the tag.
+        be placed as if it were spoken content and consume the tag.
         """
-        hop = TextSegmentMap._classify_hop("<break/>hello", "break")
-        self.assertNotEqual(
-            hop.kind, _HopKind.PLACED, "'break' is the tag's name, not spoken content"
+        text = "Wait <break/>hello"
+        smap = TextSegmentMap(text, text)
+        smap.advance_word("Wait")
+        self.assertFalse(
+            smap.word_belongs_current_segment("break"),
+            "'break' is the tag's name, not spoken content",
         )
+        self.assertTrue(smap.word_belongs_current_segment("hello"))
 
-    def test_word_after_leading_tag_still_placed_via_markup_strategy(self):
-        """Stopping the punctuation skip at '<' must not cost the markup-stripped
-        strategy (3) its match on a segment that opens with a tag.
+    def test_word_after_leading_tag_is_still_placed(self):
+        """Stopping the punctuation skip at '<' must not stop a word from
+        matching in a segment that opens with a tag.
         """
-        hop = TextSegmentMap._classify_hop("<spell>4111 1111 1111 1111</spell>", "4111")
-        self.assertEqual(hop.kind, _HopKind.PLACED)
+        text = "<spell>4111 1111 1111 1111</spell>"
+        smap = TextSegmentMap(text, text)
+        self.assertTrue(smap.word_belongs_current_segment("4111"))
+        smap.advance_word("4111")
+        self.assertEqual(text[: smap.raw_pos], "<spell>4111")
 
 
 class TestProviderTokenShapes(unittest.TestCase):
     """Word-timestamp tokens arrive in provider-specific shapes. Each shape below
-    is handled by a different part of _classify_hop's matching, so each needs its
-    own scenario.
+    is handled by a different part of the word matching, so each needs its own
+    scenario.
     """
 
     def test_tokens_carrying_their_own_leading_whitespace(self):
@@ -405,8 +419,8 @@ class TestProviderTokenShapes(unittest.TestCase):
         self.assertTrue(smap.word_belongs_current_segment("café"))
 
 
-class TestClassifyHopCaseFoldRequiresWordBoundary(unittest.TestCase):
-    """The case/accent-folded fallback strategy must not PLACE a word mid-word.
+class TestCaseFoldRequiresWordBoundary(unittest.TestCase):
+    """The case/accent-folded fallback strategy must not place a word mid-word.
 
     Folding erases case before the prefix (startswith) match, so a short word
     that is only a case-insensitive prefix of a longer word (e.g. "account" vs
@@ -415,15 +429,13 @@ class TestClassifyHopCaseFoldRequiresWordBoundary(unittest.TestCase):
     """
 
     def test_short_word_not_placed_inside_longer_word_via_case_fold(self):
-        hop = TextSegmentMap._classify_hop(" Accountant", "account")
-        self.assertNotEqual(
-            hop.kind, _HopKind.PLACED, "must not match 'account' mid-word inside 'Accountant'"
-        )
-
         smap = TextSegmentMap("Please talk to the Accountant", "Please talk to the Accountant")
         for word in ("Please", "talk", "to", "the"):
             smap.advance_word(word)
-        self.assertFalse(smap.word_belongs_current_segment("account"))
+        self.assertFalse(
+            smap.word_belongs_current_segment("account"),
+            "must not match 'account' mid-word inside 'Accountant'",
+        )
 
     def test_whole_word_case_fold_still_matches_at_boundary(self):
         smap = TextSegmentMap("Please open the SQL database", "Please open the SQL database")
@@ -491,16 +503,18 @@ class TestLeadingDuplicatePunctuation(unittest.TestCase):
 class TestWordCarriesItsOwnPunctuation(unittest.TestCase):
     """A provider may punctuate a tagged span more than the source text does."""
 
-    def test_hop_matches_a_word_whose_punctuation_the_span_lacks(self):
+    def test_word_whose_punctuation_the_span_lacks_is_placed(self):
         """Cartesia reports "1234." for "<spell>1234</spell>\\n\\nHow ...", turning the
-        line break into a sentence ending. The literal and folded strategies already
-        retry with the word's trailing punctuation removed; the markup-stripped one
-        has to as well, or the word matches nothing.
+        line break into a sentence ending. Matching through the tags drops the
+        word's trailing punctuation and tries again, as plain matching does.
         """
-        remaining = "<spell>1234</spell>\n\nHow can I help you today?"
-        hop = TextSegmentMap._classify_hop(remaining, "1234.")
-        self.assertEqual(hop.kind, _HopKind.PLACED)
-        self.assertEqual(remaining[: hop.segment_advance], "<spell>1234")
+        text = "I love to count <spell>1234</spell>\n\nHow can I help you today?"
+        smap = TextSegmentMap(text, text)
+        for word in ["I", "love", "to", "count"]:
+            smap.advance_word(word)
+        self.assertTrue(smap.word_belongs_current_segment("1234."))
+        smap.advance_word("1234.")
+        self.assertEqual(text[: smap.raw_pos], "I love to count <spell>1234</spell>")
 
     def test_sentence_tracks_through_the_extra_punctuation(self):
         text = "I love to count <spell>1234</spell>\n\nHow can I help you today?"
@@ -513,40 +527,42 @@ class TestWordCarriesItsOwnPunctuation(unittest.TestCase):
         self.assertEqual(smap.user_facing_pos, len(text))
 
 
-class TestClassifyHopFoldsTypographicVariants(unittest.TestCase):
-    """Strategy 2 folds typographic variants, not just case and accents.
+class TestFoldsTypographicVariants(unittest.TestCase):
+    """Word matching folds typographic variants, not just case and accents.
 
     LLMs emit the typographic forms; a TTS service may report the ASCII form in its
-    word-timestamp events (or the reverse). Without folding, the hop is NO_MATCH and the
-    slot force-completes, collapsing the rest of the sentence into one frame.
+    word-timestamp events (or the reverse). Without folding, the word matches nothing and
+    the slot force-completes, collapsing the rest of the sentence into one frame.
     """
 
+    def assert_word_placed(self, text: str, word: str, spoken: str):
+        smap = TextSegmentMap(text, text)
+        self.assertTrue(smap.word_belongs_current_segment(word))
+        smap.advance_word(word)
+        self.assertEqual(text[: smap.raw_pos], spoken)
+
     def test_curly_apostrophe_matches_ascii_token(self):
-        hop = TextSegmentMap._classify_hop("don’t worry", "don't")
-        self.assertEqual(hop.kind, _HopKind.PLACED)
+        self.assert_word_placed("don’t worry", "don't", "don’t")
 
     def test_ascii_apostrophe_matches_curly_token(self):
-        hop = TextSegmentMap._classify_hop("don't worry", "don’t")
-        self.assertEqual(hop.kind, _HopKind.PLACED)
+        self.assert_word_placed("don't worry", "don’t", "don't")
 
     def test_en_dash_matches_hyphen_token(self):
-        hop = TextSegmentMap._classify_hop("2020–2021 report", "2020-2021")
-        self.assertEqual(hop.kind, _HopKind.PLACED)
+        self.assert_word_placed("2020–2021 report", "2020-2021", "2020–2021")
 
     def test_curly_quotes_match_straight_quotes(self):
-        hop = TextSegmentMap._classify_hop("“hello” there", '"hello"')
-        self.assertEqual(hop.kind, _HopKind.PLACED)
+        self.assert_word_placed("“hello” there", '"hello"', "“hello”")
 
     def test_unrelated_token_still_does_not_match(self):
         """Folding must not turn a genuine mismatch into a match."""
-        hop = TextSegmentMap._classify_hop("hello world", "goodbye")
-        self.assertEqual(hop.kind, _HopKind.NO_MATCH)
+        smap = TextSegmentMap("hello world", "hello world")
+        self.assertFalse(smap.word_belongs_current_segment("goodbye"))
 
 
 class TestFoldPreservesLength(unittest.TestCase):
     """The fold must map each character to exactly one character.
 
-    Strategy 2 finds a match offset in folded space and applies it to the raw text, so a
+    Folded matching finds a match offset in folded space and applies it to the raw text, so a
     fold that changed length would silently mis-place the cursor rather than fail loudly.
     The property is not self-evident: ``str.lower()`` is not length-preserving in Unicode
     (``"İ".lower()`` is two characters), and the fold survives that only because

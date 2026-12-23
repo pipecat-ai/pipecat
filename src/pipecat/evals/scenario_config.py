@@ -4,14 +4,18 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""The ``user:`` and ``judge:`` blocks every scenario file carries, and their summary.
+"""The blocks every kind of scenario carries, and their summary.
 
 ``user:`` decides how the user's turns reach the bot (text, or speech synthesized
 by a TTS) and ``judge:`` how the bot's reply is judged (its LLM text, or a
 transcription of its speech, by which judge LLM). :func:`describe_config`
 renders both as the two-line summary printed before a run.
+
+``client_functions:`` lists the functions the harness runs for the bot, as
+its client would (:class:`EvalClientFunction`).
 """
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -67,6 +71,58 @@ def _parse_judge_block(judge: Any, path: Path) -> tuple[bool, dict | None, dict]
             "(STT service to transcribe the bot's audio)"
         )
     return True, transcription, eval_cfg
+
+
+@dataclass
+class EvalClientFunction:
+    """A function the harness runs for the bot, as the bot's client would.
+
+    A bot registers a function its client runs with
+    :meth:`~pipecat.services.llm_service.LLMService.register_client_function`.
+    When the bot calls one the scenario lists, the harness answers the
+    call's ``llm-function-call-in-progress`` with an ``llm-function-call-result``
+    holding :attr:`result`. A call to a function the scenario doesn't list
+    goes unanswered, as it would with a client that doesn't run it.
+
+    Parameters:
+        result: What every call is answered with: a mapping, or a string.
+        delay_ms: How long the harness waits before answering, as a client
+            does while it runs the function.
+    """
+
+    result: dict | str
+    delay_ms: int = 0
+
+
+def _parse_client_functions(raw: Any, path: Path) -> dict[str, EvalClientFunction]:
+    """Parse the ``client_functions:`` block into each function's answer, by name."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: 'client_functions:' must map each function's name to its answer")
+    functions: dict[str, EvalClientFunction] = {}
+    for name, spec in raw.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"{path}: 'client_functions:' keys must be function names")
+        if not isinstance(spec, dict) or "result" not in spec:
+            raise ValueError(f"{path}: client function {name!r} needs a 'result:'")
+        unknown = sorted(set(spec) - {"result", "delay_ms"})
+        if unknown:
+            raise ValueError(
+                f"{path}: client function {name!r} has unknown keys: {', '.join(unknown)}"
+            )
+        result = spec["result"]
+        if not isinstance(result, (dict, str)):
+            raise ValueError(
+                f"{path}: client function {name!r}: 'result:' must be a mapping or a string"
+            )
+        delay_ms = spec.get("delay_ms", 0)
+        if isinstance(delay_ms, bool) or not isinstance(delay_ms, int) or delay_ms < 0:
+            raise ValueError(
+                f"{path}: client function {name!r}: 'delay_ms:' must be a non-negative integer"
+            )
+        functions[name] = EvalClientFunction(result=result, delay_ms=delay_ms)
+    return functions
 
 
 def _parse_trigger_disconnect(data: dict, path: Path) -> bool:

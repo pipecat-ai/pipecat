@@ -4,206 +4,162 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-import unittest
-from unittest.mock import patch
+"""Tests for how reconnecting a WebsocketService follows whether it is still usable."""
 
-from websockets.datastructures import Headers
+import pytest
 from websockets.exceptions import InvalidStatus
-from websockets.http11 import Response
-from websockets.protocol import State
 
-from pipecat.frames.frames import ErrorFrame
-from pipecat.services.ai_service import AIService
-from pipecat.services.websocket_service import WebsocketService
 from pipecat.utils.errors import ErrorCategory
+from tests.websocket_service_helpers import (
+    START,
+    BareClient,
+    EchoSTTService,
+    FakeClock,
+    LogRecorder,
+    Refusal,
+    WebsocketServer,
+    audio,
+    running,
+    wait_until,
+)
 
 
-def websocket_rejection(status_code: int) -> InvalidStatus:
-    """Build the exception `websockets` raises when a handshake is rejected."""
-    return InvalidStatus(Response(status_code, "", Headers()))
+@pytest.fixture
+def logs():
+    with LogRecorder().installed() as recorder:
+        yield recorder
 
 
-class FakeWebsocket:
-    """Stands in for a connected websocket that answers pings."""
-
-    state = State.OPEN
-
-    def __init__(self):
-        self.sent: list = []
-
-    async def ping(self):
-        pass
-
-    async def send(self, message):
-        self.sent.append(message)
+@pytest.fixture
+def clock():
+    return FakeClock()
 
 
-class FakeWebsocketService(AIService, WebsocketService):
-    """Websocket service whose connection attempts succeed or fail on demand."""
-
-    def __init__(self, connect_error: Exception | None = None, **kwargs):
-        AIService.__init__(self, **kwargs)
-        WebsocketService.__init__(self, **kwargs)
-        self.connect_error = connect_error
-        self.connect_attempts = 0
-        self.reported: list[ErrorFrame] = []
-
-    async def _connect_websocket(self):
-        self.connect_attempts += 1
-        if self.connect_error:
-            raise self.connect_error
-        self._websocket = FakeWebsocket()
-
-    async def _disconnect_websocket(self):
-        self._websocket = None
-
-    async def _receive_messages(self):
-        pass
-
-    async def report_error(self, error: ErrorFrame, force_treat_as_permanent: bool = False):
-        self.reported.append(error)
-        await self.push_error_frame(error, force_treat_as_permanent=force_treat_as_permanent)
+@pytest.fixture
+def server(clock):
+    return WebsocketServer(clock.monotonic)
 
 
-class BareWebsocketService(WebsocketService):
-    """Websocket service mixed into something that isn't a frame processor."""
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.connect_attempts = 0
-
-    async def _connect_websocket(self):
-        self.connect_attempts += 1
-        self._websocket = FakeWebsocket()
-
-    async def _disconnect_websocket(self):
-        self._websocket = None
-
-    async def _receive_messages(self):
-        pass
+def refused(status: int) -> str:
+    return f"server rejected WebSocket connection: HTTP {status}"
 
 
-class TestReconnection(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        # Retry without the real backoff waits.
-        backoff = patch(
-            "pipecat.services.websocket_service.exponential_backoff_time", return_value=0
-        )
-        backoff.start()
-        self.addCleanup(backoff.stop)
+@pytest.mark.asyncio
+async def test_an_unusable_service_does_not_reconnect(logs, clock, server):
+    async with running(server, EchoSTTService, clock) as run:
+        first = await server.connection(0)
+        await run.service.set_usable(False)
+        first.drop()
 
-    async def test_an_unusable_service_does_not_reconnect(self):
-        service = FakeWebsocketService()
-        await service.set_usable(False)
+        await logs.wait_for("not reconnecting")
 
-        reconnected = await service._try_reconnect(report_error=service.report_error)
+        assert logs.matching("not reconnecting") == [
+            f"{run.service} not reconnecting: the service is no longer usable"
+        ]
+        assert len(server.handshakes) == 1
+        assert run.errors == []
 
-        self.assertFalse(reconnected)
-        self.assertEqual(service.connect_attempts, 0)
 
-    async def test_a_working_service_reconnects(self):
-        service = FakeWebsocketService()
+@pytest.mark.asyncio
+async def test_a_working_service_reconnects(clock, server):
+    async with running(server, EchoSTTService, clock) as run:
+        (await server.connection(0)).drop()
+        await server.connection(1)
 
-        reconnected = await service._try_reconnect(report_error=service.report_error)
+        assert len(server.handshakes) == 2
+        assert run.service.is_usable
+        assert run.errors == []
 
-        self.assertTrue(reconnected)
-        self.assertEqual(service.connect_attempts, 1)
-        self.assertTrue(service.is_usable)
 
-    async def test_rejected_credentials_stop_further_attempts(self):
-        service = FakeWebsocketService(connect_error=websocket_rejection(401))
+@pytest.mark.asyncio
+async def test_rejected_credentials_stop_further_attempts(logs, clock, server):
+    """Reporting a rejection that can't be retried ends the service, abandoning the rest."""
+    async with running(server, EchoSTTService, clock) as run:
+        first = await server.connection(0)
+        server.refuse_every = Refusal(401)
+        first.drop()
 
-        reconnected = await service._try_reconnect(report_error=service.report_error)
+        await logs.wait_for("abandoning reconnection")
 
-        self.assertFalse(reconnected)
-        # Reporting the first rejection costs the service its usability, so the
-        # remaining attempts are abandoned.
-        self.assertEqual(service.connect_attempts, 1)
-        self.assertFalse(service.is_usable)
+        (error,) = run.errors
+        assert error.message == f"{run.service} reconnection attempt 1 failed: {refused(401)}"
+        assert error.frame.category == ErrorCategory.AUTHENTICATION
+        assert isinstance(error.frame.exception, InvalidStatus)
+        assert error.frame.exception.response.status_code == 401
+        assert not error.usable
+        assert run.usable_changes == [False]
+        assert len(server.handshakes) == 2
 
-    async def test_transient_failures_use_every_attempt(self):
-        service = FakeWebsocketService(connect_error=websocket_rejection(503))
 
-        reconnected = await service._try_reconnect(max_retries=2, report_error=service.report_error)
+@pytest.mark.asyncio
+async def test_transient_failures_use_every_attempt_before_giving_up(clock, server):
+    """Only the error that gives up ends the service; each failed attempt leaves it usable."""
+    make = lambda uri: EchoSTTService(uri, reconnect_backoff_min_wait=1.0)
+    async with running(server, make, clock) as run:
+        first = await server.connection(0)
+        server.refuse_every = Refusal(503)
+        first.drop()
 
-        self.assertFalse(reconnected)
-        self.assertEqual(service.connect_attempts, 2)
+        await clock.run_until(lambda: len(run.errors) == 4, "giving up")
 
-    async def test_exhausted_attempts_leave_the_service_unusable(self):
-        service = FakeWebsocketService(connect_error=websocket_rejection(503))
+        service = run.service
+        attempt = lambda n: f"{service} reconnection attempt {n} failed: {refused(503)}"
+        assert [(e.message, e.usable) for e in run.errors] == [
+            (attempt(1), True),
+            (attempt(2), True),
+            (attempt(3), True),
+            (f"{service} failed to reconnect after 3 attempts: {refused(503)}", False),
+        ]
+        assert [e.frame.category for e in run.errors] == [ErrorCategory.SERVER] * 4
+        assert run.connection_errors == run.error_messages
+        assert run.usable_changes == [False]
+        assert server.handshake_times == [START, START, START + 1, START + 3]
+        assert clock.sleeps == [1.0, 2.0, 4.0]
 
-        await service._try_reconnect(max_retries=2, report_error=service.report_error)
 
-        # Each attempt is reported as it fails; the last error is the one that
-        # says the service has run out of ways to come back.
-        self.assertFalse(service.is_usable)
-        self.assertIn("failed to reconnect", service.reported[-1].error)
+@pytest.mark.asyncio
+async def test_a_client_that_isnt_a_frame_processor_still_reconnects(server):
+    """A client with no usability to track is always worth reconnecting."""
+    async with server.serving():
+        client = BareClient(server.uri)
+        await client.open()
+        try:
+            (await server.connection(0)).drop()
+            await (await server.connection(1)).send("hello")
+            await wait_until(lambda: client.messages == ["hello"], "the message")
+        finally:
+            await client.close()
 
-    async def test_a_failed_attempt_alone_leaves_the_service_usable(self):
-        service = FakeWebsocketService(connect_error=websocket_rejection(503))
+    assert len(server.handshakes) == 2
 
-        await service._try_reconnect(max_retries=2, report_error=service.report_error)
 
-        # The service was still worth retrying when the first attempt failed.
-        self.assertEqual(service.reported[0].category, ErrorCategory.SERVER)
+@pytest.mark.asyncio
+async def test_without_reconnect_on_error_a_drop_leaves_the_service_usable(clock, server):
+    """Not reconnecting in the receive loop isn't the service running out of ways back."""
+    make = lambda uri: EchoSTTService(uri, reconnect_on_error=False)
+    async with running(server, make, clock) as run:
+        await (await server.connection(0)).close()
 
-    async def test_reported_errors_carry_the_exception(self):
-        error = websocket_rejection(401)
-        service = FakeWebsocketService(connect_error=error)
+        await run.wait_connection_errors(1)
 
-        await service._try_reconnect(report_error=service.report_error)
+        message = f"{run.service} connection closed by server"
+        assert run.connection_errors == [message]
+        assert [(e.message, e.usable) for e in run.errors] == [(message, True)]
+        assert run.usable_changes == []
+        assert len(server.handshakes) == 1
 
-        self.assertEqual(service.reported[0].exception, error)
-        self.assertEqual(service.reported[0].category, ErrorCategory.AUTHENTICATION)
 
-    async def test_only_giving_up_reports_the_service_as_spent(self):
-        """Test which reported errors carry the flag that ends the service.
+@pytest.mark.asyncio
+async def test_without_reconnect_on_error_a_send_reconnects_on_demand(clock, server):
+    make = lambda uri: EchoSTTService(uri, reconnect_on_error=False, send_with_retry=True)
+    async with running(server, make, clock) as run:
+        await (await server.connection(0)).close()
+        await run.wait_connection_errors(1)
 
-        A failed attempt is still worth retrying, so only the error that gives
-        up says the service can no longer be given work.
-        """
-        service = FakeWebsocketService(connect_error=websocket_rejection(503))
-        flags = []
+        with pytest.warns(DeprecationWarning, match="send_with_retry"):
+            await run.send(audio())
 
-        async def report_error(error, force_treat_as_permanent=False):
-            flags.append(force_treat_as_permanent)
-            await service.push_error_frame(error, force_treat_as_permanent=force_treat_as_permanent)
-
-        await service._try_reconnect(max_retries=2, report_error=report_error)
-
-        self.assertEqual(flags, [False, False, True])
-        self.assertFalse(service.is_usable)
-
-    async def test_a_service_that_tracks_nothing_still_reconnects(self):
-        service = BareWebsocketService()
-
-        reconnected = await service._try_reconnect()
-
-        self.assertTrue(reconnected)
-        self.assertEqual(service.connect_attempts, 1)
-        self.assertTrue(service._is_service_usable)
-
-    async def test_a_dropped_connection_leaves_the_receive_loop_alone(self):
-        """Test that ending the receive loop doesn't end the service.
-
-        Turning off reconnection here means the receive loop won't do it, not
-        that the service is out of ways to come back.
-        """
-        service = FakeWebsocketService()
-        service._reconnect_on_error = False
-
-        await service._receive_task_handler(service.report_error)
-
-        self.assertTrue(service.is_usable)
-        self.assertEqual(service.connect_attempts, 0)
-
-    async def test_a_dropped_connection_still_reconnects_on_demand(self):
-        service = FakeWebsocketService()
-        service._reconnect_on_error = False
-        await service._receive_task_handler(service.report_error)
-
-        with self.assertWarns(DeprecationWarning):
-            await service.send_with_retry("hello", service.report_error)
-
-        self.assertEqual(service.connect_attempts, 1)
-        self.assertEqual(service._websocket.sent, ["hello"])
+        second = await server.connection(1)
+        await second.wait_received(1)
+        assert second.received == [audio().audio]
+        assert len(server.handshakes) == 2
