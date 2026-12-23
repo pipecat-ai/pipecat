@@ -39,6 +39,11 @@ CASES = {
         (Language.ES_US, "Son 1,000 personas", "Son mil personas"),
         # A number written in the other convention is left whole.
         (Language.ES, "Mide 3.5 metros", "Mide 3.5 metros"),
+        (Language.ES_MX, "Mide 3,5 metros", "Mide 3,5 metros"),
+        (Language.ES_MX, "Son 1.234,56 metros", "Son 1.234,56 metros"),
+        # An amount that may be thousands is left whole; a number alone is a decimal.
+        (Language.ES, "Son $1,500 y 1,500 €", "Son $1,500 y 1,500 €"),
+        (Language.ES, "Pesa 1,500", "Pesa uno coma cinco cero cero"),
         # A date that isn't one is left whole.
         (Language.ES, "El 31/02/2026", "El 31/02/2026"),
     ],
@@ -129,6 +134,18 @@ CASES = {
         # An amount written in the other convention is left whole.
         (Language.ES, "Cuesta $42.50", "Cuesta $42.50"),
         (Language.ES_MX, "Son 42,50 €", "Son 42,50 €"),
+        (Language.ES_MX, "Cuesta $42,50", "Cuesta $42,50"),
+        (Language.ES_MX, "Son $2,5 millones", "Son $2,5 millones"),
+        # Three digits after the decimal separator may be thousands.
+        (Language.ES, "Cuesta $1,500", "Cuesta $1,500"),
+        (Language.ES, "Cuesta 1,500 €", "Cuesta 1,500 €"),
+        (Language.ES_MX, "Cuesta $1.500", "Cuesta $1.500"),
+        (Language.ES, "Cuesta $0,005", "Cuesta cero coma cero cero cinco dólares"),
+        (
+            Language.ES,
+            "Son $1,234 millones",
+            "Son uno coma dos tres cuatro millones de dólares",
+        ),
     ],
     "expand_units": [
         # A whole number agrees with the unit; a decimal is left as written.
@@ -278,6 +295,9 @@ EVERYDAY = [
         "Su cita es el quince de julio de dos mil veintiséis a las nueve y treinta.",
     ),
     ("Es la 2.ª vez que llama.", "Es la 2.ª vez que llama.", "Es la segunda vez que llama."),
+    ("Cuesta $1,500.", "Cuesta $1,500.", "Cuesta $1,500."),
+    ("Cuesta US$1,500.", "Cuesta US$1,500.", "Cuesta US$1,500."),
+    ("Pesa 3.5 kg.", "Pesa 3.5 kilogramos.", "Pesa 3.5 kilogramos."),
     ("Su código es 004512.", "Su código es 004512.", "Su código es 004512."),
 ]
 

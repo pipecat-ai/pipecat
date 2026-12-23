@@ -22,7 +22,12 @@ from pipecat.utils.text.transforms._amount import (
     ungroup,
     word_after,
 )
-from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
+from pipecat.utils.text.transforms._matches import (
+    is_sure_at,
+    may_be_thousands,
+    number_separators,
+    say_matches,
+)
 from pipecat.utils.text.transforms.languages import (
     Currency,
     CurrencyName,
@@ -69,9 +74,7 @@ def _not_a_suffix(spoken: SpokenLanguage) -> str:
 def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     """Build the patterns for amounts written the way *spoken* writes them."""
     d, g = re.escape(spoken.decimal), re.escape(spoken.group)
-    # A dot next to an amount continues it in every language, and so does the
-    # language's decimal separator.
-    joined = re.escape("".join(dict.fromkeys("." + spoken.decimal)))
+    joined = re.escape(number_separators(spoken))
     named = spoken.currency_names
     symbols = alternation(s for s, c in spoken.currency_symbols.items() if c in named)
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
@@ -249,10 +252,18 @@ def _keep_code_apart(match: re.Match, spoken: str) -> str:
 def _write_currency(spoken: SpokenLanguage, text: str) -> str:
     patterns = _patterns(spoken)
 
-    def say(match: re.Match) -> tuple[str, Noun]:
+    def say(match: re.Match) -> str | tuple[str, Noun]:
         scale = match.group(4) or match.group(5)
+        if not scale and may_be_thousands(spoken, match.group(2), match.group(3)):
+            return match.group(0)
         said, noun = _say_amount(spoken, match.group(1), match.group(2), match.group(3), scale)
         return _keep_code_apart(match, said), noun
+
+    def say_after(match: re.Match) -> str | tuple[str, Noun]:
+        whole, fraction, scale, written = match.group(1, 2, 3, 4)
+        if not scale and may_be_thousands(spoken, whole, fraction):
+            return match.group(0)
+        return _say_amount(spoken, written, whole, fraction, scale)
 
     text = patterns.shared_symbol_range.sub(lambda m: _repeat_symbol(m, spoken), text)
 
@@ -287,7 +298,7 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         text = say_minus(patterns.negative_after, text, spoken.minus)
         text = say_matches(
             patterns.amount_after,
-            lambda m: _say_amount(spoken, m.group(4), m.group(1), m.group(2), m.group(3)),
+            say_after,
             text,
             spoken,
             TransformCategory.CURRENCY,

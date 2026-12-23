@@ -10,7 +10,7 @@ import re
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._matches import is_period_ordinal
+from pipecat.utils.text.transforms._matches import is_period_ordinal, unclear_prices
 from pipecat.utils.text.transforms.languages import spoken_language
 from pipecat.utils.text.transforms.ordinals import roman_value
 from pipecat.utils.text.transforms.text_transform import to_language
@@ -30,7 +30,8 @@ async def normalize_acronyms(
     requires no segment-map overhead.
 
     A Roman numeral written as an ordinal ("XIX. yüzyıl") is not an acronym in a language
-    that writes ordinals that way, and is left as written.
+    that writes ordinals that way, and is left as written. So is the currency code of an
+    amount left as written ("US$1,500" in Spanish).
 
     Args:
         text: Input text possibly containing acronyms like API or HTTP.
@@ -48,7 +49,11 @@ async def normalize_acronyms(
     found = to_language(language)
     spoken = spoken_language(found) if found else None
 
+    prices = unclear_prices(spoken, text) if spoken else []
+
     def space_out(match: re.Match) -> str:
+        if any(start <= match.start() < end for start, end in prices):
+            return match.group(0)
         if (
             spoken
             and spoken.roman_ordinals

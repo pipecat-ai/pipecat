@@ -323,6 +323,12 @@ class SpokenLanguage:
     group: str
     """The thousands separator written in a number."""
 
+    mixes_separators: bool = False
+    """Whether text in the language often writes numbers with the other convention's
+    separators, as Spanish does across its regions. A number written that way ("3,5"
+    where the decimal is a point) is then left whole, and so is an amount of money that
+    may be thousands ("$1,500" where it is a comma)."""
+
     lakh_grouping: bool = False
     """Whether a number may also be grouped in lakhs and crores ("1,00,000")."""
 

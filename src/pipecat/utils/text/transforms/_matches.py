@@ -30,6 +30,55 @@ def _suffix_pattern(marks: frozenset[str]) -> re.Pattern[str]:
 _MAX_DIGITS = 24
 
 
+def number_separators(spoken: SpokenLanguage) -> str:
+    """The separators that, next to a number, make it part of a longer one.
+
+    A dot does in every language ("1.2.3"), and so does the language's decimal
+    separator; both do in a language that mixes separators.
+    """
+    return ".," if spoken.mixes_separators else "".join(dict.fromkeys("." + spoken.decimal))
+
+
+def may_be_thousands(spoken: SpokenLanguage, whole: str, fraction: str | None) -> bool:
+    """Whether an amount's fraction may be a group of thousands ("$1,500").
+
+    It may in a language that mixes separators, when three digits follow a whole part
+    that could start a grouped number.
+    """
+    return (
+        spoken.mixes_separators
+        and fraction is not None
+        and len(fraction) == 3
+        and re.fullmatch(r"[1-9]\d{0,2}", whole) is not None
+    )
+
+
+@cache
+def _price_pattern(spoken: SpokenLanguage) -> re.Pattern[str]:
+    named = spoken.currency_names
+    symbols = alternation(s for s, c in spoken.currency_symbols.items() if c in named)
+    codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
+    return re.compile(
+        rf"(?P<before>(?:(?<!\w)(?:{codes})|{symbols})\s?)?"
+        rf"(?<![\d.,])(?P<whole>\d+){re.escape(spoken.decimal)}(?P<fraction>\d+)(?![.,]?\d)"
+        rf"(?P<after>\s?(?:(?:{codes})(?!\w)|{symbols}))?"
+    )
+
+
+def unclear_prices(spoken: SpokenLanguage, text: str) -> list[tuple[int, int]]:
+    """Where *text* has amounts of money that may be thousands, currency included.
+
+    ``expand_currency`` leaves them as written, and so does every transform after it.
+    """
+    if not spoken.mixes_separators:
+        return []
+    return [
+        m.span()
+        for m in _price_pattern(spoken).finditer(text)
+        if (m["before"] or m["after"]) and may_be_thousands(spoken, m["whole"], m["fraction"])
+    ]
+
+
 def is_period_ordinal(spoken: SpokenLanguage, text: str, end: int) -> bool:
     """Whether the number ending at *end* is written as an ordinal with a period mark.
 

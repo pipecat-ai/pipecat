@@ -132,6 +132,8 @@ class Spanish(SpokenLanguage):
     language = Language.ES
     categories = frozenset(TransformCategory) - {TransformCategory.ABBREVIATIONS}
 
+    # A bot may write "$1,500" or "$1.500" whatever the region.
+    mixes_separators = True
     minus = "menos"
     to = "a"
 
