@@ -99,6 +99,10 @@ class TestMergePunctTokens(unittest.TestCase):
         input = [("7", 0.0), (".", 0.1), ("5", 0.2)]
         self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("7.5", 0.0)])
 
+    def test_a_clock_time_joins_across_the_colon(self):
+        input = [("9", 0.0), (":", 0.1), ("0", 0.2), ("0", 0.3)]
+        self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("9:00", 0.0)])
+
     def test_a_space_closes_the_number_before_it(self):
         input = [("2", 0.0), ("5", 0.1), (" ", 0.2), ("dogs", 0.3)]
         self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("25", 0.0), ("dogs", 0.3)])
@@ -119,7 +123,7 @@ class TestMergePunctTokens(unittest.TestCase):
         self.assertEqual(merge_punct_tokens(input, merge_digits=True), [("250", 0.0, 0.3)])
 
     def test_is_number(self):
-        for word in ("250", "3,", "7.", "3,500", "2026"):
+        for word in ("250", "3,", "7.", "3,500", "2026", "9:", "9:00"):
             self.assertTrue(is_number(word), word)
         for word in ("plans.", "250 ", "abc", "12 teams", ""):
             self.assertFalse(is_number(word), word)

@@ -13,7 +13,7 @@ from pipecat.utils.context.word_timestamp_tracker import WordTime, word_time_end
 
 # A number as it builds up digit by digit, with the separators a number carries
 # inside it. A space merged onto its end means the number is finished.
-_NUMBER = re.compile(r"[\d.,]+")
+_NUMBER = re.compile(r"[\d.,:]+")
 
 
 def is_number(word: str) -> bool:
@@ -24,7 +24,7 @@ def is_number(word: str) -> bool:
 
     Returns:
         True when the token is only digits and the separators a number carries
-        inside it, such as ``"250"``, ``"3,"`` or ``"7."``.
+        inside it, such as ``"250"``, ``"3,"``, ``"7."`` or ``"9:00"``.
     """
     return bool(_NUMBER.fullmatch(word))
 

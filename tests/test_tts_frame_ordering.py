@@ -825,7 +825,13 @@ async def test_http_word_timestamps_punctuation_tokens():
 class _MockMultiMessageWSTTSService(TTSService):
     """WebSocket-style TTS reporting word timestamps one provider message at a time."""
 
-    def __init__(self, messages: list[list[tuple[str, float]]], **kwargs):
+    def __init__(
+        self,
+        messages: list[list[tuple[str, float]]],
+        *,
+        flush_after_message: bool = False,
+        **kwargs,
+    ):
         super().__init__(
             push_start_frame=True,
             push_text_frames=False,
@@ -834,6 +840,9 @@ class _MockMultiMessageWSTTSService(TTSService):
             **kwargs,
         )
         self._messages = messages
+        # Simulate a provider generation boundary (e.g. Inworld flushCompleted)
+        # after each message.
+        self._flush_after_message = flush_after_message
 
     def can_generate_metrics(self) -> bool:
         return False
@@ -843,6 +852,8 @@ class _MockMultiMessageWSTTSService(TTSService):
             await asyncio.sleep(0.01)
             for message in self._messages:
                 await self.add_word_timestamps(message, context_id, pre_merge_tokens=True)
+                if self._flush_after_message:
+                    await self.flush_word_timestamps(context_id)
             await self.append_to_audio_context(
                 context_id,
                 TTSAudioRawFrame(
@@ -895,7 +906,13 @@ async def test_a_number_split_across_messages_reads_as_one_word():
 
 @pytest.mark.asyncio
 async def test_a_number_ending_the_context_is_still_spoken():
-    """A number held for the next message is emitted when the context ends."""
+    """A number held for the next message is emitted when the context ends.
+
+    The stop frame is queued before the context is removed (Inworld's
+    contextClosed order), so the held number must be flushed ahead of the
+    stop frame, with its own timestamp — not as force-completion fallback
+    text queued after it, which the sequencer drops as stale.
+    """
     messages = [[("call", 0.0), (" ", 0.1), ("2", 0.2)], [("5", 0.3), ("0", 0.4)]]
 
     down, _ = await run_test(
@@ -903,7 +920,43 @@ async def test_a_number_ending_the_context_is_still_spoken():
         frames_to_send=[TTSSpeakFrame(text="call 250", append_to_context=False)],
     )
 
-    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["call", "250"]
+    text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in text_frames] == ["call", "250"]
+
+    stopped_idx = next(i for i, f in enumerate(down) if isinstance(f, TTSStoppedFrame))
+    number_idx = next(
+        i for i, f in enumerate(down) if isinstance(f, TTSTextFrame) and f.text == "250"
+    )
+    assert number_idx < stopped_idx, "held number must be spoken before TTSStoppedFrame"
+    assert text_frames[-1].pts - text_frames[0].pts == seconds_to_nanoseconds(0.2), (
+        "held number must carry its digit timestamps, not the force-complete fallback PTS"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_at_a_generation_boundary_closes_the_number():
+    """A provider generation boundary releases a number the message ended on.
+
+    Without the flush, the next generation's number would be joined onto it
+    ("250300"); with it, each generation's number is queued with its own
+    message instead of waiting for a following message to close it.
+    """
+    messages = [
+        [("costs", 0.0), (" ", 0.1), ("2", 0.2), ("5", 0.3), ("0", 0.4)],
+        [("300", 0.5), (" ", 0.6), ("euros", 0.7), (". ", 0.8)],
+    ]
+
+    down, _ = await run_test(
+        _MockMultiMessageWSTTSService(messages, flush_after_message=True),
+        frames_to_send=[TTSSpeakFrame(text="costs 250 300 euros.", append_to_context=False)],
+    )
+
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == [
+        "costs",
+        "250",
+        "300",
+        "euros.",
+    ]
 
 
 @pytest.mark.asyncio
