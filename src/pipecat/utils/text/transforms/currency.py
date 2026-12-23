@@ -349,8 +349,10 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         if match["name"] or match.group(1) != _DOLLAR_SIGN:
             return False
         joined = _ONE_WORD.match(match.string, match.end())
-        second = patterns.amount_named.match(match.string, joined.end()) if joined else None
-        if second is None or second.group(1) != _DOLLAR_SIGN or joined[1] == spoken.to:
+        if joined is None or joined[1] == spoken.to:
+            return False
+        second = patterns.amount_named.match(match.string, joined.end())
+        if second is None or second.group(1) != _DOLLAR_SIGN:
             return False
         named = _currency_named(spoken, _DOLLAR_SIGN, second.group(2), second["name"])
         return named not in (None, _currency_of(spoken, _DOLLAR_SIGN))
