@@ -45,10 +45,6 @@ from pipecat.utils.errors import ErrorCategory
 # How often audio is handed to storage when no buffer_size is given.
 _STORAGE_BUFFER_SECS = 30
 
-# Audio arriving within this time of the previous audio on its track continues it.
-# Safely above normal jitter.
-_MAX_JITTER_SECS = 0.2
-
 # Events superseded by on_user_turn_audio and on_bot_turn_audio.
 _DEPRECATED_TURN_AUDIO_EVENTS = {
     "on_user_turn_audio_data": "on_user_turn_audio",
@@ -146,8 +142,9 @@ class AudioBufferProcessor(FrameProcessor):
         Args:
             sample_rate: Desired output sample rate. If None, uses source rate.
             num_channels: Number of channels (1 for mono, 2 for stereo). Defaults to 1.
-            buffer_size: Size of buffer before triggering events. 0 for no buffering,
-                or 30 seconds of audio when ``storage`` is set.
+            buffer_size: Size in bytes both tracks must reach before triggering
+                events. 0 for no buffering, or 30 seconds of audio when
+                ``storage`` is set.
             enable_turn_audio: Whether turn audio event handlers should be triggered.
             auto_start_recording: Whether to start recording automatically when
                 the pipeline starts, without requiring a call to
@@ -188,10 +185,6 @@ class AudioBufferProcessor(FrameProcessor):
         self._output_resampler = create_stream_resampler()
         self._last_user_buffer_update_time: float | None = None
         self._last_bot_buffer_update_time: float | None = None
-        # When each track last got audio of its own, leaving out the silence
-        # that keeps it in sync with the other one.
-        self._last_user_audio_time: float | None = None
-        self._last_bot_audio_time: float | None = None
 
         self._register_event_handler("on_audio_data")
         self._register_event_handler("on_track_audio_data")
@@ -387,7 +380,6 @@ class AudioBufferProcessor(FrameProcessor):
                     self._user_audio_buffer, self._last_user_buffer_update_time, now, len(resampled)
                 )
                 self._last_user_buffer_update_time = now
-                self._last_user_audio_time = now
                 # Sync bot buffer to current user position before adding user audio.
                 # We sync BEFORE extending to align both buffers at the same starting timestamp.
                 # For example, user buffer is at 100 bytes, and you receive 20 bytes of new audio
@@ -425,7 +417,6 @@ class AudioBufferProcessor(FrameProcessor):
                     self._bot_audio_buffer, self._last_bot_buffer_update_time, now, len(resampled)
                 )
                 self._last_bot_buffer_update_time = now
-                self._last_bot_audio_time = now
                 # Sync user buffer to current bot position before adding bot audio.
                 # Skip silence injection if the user is actively speaking to avoid
                 # inserting silence in the middle of a user utterance (causes crackling).
@@ -441,10 +432,7 @@ class AudioBufferProcessor(FrameProcessor):
                 # Add bot audio.
                 self._bot_audio_buffer.extend(resampled)
 
-        if self._buffer_size > 0 and (
-            len(self._user_audio_buffer) >= self._buffer_size
-            or len(self._bot_audio_buffer) >= self._buffer_size
-        ):
+        if self._buffer_size > 0:
             await self._emit_full_buffers()
 
         # Process turn recording with preprocessed data.
@@ -495,7 +483,7 @@ class AudioBufferProcessor(FrameProcessor):
         frame_duration = frame_bytes / (self._sample_rate * 2)
         gap = elapsed - frame_duration
 
-        if gap > _MAX_JITTER_SECS:
+        if gap > 0.2:  # 200 ms threshold — safely above normal jitter
             silence_bytes = int(gap * self._sample_rate * 2)
             silence_bytes -= silence_bytes % 2  # keep 16-bit alignment
             if silence_bytes > 0:
@@ -594,31 +582,25 @@ class AudioBufferProcessor(FrameProcessor):
             )
 
     async def _emit_full_buffers(self):
-        """Emit the buffered audio once no track is still short of it.
+        """Emit the buffered audio once both tracks have reached the buffer size.
 
-        The tracks fill up in turns, so one is usually a frame or so behind when
-        the other reaches the buffer size. Padding it then would put silence in
-        the middle of its audio. While it's still receiving audio, wait for it
-        to fill up too, and keep what the other track has beyond it for next time.
+        The tracks fill up in turns, so one is usually a frame or so behind the
+        other. Padding it here would put silence in the middle of its audio, so
+        both are cut where the shorter one ends, and what the longer one has
+        beyond that is kept for next time. A speaker who is quiet doesn't hold
+        the audio back, since their track is kept in sync with silence.
         """
-        user_is_behind = len(self._user_audio_buffer) < len(self._bot_audio_buffer)
-        behind = self._user_audio_buffer if user_is_behind else self._bot_audio_buffer
-        last_audio_time = (
-            self._last_user_audio_time if user_is_behind else self._last_bot_audio_time
-        )
+        end = min(len(self._user_audio_buffer), len(self._bot_audio_buffer))
+        if end < self._buffer_size:
+            return
 
-        if last_audio_time is None or time.monotonic() - last_audio_time > _MAX_JITTER_SECS:
-            await self._call_on_audio_data_handler()
-            self._reset_primary_audio_buffers()
-        elif len(behind) >= self._buffer_size:
-            end = len(behind)
-            user_rest = self._user_audio_buffer[end:]
-            bot_rest = self._bot_audio_buffer[end:]
-            del self._user_audio_buffer[end:]
-            del self._bot_audio_buffer[end:]
-            await self._call_on_audio_data_handler()
-            self._user_audio_buffer = user_rest
-            self._bot_audio_buffer = bot_rest
+        user_rest = self._user_audio_buffer[end:]
+        bot_rest = self._bot_audio_buffer[end:]
+        del self._user_audio_buffer[end:]
+        del self._bot_audio_buffer[end:]
+        await self._call_on_audio_data_handler()
+        self._user_audio_buffer = user_rest
+        self._bot_audio_buffer = bot_rest
 
     async def _call_on_audio_data_handler(self):
         """Call the audio data event handlers with buffered audio."""
@@ -667,8 +649,6 @@ class AudioBufferProcessor(FrameProcessor):
         self._reset_all_audio_buffers(clear_turn_audio=clear_turn_audio)
         self._last_user_buffer_update_time = None
         self._last_bot_buffer_update_time = None
-        self._last_user_audio_time = None
-        self._last_bot_audio_time = None
 
     def _reset_all_audio_buffers(self, clear_turn_audio: bool = True):
         """Reset all audio buffers to empty state."""
