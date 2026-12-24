@@ -739,6 +739,31 @@ class TestFunctionCallHandling(unittest.TestCase):
         self.assertEqual(transcript.count('{"time": "10:30 AM"}'), 1)
         self.assertNotIn("TOOL: ", transcript)
 
+    def test_null_content_is_left_out_of_transcript(self):
+        """Test that a tool call message with a null content adds only its tool call."""
+        messages = [
+            {"role": "user", "content": "What time is it?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_123",
+                        "type": "function",
+                        "function": {"name": "get_time", "arguments": "{}"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_123", "content": "10:30 AM"},
+        ]
+
+        transcript = LLMContextSummarizationUtil.format_messages_for_summary(messages)
+
+        self.assertEqual(
+            transcript,
+            "USER: What time is it?\n\nTOOL_CALL: get_time({})\n\nTOOL_RESULT[call_123]: 10:30 AM",
+        )
+
     def test_no_function_calls(self):
         """Test that summarization works normally without function calls."""
         context = LLMContext()
