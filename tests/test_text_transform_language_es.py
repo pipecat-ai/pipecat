@@ -216,6 +216,11 @@ CASES = {
         (Language.ES, "Está a 5 mi de aquí", "Está a cinco millas de aquí"),
         (Language.ES, "Son 5-10 mi al norte", "Son cinco a diez millas al norte"),
         (Language.ES_MX, "Faltan 2.5 km", "Faltan 2.5 kilómetros"),
+        # "m" is minutes in a duration, and meters anywhere else.
+        (Language.ES, "Dura 1h30m", "Dura una hora treinta minutos"),
+        (Language.ES, "Dura 21 h 1 m", "Dura veintiuna horas un minuto"),
+        (Language.ES, "Dura 3m 12,5s", "Dura tres minutos 12,5 segundos"),
+        (Language.ES, "Corre 100 m en 12 s", "Corre cien metros en 12 s"),
     ],
     "email_to_speech": [
         (
@@ -344,6 +349,11 @@ EVERYDAY = [
         "Hace 25 °C y faltan 10 km.",
         "Hace veinticinco grados Celsius y faltan diez kilómetros.",
         "Hace veinticinco grados Celsius y faltan diez kilómetros.",
+    ),
+    (
+        "Su vuelo dura 1 h 30 min.",
+        "Su vuelo dura una hora treinta minutos.",
+        "Su vuelo dura una hora treinta minutos.",
     ),
     (
         "Tienes un 20 % de descuento.",
