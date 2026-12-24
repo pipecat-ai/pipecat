@@ -586,18 +586,23 @@ async def test_an_interrupted_reply_ends_at_what_was_spoken(ending):
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_reply_reported_as_completed_ends_at_what_was_spoken():
+@pytest.mark.parametrize("status", ["cancelled", "completed"])
+async def test_a_cancelled_reply_is_not_heard_again(status):
     down, _, _ = await _run(
         [
-            _response_created(),
-            _item_added(),
+            *_speech("one two three four five six. ", 8 / CHARS_PER_SEC),
             InterruptionFrame(),
-            _transcript("one two three four five six. "),
+            _transcript("seven eight. "),
             _audio(8 / CHARS_PER_SEC),
-            _response_done("completed"),
+            _response_done(status),
+            *_speech("Still here. ", 0.25),
+            _response_done(),
         ]
     )
-    assert _spoken(down) == "one two "
+    audio = _of_type(down, TTSAudioRawFrame)
+    assert [len(frame.audio) / (2 * SAMPLE_RATE) for frame in audio] == [0.5, 0.25]
+    assert len(_of_type(down, TTSStartedFrame)) == 2
+    assert _spoken(down) == "one two Still here. "
 
 
 @pytest.mark.asyncio

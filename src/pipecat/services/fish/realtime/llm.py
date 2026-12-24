@@ -757,6 +757,9 @@ class FishAudioRealtimeLLMService(OpenAIRealtimeLLMService):
         await self.push_frame(frame)
 
     async def _handle_evt_audio_delta(self, evt):
+        if self._response_cancelled:
+            # The server sends audio until the cancel arrives.
+            return
         self._user_spoke_up = False
         await super()._handle_evt_audio_delta(evt)
         if not self._current_audio_response:
