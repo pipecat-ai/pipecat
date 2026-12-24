@@ -17,9 +17,11 @@ from websockets.protocol import State
 
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
+    ErrorFrame,
     Frame,
     InputAudioRawFrame,
     InterruptionFrame,
+    MetricsFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
     TranscriptionSpeaker,
@@ -27,6 +29,7 @@ from pipecat.frames.frames import (
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
+from pipecat.metrics.metrics import ProcessingMetricsData
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.elevenlabs.stt import (
     CommitStrategy,
@@ -137,7 +140,7 @@ async def _realtime_transcriptions(
     return [f for f in down if isinstance(f, TranscriptionFrame)]
 
 
-def _speech_to_text_app(response: dict, captured: dict) -> web.Application:
+def _speech_to_text_app(response: dict, captured: dict, *, status: int = 200) -> web.Application:
     """A fake batch speech-to-text endpoint that records the request."""
 
     async def handler(request):
@@ -149,11 +152,21 @@ def _speech_to_text_app(response: dict, captured: dict) -> web.Application:
                 await part.read()
             else:
                 captured["fields"].append((part.name, await part.text()))
-        return web.json_response(response)
+        return web.json_response(response, status=status)
 
     app = web.Application()
     app.router.add_post("/v1/speech-to-text", handler)
     return app
+
+
+def _processing_metrics(frames: list) -> list[ProcessingMetricsData]:
+    return [
+        frame.data[0]
+        for frame in frames
+        if isinstance(frame, MetricsFrame)
+        and len(frame.data) == 1
+        and isinstance(frame.data[0], ProcessingMetricsData)
+    ]
 
 
 async def _transcribe_segment(
@@ -232,6 +245,45 @@ async def test_elevenlabs_stt_diarized_segment_emits_one_frame_per_speaker_run(a
         (TranscriptionSpeaker("speaker_1", 2), "speaker_1: Hello."),
     ]
     assert all(f.user_id == "session-user" for f in frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, response, expect_transcript, expect_error",
+    [
+        (200, {"text": "hello", "language_code": "eng", "words": []}, True, False),
+        (200, {"text": "   ", "language_code": "eng", "words": []}, False, False),
+        (500, {"detail": "server error"}, False, True),
+    ],
+)
+async def test_elevenlabs_stt_stops_processing_metrics(
+    aiohttp_client, status, response, expect_transcript, expect_error
+):
+    captured = {}
+    app = _speech_to_text_app(response, captured, status=status)
+    client = await aiohttp_client(app)
+    base_url = str(client.make_url("/")).rstrip("/")
+
+    async with aiohttp.ClientSession() as session:
+        service = ElevenLabsSTTService(
+            api_key="test-key",
+            aiohttp_session=session,
+            base_url=base_url,
+            trailing_silence_secs=0,
+        )
+        down, up = await run_test(
+            service,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(),
+                UserAudioRawFrame(audio=bytes(3200), sample_rate=16000, num_channels=1),
+                VADUserStoppedSpeakingFrame(),
+            ],
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
+
+    assert any(isinstance(f, TranscriptionFrame) for f in down) is expect_transcript
+    assert any(isinstance(f, ErrorFrame) for f in up) is expect_error
+    assert len(_processing_metrics(list(down))) == 1
 
 
 @pytest.mark.asyncio
