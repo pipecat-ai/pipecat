@@ -669,6 +669,13 @@ class ElevenLabsTTSBase(WebsocketTTSService):
     async def _close_context(self, context_id: str):
         """Close a server-side context to free its slot."""
 
+    async def _close_contexts_for_disconnect(self, websocket):
+        """Close every context the connection has open, ahead of ``close_socket``.
+
+        Args:
+            websocket: The connection that is about to be closed.
+        """
+
     async def _on_websocket_connected(self):
         """Run any protocol-specific setup once the connection is open."""
 
@@ -784,12 +791,12 @@ class ElevenLabsTTSBase(WebsocketTTSService):
             websocket = self._websocket
             if websocket:
                 logger.debug(f"Disconnecting from {self.CONNECTION_NAME}")
-                # The multi-stream protocol tears down in two steps: we ask
-                # ElevenLabs to close, then it closes. Wait for its close before
-                # forcing ours, so we don't race the closing handshake (which
-                # otherwise ends a notable fraction of sessions in a 1006 close).
-                # The timeout is only a fallback ceiling; the clean close
-                # normally arrives well within it.
+                # ElevenLabs only honors close_socket once no context is open, so
+                # close them first. Then wait for the server's close before forcing
+                # ours, so we don't race the closing handshake (which otherwise ends
+                # a notable fraction of sessions in a 1006 close). The timeout is a
+                # fallback ceiling; the clean close normally arrives well within it.
+                await self._close_contexts_for_disconnect(websocket)
                 await websocket.send(json.dumps({"close_socket": True}))
                 try:
                     await asyncio.wait_for(websocket.wait_closed(), timeout=2.0)
