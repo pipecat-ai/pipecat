@@ -113,6 +113,13 @@ def _on_lane(event, lane):
     return {**event, "stream_id": lane} if lane else event
 
 
+def _call_added(item_id, call_id):
+    return {
+        "type": "response.output_item.added",
+        "item": {"type": "function_call", "id": item_id, "call_id": call_id, "name": "get_weather"},
+    }
+
+
 def _output_message(text):
     return {
         "type": "message",
@@ -466,6 +473,13 @@ class TestResponseEventsFunctionCalls:
 # ---------------------------------------------------------------------------
 
 
+_TERMINAL_ERRORS = [
+    pytest.param({"type": "response.failed", "response": {"id": "resp_1"}}, id="failed"),
+    pytest.param({"type": "response.incomplete", "response": {"id": "resp_1"}}, id="incomplete"),
+    pytest.param(_error("server_error", "Internal server error"), id="error"),
+]
+
+
 class TestResponseEventsErrors:
     @pytest.mark.asyncio
     async def test_response_incomplete_reports_reason_and_usage(self):
@@ -575,6 +589,36 @@ class TestResponseEventsErrors:
 
         [message] = run.errors
         assert "Internal server error" in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("terminal_error", _TERMINAL_ERRORS)
+    async def test_terminal_error_does_not_run_announced_function_call(self, terminal_error):
+        run = await _respond([_call_added("fc_1", "call_1"), terminal_error])
+
+        assert len(run.errors) == 1
+        assert run.function_calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("terminal_error", _TERMINAL_ERRORS)
+    async def test_terminal_error_still_runs_completed_function_calls(self, terminal_error):
+        run = await _respond(
+            [
+                _call_added("fc_1", "call_1"),
+                {"type": "response.output_item.done", "item": _output_call("call_1")},
+                _call_added("fc_2", "call_2"),
+                {
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": "fc_2",
+                    "delta": '{"lo',
+                },
+                terminal_error,
+            ]
+        )
+
+        assert len(run.errors) == 1
+        [call] = run.function_calls
+        assert call.tool_call_id == "call_1"
+        assert call.arguments == {"location": "SF"}
 
 
 class TestResponseEventsEmpty:
