@@ -12,7 +12,7 @@ from typing import Any, cast
 
 import aiohttp
 from loguru import logger
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
@@ -64,6 +64,7 @@ class TelnyxFrameSerializer(FrameSerializer):
             inbound_encoding: Audio encoding for data sent to Telnyx (e.g., "PCMU").
             outbound_encoding: Audio encoding for data received from Telnyx (e.g., "PCMU").
             auto_hang_up: Whether to automatically terminate call on EndFrame.
+            hang_up_timeout_secs: How long to wait for the hang-up request before giving up.
         """
 
         audio_in_sample_rate: int = 8000
@@ -73,6 +74,7 @@ class TelnyxFrameSerializer(FrameSerializer):
         inbound_encoding: str = "PCMU"
         outbound_encoding: str = "PCMU"
         auto_hang_up: bool = True
+        hang_up_timeout_secs: float = Field(default=10.0, gt=0, allow_inf_nan=False)
 
         @model_validator(mode="before")
         @classmethod
@@ -209,7 +211,8 @@ class TelnyxFrameSerializer(FrameSerializer):
             headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"}
 
             # Make the POST request to hang up the call
-            async with aiohttp.ClientSession() as session:
+            timeout = aiohttp.ClientTimeout(total=self._params.hang_up_timeout_secs)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(endpoint, headers=headers) as response:
                     if response.status == 200:
                         logger.info(f"Successfully terminated Telnyx call {call_control_id}")
@@ -244,6 +247,11 @@ class TelnyxFrameSerializer(FrameSerializer):
                             f"Status {response.status}, Response: {error_text}"
                         )
 
+        except TimeoutError:
+            logger.error(
+                f"Timed out hanging up Telnyx call {call_control_id} after "
+                f"{self._params.hang_up_timeout_secs}s"
+            )
         except Exception as e:
             logger.error(f"Failed to hang up Telnyx call: {e}")
 
