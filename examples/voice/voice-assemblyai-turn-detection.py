@@ -31,10 +31,11 @@ load_dotenv(override=True)
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
-    """AssemblyAI Universal-3 Pro with Built-in Turn Detection
+    """AssemblyAI-STT-3.7-Realtime-Agent with Built-in Turn Detection
 
-    This example demonstrates using AssemblyAI's Universal-3 Pro Speech-to-Text model
-    with AssemblyAI's built-in turn detection for more natural conversation flow.
+    This example demonstrates using AssemblyAI's AssemblyAI-STT-3.7-Realtime-Agent
+    speech-to-text model, the service's default, with AssemblyAI's built-in turn
+    detection for more natural conversation flow.
 
     Key features:
 
@@ -59,10 +60,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
        - Automatically identifies different speakers in multi-party conversations
        - TranscriptionFrame includes the speaker in `speaker` (label "A", "B", ...)
 
-    5. Language Detection (Optional, multilingual model only)
+    5. Language Detection (Optional)
        - Enable with `language_detection=True`
-       - Automatically detects spoken language
-       - Available with universal-streaming-multilingual model
+       - Reports the language detected for each turn, which the current streaming
+         models detect and code-switch between on their own
 
     For more information: https://www.assemblyai.com/docs/speech-to-text/streaming
     """
@@ -86,7 +87,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     tts = AssemblyAITTSService(
         api_key=os.environ["ASSEMBLYAI_API_KEY"],
         settings=AssemblyAITTSService.Settings(
-            voice="49c443a4-8a1d-5f7e-b70b-98bdbd9823c3",  # Audrey
+            voice="aai-montgomery",  # Montgomery
         ),
     )
 
@@ -144,7 +145,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

@@ -104,7 +104,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         ),
     )
     context = LLMContext(tools=[tts.switch_voice])
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
@@ -151,7 +150,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

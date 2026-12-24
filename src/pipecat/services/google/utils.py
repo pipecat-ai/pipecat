@@ -26,15 +26,12 @@ T = TypeVar("T")
 
 # The lowest thinking setting Google documents for each model, sent when the
 # caller doesn't configure ``thinking``, keyed by model name. The 2.5 models
-# take a budget, where 0 turns thinking off and 2.5 Pro's minimum is 128; later
-# models take a level. 3.7 Flash, 3.8 Flash, 3.1 Pro and the Gemini 4 models
-# reject "minimal", and the Flash-Lite models already default to it. Aliases
-# such as ``gemini-flash-latest`` are left out, since the model they name
-# changes.
+# take a budget, where 0 turns thinking off; later models take a level. 3.7
+# Flash, 3.8 Flash, 3.1 Pro and the Gemini 4 models except Helium reject
+# "minimal", and the Flash-Lite models already default to it. Aliases such as
+# ``gemini-flash-latest`` are left out, since the model they name changes.
 _THINKING_DEFAULTS: dict[str, dict[str, Any]] = {
-    "gemini-2.5-flash": {"thinking_budget": 0},
     "gemini-2.5-flash-lite": {"thinking_budget": 0},
-    "gemini-2.5-pro": {"thinking_budget": 128},
     "gemini-3-flash-preview": {"thinking_level": "minimal"},
     "gemini-3.1-flash-lite": {"thinking_level": "minimal"},
     "gemini-3.1-pro-preview": {"thinking_level": "low"},
@@ -46,39 +43,51 @@ _THINKING_DEFAULTS: dict[str, dict[str, Any]] = {
     "gemini-3.8-flash": {"thinking_level": "low"},
     "gemini-4-argon": {"thinking_level": "low"},
     "gemini-4-carbon": {"thinking_level": "low"},
+    "gemini-4-helium": {"thinking_level": "minimal"},
     "gemini-4-hydrogen": {"thinking_level": "low"},
     "gemini-4-neon": {"thinking_level": "low"},
+    "gemini-helium": {"thinking_level": "minimal"},
     "gemma-4-26b-a4b-it": {"thinking_level": "minimal"},
     "gemma-4-31b-it": {"thinking_level": "minimal"},
 }
 
 
+# Model names Google serves with a later model, mapped to that model.
+_REROUTED_MODELS = {
+    "gemini-2.5-flash": "gemini-3.5-flash-lite",
+    "gemini-2.5-pro": "gemini-3.8-flash",
+}
+
+
 def _model_name(model: str) -> str:
-    """The name a model id refers to, for looking the model up.
+    """The name of the model serving a model id, for looking the model up.
 
     ``_THINKING_DEFAULTS`` and ``_MODELS_SUPPORTING_THINKING_LEVEL`` are keyed by
     name. Ids can name a model by resource path (``models/gemini-3.6-flash``,
     ``publishers/google/models/gemini-3.6-flash``) or by version
-    (``gemini-2.5-flash-001``).
+    (``gemini-2.5-flash-lite-001``), and a name in ``_REROUTED_MODELS`` stands
+    for the model Google serves it with.
     """
-    return re.sub(r"-\d{3}$", "", model.lower().rsplit("/", 1)[-1])
+    name = re.sub(r"-\d{3}$", "", model.lower().rsplit("/", 1)[-1])
+    return _REROUTED_MODELS.get(name, name)
 
 
 # Models that take their thinking configuration from thinking_level, keyed by
 # model name prefix. Whether one of these honors a thinking_budget set alongside
 # it varies by model and by backend, so such a budget can't be relied on.
-_MODELS_SUPPORTING_THINKING_LEVEL = ("gemini-3", "gemini-4", "gemma-4")
+_MODELS_SUPPORTING_THINKING_LEVEL = ("gemini-3", "gemini-4", "gemini-helium", "gemma-4")
 
 
 def _can_think(name: str) -> bool:
     """Whether a model name belongs to a Gemini or Gemma text model that can think.
 
-    Covers Gemini 2.5 and later, Gemma 4, and aliases such as
-    ``gemini-flash-latest``. Image, speech and embedding models are excluded.
+    Covers Gemini 2.5 and later, Gemma 4, the element-named Gemini models such
+    as ``gemini-helium``, and aliases such as ``gemini-flash-latest``. Image,
+    speech and embedding models are excluded.
     """
     if any(kind in name for kind in ("image", "tts", "audio", "live", "embedding")):
         return False
-    return bool(re.match(r"gemini-(2\.5|[3-9])|gemma-4|gemini-[a-z-]+-latest$", name))
+    return bool(re.match(r"gemini-(2\.5|[3-9]|helium)|gemma-4|gemini-[a-z-]+-latest$", name))
 
 
 def _thinking_default(

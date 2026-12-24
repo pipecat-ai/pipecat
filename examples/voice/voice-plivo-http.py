@@ -17,8 +17,8 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.plivo.stt import PlivoHttpSTTService
 from pipecat.services.plivo.tts import PlivoHttpTTSService
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
@@ -30,7 +30,11 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
     async with aiohttp.ClientSession() as session:
-        stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
+        stt = PlivoHttpSTTService(
+            auth_id=os.environ["PLIVO_AUTH_ID"],
+            auth_token=os.environ["PLIVO_AUTH_TOKEN"],
+            aiohttp_session=session,
+        )
 
         tts = PlivoHttpTTSService(
             auth_id=os.environ["PLIVO_AUTH_ID"],
@@ -49,7 +53,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         )
 
         context = LLMContext()
-        # Silero VAD and smart turn detection are on by default.
         user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
         pipeline = Pipeline(
@@ -93,7 +96,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

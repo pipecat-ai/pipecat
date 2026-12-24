@@ -48,7 +48,7 @@ from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport
-from pipecat.transports.moq.transport import MOQParams, MOQTransport
+from pipecat.transports.moq.transport import MOQTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -86,15 +86,6 @@ end_call_function = FunctionSchema(
 )
 
 
-# Transport-specific parameters using lambdas for deferred creation
-transport_params = {
-    "moq": lambda: MOQParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
-
-
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     """Run the bot with the given transport."""
     logger.info("Starting bot")
@@ -128,7 +119,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     )
 
     context = LLMContext(tools=[end_call_function])
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
@@ -186,7 +176,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat runner."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

@@ -1,0 +1,1 @@
+- `SmallestSTTService` settings now accept `external_session_id`, the client-supplied id Smallest stores with a realtime session so support can find it.

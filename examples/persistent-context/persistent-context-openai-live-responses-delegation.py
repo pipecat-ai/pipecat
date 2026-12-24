@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""OpenAI Live (gpt-live-1) with Responses delegation and a persisted context.
+"""OpenAI Live (gpt-live-1.1) with Responses delegation and a persisted context.
 
 The conversation recorded in the ``LLMContext`` can be saved to a file and
 loaded back into the session with tools the delegated Responses model calls.
@@ -194,7 +194,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
