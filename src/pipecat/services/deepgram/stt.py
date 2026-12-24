@@ -8,7 +8,6 @@
 
 import asyncio
 import json
-import time
 import urllib.parse
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, fields
@@ -40,9 +39,6 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 USER_AGENT = f"pipecat/{pipecat_version()}"
 
 CONFIGURE_MODEL_PREFIX = "nova-3"
-
-# Deepgram processes one ``Configure`` at a time.
-CONFIGURE_ACK_TIMEOUT_SECONDS = 5.0
 
 
 @deprecated(
@@ -476,7 +472,7 @@ class DeepgramSTTService(WebsocketSTTService):
         self._is_configure_supported = True
         self._accepted_keyterm: Any = None
         self._configure_sent_keyterm: Any = None
-        self._configure_sent_at: float | None = None
+        self._is_configure_in_flight = False
         self._has_pending_configure = False
         self._keyterm_reconnect_task: asyncio.Task | None = None
 
@@ -519,22 +515,19 @@ class DeepgramSTTService(WebsocketSTTService):
         )
 
     async def _send_keyterm_configure(self):
-        if (
-            self._configure_sent_at is not None
-            and time.monotonic() - self._configure_sent_at < CONFIGURE_ACK_TIMEOUT_SECONDS
-        ):
+        if self._is_configure_in_flight:
             self._has_pending_configure = True
             return
         assert self._websocket is not None
         self._has_pending_configure = False
         keyterm = self._settings.keyterm
         self._configure_sent_keyterm = keyterm
-        self._configure_sent_at = time.monotonic()
+        self._is_configure_in_flight = True
         keyterms = [] if keyterm is None else _query_values(keyterm)
         try:
             await self._websocket.send(json.dumps({"type": "Configure", "keyterms": keyterms}))
         except Exception as e:
-            logger.warning(f"{self}: Configure send failed, connection will reconnect: {e}")
+            logger.warning(f"{self}: Configure send failed: {e}")
 
     async def _on_configure_success(self):
         self._accepted_keyterm = self._configure_sent_keyterm
@@ -543,14 +536,10 @@ class DeepgramSTTService(WebsocketSTTService):
     async def _on_configure_failure(self, message: dict):
         code = message.get("code", "unknown")
         description = message.get("description", "no description")
-        if code == "CONFIGURE_ALREADY_PENDING":
-            logger.warning(f"{self}: Configure sent while another was pending; will resend")
-            self._has_pending_configure = True
-            return
         await self.push_error(error_msg=f"{self} Configure rejected: [{code}] {description}")
         if code == "CONFIGURE_KEYTERMS_NOT_SUPPORTED":
             self._is_configure_supported = False
-            self._configure_sent_at = None
+            self._is_configure_in_flight = False
             self._has_pending_configure = False
             if self._keyterm_reconnect_task is None or self._keyterm_reconnect_task.done():
                 self._keyterm_reconnect_task = self.create_task(
@@ -562,7 +551,7 @@ class DeepgramSTTService(WebsocketSTTService):
         await self._finish_configure()
 
     async def _finish_configure(self):
-        self._configure_sent_at = None
+        self._is_configure_in_flight = False
         if self._has_pending_configure and self._can_configure_keyterms():
             await self._send_keyterm_configure()
 
@@ -683,7 +672,7 @@ class DeepgramSTTService(WebsocketSTTService):
                 user_agent_header=USER_AGENT,
             )
             self._accepted_keyterm = connected_keyterm
-            self._configure_sent_at = None
+            self._is_configure_in_flight = False
             self._has_pending_configure = False
             request_id = None
             if self._websocket.response:
