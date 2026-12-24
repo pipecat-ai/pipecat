@@ -25,6 +25,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextAssistantTurnFrame,
+    LLMMarkerResponseFrame,
     ManuallySwitchServiceFrame,
     MetricsFrame,
     ProposedUserStartedSpeakingFrame,
@@ -537,6 +538,23 @@ async def test_an_interruption_cancels_the_reply_on_its_way():
 
     sent = [message.get("speaking", message["type"]) for message in server.received[1:5]]
     assert sent == [True, False, "audio", True]
+
+
+@pytest.mark.asyncio
+async def test_a_silent_reply_is_no_longer_on_its_way():
+    async with FakeFish().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await user_turn(server, stt, downstream, "Hold on a second.")
+            # A marker of another kind comes with a reply that is spoken.
+            for kind in ("complete", "silent"):
+                marker = LLMMarkerResponseFrame(raw="", kind=kind)
+                await stt.process_frame(marker, FrameDirection.UPSTREAM)
+                await push(stt, audio())
+            await server.wait_for("audio", 2)
+
+    sent = [message.get("speaking", message["type"]) for message in server.received[1:5]]
+    assert sent == [True, "audio", False, "audio"]
 
 
 @pytest.mark.asyncio

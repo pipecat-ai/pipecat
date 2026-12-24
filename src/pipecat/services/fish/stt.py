@@ -22,6 +22,7 @@ from pipecat.frames.frames import (
     Frame,
     InterimTranscriptionFrame,
     InterruptionFrame,
+    LLMMarkerResponseFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     ServiceSwitcherRequestMetadataFrame,
@@ -176,6 +177,11 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
     that time, such as "yes", can go unanswered. A reply that takes more than 2
     seconds to start doesn't count as speaking until its audio plays, so an
     acknowledgment before then is a turn.
+
+    A bot that produces no audio, such as one that answers only in text or not at
+    all, counts as speaking for up to 2 seconds after each user turn, unless an
+    :class:`LLMMarkerResponseFrame` of kind ``"silent"`` reports that the LLM
+    chose to say nothing.
 
     A new ``model`` or ``verbatim`` setting reconnects. Other settings are updated
     on the open session, from the user's next turn on.
@@ -396,6 +402,9 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
         elif isinstance(frame, InterruptionFrame):
             # A reply that is playing ends with a BotStoppedSpeakingFrame.
             await self._stop_reply_wait()
+        elif isinstance(frame, LLMMarkerResponseFrame) and frame.kind == "silent":
+            # The LLM chose to say nothing, so no audio is coming.
+            await self._stop_reply_wait()
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
             await self._stop_reply_wait()
@@ -410,8 +419,8 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
     async def _start_reply_wait(self):
         """Count the bot as speaking until its reply plays, for a limited time.
 
-        No frame says that a turn gets no reply, or that a function call holds
-        it up.
+        A reply the LLM leaves unspoken ends the wait. Nothing reports a bot that
+        answers only in text or not at all, so the wait ends by itself.
         """
         previous = self._reply_wait_task
         self._reply_wait_task = self.create_task(self._reply_wait_handler(), "reply_wait")
