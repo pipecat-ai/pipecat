@@ -103,15 +103,44 @@ UNASSIGNED_SPEAKER_LABELS = frozenset({"PENDING", "UNKNOWN"})
 # no such limit, so it prepares its codes without a cap.
 MAX_LANGUAGE_CODES = 10
 
+# Error text AssemblyAI sends with close code 1008 when the account exceeds
+# its per-minute new-session rate limit. Unlike credential/account 1008 errors,
+# AssemblyAI documents this case as retryable with backoff.
+RATE_LIMIT_1008_MESSAGE = "Unauthorized Connection: Too many concurrent sessions"
+
 # Categories of the codes an Error message carries; any other code is UNKNOWN.
-# 3006 and 3007 reject the session's own settings or audio, so they recur on
-# every reconnect until the configuration changes.
+# 1008 is AUTHENTICATION by default (overridden to RATE_LIMIT when matching
+# ``RATE_LIMIT_1008_MESSAGE``). 1011 is a transient server-side error during
+# connection setup. 3006 and 3007 reject the session's own settings or audio, so
+# they recur on every reconnect until the configuration changes.
 ERROR_CODE_CATEGORIES = {
     1008: ErrorCategory.AUTHENTICATION,
+    1011: ErrorCategory.SERVER,
     3006: ErrorCategory.INVALID_REQUEST,
     3007: ErrorCategory.INVALID_REQUEST,
     3009: ErrorCategory.RATE_LIMIT,
 }
+
+
+def _classify_error_message(message: ErrorMessage) -> ErrorCategory:
+    """Classify an AssemblyAI ``Error`` message into an :class:`ErrorCategory`.
+
+    AssemblyAI reuses close code 1008 for both permanent credential/account
+    errors and the transient per-minute session-start rate limit
+    (``Unauthorized Connection: Too many concurrent sessions``).
+
+    Args:
+        message: The parsed ``Error`` message from AssemblyAI.
+
+    Returns:
+        The corresponding :class:`ErrorCategory`.
+    """
+    code = message.error_code
+    if code is None:
+        return ErrorCategory.UNKNOWN
+    if code == 1008 and RATE_LIMIT_1008_MESSAGE.lower() in message.error.lower():
+        return ErrorCategory.RATE_LIMIT
+    return ERROR_CODE_CATEGORIES.get(code, ErrorCategory.UNKNOWN)
 
 
 def is_u3_pro_model(model: str | None | NotGiven) -> bool:
@@ -1336,13 +1365,10 @@ class AssemblyAISTTService(WebsocketSTTService):
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
 
     async def _handle_error(self, message: ErrorMessage):
-        """Report an Error message from AssemblyAI, categorized by its code."""
+        """Report an Error message from AssemblyAI, categorized by its code and text."""
         code = message.error_code
-        label = ""
-        category = ErrorCategory.UNKNOWN
-        if code is not None:
-            label = f" [{code}]"
-            category = ERROR_CODE_CATEGORIES.get(code, ErrorCategory.UNKNOWN)
+        label = f" [{code}]" if code is not None else ""
+        category = _classify_error_message(message)
         await self.push_error(
             error_msg=f"AssemblyAI STT error{label}: {message.error}", category=category
         )
