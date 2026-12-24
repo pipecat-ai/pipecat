@@ -60,6 +60,26 @@ class TestRedactSecrets(unittest.TestCase):
             "Could not connect to redis://default:[REDACTED]@redis:6379/0",
         )
 
+    def test_masks_url_password_without_a_username(self):
+        self.assertEqual(
+            redact_secrets("Could not connect to redis://:hunter2@redis:6379/0"),
+            "Could not connect to redis://:[REDACTED]@redis:6379/0",
+        )
+
+    def test_url_password_stops_at_the_end_of_a_quoted_field(self):
+        for text in (
+            '{"url":"http://localhost:8080","email":"a@example.com"}',
+            '{"url":"redis://:","email":"a@example.com"}',
+            "{'url':'http://localhost:8080','email':'a@example.com'}",
+        ):
+            self.assertEqual(redact_secrets(text), text)
+
+    def test_url_password_containing_a_quote(self):
+        self.assertEqual(
+            redact_secrets("redis://:hun\"ter'2@redis:6379/0"),
+            "redis://:[REDACTED]@redis:6379/0",
+        )
+
     def test_masks_tokens_recognizable_by_format(self):
         self.assertEqual(
             redact_secrets(
