@@ -12,7 +12,6 @@ voice transcription, streaming responses, and tool usage.
 """
 
 import asyncio
-import io
 import re
 import time
 import uuid
@@ -21,7 +20,6 @@ from enum import StrEnum
 from typing import Any, cast
 
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel, Field
 from typing_extensions import override
 
@@ -79,6 +77,7 @@ from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.deprecation import deprecated
+from pipecat.utils.image import encode_image
 from pipecat.utils.string import match_endofsentence
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_gemini_live, traced_realtime_llm
@@ -2001,13 +2000,20 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         self._last_sent_time = now  # Update last sent time
         logger.trace(f"Sending video frame to Gemini: {frame}")
 
-        buffer = io.BytesIO()
-        Image.frombytes(frame.format, frame.size, frame.image).save(buffer, format="JPEG")
+        session = self._session
+        # Encoding runs in a thread so it doesn't hold up audio on the event loop.
+        image, mime_type = await encode_image(frame.image, frame.size, frame.format)
+        # Video may have been paused, or the session replaced, while the frame was encoding.
+        if (
+            self._video_input_paused
+            or self._disconnecting
+            or self._session is not session
+            or not self._ready_for_realtime_input
+        ):
+            return
 
         try:
-            await self._session.send_realtime_input(
-                video=Blob(data=buffer.getvalue(), mime_type="image/jpeg")
-            )
+            await session.send_realtime_input(video=Blob(data=image, mime_type=mime_type))
         except Exception as e:
             await self._handle_send_error(e)
 
