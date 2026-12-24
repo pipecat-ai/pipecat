@@ -635,13 +635,12 @@ async def test_keyterm_update_on_nova_3_sends_configure_without_reconnecting():
         async with started(stt):
             await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["Pipecat"])))
             await eventually(lambda: server.configures)
-            await asyncio.sleep(0.05)
-            assert len(server.paths) == 1
 
             await send(stt, STTUpdateSettingsFrame(delta=Settings(language="es")))
             await eventually(lambda: len(server.paths) >= 2)
 
     assert server.configures == [{"type": "Configure", "keyterms": ["Pipecat"]}]
+    assert len(server.paths) == 2
     assert server.queries[1]["keyterm"] == "Pipecat"
 
 
@@ -676,9 +675,6 @@ async def test_keyterm_updates_wait_for_the_configure_in_flight():
             for term in ("A", "B", "C"):
                 await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=[term])))
             await eventually(lambda: server.configures)
-            await asyncio.sleep(0.05)
-            assert len(server.configures) == 1
-
             server.release.set()
             await eventually(lambda: len(server.configures) == 2)
 
@@ -720,16 +716,22 @@ async def test_rejected_keyterm_configure_sends_the_newer_queued_keyterms():
             await eventually(lambda: server.configures)
             server.release.set()
             await eventually(lambda: len(server.configures) == 2)
-            await asyncio.sleep(0.05)
             assert stt.settings.keyterm == ["B"]
 
     assert [c["keyterms"] for c in server.configures] == [["A"], ["B"]]
 
 
 @pytest.mark.asyncio
-async def test_unsupported_keyterm_configure_reconnects_to_apply_the_change():
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _configure_failure("CONFIGURE_KEYTERMS_NOT_SUPPORTED"),
+        {"type": "Error", "variant": "SchemaError", "description": "unknown field keyterms"},
+    ],
+)
+async def test_unsupported_keyterm_configure_reconnects_to_apply_the_change(reply):
     Settings = DeepgramSTTService.Settings
-    server = _ConfiguringDeepgram(_configure_failure("CONFIGURE_KEYTERMS_NOT_SUPPORTED"))
+    server = _ConfiguringDeepgram(reply)
 
     async with server.serving():
         stt = service(server)

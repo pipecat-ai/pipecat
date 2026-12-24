@@ -470,6 +470,7 @@ class DeepgramSTTService(WebsocketSTTService):
         self._receive_task = None
 
         self._is_configure_supported = True
+        self._connected_model: Any = None
         self._accepted_keyterm: Any = None
         self._configure_sent_keyterm: Any = None
         self._is_configure_in_flight = False
@@ -509,7 +510,7 @@ class DeepgramSTTService(WebsocketSTTService):
     def _can_configure_keyterms(self) -> bool:
         return (
             self._is_configure_supported
-            and str(self._settings.model).startswith(CONFIGURE_MODEL_PREFIX)
+            and str(self._connected_model).startswith(CONFIGURE_MODEL_PREFIX)
             and self._websocket is not None
             and self._websocket.state is State.OPEN
         )
@@ -538,17 +539,25 @@ class DeepgramSTTService(WebsocketSTTService):
         description = message.get("description", "no description")
         await self.push_error(error_msg=f"{self} Configure rejected: [{code}] {description}")
         if code == "CONFIGURE_KEYTERMS_NOT_SUPPORTED":
-            self._is_configure_supported = False
-            self._is_configure_in_flight = False
-            self._has_pending_configure = False
-            if self._keyterm_reconnect_task is None or self._keyterm_reconnect_task.done():
-                self._keyterm_reconnect_task = self.create_task(
-                    self._request_reconnect(), name="keyterm_reconnect"
-                )
+            self._stop_configuring_and_reconnect()
             return
         if self._settings.keyterm == self._configure_sent_keyterm:
             self._settings.keyterm = self._accepted_keyterm
         await self._finish_configure()
+
+    async def _on_configure_error(self, message: dict):
+        description = message.get("description", "no description")
+        await self.push_error(error_msg=f"{self} Configure answered with Error: {description}")
+        self._stop_configuring_and_reconnect()
+
+    def _stop_configuring_and_reconnect(self):
+        self._is_configure_supported = False
+        self._is_configure_in_flight = False
+        self._has_pending_configure = False
+        if self._keyterm_reconnect_task is None or self._keyterm_reconnect_task.done():
+            self._keyterm_reconnect_task = self.create_task(
+                self._request_reconnect(), name="keyterm_reconnect"
+            )
 
     async def _finish_configure(self):
         self._is_configure_in_flight = False
@@ -667,12 +676,14 @@ class DeepgramSTTService(WebsocketSTTService):
                 return
             logger.debug(f"{self}: Connecting to Deepgram")
             query = urllib.parse.urlencode(self._query_params())
+            connected_model = self._settings.model
             connected_keyterm = self._settings.keyterm
             self._websocket = await self._websocket_connect(
                 f"{self._url}?{query}",
                 additional_headers={"Authorization": f"Token {self._api_key}"},
                 user_agent_header=USER_AGENT,
             )
+            self._connected_model = connected_model
             self._accepted_keyterm = connected_keyterm
             self._is_configure_in_flight = False
             self._has_pending_configure = False
@@ -743,6 +754,9 @@ class DeepgramSTTService(WebsocketSTTService):
                 return
             case "ConfigureFailure":
                 await self._on_configure_failure(message)
+                return
+            case "Error" if self._is_configure_in_flight:
+                await self._on_configure_error(message)
                 return
             case "Results":
                 pass
