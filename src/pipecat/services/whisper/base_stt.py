@@ -242,14 +242,16 @@ class BaseWhisperSTTService(SegmentedSTTService):
             settings=default_settings,
             **kwargs,
         )
+        self._owns_http_client = http_client is None
         self._client = AsyncOpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
         self._include_prob_metrics = include_prob_metrics
         self._push_empty_transcripts = push_empty_transcripts
 
     async def cleanup(self):
-        """Release STT resources and close the OpenAI-compatible client."""
+        """Release STT resources and close the owned OpenAI-compatible client."""
         await super().cleanup()
-        await self._client.close()
+        if self._owns_http_client:
+            await self._client.close()
 
     def can_generate_metrics(self) -> bool:
         """Whether this service can generate processing metrics.
