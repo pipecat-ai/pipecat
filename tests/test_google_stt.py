@@ -22,9 +22,10 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
 )
+from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.google.stt import GoogleSTTService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 
 
@@ -113,6 +114,18 @@ def audio():
     return InputAudioRawFrame(audio=b"\x01\x02" * 160, sample_rate=16000, num_channels=1)
 
 
+class TranscriptObserver(BaseObserver):
+    """Collects the transcripts that have left the service so far."""
+
+    def __init__(self):
+        super().__init__()
+        self.texts: list[str] = []
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, TranscriptionFrame) and isinstance(data.source, GoogleSTTService):
+            self.texts.append(data.frame.text)
+
+
 def transcriptions(frames):
     return [f for f in frames if isinstance(f, (InterimTranscriptionFrame, TranscriptionFrame))]
 
@@ -179,16 +192,18 @@ async def test_google_stream_ending_before_the_limit_is_reopened():
         return []
 
     client = FakeSpeechClient(reply=reply)
+    observer = TranscriptObserver()
 
     downstream, upstream = await run_test(
         make_service(client),
         frames_to_send=[
             audio(),
-            SleepFrame(sleep=0.1),
+            WaitUntilFrame(condition=lambda: observer.texts == ["hello"]),
             audio(),
             audio(),
-            SleepFrame(sleep=1.5),
+            WaitUntilFrame(condition=lambda: observer.texts == ["hello", "there"]),
         ],
+        observers=[observer],
     )
 
     assert [f.text for f in transcriptions(downstream)] == ["hello", "there"]
