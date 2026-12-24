@@ -225,6 +225,65 @@ class TestClassifierUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.classifier.asked, [{"user": "book a"}])
 
+    async def test_late_transcription_releases_the_interim_wait(self):
+        await self._start("complete", stt_latency=0.5)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a"))
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.4))
+        await self.strategy.process_frame(_heard("table"))
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.classifier.asked, [])
+
+        await self.strategy.process_frame(_said("table"))
+        await asyncio.sleep(SETTLE)
+
+        self.assertEqual(self.classifier.asked, [{"user": "book a table"}])
+        self.assertEqual(len(self.stopped), 1)
+
+    async def test_repeated_interims_do_not_extend_the_stt_wait(self):
+        await self._start("complete", stt_latency=0.3)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a"))
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        for _ in range(4):
+            await self.strategy.process_frame(_heard("table"))
+            await asyncio.sleep(0.06)
+        self.assertEqual(self.classifier.asked, [])
+
+        for _ in range(5):
+            await self.strategy.process_frame(_heard("table"))
+            await asyncio.sleep(0.06)
+
+        self.assertEqual(self.classifier.asked, [{"user": "book a"}])
+        self.assertEqual(len(self.stopped), 1)
+
+    async def test_a_pending_interim_holds_a_stop_reported_after_the_stt_latency(self):
+        """A stop that arrives after the STT latency still waits for the interim's words."""
+        await self._start("complete", stt_latency=0.3)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a"))
+        await self.strategy.process_frame(_heard("table"))
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.4))
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.classifier.asked, [])
+
+        await asyncio.sleep(0.15 + SETTLE)
+
+        self.assertEqual(self.classifier.asked, [{"user": "book a"}])
+        self.assertEqual(len(self.stopped), 1)
+
+    async def test_resumed_speech_clears_the_pending_interim(self):
+        """Words the user went past do not hold the next stop."""
+        await self._start("complete", stt_latency=0.3)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a"))
+        await self.strategy.process_frame(_heard("table"))
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        await asyncio.sleep(0.1 + SETTLE)
+
+        self.assertEqual(self.classifier.asked, [{"user": "book a"}])
+
     async def test_a_proposed_stop_does_not_wait_for_the_stt_latency(self):
         """A service proposes the stop after pushing the transcription."""
         await self._start("complete", stt_latency=1.0)
@@ -251,6 +310,18 @@ class TestClassifierUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(self.classifier.asked), 2)
         self.assertEqual(len(self.stopped), 2)
+
+    async def test_a_pending_stt_wait_counts_as_a_scheduled_decision(self):
+        """The controller's stop timeout waits for the bounded STT wait."""
+        await self._start("complete", stt_latency=0.5)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a table."))
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
+        self.assertTrue(self.strategy.decision_scheduled)
+
+        await asyncio.sleep(0.3 + SETTLE)
+        self.assertFalse(self.strategy.decision_scheduled)
+        self.assertEqual(len(self.stopped), 1)
 
     async def test_short_waits_before_reporting(self):
         await self._start("short", short_timeout=0.3)
