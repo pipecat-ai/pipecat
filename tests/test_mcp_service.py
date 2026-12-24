@@ -79,6 +79,7 @@ class _FakeServer:
         self.call_errors = []
         self.empty_results = False
         self.non_text_results = False
+        self.tool_pages = None
         self.on_connect = None
         self.on_call_once = None
         self.on_exit_once = None
@@ -122,8 +123,13 @@ class _FakeSession:
             raise RuntimeError("connect failed")
         server.initializes += 1
 
-    async def list_tools(self):
-        return SimpleNamespace(tools=self._server.tools)
+    async def list_tools(self, params=None):
+        server = self._server
+        if server.tool_pages is not None:
+            cursor = getattr(params, "cursor", None) if params else None
+            tools, next_cursor = server.tool_pages[cursor]
+            return SimpleNamespace(tools=tools, next_cursor=next_cursor)
+        return SimpleNamespace(tools=server.tools)
 
     async def call_tool(self, name, arguments=None):
         server = self._server
@@ -299,6 +305,23 @@ class MCPClientTestBase(unittest.IsolatedAsyncioTestCase):
         )
         await schema.handler(params)
         return params.result_callback
+
+
+class TestListToolsPagination(MCPClientTestBase):
+    """tools/list pages are followed through next_cursor."""
+
+    async def test_tools_follows_next_cursor(self):
+        client, server = self._make_client([_tool("unused")])
+        server.tool_pages = {
+            None: ([_tool("tool_a"), _tool("tool_b")], "page-2"),
+            "page-2": ([_tool("tool_c")], None),
+        }
+        tools_schema = await client.tools()
+        self.assertEqual(
+            [tool.name for tool in tools_schema.standard_tools],
+            ["tool_a", "tool_b", "tool_c"],
+        )
+        await client.close()
 
 
 class TestTools(MCPClientTestBase):
