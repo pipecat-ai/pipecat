@@ -317,7 +317,10 @@ class SyncParallelPipeline(BasePipeline):
             if isinstance(frame, EndFrame):
                 sentinel = EndFrame
             else:
-                await processor.process_frame(SyncFrame(), direction)
+                sync_frame = SyncFrame()
+                # A protected input still waits for its completion frame after an interruption.
+                sync_frame.interruptible = frame.interruptible
+                await processor.process_frame(sync_frame, direction)
                 sentinel = SyncFrame
 
             new_frame = await queue.get()
