@@ -34,6 +34,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     TranscriptionSpeaker,
     UserAudioRawFrame,
+    VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.metrics.metrics import STTUsageMetricsData
@@ -683,6 +684,24 @@ async def test_keyterm_updates_wait_for_the_configure_in_flight():
 
     assert [c["keyterms"] for c in server.configures] == [["A"], ["C"]]
     assert len(server.paths) == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_keyterm_configure_keeps_newer_keyterms_waiting_for_a_reconnect():
+    Settings = DeepgramSTTService.Settings
+    server = _ConfiguringDeepgram(_configure_failure("CONFIGURE_KEYTERM_LIMIT_EXCEEDED"))
+    server.release.clear()
+
+    async with server.serving():
+        stt = service(server)
+        async with started(stt) as (upstream, _):
+            await send(stt, VADUserStartedSpeakingFrame())
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["A"])))
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["B"], endpointing=500)))
+            await eventually(lambda: server.configures)
+            server.release.set()
+            await upstream.wait_for(ErrorFrame)
+            assert stt.settings.keyterm == ["B"]
 
 
 @pytest.mark.asyncio

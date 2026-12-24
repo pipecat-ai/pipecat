@@ -546,7 +546,7 @@ class DeepgramSTTService(WebsocketSTTService):
                     self._request_reconnect(), name="keyterm_reconnect"
                 )
             return
-        if not self._has_pending_configure:
+        if self._settings.keyterm == self._configure_sent_keyterm:
             self._settings.keyterm = self._accepted_keyterm
         await self._finish_configure()
 
@@ -651,9 +651,11 @@ class DeepgramSTTService(WebsocketSTTService):
     async def _disconnect(self):
         """Stop the receive loop, then close the connection."""
         await super()._disconnect()
-        task, self._keyterm_reconnect_task = self._keyterm_reconnect_task, None
-        if task and not task.done() and task is not asyncio.current_task():
-            await self.cancel_task(task)
+        task = self._keyterm_reconnect_task
+        if task and task is not asyncio.current_task():
+            self._keyterm_reconnect_task = None
+            if not task.done():
+                await self.cancel_task(task)
         if self._receive_task:
             await self.cancel_task(self._receive_task)
             self._receive_task = None
