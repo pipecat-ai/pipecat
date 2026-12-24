@@ -109,13 +109,15 @@ async def main() -> None:
 
     module = load(ROOT / "tests" / f"test_text_transform_language_{args.code}.py")
     found = rows(module, args.code)
-    failing, wrong, left, review, appendix = [], [], [], [], []
+    failing, fixed, wrong, left, review, appendix = [], [], [], [], [], []
     reviewed: set[tuple[str, str]] = set()
     for place, transform, language, written, expected, reason in found:
         said = await transform(written, "*", language)  # type: ignore[operator]
         shown = said if said != written else f"{said} *(left as written)*"
         line = [str(language), written, shown]
-        if reason:
+        if reason and said == expected:
+            fixed.append([*line, reason])
+        elif reason:
             (left if said == written else wrong).append([*line, expected, reason])
         elif said != expected:
             failing.append([*line, expected, place])
@@ -136,6 +138,7 @@ async def main() -> None:
 
     print(f"# What the text transforms say in `{args.code}`\n")
     count(failing, "aren't what the test expects")
+    count(fixed, "are gaps that are now said right")
     count(wrong, "are known to be said wrong")
     count(left, "are left as written, and could be said")
     if args.expected:
@@ -143,6 +146,9 @@ async def main() -> None:
     count(review, "to read aloud")
     header = ["Region", "Written", "Said", "Should be"]
     table("Not what the test expects", [*header, "From"], failing)
+    table(
+        "Said right now, so no longer a Gap", ["Region", "Written", "Said", "Gap's reason"], fixed
+    )
     table("Known to be said wrong", [*header, "Why"], wrong)
     table(
         "Expected readings that changed",
