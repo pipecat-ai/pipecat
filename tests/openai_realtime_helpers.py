@@ -46,7 +46,7 @@ class FakeRealtimeConnection:
         self.uri = uri
         self.headers = headers
         self.state = State.OPEN
-        self.messages: asyncio.Queue[str | None] = asyncio.Queue()
+        self.messages: asyncio.Queue[str | Exception | None] = asyncio.Queue()
 
     async def send(self, message: str):
         event = json.loads(message)
@@ -69,6 +69,8 @@ class FakeRealtimeConnection:
         message = await self.messages.get()
         if message is None:
             raise StopAsyncIteration
+        if isinstance(message, Exception):
+            raise message
         return message
 
 

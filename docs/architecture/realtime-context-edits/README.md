@@ -41,9 +41,10 @@ same warning for an edit that passed through a realtime service that doesn't use
 start of the context is a deprecated way to give them, and each service handles one in a
 context a session starts from as follows:
 
-- OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure Voice Live, Grok
-  Realtime, Gemini Live, Nova Sonic and Meta Muse Realtime make it the session's instructions
-  when the service has no `system_instruction`, and no part of the provider's conversation.
+- OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Fish Audio Realtime, Inworld Realtime,
+  Azure Voice Live, Grok Realtime, Gemini Live, Nova Sonic and Meta Muse Realtime make it the
+  session's instructions when the service has no `system_instruction`, and no part of the
+  provider's conversation.
 - Rime Prism adds it to Prism's history as a system item.
 - Ultravox starts a call without the context's messages.
 
@@ -74,6 +75,7 @@ Once a session is running, every service treats an edit the same way:
 | OpenAI Realtime (`OpenAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | A session starts from a context's history with an item for each message, in the message's role. |
 | Azure Realtime (`AzureRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | A session starts from a context's history with an item for each message, in the message's role. |
 | Zoom AI Realtime (`ZoomAIRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | A session starts from a context's history with an item for each message, in the message's role. |
+| Fish Audio Realtime (`FishAudioRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | No | Yes | The API puts every new item at the end of the conversation, whatever place the request names. It refuses to delete an item while a response is using it, so the service deletes the item once that response is done. A session starts from a context's history with an item for each message, in the message's role. When the context recorded a function call ahead of the user's request for it, or of what the agent said while it ran, the call goes behind them. |
 | Inworld Realtime (`InworldRealtimeLLMService`) | Yes | Kept (though "system"/"developer" becomes "user") | Yes | Yes | Yes | A session starts from a context's history with an item for each message. A system or a developer message goes in as a user item: Inworld serves models from several providers, and some of them take no system message inside a conversation. |
 | Rime Prism (`RimeRealtimeLLMService`) | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | Prism keeps a reply directly after the user message it answers, so a message added between the two lands after the reply. |
 | Azure Voice Live (`AzureVoiceLiveLLMService`) with `gpt-realtime`, `gpt-realtime-mini` or `gpt-realtime-1.5` | Yes | Kept (though "developer" becomes "system") | Yes | Yes | Yes | A session starts from a context's history with an item for each message, in the message's role. |
@@ -120,8 +122,9 @@ reason.
 - **Only a message's text reaches the provider.**
   - What happens: every service sends the text of a message a frame adds, and leaves out its
     image and audio parts. (Rime Prism refuses an `LLMMessagesAppendFrame` whose message holds
-    such a part.) OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure
-    Voice Live and Grok Realtime also start a session from a history's text only.
+    such a part.) OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Fish Audio Realtime,
+    Inworld Realtime, Azure Voice Live and Grok Realtime also start a session from a history's
+    text only.
   - Why: a realtime service gets audio, and images where its provider takes them, as frames
     while a session runs. Converting a context message's image and audio parts to a provider's
     items isn't built.
@@ -134,9 +137,10 @@ reason.
   - Why: whether each of the first three APIs takes a function call from the client once a
     session has started is unchecked. Meta's API takes developer instructions only.
 - **A function call that is still running when a session starts.**
-  - What happens: on OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime and
-    Grok Realtime, the call's result goes into the conversation as a message about the call,
-    where a `function_call_output` item would answer the call the session started with.
+  - What happens: on OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Fish Audio Realtime,
+    Inworld Realtime and Grok Realtime, the call's result goes into the conversation as a
+    message about the call, where a `function_call_output` item would answer the call the
+    session started with.
   - Why: the service answers with a `function_call_output` item only a call the model made in
     the session that is running. Recognizing a call a session started with isn't built.
 - **A cancelled function call, on three services.**
@@ -168,10 +172,10 @@ reason.
     an item at the provider and no message in the `LLMContext`.
     - An `LLMMessagesUpdateFrame` or an `LLMMessagesTransformFrame` that removes the
       conversation's last message, as a reset does, deletes such a user turn at the provider
-      too, on OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime, Rime
-      Prism, Azure Voice Live and Grok Realtime. The turn's message is still written to the
-      `LLMContext` when its transcript arrives, so the context then holds a turn the provider
-      doesn't.
+      too, on OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Fish Audio Realtime, Inworld
+      Realtime, Rime Prism, Azure Voice Live and Grok Realtime. The turn's message is still
+      written to the `LLMContext` when its transcript arrives, so the context then holds a turn
+      the provider doesn't.
     - An edit that keeps the conversation's last message leaves such a user turn in the
       provider's conversation.
     - Every edit leaves a reply the bot is still speaking.
@@ -205,15 +209,16 @@ reason.
     other processor that builds text frames has to do the same.
 - **A message in a provider's own format.**
   - What happens: no service sends an `LLMSpecificMessage` that a frame adds. OpenAI Realtime,
-    Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure Voice Live and Grok Realtime
-    leave one out of the history a session starts from too.
+    Azure Realtime, Zoom AI Realtime, Fish Audio Realtime, Inworld Realtime, Azure Voice Live
+    and Grok Realtime leave one out of the history a session starts from too.
   - Why: a service reads a message a frame adds as a standard message, and these services
     define no format of their own for a conversation item in the context.
 - **A change the provider refuses.**
   - What happens: when the provider refuses a deletion or an insertion, such as one that names
     an item it no longer holds, the session carries on and the `LLMContext` keeps the edit, so
-    the two differ. OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Inworld Realtime, Azure
-    Voice Live and Grok Realtime log a warning, and Rime Prism pushes a non-fatal `ErrorFrame`.
+    the two differ. OpenAI Realtime, Azure Realtime, Zoom AI Realtime, Fish Audio Realtime,
+    Inworld Realtime, Azure Voice Live and Grok Realtime log a warning, and Rime Prism pushes a
+    non-fatal `ErrorFrame`.
   - Why: the provider reports a refusal after the edit's other changes are made, so the edit
     can't be taken back whole. Each service reports the refusal the way it reports its
     provider's other errors.

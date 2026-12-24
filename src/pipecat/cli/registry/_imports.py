@@ -168,6 +168,7 @@ IMPORTS = {
         "from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService",
         "from pipecat.services.azure.voice_live.events import AzureStandardVoice, InputAudioTranscription, SessionProperties, TurnDetection",
     ],
+    "fish_realtime": ["from pipecat.services.fish.realtime.llm import FishAudioRealtimeLLMService"],
     "gemini_live_realtime": [
         "from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService"
     ],
