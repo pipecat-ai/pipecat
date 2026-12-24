@@ -434,9 +434,9 @@ class SpokenLanguage:
 
     ordinal_marks: Mapping[str, Gender | None] = {}
     """Each mark written right after an ordinal's digits ("rd", "º"), with the gender
-    it marks, or ``None``. A mark that ends in a period ("3.") makes an ordinal only
-    before a lowercase word ("3. kerta"), since the period may also end a
-    sentence."""
+    it marks, or ``None``. By default, a mark that ends in a period ("3.") makes an
+    ordinal only before a lowercase word ("3. kerta"), since the period may also end a
+    sentence; :meth:`is_sure` can change that."""
 
     roman_ordinals: bool = False
     """Whether a Roman numeral with a period mark is an ordinal too ("XIV.")."""

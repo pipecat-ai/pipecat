@@ -71,9 +71,13 @@ def _last_vowel(word: str) -> str:
 
 def _harmonize(stem: str, suffix: str) -> str:
     """Write a suffix the way it follows *stem*: its vowels and a leading d or t."""
-    if len(suffix) > 2 and suffix.endswith("ki"):
-        # "-ki" after the locative never changes: "2026'daki".
-        return _harmonize(stem, suffix[:-2]) + "ki"
+    # "-ki" after the locative or genitive never changes, and what follows it is in
+    # harmony with it ("2026'dakiler"). Nor does "-ken" ("lirasıyken").
+    if invariant := re.fullmatch(r"(.*?(?:[dt][ae]|[ıiuü]n))ki(.*)", suffix):
+        before, after = invariant.groups()
+        return _harmonize(stem, before) + "ki" + _harmonize("ki", after)
+    if suffix.endswith("ken"):
+        return _harmonize(stem, suffix[:-3]) + "ken"
     vowel, out = _last_vowel(stem), []
     for i, c in enumerate(suffix):
         if c in "ea":
@@ -330,14 +334,14 @@ class Turkish(SpokenLanguage):
     def is_sure(self, category: TransformCategory, context: Context) -> bool:
         """Whether Turkish is sure enough to say what was found.
 
-        A time ("14:30", "14.30") needs "saat" before it, a suffix ("14.30'da") or
-        "saatinde" after it, or to be in a range written with colons, and a day-first
-        date a "tarih" cue before or after it or a
-        suffix, an ordinal ("3.") one of the nouns ordinals are written before ("3.
+        A time ("14:30", "14.30") needs "saat" before it, a suffix other than the
+        accusative ("14.30'da", not "3:16'yı") or "saatinde" after it, or to be in a
+        range written with colons, and a day-first date a "tarih" cue before or after it
+        or a suffix, an ordinal ("3.") one of the nouns ordinals are written before ("3.
         taksit"; capitalized, only where the ordinal starts the sentence, since "3." may
         also end one), and a range of plain numbers one of the nouns such ranges count
         ("2-3 gün"). An amount whose currency is named again in other words ("₺500
-        liraya") is left as written.
+        liraya") is left as written, and so is the "1" of "1 bin", which is said "bin".
         """
         before = _lower(context.before or "")
         if category is TransformCategory.TIMES:
@@ -356,8 +360,11 @@ class Turkish(SpokenLanguage):
             return _is_noun(context.after, _ORDINAL_NOUNS) and (
                 starts_sentence or (context.after or "")[:1].islower()
             )
-        if category is TransformCategory.NUMBERS and context.is_range:
-            return _is_noun(context.after, _RANGE_NOUNS)
+        if category is TransformCategory.NUMBERS:
+            if context.is_range:
+                return _is_noun(context.after, _RANGE_NOUNS)
+            if context.written == "1" and _lower(context.after or "") == "bin":
+                return False
         return super().is_sure(category, context)
 
     def say_percent(self, whole: int, fraction: str) -> str:

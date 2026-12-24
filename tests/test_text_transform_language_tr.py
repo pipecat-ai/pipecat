@@ -22,6 +22,13 @@ TR = Language.TR
 
 CASES = {
     "expand_numbers": [
+        (TR, "1 bin kişi", "1 bin kişi"),
+        (TR, "1 bin 500 kişi", "1 bin beş yüz kişi"),
+        (TR, "2 bin kişi", "iki bin kişi"),
+        (TR, "1 milyon kişi", "bir milyon kişi"),
+        (TR, "2026'dakiler", "iki bin yirmi altıdakiler"),
+        (TR, "2026'dakinden", "iki bin yirmi altıdakinden"),
+        (TR, "2026'nınkinden", "iki bin yirmi altınınkinden"),
         (TR, "Bakiye 2.500", "Bakiye iki bin beş yüz"),
         (TR, "12,05", "on iki virgül sıfır beş"),
         (TR, "1.250.000 kişi", "bir milyon iki yüz elli bin kişi"),
@@ -52,6 +59,7 @@ CASES = {
         (TR, "Yıllık -%5 düşüş", "Yıllık eksi yüzde beş düşüş"),
         (TR, "-%5-10 arası", "eksi yüzde beş ile on arası"),
         (TR, "-%12.5 faiz", "-%12.5 faiz"),
+        (TR, "%50'yken", "yüzde elliyken"),
         (TR, "%18 KDV", "yüzde on sekiz KDV"),
         (TR, "%50 indirim var.", "yüzde elli indirim var."),
         (TR, "%20'si", "yüzde yirmisi"),
@@ -67,6 +75,8 @@ CASES = {
     ],
     "expand_currency": [
         (TR, "2.50-3.50 TL", "2.50 ila üç Türk lirası elli kuruş"),
+        (TR, "100 TL'yken", "yüz Türk lirasıyken"),
+        (TR, "50 TL'dekiler", "elli Türk lirasındakiler"),
         (TR, "Bakiye 2.500 TL.", "Bakiye iki bin beş yüz Türk lirası."),
         (
             TR,
