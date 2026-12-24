@@ -15,11 +15,13 @@ import pytest
 from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
+    MetricsFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
+from pipecat.metrics.metrics import ProcessingMetricsData
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
@@ -296,3 +298,54 @@ def test_missing_or_blank_model_is_rejected(moonshine_module, model):
 
     with pytest.raises(ValueError, match="Moonshine model must be specified"):
         stt.MoonshineSTTService(settings=stt.MoonshineSTTService.Settings(model=model))
+
+
+@pytest.mark.asyncio
+async def test_segment_stops_processing_metrics_on_failure(moonshine_module):
+    stt, fake_transcriber = moonshine_module
+    service = stt.MoonshineSTTService(trailing_silence_secs=0)
+    loaded = fake_transcriber.instances[-1]
+
+    def fail(audio, sample_rate):
+        raise RuntimeError("decode failed")
+
+    loaded.transcribe_without_streaming = fail
+
+    received_down, received_up = await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(),
+            InputAudioRawFrame(audio=b"\x00\x00" * 1600, sample_rate=16000, num_channels=1),
+            VADUserStoppedSpeakingFrame(),
+        ],
+        pipeline_params=PipelineParams(enable_metrics=True),
+    )
+
+    assert any(isinstance(f, ErrorFrame) and "decode failed" in f.error for f in received_up)
+    assert not any(isinstance(f, TranscriptionFrame) for f in received_down)
+    processing_metrics = [
+        f.data[0]
+        for f in received_down
+        if isinstance(f, MetricsFrame)
+        and len(f.data) == 1
+        and isinstance(f.data[0], ProcessingMetricsData)
+    ]
+    assert len(processing_metrics) == 1
+
+
+@pytest.mark.asyncio
+async def test_run_stt_yields_error_frame_on_failure(moonshine_module):
+    stt, fake_transcriber = moonshine_module
+    service = stt.MoonshineSTTService()
+    loaded = fake_transcriber.instances[-1]
+
+    def fail(audio, sample_rate):
+        raise RuntimeError("decode failed")
+
+    loaded.transcribe_without_streaming = fail
+
+    frames = [frame async for frame in service.run_stt(b"\x00\x00" * 1600)]
+
+    assert len(frames) == 1
+    assert isinstance(frames[0], ErrorFrame)
+    assert "decode failed" in frames[0].error

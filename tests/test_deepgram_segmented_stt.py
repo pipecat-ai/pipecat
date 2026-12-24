@@ -15,12 +15,15 @@ from aiohttp import web
 from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
+    MetricsFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
     TranscriptionSpeaker,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
+from pipecat.metrics.metrics import ProcessingMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.deepgram.stt import DeepgramSegmentedSTTService
 from pipecat.services.stt_latency import DEEPGRAM_SEGMENTED_TTFS_P99
@@ -723,3 +726,69 @@ async def test_a_failure_to_connect_is_not_retried():
 
     assert len([f for f in frames if isinstance(f, ErrorFrame)]) == 1
     assert connects == 1
+
+
+@pytest.mark.asyncio
+async def test_segment_stops_processing_metrics_on_http_error(aiohttp_client):
+    async with aiohttp.ClientSession() as session:
+        service = await _service(
+            aiohttp_client,
+            _listen_app({}, status=503, body={}),
+            session,
+            trailing_silence_secs=0,
+        )
+        received_down, received_up = await run_test(
+            service,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(),
+                InputAudioRawFrame(audio=b"\x01\x02" * 1600, sample_rate=16000, num_channels=1),
+                VADUserStoppedSpeakingFrame(),
+            ],
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
+
+    assert any(isinstance(f, ErrorFrame) and "503" in f.error for f in received_up)
+    assert not any(isinstance(f, TranscriptionFrame) for f in received_down)
+    processing_metrics = [
+        f.data[0]
+        for f in received_down
+        if isinstance(f, MetricsFrame)
+        and len(f.data) == 1
+        and isinstance(f.data[0], ProcessingMetricsData)
+    ]
+    assert len(processing_metrics) == 1
+
+
+@pytest.mark.asyncio
+async def test_segment_stops_processing_metrics_on_connection_error():
+    class _RefusingConnector(aiohttp.TCPConnector):
+        async def _create_connection(self, req, traces, timeout):
+            raise aiohttp.ClientConnectorError(req.connection_key, OSError("refused"))
+
+    async with aiohttp.ClientSession(connector=_RefusingConnector()) as session:
+        service = DeepgramSegmentedSTTService(
+            api_key="test-key",
+            aiohttp_session=session,
+            base_url="http://deepgram.invalid",
+            trailing_silence_secs=0,
+        )
+        received_down, received_up = await run_test(
+            service,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(),
+                InputAudioRawFrame(audio=b"\x01\x02" * 1600, sample_rate=16000, num_channels=1),
+                VADUserStoppedSpeakingFrame(),
+            ],
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
+
+    assert any(isinstance(f, ErrorFrame) for f in received_up)
+    assert not any(isinstance(f, TranscriptionFrame) for f in received_down)
+    processing_metrics = [
+        f.data[0]
+        for f in received_down
+        if isinstance(f, MetricsFrame)
+        and len(f.data) == 1
+        and isinstance(f.data[0], ProcessingMetricsData)
+    ]
+    assert len(processing_metrics) == 1
