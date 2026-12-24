@@ -1380,6 +1380,27 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             "Population is one hundred thousand.",
         )
 
+    async def test_grouped_number_touching_letters_is_kept(self):
+        # A grouped number followed by a letter is a quantity with a unit, not a
+        # standalone number; the partial match before the separator must not expand.
+        transform = expand_numbers(digit_cutoff=2025)
+        for text in (
+            "330,000kg 6,000kg",
+            "6,000명",
+            "1,00,000명",
+            "1,00,000kg",
+            "1,000,000kg",
+            "330,000.5kg",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), text)
+        self.assertEqual(
+            await transform("330,000 and 6,000", "*"),
+            "three hundred and thirty thousand and six thousand",
+        )
+        self.assertEqual(await transform("6,000?", "*"), "six thousand?")
+        self.assertEqual(await transform("1,00,000", "*"), "one hundred thousand")
+
     async def test_cutoff_is_inclusive(self):
         # The cutoff uses `>` not `>=`, so a number equal to it is still expanded.
         result = await expand_numbers(digit_cutoff=2025)("2025", "*")
