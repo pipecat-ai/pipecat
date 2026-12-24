@@ -7,6 +7,7 @@
 """Strip Markdown formatting symbols before TTS synthesis."""
 
 import re
+import unicodedata
 
 from pipecat.frames.frames import TextType
 
@@ -17,6 +18,12 @@ _STAR = ""
 # run, so Markdown-like text inside backticks (``__init__``) is kept verbatim.
 _CODE_OPEN = "\ue001"
 _CODE_CLOSE = "\ue002"
+# An italic span. Inside it only an asterisk standing alone between spaces may
+# appear: any other one closes the span or opens a new one, and stopping there
+# also keeps a failed search from rescanning the rest of the text.
+_ITALIC = re.compile(
+    r"\*(?!(?<=\w\*)[^\w\s])(?=\S)(.(?:[^*\n]|(?<=\s)\*(?=\s))*?)(?<=\S)\*(?!(?<=[^\w\s]\*)\w)"
+)
 
 
 class StripMarkdown:
@@ -121,8 +128,18 @@ class StripMarkdown:
         text = re.sub(r"\*{2}(.+?)\*{2}", r"\1", text)
         text = re.sub(r"_{2}(.+?)_{2}", r"\1", text)
         # Italic *text* or _text_. The markers hug the text, so a standalone
-        # asterisk ("Press * then #") is not an opener or a closer.
-        text = re.sub(r"\*(?=\S)(.+?)(?<=\S)\*", r"\1", text)
+        # asterisk ("Press * then #") is not an opener or a closer. As in
+        # CommonMark, an asterisk between a letter or digit and punctuation only
+        # faces the punctuation, so "10*(2+3)*4" is left as it is.
+        # \w leaves out combining marks (Devanagari vowel signs, for one), so match
+        # on a same-length copy where they read as letters.
+        seen = "".join("a" if unicodedata.category(c)[0] == "M" else c for c in text)
+        parts: list[str] = []
+        end = 0
+        for match in _ITALIC.finditer(seen):
+            parts += [text[end : match.start()], text[match.start(1) : match.end(1)]]
+            end = match.end()
+        text = "".join(parts) + text[end:]
         text = re.sub(r"\b_(.+?)_\b", r"\1", text)
         text = text.replace(_STAR, "*")
         return re.sub(rf"{_CODE_OPEN}(\d+){_CODE_CLOSE}", lambda m: codes[int(m.group(1))], text)
