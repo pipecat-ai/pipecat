@@ -17,7 +17,11 @@ from loguru import logger
 from pipecat.adapters.llm.base_llm_adapter import BaseLLMAdapter
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    standard_message_text,
+)
 
 
 class Role(Enum):
@@ -163,7 +167,7 @@ class AWSNovaSonicLLMAdapter(BaseLLMAdapter[AWSNovaSonicLLMInvocationParams]):
             if isinstance(content, str):
                 system_instruction = content
             elif isinstance(content, list):
-                system_instruction = content[0].get("text")
+                system_instruction = standard_message_text(system)
             if system_instruction:
                 self._system_instruction = system_instruction
 
