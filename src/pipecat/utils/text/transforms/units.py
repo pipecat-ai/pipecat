@@ -100,10 +100,6 @@ _PER_UNITS = {
 _AMBIGUOUS_UNITS = {"in": ("in",), "m": ("m",), "g": ("g",), "l": ("l", "L"), "v": ("V",)}
 
 
-# What is said for a match, with the noun it ends with where a transform needs it.
-_Said = str | tuple[str, Noun | None]
-
-
 def _degree_tail(scale: str) -> str:
     """Build the regex for a degree sign and its optional scale letter."""
     return rf"°(?:\s*{scale}(?![a-zA-Z])|(?![a-zA-Z\d]))"
@@ -297,28 +293,33 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         word = spoken.range_word(word_after(match.string, match.end(4)))
         return f"{first_minus}{first} {word} {second_minus}"
 
-    def _unless_price(say: Callable[[re.Match], _Said], text: str) -> Callable[[re.Match], _Said]:
+    def _price_check(text: str) -> Callable[[re.Match], bool]:
         # The number of "$5cm" is an amount of money, not a quantity of the unit.
         prices = prices_before(spoken, text)
+        return lambda match: any(start <= match.start() < end for start, end in prices)
 
-        def _say(match: re.Match) -> _Said:
-            is_price = any(start <= match.start() < end for start, end in prices)
-            return match.group(0) if is_price else say(match)
-
-        return _say
+    def _say(
+        pattern: re.Pattern[str],
+        say: Callable[[re.Match], tuple[str, Noun | None]],
+        text: str,
+    ) -> str:
+        is_price = _price_check(text)
+        return say_matches(
+            pattern,
+            lambda m: m.group(0) if is_price(m) else say(m),
+            text,
+            spoken,
+            TransformCategory.UNITS,
+        )
 
     text = patterns.missing_zero.sub("0", text)
-    text = patterns.range.sub(_unless_price(_replace_range, text), text)
+    is_price = _price_check(text)
+    text = patterns.range.sub(lambda m: m.group(0) if is_price(m) else _replace_range(m), text)
     text = say_minus(patterns.negative, text, spoken.minus)
-    for pattern, say in (
-        (patterns.degree, _replace_degrees),
-        (patterns.rate, _replace_rate),
-        (patterns.unit, _replace),
-        (patterns.ambiguous_unit, _replace),
-    ):
-        say = _unless_price(say, text)
-        text = say_matches(pattern, say, text, spoken, TransformCategory.UNITS)
-    return text
+    text = _say(patterns.degree, _replace_degrees, text)
+    text = _say(patterns.rate, _replace_rate, text)
+    text = _say(patterns.unit, _replace, text)
+    return _say(patterns.ambiguous_unit, _replace, text)
 
 
 async def expand_units(
