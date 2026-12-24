@@ -273,19 +273,48 @@ class TestFileResolverFetch(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_fetch_is_retried_by_a_waiting_call(self):
         """A call waiting on another's fetch fetches for itself when that one fails."""
+        loading = asyncio.Event()
+        fail = asyncio.Event()
+
+        async def load(url):
+            if loading.is_set():
+                return b"second try"
+            loading.set()
+            await fail.wait()
+            raise FileNotFoundError(url)
+
         storage = MagicMock()
         storage.delete_after_load = False
-        storage.load = AsyncMock(side_effect=[FileNotFoundError(), b"second try"])
+        storage.load = AsyncMock(side_effect=load)
         resolver = FileResolver(file_storage=storage)
 
-        first, second = await asyncio.gather(
-            resolver.fetch("s3://bucket/a.pdf"),
-            resolver.fetch("s3://bucket/a.pdf"),
-            return_exceptions=True,
-        )
+        first = asyncio.create_task(resolver.fetch("s3://bucket/a.pdf"))
+        await asyncio.wait_for(loading.wait(), timeout=5)
+        second = asyncio.create_task(resolver.fetch("s3://bucket/a.pdf"))
+        # Let the second call run until it waits on the first one's load.
+        await asyncio.sleep(0)
+        self.assertEqual(storage.load.call_count, 1)
+        fail.set()
 
-        self.assertIsInstance(first, FileResolverError)
-        self.assertEqual(second, b"second try")
+        with self.assertRaises(FileResolverError):
+            await first
+        self.assertEqual(await second, b"second try")
+
+    async def test_failed_delete_is_retried_by_the_next_fetch(self):
+        """A stored copy that couldn't be deleted isn't forgotten once the bytes are cached."""
+        storage = MagicMock()
+        storage.delete_after_load = True
+        storage.load = AsyncMock(return_value=b"upload")
+        storage.delete = AsyncMock(side_effect=[RuntimeError("storage unavailable"), None])
+        resolver = FileResolver(file_storage=storage)
+
+        with self.assertRaises(RuntimeError):
+            await resolver.fetch("pipecat:upload")
+        self.assertEqual(await resolver.fetch("pipecat:upload"), b"upload")
+        self.assertEqual(await resolver.fetch("pipecat:upload"), b"upload")
+
+        storage.load.assert_awaited_once_with("pipecat:upload")
+        self.assertEqual(storage.delete.await_count, 2)
 
     async def test_storage_without_delete_after_load_keeps_the_file(self):
         """A backend that doesn't own its URLs (delete_after_load False) is never deleted from."""
