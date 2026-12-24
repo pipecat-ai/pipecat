@@ -32,6 +32,7 @@ resolves and converts in one step right before each completion — see
 import asyncio
 import base64
 import ipaddress
+from weakref import WeakValueDictionary
 
 import aiohttp
 
@@ -128,6 +129,10 @@ class FileResolver:
         self._bytes_cache: dict[str, bytes] = {}
         self._data_url_cache: dict[str, str] = {}
         self._reachability_cache: dict[str, UrlReachability] = {}
+        # Uploads whose bytes are cached but whose stored copy is still to be deleted.
+        self._pending_deletes: set[str] = set()
+        # Held while a URL is being fetched; an entry goes away with its last user.
+        self._fetch_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @property
     def file_storage(self) -> FileStorage | None:
@@ -179,6 +184,8 @@ class FileResolver:
     async def fetch(self, url: str) -> bytes:
         """Return the bytes behind `url`, fetching and caching them on first use.
 
+        Concurrent calls for the same URL share one fetch.
+
         Args:
             url: A ``data:`` URL, an ``http(s)`` URL, or a URL minted by the
                 configured storage backend. A storage-resolved file is deleted
@@ -192,11 +199,20 @@ class FileResolver:
                 scheme nothing is configured to resolve.
         """
         cached = self._bytes_cache.get(url)
-        if cached is not None:
+        if cached is not None and url not in self._pending_deletes:
             return cached
-        data = await self._fetch_uncached(url)
-        self._bytes_cache[url] = data
-        return data
+        async with self._fetch_locks.setdefault(url, asyncio.Lock()):
+            data = self._bytes_cache.get(url)
+            if data is None:
+                data = await self._fetch_uncached(url)
+                self._bytes_cache[url] = data
+            # The delete comes after caching, since an interruption can cancel
+            # it midway. One that is cancelled or fails is retried by the next
+            # fetch.
+            if url in self._pending_deletes and self._file_storage is not None:
+                await self._file_storage.delete(url)
+                self._pending_deletes.discard(url)
+            return data
 
     async def ensure_data_url(self, url: str, mime_type: str) -> str:
         """Return the ``data:`` form of `url`'s bytes, encoding and caching it on first use.
@@ -232,10 +248,10 @@ class FileResolver:
                 data = await self._file_storage.load(url)
             except FileNotFoundError as e:
                 raise FileResolverError(f"File not found in storage: {url!r}") from e
-            # The bytes are about to be cached, so a backend whose URLs are
-            # all uploads it owns has no further use for the stored copy.
+            # A backend whose URLs are all uploads it owns has no further use
+            # for the stored copy once fetch() has cached the bytes.
             if self._file_storage.delete_after_load:
-                await self._file_storage.delete(url)
+                self._pending_deletes.add(url)
             return data
         raise FileResolverError(
             f"No way to resolve file URL {url!r}: configure a FileResolver with a "
