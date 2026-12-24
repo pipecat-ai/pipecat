@@ -44,6 +44,7 @@ class FakeStream:
 
     It answers each audio chunk with the client's ``reply``, and once the
     request stream half-closes, with the client's ``on_close`` before ending.
+    A ``None`` in a reply ends the call there, with the request stream still open.
     """
 
     def __init__(self, client: "FakeSpeechClient", requests):
@@ -66,6 +67,8 @@ class FakeStream:
                 self.chunks += 1
                 for item in self.client.reply(self):
                     self.responses.put_nowait(item)
+                    if item is None:
+                        return
         for item in self.client.on_close(self):
             self.responses.put_nowait(item)
         self.responses.put_nowait(None)
@@ -162,6 +165,35 @@ async def test_google_results_past_the_streaming_limit_reach_the_pipeline():
     frames = transcriptions(downstream)
     assert [f.text for f in frames] == ["hel", "hello there"]
     assert frames[1].finalized is True
+
+
+@pytest.mark.asyncio
+async def test_google_stream_ending_before_the_limit_is_reopened():
+    """Audio sent after Google ends a stream early is transcribed by a new one."""
+
+    def reply(stream):
+        if stream is client.streams[0]:
+            return [response(transcript="hello", is_final=True), None]
+        if stream.chunks == 2:
+            return [response(transcript="there", is_final=True)]
+        return []
+
+    client = FakeSpeechClient(reply=reply)
+
+    downstream, upstream = await run_test(
+        make_service(client),
+        frames_to_send=[
+            audio(),
+            SleepFrame(sleep=0.1),
+            audio(),
+            audio(),
+            SleepFrame(sleep=1.5),
+        ],
+    )
+
+    assert [f.text for f in transcriptions(downstream)] == ["hello", "there"]
+    assert len(client.streams) == 2
+    assert not any(isinstance(f, ErrorFrame) for f in upstream)
 
 
 def test_adaptation_accepts_native_message():

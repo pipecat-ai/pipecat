@@ -1100,11 +1100,15 @@ class GoogleSTTService(STTService):
                     # If we're here, check if we need to reconnect
                     if (int(time.time() * 1000) - self._stream_start_time) > self.STREAMING_LIMIT:
                         logger.debug("Reconnecting stream after timeout")
-                        # Reset stream start time
-                        self._stream_start_time = int(time.time() * 1000)
                     else:
-                        # Normal stream end
-                        break
+                        logger.warning(
+                            f"{self} Google ended the stream before the streaming limit. "
+                            f"Reconnecting automatically..."
+                        )
+                        await asyncio.sleep(1)  # Brief delay before reconnecting
+
+                    # Reset stream start time
+                    self._stream_start_time = int(time.time() * 1000)
 
                 except Exception as e:
                     await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
