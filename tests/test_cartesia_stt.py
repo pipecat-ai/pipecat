@@ -275,3 +275,10 @@ async def test_cartesia_classifies_the_rejection(monkeypatch):
 
     errors = [frame for frame in up if isinstance(frame, ErrorFrame)]
     assert errors[0].category == ErrorCategory.AUTHENTICATION
+
+
+@pytest.mark.asyncio
+async def test_cartesia_connect_websocket_url_omits_language_when_not_set(monkeypatch):
+    websocket = await _connect(monkeypatch, settings=CartesiaSTTService.Settings(language=None))
+
+    assert "language" not in websocket.query
