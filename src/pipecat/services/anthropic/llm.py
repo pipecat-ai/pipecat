@@ -363,6 +363,7 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
             default_settings.apply_update(settings)
 
         super().__init__(settings=default_settings, **kwargs)
+        self._owns_client = client is None
         self._client = client or AsyncAnthropic(
             api_key=api_key
         )  # if the client is provided, use it and remove it, otherwise create a new one
@@ -370,6 +371,16 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
         self._retry_on_timeout = retry_on_timeout
         if self._settings.system_instruction:
             logger.debug(f"{self}: Using system instruction: {self._settings.system_instruction}")
+
+    async def cleanup(self):
+        """Release service resources and close the client we created ourselves.
+
+        A caller-supplied client may be shared with other services and outlive
+        this one, so closing it here would break those other users.
+        """
+        await super().cleanup()
+        if self._owns_client:
+            await self._client.close()
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate usage metrics.
