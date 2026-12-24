@@ -219,10 +219,12 @@ class English(SpokenLanguage):
         return f"{_MONTH_NAMES[date.month - 1]} {day}{suffix}, {year}"
 
     def say_time(self, hour: int, minute: int) -> str:
-        """Say a clock time ("nine oh five", "nine o'clock", "fourteen hundred")."""
+        """Say a clock time ("nine oh five", "nine o'clock", "fourteen hundred", "midnight")."""
+        if hour == 0 and minute == 0:
+            return "midnight"
         if minute == 0:
             # A 24-hour time on the hour is "fourteen hundred".
-            on_the_hour = "hundred" if hour == 0 or hour > 12 else "o'clock"
+            on_the_hour = "hundred" if hour > 12 else "o'clock"
             return f"{self.cardinal(hour)} {on_the_hour}"
         oh = "oh " if minute < 10 else ""
         return f"{self.cardinal(hour)} {oh}{self.cardinal(minute)}"
