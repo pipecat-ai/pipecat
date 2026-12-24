@@ -9,7 +9,7 @@ import base64
 import json
 import platform
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field, fields
 from functools import partial
 from http import HTTPStatus
@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import pytest_asyncio
 from loguru import logger
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosedError
@@ -26,11 +27,13 @@ from websockets.protocol import State
 
 pytest.importorskip("sarvamai")
 
-from sarvamai.core.events import EventType
+from sarvamai import AsyncSarvamAI
+from sarvamai.environment import SarvamAIEnvironment
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
+    CancelFrame,
     EndFrame,
     ErrorFrame,
     Frame,
@@ -301,15 +304,13 @@ class _FakeSarvamSocket:
     """The SDK's streaming socket: records requests and delivers test messages."""
 
     def __init__(self):
-        self.handlers = {}
+        self.messages: asyncio.Queue = asyncio.Queue()
         self.transcribed = []
         self.flushes = 0
 
-    def on(self, event, handler):
-        self.handlers[event] = handler
-
-    async def start_listening(self):
-        await asyncio.Event().wait()
+    async def __aiter__(self):
+        while True:
+            yield await self.messages.get()
 
     async def transcribe(self, **kwargs):
         self.transcribed.append(kwargs)
@@ -318,7 +319,7 @@ class _FakeSarvamSocket:
         self.flushes += 1
 
     def deliver(self, message):
-        self.handlers[EventType.MESSAGE](message)
+        self.messages.put_nowait(message)
 
 
 class _FakeSarvamAI:
@@ -2173,6 +2174,335 @@ async def test_settings_keyterms_take_precedence_over_the_constructor_argument(c
     )
 
     assert json.loads((await _query(service, connect))["keyterms"][0]) == ["Sarvam"]
+
+
+# ---------------------------------------------------------------------------
+# SarvamSTTService: reconnecting, against a local server
+# ---------------------------------------------------------------------------
+
+
+class _SarvamServer:
+    """A local WebSocket server the Sarvam SDK connects to.
+
+    Keeps each connection and the messages it received, in order. A connection
+    is closed on arrival with the matching entry of ``close_on_connect``, if
+    there is one, or refused with ``refuse_status``.
+    """
+
+    def __init__(self):
+        self.connections: list = []
+        self.received: list[list[dict]] = []
+        self.attempts = 0
+        self.refuse_status: HTTPStatus | None = None
+        self.close_on_connect: tuple[int, str] | None = None
+
+    def process_request(self, connection, request):
+        self.attempts += 1
+        if self.refuse_status:
+            return connection.respond(self.refuse_status, "")
+        return None
+
+    async def handle(self, websocket):
+        messages: list[dict] = []
+        self.connections.append(websocket)
+        self.received.append(messages)
+        if self.close_on_connect:
+            await websocket.close(*self.close_on_connect)
+            return
+        with suppress(ConnectionClosedError):
+            async for message in websocket:
+                messages.append(json.loads(message))
+
+    async def send_vad_signal(self, index: int, signal: str):
+        await self.connections[index].send(
+            json.dumps({"type": "events", "data": {"signal_type": signal, "occured_at": 1.0}})
+        )
+
+    async def reach_session_limit(self, index: int):
+        """Close a connection the way Sarvam does once it has lasted 2 hours."""
+        await self.connections[index].close(1008, "Session time limit exceeded")
+
+    def audio_count(self, index: int) -> int:
+        return sum("audio" in message for message in self.received[index])
+
+
+@pytest_asyncio.fixture
+async def sarvam_server(monkeypatch):
+    server = _SarvamServer()
+    async with serve(
+        server.handle, "127.0.0.1", 0, process_request=server.process_request
+    ) as listener:
+        url = f"ws://127.0.0.1:{listener.sockets[0].getsockname()[1]}"
+        monkeypatch.setattr(
+            "pipecat.services.sarvam.stt.AsyncSarvamAI",
+            partial(AsyncSarvamAI, environment=SarvamAIEnvironment(base=url, production=url)),
+        )
+        yield server
+
+
+def _reconnecting_stt(**kwargs) -> SarvamSTTService:
+    kwargs = {
+        "reconnect_backoff_min_wait": 0.01,
+        "reconnect_backoff_max_wait": 0.01,
+        **kwargs,
+    }
+    return SarvamSTTService(api_key="test-key", **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_session_limit_opens_a_new_connection_that_gets_the_audio(sarvam_server):
+    service = _reconnecting_stt()
+    connected = _count_event(service, "on_connected")
+    disconnected = _count_event(service, "on_disconnected")
+    connection_errors = _count_event(service, "on_connection_error")
+
+    async with _running(service) as (before, after):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        await sarvam_server.reach_session_limit(0)
+        await _until(lambda: len(connected) == 2)
+
+        await _send_audio(service, 0.1)
+        await _until(lambda: sarvam_server.audio_count(1) == 2)
+        await sarvam_server.connections[1].send(
+            json.dumps(
+                {
+                    "type": "data",
+                    "data": {
+                        "request_id": "r",
+                        "transcript": "hello",
+                        "metrics": {"audio_duration": 0.1, "processing_latency": 0.1},
+                    },
+                }
+            )
+        )
+        transcripts = await after.wait_for(TranscriptionFrame)
+
+        assert transcripts[0].text == "hello"
+        assert service.is_usable
+        assert len(disconnected) == 1
+        assert not connection_errors
+        assert not before.of(ErrorFrame)
+    await _until(lambda: len(disconnected) == 2)
+    assert len(sarvam_server.connections) == 2
+
+
+@pytest.mark.asyncio
+async def test_session_limit_mid_turn_ends_the_turn(sarvam_server):
+    service = _reconnecting_stt(settings=SarvamSTTService.Settings(vad_signals=True))
+    stopped = _count_event(service, "on_speech_stopped")
+
+    # Speech starts right before the close, so its start is still being reported
+    # when the connection ends.
+    @service.event_handler("on_before_push_frame")
+    async def delay_speech_start(_service, frame):
+        if isinstance(frame, ProposedUserStartedSpeakingFrame):
+            await asyncio.sleep(0.05)
+
+    async with _running(service) as (_, after):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        await sarvam_server.send_vad_signal(0, "START_SPEECH")
+        await sarvam_server.reach_session_limit(0)
+        await after.wait_for(ProposedUserStoppedSpeakingFrame)
+        await _until(lambda: len(sarvam_server.connections) == 2)
+
+        # The next turn is the new connection's to report.
+        await sarvam_server.send_vad_signal(1, "START_SPEECH")
+        await after.wait_for(ProposedUserStartedSpeakingFrame, 2)
+        await sarvam_server.send_vad_signal(1, "END_SPEECH")
+        await after.wait_for(ProposedUserStoppedSpeakingFrame, 2)
+        await _until(lambda: len(stopped) == 2)
+
+    turn = [ProposedUserStartedSpeakingFrame, ProposedUserStoppedSpeakingFrame]
+    assert _speech_boundaries(after.frames) == turn * 2
+
+
+@pytest.mark.asyncio
+async def test_session_limit_between_turns_reports_no_turn_end(sarvam_server):
+    service = _reconnecting_stt(settings=SarvamSTTService.Settings(vad_signals=True))
+
+    async with _running(service) as (_, after):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        await sarvam_server.send_vad_signal(0, "START_SPEECH")
+        await sarvam_server.send_vad_signal(0, "END_SPEECH")
+        await after.wait_for(ProposedUserStoppedSpeakingFrame)
+        await sarvam_server.reach_session_limit(0)
+        await _until(lambda: len(sarvam_server.connections) == 2)
+
+    assert len(after.of(ProposedUserStoppedSpeakingFrame)) == 1
+
+
+@pytest.mark.asyncio
+async def test_settings_change_mid_turn_ends_the_turn(sarvam_server):
+    service = _reconnecting_stt(settings=SarvamSTTService.Settings(vad_signals=True))
+
+    async with _running(service) as (_, after):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        await sarvam_server.send_vad_signal(0, "START_SPEECH")
+        await after.wait_for(ProposedUserStartedSpeakingFrame)
+        await _send(service, _update(STTSettings(language=Language.HI_IN)))
+        await after.wait_for(ProposedUserStoppedSpeakingFrame)
+        await _until(lambda: len(sarvam_server.connections) == 2)
+        # The intentional close is not a drop to recover from as well.
+        await asyncio.sleep(0.1)
+
+    assert len(sarvam_server.connections) == 2
+
+
+@pytest.mark.asyncio
+async def test_settings_change_while_a_lost_turn_is_ending_still_ends_it(sarvam_server):
+    service = _reconnecting_stt(settings=SarvamSTTService.Settings(vad_signals=True))
+    ending = asyncio.Event()
+
+    @service.event_handler("on_before_push_frame")
+    async def delay_speech_stop(_service, frame):
+        if isinstance(frame, ProposedUserStoppedSpeakingFrame):
+            ending.set()
+            await asyncio.sleep(0.05)
+
+    async with _running(service) as (_, after):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        await sarvam_server.send_vad_signal(0, "START_SPEECH")
+        await after.wait_for(ProposedUserStartedSpeakingFrame)
+        await sarvam_server.reach_session_limit(0)
+        await asyncio.wait_for(ending.wait(), 2)
+        # Cancels the receive task, which is what noticed the close.
+        await _send(service, _update(STTSettings(language=Language.HI_IN)))
+
+        assert _speech_boundaries(after.frames) == [
+            ProposedUserStartedSpeakingFrame,
+            ProposedUserStoppedSpeakingFrame,
+        ]
+
+
+@pytest.mark.asyncio
+async def test_audio_and_turn_ends_are_dropped_quietly_while_reconnecting(sarvam_server):
+    # Long enough that the service is still waiting to retry when the test ends.
+    service = _reconnecting_stt(reconnect_backoff_min_wait=30, reconnect_backoff_max_wait=30)
+    connection_errors = _count_event(service, "on_connection_error")
+
+    async with _running(service) as (before, _):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        sarvam_server.refuse_status = HTTPStatus.SERVICE_UNAVAILABLE
+        await sarvam_server.reach_session_limit(0)
+        # Sent from before the service has seen the close until after it has.
+        await _send_audio(service, 0.5)
+        await _until(lambda: connection_errors)
+        await _send_audio(service, 0.5)
+        await _send(service, VADUserStoppedSpeakingFrame())
+
+        errors = before.of(ErrorFrame)
+        assert len(errors) == 1
+        assert "reconnection attempt 1 failed" in errors[0].error
+        assert service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_settings_rejected_on_connecting_are_not_retried(sarvam_server):
+    sarvam_server.close_on_connect = (4000, "Invalid model")
+    service = _reconnecting_stt()
+    connection_errors = _count_event(service, "on_connection_error")
+
+    async with _running(service) as (before, _):
+        await _until(lambda: not service.is_usable)
+        await _until(lambda: before.of(ErrorFrame))
+        await asyncio.sleep(0.1)
+
+        errors = before.of(ErrorFrame)
+        assert [error.category for error in errors] == [ErrorCategory.INVALID_REQUEST]
+        assert "Invalid model" in errors[0].error
+        assert len(connection_errors) == 1
+    assert sarvam_server.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_immediate_closes_give_up(sarvam_server):
+    sarvam_server.close_on_connect = (1008, "Session time limit exceeded")
+    service = _reconnecting_stt()
+    connection_errors = _count_event(service, "on_connection_error")
+
+    async with _running(service):
+        await _until(lambda: not service.is_usable)
+        await _until(lambda: connection_errors)
+        await asyncio.sleep(0.1)
+
+    assert sarvam_server.attempts == QuickFailureTracker().max_consecutive_failures
+
+
+@pytest.mark.asyncio
+async def test_failed_reconnects_give_up(sarvam_server):
+    service = _reconnecting_stt()
+
+    async with _running(service):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        sarvam_server.refuse_status = HTTPStatus.SERVICE_UNAVAILABLE
+        await sarvam_server.reach_session_limit(0)
+        await _until(lambda: not service.is_usable, timeout=5)
+        attempts = sarvam_server.attempts
+        await asyncio.sleep(0.1)
+
+    # The first connection, then five attempts to replace it.
+    assert attempts == sarvam_server.attempts == 6
+
+
+@pytest.mark.asyncio
+async def test_refused_connection_does_not_report_the_api_key(sarvam_server):
+    sarvam_server.refuse_status = HTTPStatus.FORBIDDEN
+    service = _reconnecting_stt()
+
+    with _logged() as records:
+        async with _running(service) as (before, _):
+            errors = await before.wait_for(ErrorFrame)
+            await _until(lambda: not service.is_usable)
+
+    assert errors[0].category is ErrorCategory.AUTHORIZATION
+    assert "test-key" not in str(errors[0].exception)
+    assert not [record for record in records if "test-key" in record["message"]]
+    assert sarvam_server.attempts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame_type", [EndFrame, CancelFrame])
+async def test_stopping_does_not_reconnect(sarvam_server, frame_type):
+    service = _reconnecting_stt()
+    disconnected = _count_event(service, "on_disconnected")
+
+    async with _running(service) as (before, _):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        await _send(service, frame_type())
+        await _until(lambda: disconnected)
+        await asyncio.sleep(0.1)
+        assert not before.of(ErrorFrame)
+
+    assert len(disconnected) == 1
+    assert sarvam_server.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_stopping_ends_a_reconnect_in_progress(sarvam_server):
+    service = _reconnecting_stt(reconnect_backoff_min_wait=0.2, reconnect_backoff_max_wait=0.2)
+    connection_errors = _count_event(service, "on_connection_error")
+
+    async with _running(service):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        sarvam_server.refuse_status = HTTPStatus.SERVICE_UNAVAILABLE
+        await sarvam_server.reach_session_limit(0)
+        await _until(lambda: connection_errors)
+        await _send(service, EndFrame())
+        attempts = sarvam_server.attempts
+        await asyncio.sleep(0.5)
+
+    assert sarvam_server.attempts == attempts
+
+
+@pytest.mark.asyncio
+async def test_keepalive_carries_on_over_the_new_connection(sarvam_server):
+    service = _reconnecting_stt(keepalive_timeout=0.01, keepalive_interval=0.02)
+
+    async with _running(service):
+        await _until(lambda: sarvam_server.connections and sarvam_server.audio_count(0))
+        await sarvam_server.reach_session_limit(0)
+        await _until(lambda: len(sarvam_server.connections) == 2)
+        await _until(lambda: sarvam_server.audio_count(1))
 
 
 # ---------------------------------------------------------------------------
