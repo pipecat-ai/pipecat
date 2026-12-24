@@ -63,7 +63,18 @@ from pipecat.utils.text.transforms.text_transform import (
 )
 from tests.test_stt_service import _make_capturing_service, pushed_frames  # noqa: F401
 from tests.test_tts_expression import EXPRESSIVE, PushTextTTSService, record_requests
-from tests.text_transform_language_helpers import TRANSFORMS, transform_category
+from tests.text_transform_language_helpers import (
+    FULL_FORMATTER,
+    SITUATIONS,
+    TRANSFORMS,
+    transform_category,
+)
+
+# Two languages no class writes, whichever languages Pipecat has. A warning is logged once
+# per process, so the test of the warning has one of its own.
+UNSUPPORTED, UNSUPPORTED_AND_UNUSED = [
+    language for language in Language if spoken_language(language) is None
+][:2]
 
 # Each word-writing transform, with text it rewrites in English.
 WORD_TRANSFORMS = [
@@ -143,7 +154,7 @@ async def test_a_transform_is_given_the_language_a_code_names():
     ("code", "expected"),
     [
         ("es-AR", "Tengo veintiún pesos"),
-        ("fr", "Tengo $21"),
+        (UNSUPPORTED.value, "Tengo $21"),
         ("not-a-language", "Tengo $21"),
     ],
 )
@@ -183,15 +194,16 @@ async def test_word_transforms_rewrite_english_and_unknown_languages(transform, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("transform", "text"), WORD_TRANSFORMS)
 async def test_word_transforms_leave_an_unsupported_language_unchanged(transform, text):
-    assert await transform(text, "*", Language.FR) == text
+    assert await transform(text, "*", UNSUPPORTED) == text
 
 
 @pytest.mark.asyncio
 async def test_leaving_a_language_unchanged_warns_once(warnings):
     for _ in range(3):
-        await expand_currency("$5", "*", Language.DE)
+        await expand_currency("$5", "*", UNSUPPORTED_AND_UNUSED)
 
-    assert sum("expand_currency" in m and "de" in m for m in warnings) == 1
+    said = f"expand_currency doesn't support {UNSUPPORTED_AND_UNUSED.value};"
+    assert sum(said in m for m in warnings) == 1
 
 
 # VoiceFormatter
@@ -284,7 +296,7 @@ async def test_stt_transforms_are_given_the_transcript_language(pushed_frames): 
     service = _make_capturing_service(text_transforms=[("*", expand_currency)])
 
     for text, language in [
-        ("Cuesta $5", Language.FR),
+        ("Cuesta $5", UNSUPPORTED),
         ("Cuesta $5", Language.ES),
         ("It costs $5", Language.EN),
     ]:
@@ -365,6 +377,66 @@ def test_every_built_in_language_has_its_own_test_file(language_class):
     assert importlib.util.find_spec(name) is not None, f"{name} is missing"
 
 
+def _test_file(language_class):
+    code = language_class.language.value
+    return importlib.import_module(f"tests.test_text_transform_language_{code}")
+
+
+@pytest.mark.parametrize("language_class", registered_languages(), ids=lambda c: c.language.value)
+def test_every_built_in_language_says_what_it_does_in_each_situation(language_class):
+    readings = _test_file(language_class).READINGS
+    needed = {s for s, (category, _) in SITUATIONS.items() if category in language_class.categories}
+
+    assert not needed - readings.keys(), "situations with no reading"
+    assert not readings.keys() - SITUATIONS.keys(), "readings for no known situation"
+    assert not [s for s, entries in readings.items() if not entries], "empty readings"
+
+
+# A sentence is read the same whatever punctuation it is in.
+_WRAPPED = ["{}!", "({})", "«{}»", "{}\n", "- {}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language_class", registered_languages(), ids=lambda c: c.language.value)
+@pytest.mark.parametrize("wrapped", _WRAPPED)
+async def test_punctuation_around_a_sentence_doesnt_change_its_reading(language_class, wrapped):
+    everyday = [e for e in _test_file(language_class).EVERYDAY if e[0][0].isalpha()]
+
+    for written, _, spoken in everyday:
+        said = await FULL_FORMATTER(wrapped.format(written), "*", language_class.language)
+        assert spoken in said
+
+
+def _regions(language_class) -> list[Language]:
+    return [r for r in Language if isinstance(spoken_language(r), language_class)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language_class", registered_languages(), ids=lambda c: c.language.value)
+async def test_a_number_is_read_whole_or_left_as_written(language_class):
+    for region in _regions(language_class):
+        spoken = spoken_language(region)
+        d, g = spoken.decimal, spoken.group
+        numbers = ["5", "42", f"1{g}234", f"1{g}234{d}50", f"12{d}5", f"1{g}234{g}567"]
+        written = {
+            TransformCategory.NUMBERS: ["{}"],
+            TransformCategory.PERCENTAGES: ["{} %", "{}%"],
+        }
+        if TransformCategory.CURRENCY in spoken.categories:
+            symbols = [s for s, c in spoken.currency_symbols.items() if c in spoken.currency_names]
+            written[TransformCategory.CURRENCY] = [f"{s}{{}}" for s in symbols] + [
+                f"{{}} {s}" for s in symbols if spoken.symbol_after
+            ]
+        for category, forms in written.items():
+            if category not in spoken.categories:
+                continue
+            for text in (form.format(n) for form in forms for n in numbers):
+                said = await FULL_FORMATTER(text, "*", region)
+                assert said == text or not any(c.isdigit() for c in said), (
+                    f"{region}: {text!r} is said {said!r}"
+                )
+
+
 # Text made of the pieces the transforms read, joined at random.
 _PIECES = [
     "5", "10", "21", "200", "1", "2023", "3.5", "3,5", "1,000", "1.000", ".5", ",5",
@@ -397,7 +469,7 @@ async def test_transforms_handle_any_text_in_every_language(transform):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("language", [Language.EN, Language.ES])
+@pytest.mark.parametrize("language", [c.language for c in registered_languages()])
 @pytest.mark.parametrize(
     "text", ["{}", "{} km", "{} kg/h", "{}°C", "{}%", "${}", "{} €", "5-{} km"]
 )
@@ -411,7 +483,7 @@ async def test_a_number_too_long_to_say_keeps_its_digits(transform, text, langua
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("language", [Language.EN, Language.ES])
+@pytest.mark.parametrize("language", [c.language for c in registered_languages()])
 async def test_the_longest_number_said_has_24_digits(language):
     transform = expand_numbers(digit_cutoff=None)
 
@@ -435,6 +507,7 @@ class _Incomplete(SpokenLanguage):
 
 
 def test_registering_an_incomplete_language_says_what_it_lacks():
+    before = registered_languages()
     with pytest.raises(ValueError) as error:
         register_language(_Incomplete)
 
@@ -442,7 +515,7 @@ def test_registering_an_incomplete_language_says_what_it_lacks():
         "Can't register _Incomplete: currency needs cents_joiner; units needs per, since it "
         "names a time unit; dates needs day_first; dates needs say_date, which isn't implemented"
     )
-    assert spoken_language(Language.IT) is None
+    assert registered_languages() == before
 
 
 class _Swahili(SpokenLanguage):
@@ -535,10 +608,15 @@ async def test_a_language_may_rewrite_a_category_with_its_own_code(italian):
 
 @pytest.mark.asyncio
 async def test_an_unregistered_language_is_no_longer_written():
-    register_language(_Italian)
-    unregister_language(_Italian)
+    language_class = type("_Unsupported", (_Italian,), {"language": UNSUPPORTED})
+    # num2words may not write the language, so it spells its own numbers.
+    language_class.cardinal = lambda self, n: f"<{n}>"
+    register_language(language_class)
+    assert await expand_percentages()("Il 50%", "*", UNSUPPORTED) == "Il <50> per cento"
 
-    assert await expand_percentages()("Il 50%", "*", Language.IT) == "Il 50%"
+    unregister_language(language_class)
+
+    assert await expand_percentages()("Il 50%", "*", UNSUPPORTED) == "Il 50%"
 
 
 # What a language can set

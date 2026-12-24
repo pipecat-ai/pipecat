@@ -14,8 +14,11 @@ from tests.text_transform_language_helpers import (
     DEFAULT_FORMATTER,
     FULL_FORMATTER,
     TRANSFORMS,
+    Gap,
+    Readings,
     case_params,
     categories_with_cases,
+    reading_params,
 )
 
 TR = Language.TR
@@ -345,6 +348,191 @@ EVERYDAY = [
     ),
 ]
 
+# What Turkish does in each situation text is easy to misread in, with every option on.
+READINGS: Readings = {
+    "one before a noun": [
+        (TR, "Sepetinizde 1 ürün var.", "Sepetinizde bir ürün var."),
+        (TR, "Bugün 1 yeni mesajınız var.", "Bugün bir yeni mesajınız var."),
+    ],
+    "number ends a sentence": [
+        (
+            TR,
+            "Sepetinizdeki ürün sayısı 3. Onaylıyor musunuz?",
+            "Sepetinizdeki ürün sayısı üç. Onaylıyor musunuz?",
+        ),
+        (TR, "Toplam kişi sayısı 12. Doğru mu?", "Toplam kişi sayısı on iki. Doğru mu?"),
+    ],
+    "opening hours": [
+        Gap(
+            TR,
+            "Mağazamız her gün 9-18 arasında açık.",
+            "Mağazamız her gün dokuz ile on sekiz arasında açık.",
+            "A range of plain numbers is read only before a few nouns, and hours have none",
+        ),
+        Gap(
+            TR,
+            "Hafta içi saat 10-19 arasında hizmet veriyoruz.",
+            "Hafta içi saat on ile on dokuz arasında hizmet veriyoruz.",
+            "A range of plain numbers is read only before a few nouns, and hours have none",
+        ),
+    ],
+    "counted range": [
+        (
+            TR,
+            "Siparişiniz 2-3 gün içinde teslim edilir.",
+            "Siparişiniz iki ila üç gün içinde teslim edilir.",
+        ),
+        Gap(
+            TR,
+            "İade işlemi 5-10 iş günü sürer.",
+            "İade işlemi beş ila on iş günü sürer.",
+            'A range of plain numbers is read only right before a few nouns, and "iş" isn\'t one',
+        ),
+    ],
+    "phone number": [
+        Gap(
+            TR,
+            "Bizi 0212 555 01 32 numarasından arayabilirsiniz.",
+            "Bizi sıfır iki yüz on iki beş yüz elli beş sıfır bir otuz iki numarasından arayabilirsiniz.",
+            "No transform reads phone numbers",
+        ),
+        Gap(
+            TR,
+            "Kayıtlı numaranız +90 532 123 45 67.",
+            "Kayıtlı numaranız artı doksan beş yüz otuz iki yüz yirmi üç kırk beş altmış yedi.",
+            "No transform reads phone numbers",
+        ),
+    ],
+    "day and month name": [
+        (TR, "Randevunuz 10 Mayıs Cumartesi günü.", "Randevunuz on Mayıs Cumartesi günü."),
+        (TR, "Kampanya 1 Haziran'da başlıyor.", "Kampanya bir Haziran'da başlıyor."),
+        (TR, "Teklif 15 Mart'a kadar geçerli.", "Teklif on beş Mart'a kadar geçerli."),
+    ],
+    "year": [
+        (
+            TR,
+            "Şirketimiz 1985 yılında kuruldu.",
+            "Şirketimiz bin dokuz yüz seksen beş yılında kuruldu.",
+        ),
+        (TR, "Bu şubemiz 2019'da açıldı.", "Bu şubemiz iki bin on dokuzda açıldı."),
+    ],
+    "grouped number": [
+        (TR, "Salon 1.250 kişi alıyor.", "Salon bin iki yüz elli kişi alıyor."),
+        (TR, "Hesabınızda 12.500 puan var.", "Hesabınızda on iki bin beş yüz puan var."),
+    ],
+    "one percent": [
+        (TR, "Komisyon oranı %1.", "Komisyon oranı yüzde bir."),
+        (TR, "Bu işlemden %1 komisyon alıyoruz.", "Bu işlemden yüzde bir komisyon alıyoruz."),
+        (TR, "Fiyatlar %1'den fazla arttı.", "Fiyatlar yüzde birden fazla arttı."),
+    ],
+    "percent range": [
+        (
+            TR,
+            "Seçili ürünlerde %10-20 indirim var.",
+            "Seçili ürünlerde yüzde on ila yirmi indirim var.",
+        ),
+        (
+            TR,
+            "İndirimler %20-50 arasında değişiyor.",
+            "İndirimler yüzde yirmi ile elli arasında değişiyor.",
+        ),
+    ],
+    "one of a currency": [
+        (TR, "Kargo ücreti sadece 1 TL.", "Kargo ücreti sadece bir Türk lirası."),
+        (
+            TR,
+            "İkinci ürünü 1 TL'ye alabilirsiniz.",
+            "İkinci ürünü bir Türk lirasına alabilirsiniz.",
+        ),
+        (TR, "Kartınızdan 1 € çekildi.", "Kartınızdan bir avro çekildi."),
+    ],
+    "local currency": [
+        (TR, "Toplam tutar 149,90 TL.", "Toplam tutar yüz kırk dokuz Türk lirası doksan kuruş."),
+        (TR, "Aylık ücret ₺250.", "Aylık ücret iki yüz elli Türk lirası."),
+        (TR, "Bakiyeniz 1.250,50 TRY.", "Bakiyeniz bin iki yüz elli Türk lirası elli kuruş."),
+    ],
+    "large amount": [
+        (TR, "Evin fiyatı 2,5 milyon TL.", "Evin fiyatı iki virgül beş milyon Türk lirası."),
+        Gap(
+            TR,
+            "Projenin bütçesi 3 mn TL.",
+            "Projenin bütçesi üç milyon Türk lirası.",
+            '"mn" isn\'t one of the scale words',
+        ),
+    ],
+    "one of a unit": [
+        (TR, "Paketin ağırlığı 1 kg.", "Paketin ağırlığı bir kilogram."),
+        (TR, "Otel, 1 km sonra sağda.", "Otel, bir kilometre sonra sağda."),
+        (
+            TR,
+            "Ağırlığı 1 kg'a kadar olan paketler ücretsiz.",
+            "Ağırlığı bir kilograma kadar olan paketler ücretsiz.",
+        ),
+    ],
+    "decimal unit": [
+        (TR, "Mağaza buradan 2,5 km uzakta.", "Mağaza buradan iki virgül beş kilometre uzakta."),
+        (TR, "Paketiniz 1,8 kg geliyor.", "Paketiniz bir virgül sekiz kilogram geliyor."),
+    ],
+    "unit range": [
+        (TR, "Otel, metroya 1-2 km uzakta.", "Otel, metroya bir ila iki kilometre uzakta."),
+        (TR, "Paketler 1-5 kg arasında olmalı.", "Paketler bir ile beş kilogram arasında olmalı."),
+    ],
+    "date in a sentence": [
+        (
+            TR,
+            "Siparişiniz 15.03.2025 tarihinde teslim edildi.",
+            "Siparişiniz on beş Mart iki bin yirmi beş tarihinde teslim edildi.",
+        ),
+        (
+            TR,
+            "Faturanızı 05.10.2025'e kadar ödeyebilirsiniz.",
+            "Faturanızı beş Ekim iki bin yirmi beşe kadar ödeyebilirsiniz.",
+        ),
+    ],
+    "date without a year": [
+        Gap(
+            TR,
+            "Randevunuz 15.03 tarihinde.",
+            "Randevunuz on beş Mart tarihinde.",
+            "A date is read only with its year",
+        ),
+        Gap(
+            TR,
+            "Kargonuz 05/10 tarihinde yola çıktı.",
+            "Kargonuz beş Ekim tarihinde yola çıktı.",
+            "A date is read only with its year",
+        ),
+    ],
+    "time in a sentence": [
+        (TR, "Randevunuz saat 14:00'te.", "Randevunuz saat on dörtte."),
+        (TR, "Otobüs saat 09:05'te kalkıyor.", "Otobüs saat dokuz sıfır beşte kalkıyor."),
+        (TR, "Görüşmeniz yarın 14.30'da.", "Görüşmeniz yarın on dört otuzda."),
+    ],
+    "ordinal in a sentence": [
+        (TR, "Ofisimiz 3. katta.", "Ofisimiz üçüncü katta."),
+        Gap(
+            TR,
+            "Bu sizin 2. siparişiniz.",
+            "Bu sizin ikinci siparişiniz.",
+            'An ordinal is read only before the nouns it is known with, and "sipariş" isn\'t one',
+        ),
+        Gap(
+            TR,
+            "Denemenin 7. gününden sonra ücret alınır.",
+            "Denemenin yedinci gününden sonra ücret alınır.",
+            "The noun's ending \"-ünden\" isn't among those an ordinal is known with",
+        ),
+    ],
+    "ordinal mark ends a sentence": [
+        (
+            TR,
+            "Şu anda sırada 3'üncüsünüz. Beklemek ister misiniz?",
+            "Şu anda sırada üçüncüsünüz. Beklemek ister misiniz?",
+        ),
+        (TR, "Yarışmada takımınız 2'nci. Tebrikler!", "Yarışmada takımınız ikinci. Tebrikler!"),
+    ],
+}
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("transform", "language", "written", "spoken"), case_params(CASES))
@@ -357,6 +545,12 @@ async def test_case(transform, language, written, spoken):
 async def test_everyday_sentence(written, by_default, in_full):
     assert await DEFAULT_FORMATTER(written, "*", TR) == by_default
     assert await FULL_FORMATTER(written, "*", TR) == in_full
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("language", "written", "spoken"), reading_params(READINGS))
+async def test_reading(language, written, spoken):
+    assert await FULL_FORMATTER(written, "*", language) == spoken
 
 
 def test_every_category_turkish_writes_has_cases():
