@@ -222,7 +222,7 @@ class English(SpokenLanguage):
         """Say a clock time ("nine oh five", "nine o'clock", "fourteen hundred")."""
         if minute == 0:
             # A 24-hour time on the hour is "fourteen hundred".
-            on_the_hour = "hundred" if hour > 12 else "o'clock"
+            on_the_hour = "hundred" if hour == 0 or hour > 12 else "o'clock"
             return f"{self.cardinal(hour)} {on_the_hour}"
         oh = "oh " if minute < 10 else ""
         return f"{self.cardinal(hour)} {oh}{self.cardinal(minute)}"
