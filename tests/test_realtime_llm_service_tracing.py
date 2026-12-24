@@ -4,11 +4,11 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Service-level tests for ``traced_realtime_llm``.
+"""Service-level tests for ``traced_realtime_llm`` and ``traced_openai_realtime``.
 
 The real services connect to a fake of their provider's connection at
 ``setup()``, are fed server messages through it, and the exported
-``llm_response`` spans are checked. The services have no pipeline neighbours,
+spans are checked. The services have no pipeline neighbours,
 so the frames they push go nowhere; the tracing wrapper still sees them.
 """
 
@@ -39,11 +39,15 @@ from google.genai.types import (
     Part,
 )
 
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.azure.realtime.llm import AzureRealtimeLLMService
 from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+from pipecat.services.openai.realtime.events import SessionProperties
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+from pipecat.services.zoom_ai.realtime.llm import ZoomAIRealtimeLLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.tracing.tracing_context import TracingContext
 
@@ -355,3 +359,70 @@ async def test_azure_realtime_reports_its_provider_name(exporter):
 
     (span,) = _reply_spans(exporter)
     assert span.attributes["gen_ai.provider.name"] == "azure.ai.openai"
+
+
+_WEATHER = FunctionSchema(
+    name="get_weather",
+    description="Get the weather in a city.",
+    properties={"city": {"type": "string"}},
+    required=["city"],
+)
+_WEATHER_DICT = {
+    "type": "function",
+    "name": "get_weather",
+    "description": "Get the weather in a city.",
+    "parameters": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    },
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tools",
+    [[_WEATHER_DICT], ToolsSchema(standard_tools=[_WEATHER])],
+    ids=["dicts", "tools_schema"],
+)
+async def test_openai_setup_span_records_the_session_sent(exporter, tools):
+    service = OpenAIRealtimeLLMService(
+        api_key="test-key",
+        settings=OpenAIRealtimeLLMService.Settings(
+            system_instruction="Be a pirate.",
+            session_properties=SessionProperties(tools=tools),
+        ),
+    )
+    socket = FakeRealtimeSocket()
+    with patch(
+        "pipecat.services.openai.realtime.llm.websocket_connect",
+        AsyncMock(return_value=socket),
+    ):
+        await _setup(service)
+
+    await socket.feed({"type": "session.created", "event_id": "ev_session", "session": {}})
+
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "llm_setup"]
+    assert span.attributes["instructions"] == "Be a pirate."
+    assert span.attributes["session.instructions"] == "Be a pirate."
+    assert span.attributes["tools.names"] == "get_weather"
+    assert json.loads(span.attributes["tools.definitions"]) == [_WEATHER_DICT]
+
+
+@pytest.mark.asyncio
+async def test_zoom_setup_span_records_the_session_sent(exporter):
+    service = ZoomAIRealtimeLLMService(
+        api_key="test-key",
+        settings=ZoomAIRealtimeLLMService.Settings(system_instruction="Be a pirate."),
+    )
+    socket = FakeRealtimeSocket()
+    with patch(
+        "pipecat.services.zoom_ai.realtime.llm.websocket_connect",
+        AsyncMock(return_value=socket),
+    ):
+        await _setup(service)
+
+    await socket.feed({"type": "session.created", "session": {}})
+
+    (span,) = [s for s in exporter.get_finished_spans() if s.name == "llm_setup"]
+    assert span.attributes["instructions"] == "Be a pirate."
