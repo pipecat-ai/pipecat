@@ -161,6 +161,17 @@ class MiniMaxTTSSettings(TTSSettings):
         return super().from_mapping(flat)
 
 
+def _response_error(block: bytes | bytearray) -> str | None:
+    """Return the error a response block reports in ``base_resp``, or None."""
+    try:
+        base_resp = json.loads(block.removeprefix(b"data:")).get("base_resp") or {}
+    except ValueError:
+        return None
+    if not base_resp.get("status_code"):
+        return None
+    return f"{base_resp.get('status_msg')} ({base_resp['status_code']})"
+
+
 class MiniMaxHttpTTSService(TTSService):
     """Text-to-speech service using MiniMax's T2A (Text-to-Audio) API.
 
@@ -527,6 +538,10 @@ class MiniMaxHttpTTSService(TTSService):
                                 f"Error decoding JSON: {e}, data: {data_block[:100]}",
                             )
                             continue
+
+                # A refused request is an HTTP 200 too, with the reason in the last block.
+                if error := _response_error(buffer):
+                    yield ErrorFrame(error=f"MiniMax TTS error: {error}")
 
         except Exception as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}", exception=e)
