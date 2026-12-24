@@ -601,7 +601,6 @@ async def test_speaker_format_update_does_not_reconnect():
 
 
 class _ConfiguringDeepgram(FakeDeepgram):
-
     def __init__(self, *replies: dict):
         super().__init__()
         self.replies = list(replies)
