@@ -716,6 +716,16 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
+            value="modal_llm",
+            label="Modal",
+            package="pipecat-ai[modal]",
+            class_name=["ModalLLMService"],
+            env_prefix="MODAL",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+            manual_config=True,
+        ),
+        ServiceDefinition(
             value="nebius_llm",
             label="Nebius",
             package="pipecat-ai[nebius]",
@@ -1228,7 +1238,7 @@ class ServiceRegistry:
             include_params=[],
             manual_config=True,
             additional_imports=[
-                "from pipecat.services.openai.realtime.events import SessionProperties, InputAudioTranscription"
+                "from pipecat.services.openai.realtime.events import SessionProperties, AudioConfiguration, AudioInput, InputAudioTranscription"
             ],
         ),
         ServiceDefinition(
@@ -1419,9 +1429,22 @@ MANUAL_SERVICE_CONFIGS = {
         "    ),\n"
         ")"
     ),
+    "modal_llm": (
+        "ModalLLMService(\n"
+        '    api_key=os.getenv("MODAL_PROXY_TOKEN"),\n'
+        "    settings=ModalLLMService.Settings(\n"
+        '        model=os.getenv("MODAL_MODEL"),\n'
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
     "azure_realtime": (
         "session_properties = SessionProperties(\n"
-        '    input_audio_transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "    audio=AudioConfiguration(\n"
+        "        input=AudioInput(\n"
+        '            transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "        )\n"
+        "    ),\n"
         ")\n"
         "\n"
         "llm = AzureRealtimeLLMService(\n"

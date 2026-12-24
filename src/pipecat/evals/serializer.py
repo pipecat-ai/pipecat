@@ -250,7 +250,8 @@ class EvalSerializer(FrameSerializer):
         """
         try:
             message = json.loads(data)
-        except (json.JSONDecodeError, TypeError) as e:
+        # ValueError also covers bytes that aren't UTF-8 (UnicodeDecodeError).
+        except (ValueError, TypeError) as e:
             logger.warning(f"EvalSerializer: dropping non-JSON message: {e}")
             return []
 
@@ -389,7 +390,8 @@ class EvalClientSerializer(RTVIClientSerializer):
         """
         try:
             message = json.loads(data)
-        except (json.JSONDecodeError, TypeError):
+        # ValueError also covers bytes that aren't UTF-8 (UnicodeDecodeError).
+        except (ValueError, TypeError):
             return await super().deserialize(data)
 
         if (

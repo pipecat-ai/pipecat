@@ -92,6 +92,7 @@ IMPORTS = {
     "xai_llm": ["from pipecat.services.xai.llm import GrokLLMService"],
     "groq_llm": ["from pipecat.services.groq.llm import GroqLLMService"],
     "mistral_llm": ["from pipecat.services.mistral.llm import MistralLLMService"],
+    "modal_llm": ["from pipecat.services.modal.llm import ModalLLMService"],
     "nebius_llm": ["from pipecat.services.nebius.llm import NebiusLLMService"],
     "novita_llm": ["from pipecat.services.novita.llm import NovitaLLMService"],
     "nvidia_llm": ["from pipecat.services.nvidia.llm import NvidiaLLMService"],
@@ -161,7 +162,7 @@ IMPORTS = {
     "aws_nova_realtime": ["from pipecat.services.aws.nova_sonic.llm import AWSNovaSonicLLMService"],
     "azure_realtime": [
         "from pipecat.services.azure.realtime.llm import AzureRealtimeLLMService",
-        "from pipecat.services.openai.realtime.events import SessionProperties, InputAudioTranscription",
+        "from pipecat.services.openai.realtime.events import SessionProperties, AudioConfiguration, AudioInput, InputAudioTranscription",
     ],
     "azure_voice_live": [
         "from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService",

@@ -59,7 +59,7 @@ SERVICE_CONFIGS = {
     "gladia_stt": (
         "GladiaSTTService(\n"
         '        api_key=os.environ["GLADIA_API_KEY"],\n'
-        '        url=os.getenv("GLADIA_URL", "https://eu.api.gladia.io/v2/live")\n'
+        '        url=os.getenv("GLADIA_URL")\n'
         "    )\n"
     ),
     "google_stt": 'GoogleSTTService(credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"))',
@@ -255,6 +255,15 @@ SERVICE_CONFIGS = {
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "        ),\n"
         "    )\n"
+    ),
+    "modal_llm": (
+        "ModalLLMService(\n"
+        '    api_key=os.getenv("MODAL_PROXY_TOKEN"),\n'
+        "    settings=ModalLLMService.Settings(\n"
+        '        model=os.environ["MODAL_MODEL"],\n'
+        '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
+        "    ),\n"
+        ")\n"
     ),
     "nebius_llm": (
         "NebiusLLMService(\n"
@@ -724,7 +733,11 @@ SERVICE_CONFIGS = {
     ),
     "azure_realtime": (
         "session_properties = SessionProperties(\n"
-        '    input_audio_transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "    audio=AudioConfiguration(\n"
+        "        input=AudioInput(\n"
+        '            transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "        )\n"
+        "    ),\n"
         ")\n"
         "llm = AzureRealtimeLLMService(\n"
         '    api_key=os.getenv("AZURE_REALTIME_API_KEY"),\n'
@@ -945,6 +958,9 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
     },
     "mistral_llm": {
         "MISTRAL_MODEL": "mistral-small-latest",
+    },
+    "modal_llm": {
+        "MODAL_MODEL": None,
     },
     "nebius_llm": {
         "NEBIUS_MODEL": "Qwen/Qwen3-30B-A3B-Instruct-2507",

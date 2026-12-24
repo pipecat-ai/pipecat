@@ -94,6 +94,9 @@ class FakeDialogueSocket:
                 self._server.errors.append(e)
                 raise
 
+    async def ping(self):
+        pass
+
     async def wait_closed(self):
         await self._closed.wait()
 
@@ -414,10 +417,8 @@ async def test_dialogue_new_connection_forgets_old_contexts(server):
 
     async def drop_connection_after_first_input(socket: FakeDialogueSocket, message: dict):
         await answer_inputs_and_closes(socket, message)
-        if "inputs" in message:
-            # The connection closes without the service hearing of it, so the
-            # next text reconnects in place.
-            socket.state = State.CLOSED
+        if "inputs" in message and socket is server.sockets[0]:
+            await socket.close()
 
     server.answer = drop_connection_after_first_input
 
@@ -434,10 +435,13 @@ async def test_dialogue_new_connection_forgets_old_contexts(server):
 
     first, fresh = server.sockets
     assert first.sent[0] == {"context_id": KEEPALIVE_CONTEXT_ID, "voices": ["test-voice"]}
-    assert fresh.sent == [
-        {"context_id": KEEPALIVE_CONTEXT_ID, "voices": ["test-voice"]},
-        {"close_socket": True},
-    ]
+    assert fresh.sent[0] == {"context_id": KEEPALIVE_CONTEXT_ID, "voices": ["test-voice"]}
+    # The rest of the turn is spoken in a context registered on the new connection.
+    registered, spoken = fresh.sent[1:3]
+    assert registered["voices"] == ["test-voice"]
+    assert registered["context_id"] not in [m.get("context_id") for m in first.sent]
+    assert spoken["context_id"] == registered["context_id"]
+    assert spoken["inputs"][0]["text"] == "Second sentence. "
 
 
 @pytest.mark.asyncio

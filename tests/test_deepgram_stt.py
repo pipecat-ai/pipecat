@@ -397,9 +397,9 @@ async def test_gives_up_and_becomes_unusable_when_deepgram_keeps_refusing():
         )
         _, up = await run_test(service, frames_to_send=frames, expected_up_frames=None)
 
-    assert handshakes == 4
+    assert handshakes == 6
     assert not service.is_usable
-    assert any(isinstance(f, ErrorFrame) and "4 times in a row" in f.error for f in up)
+    assert any(isinstance(f, ErrorFrame) and "6 times in a row" in f.error for f in up)
 
 
 def _results_message(
