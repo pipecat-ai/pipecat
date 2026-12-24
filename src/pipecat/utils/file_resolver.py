@@ -32,6 +32,7 @@ resolves and converts in one step right before each completion — see
 import asyncio
 import base64
 import ipaddress
+from weakref import WeakValueDictionary
 
 import aiohttp
 
@@ -128,6 +129,8 @@ class FileResolver:
         self._bytes_cache: dict[str, bytes] = {}
         self._data_url_cache: dict[str, str] = {}
         self._reachability_cache: dict[str, UrlReachability] = {}
+        # Held while a URL is being fetched; an entry goes away with its last user.
+        self._fetch_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     @property
     def file_storage(self) -> FileStorage | None:
@@ -179,6 +182,8 @@ class FileResolver:
     async def fetch(self, url: str) -> bytes:
         """Return the bytes behind `url`, fetching and caching them on first use.
 
+        Concurrent calls for the same URL share one fetch.
+
         Args:
             url: A ``data:`` URL, an ``http(s)`` URL, or a URL minted by the
                 configured storage backend. A storage-resolved file is deleted
@@ -194,9 +199,13 @@ class FileResolver:
         cached = self._bytes_cache.get(url)
         if cached is not None:
             return cached
-        data = await self._fetch_uncached(url)
-        self._bytes_cache[url] = data
-        return data
+        async with self._fetch_locks.setdefault(url, asyncio.Lock()):
+            cached = self._bytes_cache.get(url)
+            if cached is not None:
+                return cached
+            data = await self._fetch_uncached(url)
+            self._bytes_cache[url] = data
+            return data
 
     async def ensure_data_url(self, url: str, mime_type: str) -> str:
         """Return the ``data:`` form of `url`'s bytes, encoding and caching it on first use.
@@ -232,8 +241,10 @@ class FileResolver:
                 data = await self._file_storage.load(url)
             except FileNotFoundError as e:
                 raise FileResolverError(f"File not found in storage: {url!r}") from e
-            # The bytes are about to be cached, so a backend whose URLs are
-            # all uploads it owns has no further use for the stored copy.
+            # A backend whose URLs are all uploads it owns has no further use
+            # for the stored copy once the bytes are cached. They are cached
+            # before the delete, which an interruption can cancel midway.
+            self._bytes_cache[url] = data
             if self._file_storage.delete_after_load:
                 await self._file_storage.delete(url)
             return data
