@@ -26,6 +26,7 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
+    LLMContextFrame,
     LLMMessagesAppendFrame,
     LLMMessagesUpdateFrame,
     LLMRunFrame,
@@ -1277,6 +1278,153 @@ async def test_audio_held_while_the_session_opens_reaches_muse_in_order(monkeypa
             await c.wait(lambda: len(peer.audio_received) == len(frames) * len(frames[0]))
 
     assert bytes(peer.audio_received) == b"".join(frames)
+
+
+@pytest.mark.asyncio
+async def test_a_developer_message_appended_while_the_session_opens_goes_in_as_an_instruction():
+    async with running_peer(session_created_delay=0.3) as peer:
+        async with Conversation(service(peer), opening_context()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: len(peer.handshakes) == 1)
+            await c.send(
+                LLMMessagesAppendFrame(
+                    messages=[{"role": "developer", "content": "The user's name is Ada."}],
+                    run_llm=False,
+                ),
+                # Sent whole or not at all, as during a session.
+                LLMMessagesAppendFrame(
+                    messages=[
+                        {"role": "developer", "content": "Ada is calling about her order."},
+                        {"role": "user", "content": "Where is my order?"},
+                    ],
+                    run_llm=False,
+                ),
+            )
+            await c.wait(lambda: c.replies() >= 1)
+
+    assert peer.handshakes[0]["session"]["preseeded_history"] == [OPENING_ENTRY]
+    assert peer.instructions_sent() == ["The user's name is Ada."]
+    sent = [e["type"] for e in peer.received if e["type"] != "input_audio_buffer.append"]
+    assert sent == ["conversation.item.create", "response.create"]
+    assert not c.errors() and not peer.errors
+
+
+@pytest.mark.asyncio
+async def test_a_reply_asked_for_while_held_instructions_go_in_follows_them(monkeypatch):
+    send = ClientConnection.send
+    instruction_sent = asyncio.Event()
+    link_drained = asyncio.Event()
+
+    async def congested_send(self, message, text=None):
+        # websockets 16 and later take ``text`` by keyword only
+        await (send(self, message) if text is None else send(self, message, text=text))
+        if '"conversation.item.create"' in message and not instruction_sent.is_set():
+            instruction_sent.set()
+            await link_drained.wait()  # flow control on a congested link
+
+    monkeypatch.setattr(ClientConnection, "send", congested_send)
+    async with running_peer(session_created_delay=0.3) as peer:
+        async with Conversation(service(peer), opening_context()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: len(peer.handshakes) == 1)
+            await c.send(
+                *(
+                    LLMMessagesAppendFrame(
+                        messages=[{"role": "developer", "content": note}], run_llm=False
+                    )
+                    for note in ("Note A.", "Note B.")
+                )
+            )
+            await c.wait(instruction_sent.is_set)
+            asked = len(c.up.of(LLMContextFrame))
+            await c.send(
+                # Sent whole or not at all, as during a session.
+                LLMMessagesAppendFrame(
+                    messages=[
+                        {"role": "developer", "content": "Ada is calling about her order."},
+                        {"role": "user", "content": "Where is my order?"},
+                    ],
+                    run_llm=False,
+                ),
+                LLMMessagesAppendFrame(
+                    messages=[{"role": "developer", "content": "Late note."}], run_llm=True
+                ),
+            )
+            # The reply request has passed the service.
+            await c.wait(lambda: len(c.up.of(LLMContextFrame)) > asked)
+            link_drained.set()
+            await c.wait(lambda: c.replies() >= 1)
+
+    assert peer.instructions_sent() == ["Note A.", "Note B.", "Late note."]
+    sent = [e["type"] for e in peer.received if e["type"] != "input_audio_buffer.append"]
+    assert sent == ["conversation.item.create"] * 3 + ["response.create"]
+    assert c.bot_text() == "Following instructions: Late note."
+    assert not c.errors() and not peer.errors
+
+
+@pytest.mark.asyncio
+async def test_a_message_appended_before_a_retry_is_preseeded_only(monkeypatch):
+    monkeypatch.setattr(llm_module, "exponential_backoff_time", lambda *args, **kwargs: 0.3)
+    async with running_peer(reject_sessions=1) as peer:
+        async with Conversation(service(peer), opening_context()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: c.errors())
+            await c.send(
+                LLMMessagesAppendFrame(
+                    messages=[{"role": "developer", "content": "The user's name is Ada."}],
+                    run_llm=False,
+                )
+            )
+            await c.wait(lambda: c.replies() >= 1)
+
+    assert peer.handshakes[1]["session"]["preseeded_history"] == [
+        OPENING_ENTRY,
+        {"role": "developer", "text": "The user's name is Ada."},
+    ]
+    assert peer.instructions_sent() == []
+
+
+@pytest.mark.asyncio
+async def test_a_developer_message_appended_after_reset_conversation_is_answered():
+    async with running_peer() as peer:
+        llm = service(peer)
+        async with Conversation(llm, opening_context()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: ("assistant", GREETING) in c.messages())
+            peer.options.session_created_delay = 0.3
+            await llm.reset_conversation()
+            await c.wait(lambda: len(peer.handshakes) == 2)
+            await c.send(
+                LLMMessagesAppendFrame(
+                    messages=[{"role": "developer", "content": "Say it's restored."}],
+                    run_llm=True,
+                )
+            )
+            await c.wait(lambda: c.replies() >= 2)
+
+    assert "Following instructions: Say it's restored." in c.bot_text()
+    assert not c.errors() and not peer.errors
+
+
+@pytest.mark.asyncio
+async def test_a_held_message_an_update_removes_is_not_sent():
+    async with running_peer(session_created_delay=0.3) as peer:
+        async with Conversation(service(peer), opening_context()) as c:
+            await c.send(LLMRunFrame())
+            await c.wait(lambda: len(peer.handshakes) == 1)
+            await c.send(
+                LLMMessagesAppendFrame(
+                    messages=[{"role": "developer", "content": "The user's name is Ada."}],
+                    run_llm=False,
+                ),
+                LLMMessagesUpdateFrame(
+                    messages=[{"role": "developer", "content": OPENING}], run_llm=False
+                ),
+            )
+            await c.wait(lambda: c.replies() >= 1)
+
+    assert peer.instructions_sent() == []
+    assert c.bot_text() == GREETING
 
 
 @pytest.mark.asyncio
