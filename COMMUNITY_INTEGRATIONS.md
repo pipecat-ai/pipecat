@@ -10,6 +10,8 @@ Pipecat welcomes community-maintained integrations! As our ecosystem grows, we'v
 
 **Why this approach:** This allows the community to move quickly while keeping the Pipecat core team focused on maintaining the framework itself.
 
+**What belongs in Pipecat instead:** How text is said in a language (numbers, amounts, dates, units and so on) isn't a separate integration. Pipecat's text transforms take new languages directly, so every TTS service can use them: see [Adding a Language to the Text Transforms](CONTRIBUTING.md#adding-a-language-to-the-text-transforms).
+
 ## Submitting your Integration
 
 To be listed as an official community integration, follow these steps:

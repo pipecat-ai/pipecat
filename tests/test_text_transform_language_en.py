@@ -18,8 +18,11 @@ from tests.text_transform_language_helpers import (
     DEFAULT_FORMATTER,
     FULL_FORMATTER,
     TRANSFORMS,
+    Gap,
+    Readings,
     case_params,
     categories_with_cases,
+    reading_params,
 )
 
 CASES = {
@@ -207,6 +210,133 @@ EVERYDAY = [
 ]
 
 
+# What English does in each situation text is easy to misread in, with every option on.
+READINGS: Readings = {
+    "one before a noun": [
+        (Language.EN, "You have 1 message.", "You have one message."),
+        (Language.EN, "You have 1 new message.", "You have one new message."),
+    ],
+    "number ends a sentence": [
+        (Language.EN, "I ordered 3. Is that right?", "I ordered three. Is that right?"),
+    ],
+    "opening hours": [
+        Gap(
+            Language.EN,
+            "We're open 8-10 am.",
+            "We're open eight to ten am.",
+            "A range of plain numbers is read only before a counted noun",
+        ),
+        Gap(
+            Language.EN,
+            "We're open 9-17.",
+            "We're open nine to seventeen.",
+            "A range of plain numbers is read only before a counted noun",
+        ),
+    ],
+    "counted range": [
+        Gap(
+            Language.EN,
+            "Delivery takes 2-3 days.",
+            "Delivery takes two to three days.",
+            "English lists no nouns a range of plain numbers counts",
+        ),
+    ],
+    "phone number": [
+        (
+            Language.EN,
+            "Call +1 415-555-0132.",
+            "Call one four one five five five five zero one three two.",
+        ),
+    ],
+    "day and month name": [
+        (Language.EN, "It's on May 10th.", "It's on May tenth."),
+        Gap(
+            Language.EN,
+            "It's on May 10.",
+            "It's on May tenth.",
+            "English reads the day as a quantity",
+        ),
+    ],
+    "year": [
+        Gap(
+            Language.EN,
+            "It opened in 1985.",
+            "It opened in nineteen eighty-five.",
+            "expand_numbers reads a year up to its cutoff as a quantity",
+        ),
+        (Language.EN, "It opened in 2019.", "It opened in two thousand and nineteen."),
+    ],
+    "grouped number": [
+        (
+            Language.EN,
+            "It seats 1,234 people.",
+            "It seats one thousand, two hundred and thirty-four people.",
+        ),
+        (Language.EN_IN, "It has 1,00,000 users.", "It has one hundred thousand users."),
+    ],
+    "one percent": [
+        (Language.EN, "There is a 1% fee.", "There is a one percent fee."),
+    ],
+    "percent range": [
+        (Language.EN, "Save 5-10% today.", "Save five to ten percent today."),
+    ],
+    "one of a currency": [
+        (Language.EN, "It costs $1.", "It costs one dollar."),
+        (Language.EN, "Yours for $1.", "Yours for one dollar."),
+    ],
+    "local currency": [
+        (Language.EN_US, "It costs $12.50.", "It costs twelve dollars and fifty cents."),
+        (Language.EN_GB, "It costs £12.50.", "It costs twelve pounds and fifty pence."),
+        (Language.EN_IN, "It costs Rs 500.", "It costs five hundred rupees."),
+    ],
+    "large amount": [
+        (Language.EN, "It raised $2.5 million.", "It raised two point five million dollars."),
+        (Language.EN, "It raised $2.5bn.", "It raised two point five billion dollars."),
+        (Language.EN, "It costs $20k.", "It costs twenty thousand dollars."),
+    ],
+    "one of a unit": [
+        (Language.EN, "After 1 km, turn right.", "After one kilometer, turn right."),
+    ],
+    "decimal unit": [
+        (Language.EN, "It's 2.5 km away.", "It's two point five kilometers away."),
+    ],
+    "unit range": [
+        (Language.EN, "It's 1-2 km away.", "It's one to two kilometers away."),
+    ],
+    "date in a sentence": [
+        (
+            Language.EN_US,
+            "It's due on 05/10/2025.",
+            "It's due on May tenth, twenty twenty-five.",
+        ),
+    ],
+    "date without a year": [
+        Gap(
+            Language.EN_US,
+            "It's due on 05/10.",
+            "It's due on 05/10.",
+            'expand_numbers reads half of it ("05/ten")',
+        ),
+    ],
+    "time in a sentence": [
+        (Language.EN, "The call is at 9:05 am.", "The call is at nine oh five am."),
+        Gap(
+            Language.EN,
+            "The call is at 9:00 am.",
+            "The call is at nine am.",
+            "English doesn't read am and pm as part of a time (\"nine o'clock am\")",
+        ),
+    ],
+    "ordinal in a sentence": [
+        (Language.EN, "On the 3rd day.", "On the third day."),
+        (Language.EN, "The 3rd big door.", "The third big door."),
+    ],
+    "ordinal mark ends a sentence": [
+        (Language.EN, "I came 3rd. Can you check?", "I came third. Can you check?"),
+    ],
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("transform", "language", "written", "spoken"), case_params(CASES))
 async def test_case(transform, language, written, spoken):
@@ -218,6 +348,12 @@ async def test_case(transform, language, written, spoken):
 async def test_everyday_sentence(written, by_default, in_full):
     assert await DEFAULT_FORMATTER(written, "*", Language.EN) == by_default
     assert await FULL_FORMATTER(written, "*", Language.EN) == in_full
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("language", "written", "spoken"), reading_params(READINGS))
+async def test_reading(language, written, spoken):
+    assert await FULL_FORMATTER(written, "*", language) == spoken
 
 
 def test_every_category_english_writes_has_cases():

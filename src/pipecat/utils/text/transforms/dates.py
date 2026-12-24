@@ -7,7 +7,6 @@
 """Expand date expressions into spoken form for TTS."""
 
 import re
-from collections.abc import Callable
 from datetime import datetime
 from functools import cache
 
@@ -15,6 +14,7 @@ from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._matches import say_matches
 from pipecat.utils.text.transforms.languages import (
+    Context,
     SpokenLanguage,
     TransformCategory,
     write_in_language,
@@ -35,22 +35,21 @@ def _numeric_date(separators: str) -> re.Pattern[str]:
     return re.compile(rf"\b(\d{{1,2}}){sep}(\d{{1,2}}){sep}(\d{{4}})\b")
 
 
-def _replace(say: Callable[[datetime], str], year: str, month: str, day: str) -> str | None:
-    try:
-        return say(datetime(int(year), int(month), int(day)))
-    except ValueError:
-        return None
-
-
 def _write_dates(spoken: SpokenLanguage, text: str) -> str:
-    def _iso(match: re.Match) -> str:
-        year, month, day = match.group(1), match.group(2), match.group(3)
-        return _replace(spoken.say_date, year, month, day) or match.group(0)
+    def _say(year: str, month: str, day: str, context: Context) -> str:
+        try:
+            date = datetime(int(year), int(month), int(day))
+        except ValueError:
+            return context.written
+        return spoken.say_date(date, context)
 
-    def _numeric(match: re.Match) -> str:
+    def _iso(match: re.Match, context: Context) -> str:
+        return _say(match.group(1), match.group(2), match.group(3), context)
+
+    def _numeric(match: re.Match, context: Context) -> str:
         first, second, year = match.group(1), match.group(2), match.group(3)
         day, month = (first, second) if spoken.day_first else (second, first)
-        return _replace(spoken.say_date, year, month, day) or match.group(0)
+        return _say(year, month, day, context)
 
     text = say_matches(_ISO_DATE_RE, _iso, text, spoken, TransformCategory.DATES)
     return say_matches(

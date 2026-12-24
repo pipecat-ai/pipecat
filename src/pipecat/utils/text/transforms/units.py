@@ -17,10 +17,10 @@ from pipecat.utils.text.transforms._amount import (
     alternation,
     missing_zero,
     say_minus,
-    word_after,
 )
-from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
+from pipecat.utils.text.transforms._matches import context_at, is_sure_of, say_matches
 from pipecat.utils.text.transforms.languages import (
+    Context,
     Noun,
     PluralCategory,
     SpokenLanguage,
@@ -232,7 +232,7 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
     units, rates = _written_units(spoken)
     names = spoken.unit_names
 
-    def _quantity(match: re.Match, noun: Noun) -> tuple[str, Noun]:
+    def _quantity(match: re.Match, noun: Noun, context: Context) -> tuple[str, Noun]:
         # Only a bare one takes the singular; a decimal such as "1.0" reads as
         # plural in speech. The language may spell the number ("una milla",
         # "two point five kilometers"), unless it ends a longer number ("1.500 km")
@@ -242,9 +242,9 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         start = match.start(1)
         # The "001" of "1,001" counts as a thousand and one, not as one.
         count = int(whole) + (1000 if _is_last_group(match.string, start, whole) else 0)
-        name = noun.form(spoken.plural_category(count, fraction))
+        name = spoken.noun_form(noun, spoken.plural_category(count, fraction), context)
         if not _continues(match.string, start):
-            number = spoken.spell_quantity(int(whole), fraction, noun) or number
+            number = spoken.spell_quantity(int(whole), fraction, noun, context) or number
         return spoken.with_noun(number, name), noun
 
     def _unit_at(string: str, pos: int) -> Noun | None:
@@ -256,31 +256,25 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
                 return names[units[match.group(2).lower()]]
         return None
 
-    def _replace(match: re.Match) -> tuple[str, Noun]:
-        return _quantity(match, names[units[match.group(2).lower()]])
+    def _replace(match: re.Match, context: Context) -> tuple[str, Noun]:
+        return _quantity(match, names[units[match.group(2).lower()]], context)
 
-    def _replace_degrees(match: re.Match) -> tuple[str, Noun | None]:
+    def _replace_degrees(match: re.Match, context: Context) -> tuple[str, Noun | None]:
         letter = (match.group(2) or "").upper()
         scale = spoken.temperature_scales.get(TemperatureScale(letter)) if letter else None
-        degrees, noun = _quantity(match, names[Unit.DEGREE])
+        degrees, noun = _quantity(match, names[Unit.DEGREE], context)
         # What was said ends with the scale's name ("Celsius"), not a named noun.
         return (f"{degrees} {scale}", None) if scale else (degrees, noun)
 
-    def _replace_rate(match: re.Match) -> tuple[str, Noun]:
+    def _replace_rate(match: re.Match, context: Context) -> tuple[str, Noun]:
         per_unit = names[rates[match.group(3).lower()]]
-        quantity, _ = _replace(match)
+        quantity, _ = _replace(match, context)
         words = (quantity, spoken.per, per_unit.form(PluralCategory.ONE))
         return " ".join(w for w in words if w), per_unit
 
     def _replace_range(match: re.Match) -> str:
-        if not is_sure_at(
-            spoken,
-            TransformCategory.UNITS,
-            match.string,
-            match.start(),
-            match.end(4),
-            is_range=True,
-        ):
+        context = context_at(match.string, match.start(), match.end(4), is_range=True)
+        if not is_sure_of(spoken, TransformCategory.UNITS, context):
             return match.group(0)
         first_minus = f"{spoken.minus} " if match.group(1) else ""
         second_minus = f"{spoken.minus} " if match.group(3) else ""
@@ -288,8 +282,8 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         first = match.group(2).rstrip()
         noun = _unit_at(match.string, match.end())
         if noun and first.isdigit() and not _continues(match.string, match.start()):
-            first = spoken.spell_range_start(int(first), noun) or first
-        word = spoken.range_word(word_after(match.string, match.end(4)))
+            first = spoken.spell_range_start(int(first), noun, context) or first
+        word = spoken.range_word(context.after)
         return f"{first_minus}{first} {word} {second_minus}"
 
     text = patterns.missing_zero.sub("0", text)

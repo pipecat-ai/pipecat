@@ -209,7 +209,7 @@ class English(SpokenLanguage):
             return unit is None or after not in _NOT_A_UNIT_BEFORE[unit[1]]
         return super().is_sure(category, context)
 
-    def say_date(self, date: datetime) -> str:
+    def say_date(self, date: datetime, context: Context) -> str:
         """Say a date ("May 10th, twenty twenty-three")."""
         # Read the year the way a date is said aloud ("nineteen ninety-nine"), not as
         # a cardinal quantity ("one thousand, nine hundred and ninety-nine").
@@ -218,7 +218,7 @@ class English(SpokenLanguage):
         suffix = _ORDINAL_SUFFIXES.get(day % 10 if day % 100 not in (11, 12, 13) else 0, "th")
         return f"{_MONTH_NAMES[date.month - 1]} {day}{suffix}, {year}"
 
-    def say_time(self, hour: int, minute: int) -> str:
+    def say_time(self, hour: int, minute: int, context: Context) -> str:
         """Say a clock time ("nine oh five", "nine o'clock", "fourteen hundred")."""
         if minute == 0:
             # A 24-hour time on the hour is "fourteen hundred".

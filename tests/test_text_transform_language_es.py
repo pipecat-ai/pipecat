@@ -19,8 +19,11 @@ from tests.text_transform_language_helpers import (
     DEFAULT_FORMATTER,
     FULL_FORMATTER,
     TRANSFORMS,
+    Gap,
+    Readings,
     case_params,
     categories_with_cases,
+    reading_params,
 )
 
 CASES = {
@@ -362,6 +365,153 @@ EVERYDAY = [
 ]
 
 
+# What Spanish does in each situation text is easy to misread in, with every option on.
+READINGS: Readings = {
+    "one before a noun": [
+        Gap(
+            Language.ES,
+            "Tiene 1 mensaje.",
+            "Tiene un mensaje.",
+            "A number doesn't agree with a noun the transform doesn't know",
+        ),
+        Gap(
+            Language.ES,
+            "Tiene 1 nueva cita.",
+            "Tiene una nueva cita.",
+            "A number doesn't agree with a noun the transform doesn't know",
+        ),
+    ],
+    "number ends a sentence": [
+        (Language.ES, "Pedí 3. ¿Es correcto?", "Pedí tres. ¿Es correcto?"),
+    ],
+    "opening hours": [
+        Gap(
+            Language.ES,
+            "Abrimos de 8-10 h.",
+            "Abrimos de ocho a diez horas.",
+            "A range of plain numbers is read only before a counted noun",
+        ),
+        Gap(
+            Language.ES,
+            "Abrimos de 9-17.",
+            "Abrimos de nueve a diecisiete.",
+            "A range of plain numbers is read only before a counted noun",
+        ),
+    ],
+    "counted range": [
+        Gap(
+            Language.ES,
+            "Tarda 2-3 días.",
+            "Tarda de dos a tres días.",
+            "Spanish lists no nouns a range of plain numbers counts",
+        ),
+    ],
+    "phone number": [
+        (Language.ES, "Llame al 612 345 678.", "Llame al 612 345 678."),
+        (Language.ES, "Llame al +34 612 345 678.", "Llame al +34 612 345 678."),
+    ],
+    "day and month name": [
+        (Language.ES, "Es el 10 de mayo.", "Es el diez de mayo."),
+        (
+            Language.ES,
+            "Es el 10 de mayo de 2025.",
+            "Es el diez de mayo de dos mil veinticinco.",
+        ),
+    ],
+    "year": [
+        (Language.ES, "Abrió en 1985.", "Abrió en mil novecientos ochenta y cinco."),
+        (Language.ES, "Abrió en 2019.", "Abrió en dos mil diecinueve."),
+    ],
+    "grouped number": [
+        Gap(
+            Language.ES,
+            "Son 1.234 personas.",
+            "Son mil doscientas treinta y cuatro personas.",
+            "A number doesn't agree with a noun the transform doesn't know",
+        ),
+        Gap(
+            Language.ES_MX,
+            "Son 1,234 personas.",
+            "Son mil doscientas treinta y cuatro personas.",
+            "A number doesn't agree with a noun the transform doesn't know",
+        ),
+        (Language.ES, "Son 1.234 en total.", "Son mil doscientos treinta y cuatro en total."),
+    ],
+    "one percent": [
+        (Language.ES, "Sube un 1 %.", "Sube un uno por ciento."),
+    ],
+    "percent range": [
+        (Language.ES, "Ahorre un 5-10 %.", "Ahorre un cinco a diez por ciento."),
+    ],
+    "one of a currency": [
+        (Language.ES, "Cuesta 1 €.", "Cuesta un euro."),
+        (Language.ES, "Es suyo por £1.", "Es suyo por una libra."),
+    ],
+    "local currency": [
+        (Language.ES_ES, "Cuesta 12,50 €.", "Cuesta doce euros con cincuenta céntimos."),
+        (Language.ES_MX, "Cuesta $12.50.", "Cuesta doce pesos con cincuenta centavos."),
+        (Language.ES_AR, "Cuesta $12,50.", "Cuesta doce pesos con cincuenta centavos."),
+        (Language.ES_US, "Cuesta $12.50.", "Cuesta doce dólares con cincuenta centavos."),
+    ],
+    "large amount": [
+        (
+            Language.ES,
+            "Recaudó 2,5 millones €.",
+            "Recaudó dos coma cinco millones de euros.",
+        ),
+        (Language.ES, "Recaudó £200 mil.", "Recaudó doscientas mil libras."),
+        Gap(
+            Language.ES,
+            "Recaudó 2,5 M€.",
+            "Recaudó dos coma cinco millones de euros.",
+            "Spanish lists no abbreviations of its scale words",
+        ),
+    ],
+    "one of a unit": [
+        (Language.ES, "Gire después de 1 km.", "Gire después de un kilómetro."),
+        (Language.ES, "Está a 1 mi.", "Está a una milla."),
+    ],
+    "decimal unit": [
+        (Language.ES, "Está a 2,5 km.", "Está a dos coma cinco kilómetros."),
+    ],
+    "unit range": [
+        (Language.ES, "Mide 1-2 km.", "Mide uno a dos kilómetros."),
+    ],
+    "date in a sentence": [
+        (Language.ES, "Vence el 10/05/2025.", "Vence el diez de mayo de dos mil veinticinco."),
+        (
+            Language.ES,
+            "Desde el 10/05/2025.",
+            "Desde el diez de mayo de dos mil veinticinco.",
+        ),
+    ],
+    "date without a year": [
+        Gap(
+            Language.ES,
+            "Vence el 05/10.",
+            "Vence el 05/10.",
+            'expand_numbers reads half of it ("05/diez")',
+        ),
+    ],
+    "time in a sentence": [
+        (Language.ES, "Es a las 9:05.", "Es a las nueve y cinco."),
+        Gap(
+            Language.ES,
+            "Es a las 9:05 h.",
+            "Es a las nueve y cinco.",
+            'Spanish doesn\'t read "h" as part of a time',
+        ),
+    ],
+    "ordinal in a sentence": [
+        (Language.ES, "En el 3.º piso.", "En el tercer piso."),
+        (Language.ES, "En la 3.ª gran puerta.", "En la tercera gran puerta."),
+    ],
+    "ordinal mark ends a sentence": [
+        (Language.ES, "Llegué 3.º. ¿Lo comprueba?", "Llegué tercero. ¿Lo comprueba?"),
+    ],
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("transform", "language", "written", "spoken"), case_params(CASES))
 async def test_case(transform, language, written, spoken):
@@ -373,6 +523,12 @@ async def test_case(transform, language, written, spoken):
 async def test_everyday_sentence(written, by_default, in_full):
     assert await DEFAULT_FORMATTER(written, "*", Language.ES) == by_default
     assert await FULL_FORMATTER(written, "*", Language.ES) == in_full
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("language", "written", "spoken"), reading_params(READINGS))
+async def test_reading(language, written, spoken):
+    assert await FULL_FORMATTER(written, "*", language) == spoken
 
 
 def test_every_category_spanish_writes_has_cases():

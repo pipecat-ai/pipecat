@@ -193,15 +193,24 @@ A voice agent depends on a fast first response, so LLM services send each model 
 
 ## Adding a Language to the Text Transforms
 
-The built-in transforms that write words (`expand_numbers`, `expand_currency`, `expand_units`, `normalize_dates`, `normalize_times`, `expand_ordinals` and the others `VoiceFormatter` bundles) say each language the way it is spoken, through a `SpokenLanguage` class per language in `src/pipecat/utils/text/transforms/languages/`. The transforms find what to rewrite; the language says it. Adding a language takes no change to any transform.
+The built-in transforms that write words (`expand_numbers`, `expand_currency`, `expand_units`, `normalize_dates`, `normalize_times`, `expand_ordinals` and the others `VoiceFormatter` bundles) say each language the way it is spoken, through a `SpokenLanguage` class per language in `src/pipecat/utils/text/transforms/languages/`. The transforms find what to rewrite; the language says it. A language needn't write every category: text in one it doesn't claim is left for the TTS service.
 
-1. **Write its data from CLDR.** Copy `languages/es.py` to `languages/<code>.py`, and take the separators, percent, date and time conventions, month names, plural rules, and unit and currency names from CLDR through [Babel](https://babel.pocoo.org/), which the `add-transform-language` skill shows how to query (`uv run --with babel==2.17.0 ...`, so Pipecat doesn't depend on it). CLDR's names are written forms: correct them for what is said.
-2. **Write its grammar.** Set the words CLDR doesn't have, and override a method of `SpokenLanguage` only where the language differs from the default: agreement, plural forms, suffixes, regional conventions. `languages/es.py` is the worked example. Where a reading is likely wrong ("5m" before "users"), `is_sure()` says so, and the text is left for the TTS service. A language with a library of its own for a category overrides `rewrite()`.
-3. **Register it** in `languages/__init__.py`. `register_language()` checks every region against the categories the class claims, and names anything missing.
-4. **Give it its own test file,** `tests/test_text_transform_language_<code>.py`, copied from the English one, with cases for every category it claims. The shared tests fail until it exists, and fuzz every region of the language.
-5. **Ask for a native speaker's review.** List in the PR description every reading decided without a source.
+What a language needs most from you is that you speak it. A coding agent can write the class and its tests; whether the result sounds right is yours to judge.
 
-In Claude Code, `/add-transform-language <code>` walks through these steps.
+1. **Run the skill.** In Claude Code, `/add-transform-language <code>`. With another coding agent, have it follow [`.claude/skills/add-transform-language/SKILL.md`](.claude/skills/add-transform-language/SKILL.md). It has the expected readings written before the code by an agent that doesn't see it, takes the language's data from CLDR, and runs the checks.
+2. **Review what it says.** The skill stops and gives you a sheet of sentences as written and as said, which this command also prints. Read it aloud and correct what a native speaker wouldn't say:
+
+    ```bash
+    uv run python scripts/show-language-readings.py <code>
+    ```
+
+3. **Open the pull request** with the summary the skill writes. Say which regions you can speak for, and list any reading you aren't sure of.
+
+Keep a language small. It covers what a voice agent says in ordinary calls and leaves the rest as written, its word lists are grammar rather than examples, and a rule for a rare case comes with a real sentence a bot said.
+
+To correct a language Pipecat already has, change the reading in `READINGS` in `tests/test_text_transform_language_<code>.py`, or add one, then fix the class.
+
+A language's pull request changes its own class and test file, `languages/__init__.py` and a changelog fragment, and adds any currency or unit it needs that isn't yet in `Currency` or `Unit` in `languages/base.py`. If it needs another change to a transform or to `SpokenLanguage`, open an issue about it first: that change is for every language.
 
 ## Code Style and Documentation
 

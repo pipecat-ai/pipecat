@@ -284,10 +284,10 @@ class Spanish(SpokenLanguage):
             return before in _ARTICLES_OF_HOURS or (is_time and after not in _AFTER_LENGTH)
         if category is TransformCategory.NUMBERS and not context.is_range:
             return not (
-                self.precedes_noun(context.after) and self._agrees(context.written, context.after)
+                self._precedes_noun(context.after) and self._agrees(context.written, context.after)
             )
         if category is TransformCategory.UNITS and _SPACED_MI.search(context.written):
-            return not self.precedes_noun(context.after)
+            return not self._precedes_noun(context.after)
         return super().is_sure(category, context)
 
     def _agrees(self, written: str, noun: str | None) -> bool:
@@ -303,7 +303,7 @@ class Spanish(SpokenLanguage):
         said = self.cardinal(int(whole))
         units = [currency.unit for currency in self.currency_names.values()]
         genders = {u.gender for u in units if noun in (u.one, u.other)} or set(Gender)
-        return any(self.count(int(whole), gender) != said for gender in genders)
+        return any(self._in_gender(int(whole), gender) != said for gender in genders)
 
     def cardinal(self, n: int) -> str:
         """Spell a whole number ("veintiún mil")."""
@@ -313,8 +313,11 @@ class Spanish(SpokenLanguage):
         words = re.sub(r"veintiuno(?= (?:mil|millones|billones)\b)", "veintiún", words)
         return re.sub(r"uno(?= (?:mil|millones|billones)\b)", "un", words)
 
-    def count(self, n: int, gender: Gender | None) -> str:
+    def count(self, n: int, gender: Gender | None, context: Context) -> str:
         """Spell a number as it is said before a noun ("un euro", "veintiuna libras")."""
+        return self._in_gender(n, gender)
+
+    def _in_gender(self, n: int, gender: Gender | None) -> str:
         words = self.cardinal(n)
         # Only the part after the millions agrees with the noun; the millions are
         # masculine ("doscientos millones de libras", "un millón doscientas mil libras").
@@ -332,23 +335,25 @@ class Spanish(SpokenLanguage):
             return f"{number} de {noun}"
         return f"{number} {noun}"
 
-    def spell_quantity(self, whole: int, fraction: str, noun: Noun) -> str | None:
+    def spell_quantity(self, whole: int, fraction: str, noun: Noun, context: Context) -> str | None:
         """Spell a whole number in agreement with its unit ("una milla", "doscientas millas").
 
         A decimal is kept for the TTS service to read.
         """
-        return None if fraction else self.count(whole, noun.gender)
+        return None if fraction else self._in_gender(whole, noun.gender)
 
-    def spell_range_start(self, n: int, noun: Noun) -> str:
+    def spell_range_start(self, n: int, noun: Noun, context: Context) -> str:
         """Spell a range's first number in agreement with the noun after the second.
 
         A masculine number keeps its full form, since its noun doesn't follow it
         ("uno a dos kilómetros", "una a dos millas").
         """
-        return self.count(n, noun.gender) if noun.gender is Gender.FEMININE else self.cardinal(n)
+        return (
+            self._in_gender(n, noun.gender) if noun.gender is Gender.FEMININE else self.cardinal(n)
+        )
 
     def say_scaled_amount(
-        self, whole: int, fraction: str, scale: list[str], currency: CurrencyName
+        self, whole: int, fraction: str, scale: list[str], currency: CurrencyName, context: Context
     ) -> str:
         """Say an amount written with scale words ("dos coma cinco millones de dólares")."""
         if whole == 1 and not fraction:
@@ -361,26 +366,26 @@ class Spanish(SpokenLanguage):
             # A large scale comes between the number and the noun, so the number
             # agrees with the scale ("doscientos millones de libras").
             currency = replace(currency, unit=replace(currency.unit, gender=Gender.MASCULINE))
-        return super().say_scaled_amount(whole, fraction, scale, currency)
+        return super().say_scaled_amount(whole, fraction, scale, currency, context)
 
-    def say_date(self, date: datetime) -> str:
+    def say_date(self, date: datetime, context: Context) -> str:
         """Say a date ("diez de mayo de dos mil veintitrés")."""
         day = self._first_day if date.day == 1 else self.cardinal(date.day)
         return f"{day} de {_MONTH_NAMES[date.month - 1]} de {self.cardinal(date.year)}"
 
-    def say_time(self, hour: int, minute: int) -> str:
+    def say_time(self, hour: int, minute: int, context: Context) -> str:
         """Say a clock time ("catorce y treinta", "una en punto")."""
         # Hours are feminine, after "las horas": "la una", "las veintiuna".
-        hours = self.count(hour, Gender.FEMININE)
+        hours = self._in_gender(hour, Gender.FEMININE)
         if minute == 0:
             return f"{hours} en punto"
         return f"{hours} y {self.cardinal(minute)}"
 
-    def precedes_noun(self, following: str | None) -> bool:
+    def _precedes_noun(self, following: str | None) -> bool:
         """Whether the word after an ordinal is its noun ("1.º piso", not "1.º de mayo")."""
         return following is not None and following.lower() not in _NOT_ORDINAL_NOUNS
 
-    def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
+    def say_ordinal(self, n: int, gender: Gender | None, context: Context) -> str:
         """Say an ordinal in agreement with its mark ("tercera", "primer piso")."""
         words = num2words(n, lang="es", to="ordinal")
         # num2words misspells these two ("décimoprimero", "décimosegundo").
@@ -388,7 +393,7 @@ class Spanish(SpokenLanguage):
         if gender is Gender.FEMININE:
             # Every word agrees: "vigésima primera".
             return re.sub(r"o\b", "a", words)
-        if before_noun:
+        if self._precedes_noun(context.after):
             # Shortened before a masculine noun: "primer piso", "tercer puesto".
             return re.sub(r"\b(prim|terc)ero$", r"\1er", words)
         return words
