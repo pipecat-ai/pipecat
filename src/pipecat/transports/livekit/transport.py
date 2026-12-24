@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
     BotConnectedFrame,
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     EndFrame,
     Frame,
     ImageRawFrame,
@@ -1466,7 +1467,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
         if isinstance(frame, InterruptionFrame) and self._client._audio_source is not None:
             self._client._audio_source.clear_queue()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message to participants.
@@ -1485,7 +1486,29 @@ class LiveKitOutputTransport(BaseOutputTransport):
         else:
             await self._client.send_data(message.encode())
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames, transport messages and DTMF to the LiveKit room.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            await self._write_dtmf(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the LiveKit room.
 
         Args:
@@ -1497,7 +1520,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
         livekit_audio = self._convert_pipecat_audio_to_livekit(frame.audio)
         return await self._client.publish_audio(livekit_audio)
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the LiveKit room's published camera track.
 
         Publishes to the single default video track set up in
@@ -1525,7 +1548,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
         """
         return True
 
-    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+    async def _write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Use LiveKit's native publish_dtmf method for telephone events.
 
         LiveKit's DTMF API sends a single tone per call, so each button is
@@ -1872,6 +1895,7 @@ class LiveKitTransport(BaseTransport):
     async def _on_participant_disconnected(self, participant_id: str):
         """Handle participant disconnected events."""
         if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame, client_id=participant_id)
             await self._input.remove_participant_video(participant_id)
         await self._call_event_handler("on_participant_disconnected", participant_id)
         await self._call_event_handler("on_participant_left", participant_id, "disconnected")
@@ -1965,7 +1989,7 @@ class LiveKitTransport(BaseTransport):
             frame = LiveKitOutputTransportMessageFrame(
                 message=message, participant_id=participant_id
             )
-            await self._output.send_message(frame)
+            await self._output.write_frame(frame)
 
     async def send_message_urgent(self, message: str, participant_id: str | None = None):
         """Send an urgent message to participants in the room.
@@ -1978,7 +2002,7 @@ class LiveKitTransport(BaseTransport):
             frame = LiveKitOutputTransportMessageUrgentFrame(
                 message=message, participant_id=participant_id
             )
-            await self._output.send_message(frame)
+            await self._output.write_frame(frame)
 
     async def on_room_event(self, event):
         """Handle room events.

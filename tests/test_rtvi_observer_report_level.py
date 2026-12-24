@@ -112,6 +112,115 @@ class TestRTVIObserverReportLevel(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(sent[0].data.result, result)
                 self.assertIs(type(sent[0].data.result), type(result))
 
+    async def _in_progress_messages(self, report_level, frames):
+        observer = RTVIObserver(params=RTVIObserverParams(function_call_report_level=report_level))
+        sent = []
+        observer.send_rtvi_message = AsyncMock(side_effect=lambda m: sent.append(m))
+        await run_test(IdentityFilter(), frames_to_send=frames, observers=[observer])
+        return [
+            m.data.model_dump(exclude_none=True)
+            for m in sent
+            if m.type == "llm-function-call-in-progress"
+        ]
+
+    async def test_client_function_call_is_sent_in_full_at_the_default_level(self):
+        arguments = {"precise": True}
+        messages = await self._in_progress_messages(
+            {"*": RTVIFunctionCallReportLevel.NONE},
+            [
+                FunctionCallInProgressFrame(
+                    function_name="get_location",
+                    tool_call_id="client_call",
+                    arguments=arguments,
+                    client_function=True,
+                ),
+                FunctionCallInProgressFrame(
+                    function_name="verify_identity",
+                    tool_call_id="server_call",
+                    arguments={"pin": "1234"},
+                ),
+            ],
+        )
+        self.assertCountEqual(
+            messages,
+            [
+                {
+                    "tool_call_id": "client_call",
+                    "function_name": "get_location",
+                    "arguments": arguments,
+                },
+                {"tool_call_id": "server_call"},
+            ],
+        )
+
+    async def test_client_function_call_is_sent_even_when_reporting_is_disabled(self):
+        messages = await self._in_progress_messages(
+            {"*": RTVIFunctionCallReportLevel.DISABLED},
+            [
+                FunctionCallInProgressFrame(
+                    function_name="get_location",
+                    tool_call_id="client_call",
+                    arguments={},
+                    client_function=True,
+                ),
+            ],
+        )
+        self.assertEqual(
+            messages,
+            [{"tool_call_id": "client_call", "function_name": "get_location", "arguments": {}}],
+        )
+
+    async def test_client_function_call_at_full_level_reports_its_result(self):
+        observer = RTVIObserver(
+            params=RTVIObserverParams(
+                function_call_report_level={"get_location": RTVIFunctionCallReportLevel.FULL}
+            )
+        )
+        sent = []
+        observer.send_rtvi_message = AsyncMock(side_effect=lambda m: sent.append(m))
+
+        await run_test(
+            IdentityFilter(),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_location",
+                    tool_call_id="client_call",
+                    arguments={"precise": True},
+                    client_function=True,
+                ),
+                FunctionCallResultFrame(
+                    function_name="get_location",
+                    tool_call_id="client_call",
+                    arguments={"precise": True},
+                    result={"city": "Lisbon"},
+                ),
+            ],
+            observers=[observer],
+        )
+
+        self.assertCountEqual(
+            [(m.type, m.data.model_dump(exclude_none=True)) for m in sent],
+            [
+                (
+                    "llm-function-call-in-progress",
+                    {
+                        "tool_call_id": "client_call",
+                        "function_name": "get_location",
+                        "arguments": {"precise": True},
+                    },
+                ),
+                (
+                    "llm-function-call-stopped",
+                    {
+                        "tool_call_id": "client_call",
+                        "cancelled": False,
+                        "function_name": "get_location",
+                        "result": {"city": "Lisbon"},
+                    },
+                ),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -397,8 +397,8 @@ class TestEnvExampleCoverage:
         env_vars = set(re.findall(r'os\.getenv\("([A-Z0-9_]+)"', config_code))
 
         config = ProjectConfig(project_name="test", bot_type="web", **{slot: service.value})
-        ProjectGenerator(config)._generate_env_example(tmp_path)
-        env_example = (tmp_path / ".env.example").read_text()
+        project = ProjectGenerator(config).generate(output_dir=tmp_path, non_interactive=True)
+        env_example = (project / "server" / ".env.example").read_text()
 
         # A variable counts as present whether it is written as a line to fill in
         # or as a commented-out optional line.
@@ -434,8 +434,8 @@ class TestGeneratedServiceCode:
         config = ProjectConfig(
             project_name="test", bot_type="web", mode=mode, **{slot: service.value}
         )
-        ProjectGenerator(config)._generate_bot_file(tmp_path)
-        tree = ast.parse((tmp_path / "bot.py").read_text())
+        project = ProjectGenerator(config).generate(output_dir=tmp_path, non_interactive=True)
+        tree = ast.parse((project / "server" / "bot.py").read_text())
 
         values = [
             node.value
@@ -447,3 +447,37 @@ class TestGeneratedServiceCode:
         assert isinstance(call, ast.Call) and ast.unparse(call.func) in service.class_name, (
             f"`{var}` is not assigned a call to {service.class_name}"
         )
+
+    @pytest.mark.parametrize(
+        "service",
+        [
+            service
+            for service in ServiceRegistry.REALTIME_SERVICES
+            if "SessionProperties(" in ServiceLoader.get_service_config(service.value)
+        ],
+        ids=lambda service: service.value,
+    )
+    def test_session_properties_use_known_fields(self, service):
+        """The event models ignore unknown keywords, so a misplaced setting is lost silently."""
+        import ast
+
+        from pydantic import BaseModel
+
+        namespace = {}
+        for statement in ServiceLoader.get_service_import(service.value):
+            if ".events import" in statement:
+                exec(statement, namespace)
+
+        models = {
+            name: value
+            for name, value in namespace.items()
+            if isinstance(value, type) and issubclass(value, BaseModel)
+        }
+        assert "SessionProperties" in models
+
+        for node in ast.walk(ast.parse(ServiceLoader.get_service_config(service.value))):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) in models:
+                name = ast.unparse(node.func)
+                fields = models[name].model_fields
+                unknown = [kw.arg for kw in node.keywords if kw.arg not in fields]
+                assert not unknown, f"{name} has no field {unknown}"

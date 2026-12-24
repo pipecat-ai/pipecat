@@ -25,7 +25,8 @@ import asyncio
 import time
 import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
+from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from pipecat.adapters.llm.schemas.direct_function import DirectFunction
     from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
     from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage, NotGiven
+    from pipecat.processors.aggregators.llm_context_realtime_patch import LLMContextRealtimePatch
     from pipecat.processors.frame_processor import FrameProcessor
     from pipecat.turns.user_turn_strategies import UserTurnStrategies
     from pipecat.utils.context.llm_context_summarization import LLMContextSummaryConfig
@@ -162,6 +164,20 @@ class ControlFrame(Frame):
 #
 
 
+@dataclass
+class InputFrame:
+    """A marker for frames that came in through an input transport."""
+
+    pass
+
+
+@dataclass
+class OutputFrame:
+    """A marker for frames an output transport writes out."""
+
+    pass
+
+
 @deprecated(
     "`UninterruptibleFrame` is deprecated since 1.11.0 and will be removed in 2.0.0. "
     "Use the `interruptible` field with `default=False` instead."
@@ -244,7 +260,7 @@ class FileRawFrame:
 
 
 @dataclass
-class OutputAudioRawFrame(DataFrame, AudioRawFrame):
+class OutputAudioRawFrame(DataFrame, AudioRawFrame, OutputFrame):
     """Audio data frame for output to transport.
 
     A chunk of raw audio that will be played by the output transport. If the
@@ -262,7 +278,7 @@ class OutputAudioRawFrame(DataFrame, AudioRawFrame):
 
 
 @dataclass
-class OutputImageRawFrame(DataFrame, ImageRawFrame):
+class OutputImageRawFrame(DataFrame, ImageRawFrame, OutputFrame):
     """Image data frame for output to transport.
 
     An image that will be shown by the transport. If the transport supports
@@ -327,7 +343,7 @@ class URLImageRawFrame(OutputImageRawFrame):
 
 
 @dataclass
-class SpriteFrame(DataFrame):
+class SpriteFrame(DataFrame, OutputFrame):
     """Animated sprite frame containing multiple images.
 
     An animated sprite that will be shown by the transport if the transport's
@@ -360,6 +376,14 @@ class TextFrame(DataFrame):
             included in the text.
         append_to_context: Whether this text should be appended to the LLM context.
             Defaults to True.
+        llm_provider_item_id: The id of the item, in the LLM provider's
+            conversation, that this text is from. Set by an LLM service whose
+            provider keeps the conversation as items with ids, on the user
+            transcripts and the reply text it pushes. None otherwise. A
+            processor that builds new text frames from this text, as a TTS
+            service does, carries it across.
+            :class:`~pipecat.services.realtime_context_sync.RealtimeContextSync`
+            explains what it is for.
     """
 
     text: str
@@ -373,12 +397,14 @@ class TextFrame(DataFrame):
     includes_inter_frame_spaces: bool = field(init=False)
     # Whether this text frame should be appended to the LLM context.
     append_to_context: bool = field(init=False)
+    llm_provider_item_id: str | None = field(init=False)
 
     def __post_init__(self):
         super().__post_init__()
         self.skip_tts = None
         self.includes_inter_frame_spaces = False
         self.append_to_context = True
+        self.llm_provider_item_id = None
 
     def __str__(self):
         pts = format_pts(self.pts)
@@ -483,12 +509,16 @@ class AggregatedTextFrame(TextFrame):
             None for ordinary sentence aggregations.
         will_be_spoken: Whether the TTS service will speak this frame. Set to ``True``
             by the TTS service just before synthesis. Defaults to ``False``.
+        speaker: The speaker who says the text, for a TTS service that voices
+            several speakers: their name and their place in the service's
+            speakers. None for a single voice.
     """
 
     text_type: TextType | str
     context_id: str | None = None
     raw_text: str | None = None
     will_be_spoken: bool = field(default=False, init=False)
+    speaker: TranscriptionSpeaker | None = field(default=None, kw_only=True)
 
     @property
     @deprecated(
@@ -565,6 +595,8 @@ class AggregatedTextProgressFrame(DataFrame):
         remaining_text: Text not yet spoken in this slot.
         delivery: The delivery of the word just spoken, which changes within the
             text where its delivery does. Part of expressive conversation (alpha).
+        speaker: The speaker who says the text, for a TTS service that voices
+            several speakers.
     """
 
     segment_id: int
@@ -574,6 +606,7 @@ class AggregatedTextProgressFrame(DataFrame):
     accumulated_text: str
     remaining_text: str
     delivery: list[str] | None = field(default=None, kw_only=True)
+    speaker: TranscriptionSpeaker | None = field(default=None, kw_only=True)
 
     @property
     @deprecated(
@@ -601,20 +634,25 @@ class AggregatedTextProgressFrame(DataFrame):
 
 @dataclass(frozen=True)
 class TranscriptionSpeaker:
-    """A speaker an STT service's diarization told apart in a transcription stream.
+    """A speaker: a user an STT service's diarization told apart, or a voice of the bot.
 
-    Labels are opaque and provider-specific. Numbers count speakers in the order
-    they first appeared in the STT service's session, so they read the same
-    whatever labels the provider uses. Both only hold within that session: a
-    provider that restarts its labels (e.g. after a reconnect) may give a known
-    label, and so its number, to a different person, and services that diarize
-    each speech segment separately don't keep labels across segments.
+    For a transcription, labels are opaque and provider-specific. Numbers count
+    speakers in the order they first appeared in the STT service's session, so
+    they read the same whatever labels the provider uses. Both only hold within
+    that session: a provider that restarts its labels (e.g. after a reconnect)
+    may give a known label, and so its number, to a different person, and
+    services that diarize each speech segment separately don't keep labels
+    across segments.
+
+    For the bot's speech, from a TTS service that voices several speakers, the
+    label is the speaker's name and the number their place among the service's
+    speakers.
 
     Parameters:
-        label: The provider's label for the speaker (e.g. ``"A"``, ``"S1"``,
-            ``"2"``).
-        number: The speaker's place in the order speakers first appeared,
-            starting at ``1``.
+        label: The provider's label for a transcribed speaker (e.g. ``"A"``,
+            ``"S1"``, ``"2"``), or the name of one of the bot's speakers.
+        number: The speaker's place, starting at ``1``: in the order transcribed
+            speakers first appeared, or among the bot's speakers.
     """
 
     label: str
@@ -890,6 +928,53 @@ class LLMContextFrame(Frame):
 
 
 @dataclass
+class LLMContextRealtimeAttachFrame(SystemFrame):
+    """Attaches the context to a realtime LLM service, leaving its session as it is.
+
+    A realtime LLM service starts its session when its first
+    ``LLMContextFrame`` arrives: it sets up its provider's conversation from
+    the context and asks for a response. A context edit, such as an
+    ``LLMMessagesUpdateFrame``, can reach the service before then, and the
+    service needs the context to work out what the edit changes. This frame
+    gives the service the context ahead of time and starts nothing.
+
+    The LLM user aggregator pushes this frame each time a realtime LLM
+    service announces itself with an ``LLMServiceMetadataFrame``.
+
+    Parameters:
+        context: The LLM context.
+    """
+
+    context: LLMContext
+
+
+@dataclass
+class LLMContextRealtimeMessageWrittenFrame(SystemFrame):
+    """A message written to the context from what a realtime LLM service heard or said.
+
+    A realtime LLM service's provider keeps the conversation as a list of
+    items, each with an id. The LLM aggregators write what the user and the
+    bot said to the context later, from the transcripts and the text the
+    service pushes. This frame tells the service which of its provider's items
+    a message was written from, so the service can find them when an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` removes the
+    message or inserts after it.
+
+    An LLM aggregator pushes this frame towards the service each time it
+    writes a message from text that carries a
+    ``TextFrame.llm_provider_item_id``.
+
+    Parameters:
+        message: The message, the same object the context holds.
+        provider_item_ids: The ids of the provider's items the message was
+            written from, in the order their text arrived.
+    """
+
+    message: LLMContextMessage
+    provider_item_ids: list[str]
+
+
+@dataclass
 class LLMThoughtStartFrame(ControlFrame):
     """Frame indicating the start of an LLM thought.
 
@@ -979,10 +1064,15 @@ class LLMMessagesAppendFrame(DataFrame):
     Parameters:
         messages: List of context messages to append.
         run_llm: Whether the context update should be sent to the LLM.
+        realtime_patch: The frame's change as a realtime LLM service handled
+            it, which the assistant aggregator applies to the context. The
+            service sets it as the frame passes through. None for a frame no
+            realtime service handled.
     """
 
     messages: list[LLMContextMessage]
     run_llm: bool | None = None
+    realtime_patch: LLMContextRealtimePatch | None = field(default=None, init=False)
 
 
 @dataclass
@@ -992,13 +1082,22 @@ class LLMMessagesUpdateFrame(DataFrame):
     A frame containing a list of new LLM messages to replace the current
     context LLM messages.
 
+    A function call still in progress whose tool message the new messages
+    don't include is cancelled. To keep a call running, keep its
+    ``tool_calls`` message and its tool message.
+
     Parameters:
         messages: List of context messages to replace current context.
         run_llm: Whether the context update should be sent to the LLM.
+        realtime_patch: The frame's change as a realtime LLM service handled
+            it, which the assistant aggregator applies to the context. The
+            service sets it as the frame passes through. None for a frame no
+            realtime service handled.
     """
 
     messages: list[LLMContextMessage]
     run_llm: bool | None = None
+    realtime_patch: LLMContextRealtimePatch | None = field(default=None, init=False)
 
 
 @dataclass
@@ -1008,14 +1107,22 @@ class LLMMessagesTransformFrame(DataFrame):
     A frame containing a transform function that takes the context's current list
     of LLM messages and returns a modified list.
 
+    A function call still in progress whose tool message the transform removes
+    is cancelled, as with :class:`LLMMessagesUpdateFrame`.
+
     Parameters:
         transform: A function that takes a list of messages and returns a
             modified list.
         run_llm: Whether the context update should be sent to the LLM.
+        realtime_patch: The frame's change as a realtime LLM service handled
+            it, which the assistant aggregator applies to the context. The
+            service sets it as the frame passes through. None for a frame no
+            realtime service handled.
     """
 
     transform: Callable[[list[LLMContextMessage]], list[LLMContextMessage]]
     run_llm: bool | None = None
+    realtime_patch: LLMContextRealtimePatch | None = field(default=None, init=False)
 
 
 @dataclass
@@ -1187,7 +1294,7 @@ class BotBackchannelFrame(TTSSpeakFrame):
 
 
 @dataclass
-class OutputTransportMessageFrame(DataFrame):
+class OutputTransportMessageFrame(DataFrame, OutputFrame):
     """Frame containing transport-specific message data.
 
     Parameters:
@@ -1213,7 +1320,7 @@ class DTMFFrame:
 
 
 @dataclass
-class OutputDTMFFrame(DTMFFrame, DataFrame):
+class OutputDTMFFrame(DTMFFrame, DataFrame, OutputFrame):
     """DTMF keypress output frame for transport queuing.
 
     Parameters:
@@ -1956,6 +2063,50 @@ class FunctionCallCancelFrame(SystemFrame):
 
 
 @dataclass
+class LLMCancelFunctionCallsFrame(SystemFrame):
+    """Asks the LLM service to cancel some of the function calls it is running.
+
+    The service cancels each listed call it is running, whether or not the call
+    survives interruptions, the way
+    :meth:`~pipecat.services.llm_service.LLMService.cancel_function_call` does:
+    the handler is thrown ``asyncio.CancelledError``, a
+    :class:`FunctionCallCancelFrame` settles the call, and
+    ``on_function_calls_cancelled`` fires. No inference runs for the
+    cancellations. Ids of calls the service isn't running are ignored.
+
+    The context aggregators push it when an :class:`LLMMessagesUpdateFrame` or
+    :class:`LLMMessagesTransformFrame` removes the tool message of a call still
+    in progress.
+
+    Parameters:
+        tool_call_ids: The calls to cancel.
+        reason: What asked for the cancellation, for the logs.
+    """
+
+    tool_call_ids: list[str]
+    reason: str = "cancelled"
+
+
+@dataclass
+class ClientFunctionCallResultFrame(SystemFrame):
+    """The client's result for a function call it executes.
+
+    Answers a call whose :class:`FunctionCallInProgressFrame` has
+    ``client_function`` set. Pushed toward the LLM service by whatever received
+    the client's answer. The service settles the call with ``result`` only if
+    ``tool_call_id`` is a client function call it is still waiting on; any other
+    result is ignored, so a client can't answer a call the server runs.
+
+    Parameters:
+        tool_call_id: Identifier of the call this result answers.
+        result: The function's result.
+    """
+
+    tool_call_id: str
+    result: Any
+
+
+@dataclass
 class STTMuteFrame(SystemFrame):
     """Frame to mute/unmute the Speech-to-Text service.
 
@@ -1967,7 +2118,7 @@ class STTMuteFrame(SystemFrame):
 
 
 @dataclass
-class InputTransportMessageFrame(SystemFrame):
+class InputTransportMessageFrame(SystemFrame, InputFrame):
     """Frame for transport messages received from external sources.
 
     Parameters:
@@ -1981,7 +2132,7 @@ class InputTransportMessageFrame(SystemFrame):
 
 
 @dataclass
-class OutputTransportMessageUrgentFrame(SystemFrame):
+class OutputTransportMessageUrgentFrame(SystemFrame, OutputFrame):
     """Frame for urgent transport messages that need to be sent immediately.
 
     Parameters:
@@ -2024,7 +2175,7 @@ class UserImageRequestFrame(SystemFrame):
 
 
 @dataclass
-class InputAudioRawFrame(SystemFrame, AudioRawFrame):
+class InputAudioRawFrame(SystemFrame, AudioRawFrame, InputFrame):
     """Raw audio input frame from transport.
 
     A chunk of audio usually coming from an input transport. If the transport
@@ -2042,7 +2193,7 @@ class InputAudioRawFrame(SystemFrame, AudioRawFrame):
 
 
 @dataclass
-class InputImageRawFrame(SystemFrame, ImageRawFrame):
+class InputImageRawFrame(SystemFrame, ImageRawFrame, InputFrame):
     """Raw image input frame from transport.
 
     An image usually coming from an input transport. If the transport
@@ -2056,7 +2207,7 @@ class InputImageRawFrame(SystemFrame, ImageRawFrame):
 
 
 @dataclass
-class InputFileRawFrame(SystemFrame, FileRawFrame):
+class InputFileRawFrame(SystemFrame, FileRawFrame, InputFrame):
     """Raw file input frame.
 
     A file usually coming from RTVI.
@@ -2068,7 +2219,7 @@ class InputFileRawFrame(SystemFrame, FileRawFrame):
 
 
 @dataclass
-class InputTextRawFrame(SystemFrame, TextFrame):
+class InputTextRawFrame(SystemFrame, TextFrame, InputFrame):
     """Raw text input frame from transport.
 
     Text input usually coming from user typing or programmatic text injection
@@ -2171,7 +2322,7 @@ class AssistantImageRawFrame(OutputImageRawFrame):
 
 
 @dataclass
-class InputDTMFFrame(DTMFFrame, SystemFrame):
+class InputDTMFFrame(DTMFFrame, SystemFrame, InputFrame):
     """DTMF keypress input frame from transport.
 
     Parameters:
@@ -2185,7 +2336,7 @@ class InputDTMFFrame(DTMFFrame, SystemFrame):
 
 
 @dataclass
-class OutputDTMFUrgentFrame(DTMFFrame, SystemFrame):
+class OutputDTMFUrgentFrame(DTMFFrame, SystemFrame, OutputFrame):
     """DTMF keypress output frame for immediate sending.
 
     Parameters:
@@ -2289,16 +2440,125 @@ class STTMetadataFrame(ServiceMetadataFrame):
     ttfs_p99_latency: float
 
 
+class LLMServiceKind(Enum):
+    """The kind of an LLM service, which says how it takes part in a conversation.
+
+    The properties say what a kind implies, and code acts on those.
+
+    ``CASCADE`` is a text LLM. It answers when the user aggregator pushes the
+    ``LLMContext`` at the end of the user's turn, and reads the whole
+    conversation from it. (Example: ``OpenAILLMService``)
+
+    ``AUDIO_INPUT`` hears the user's audio itself, in place of an STT service,
+    and is otherwise a cascade LLM. Each time it runs, it reads the
+    conversation so far from the ``LLMContext`` and adds the user's current
+    turn as audio it buffered. It transcribes that turn in the same request
+    that answers it, so the transcript reaches the ``LLMContext`` after the
+    turn has ended. The ``LLMContext`` then holds every turn but the one being
+    answered, which the service holds itself. It answers in text. (Example:
+    ``NvidiaOmniLLMService`` in audio input mode)
+
+    ``REALTIME`` is a speech-to-speech service. Its provider hears the user's
+    audio, answers in audio, and keeps its own copy of the conversation, which
+    starts from the ``LLMContext``. (Example: ``OpenAIRealtimeLLMService``)
+    """
+
+    CASCADE = "cascade"
+    AUDIO_INPUT = "audio_input"
+    REALTIME = "realtime"
+
+    @property
+    def answers_user_turns_on_its_own(self) -> bool:
+        """Whether a service of this kind answers the user's spoken turns on its own.
+
+        Such a service hears the user's audio itself and starts its answer
+        from it. Other services answer a turn when the user aggregator pushes
+        the ``LLMContext`` at the turn's end.
+        """
+        return self in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
+
+    @property
+    def user_transcript_can_arrive_after_turn_end(self) -> bool:
+        """Whether the user's transcript can arrive after the user's turn has ended.
+
+        The transcript then comes from the LLM service. This is a fact of its
+        own, apart from :attr:`answers_user_turns_on_its_own`: a service can
+        answer from the audio and have the transcript complete when the turn
+        ends.
+        """
+        return self in (LLMServiceKind.AUDIO_INPUT, LLMServiceKind.REALTIME)
+
+    @property
+    def keeps_own_conversation_history(self) -> bool:
+        """Whether the provider of a service of this kind keeps its own copy of the conversation.
+
+        Such a service starts its session from the ``LLMContext`` and the
+        provider keeps the conversation from there. Other services read the
+        ``LLMContext`` each time they run.
+        """
+        return self is LLMServiceKind.REALTIME
+
+    @property
+    def answers_in_audio(self) -> bool:
+        """Whether a service of this kind answers in audio, where other services answer in text."""
+        return self is LLMServiceKind.REALTIME
+
+
 @dataclass
 class LLMServiceMetadataFrame(ServiceMetadataFrame):
     """Metadata broadcast by an LLM service at pipeline start.
 
+    An LLM service says which kind it is with ``kind``. What a kind implies
+    is in :class:`LLMServiceKind`'s properties.
+
     Parameters:
         is_realtime_service: Whether the broadcasting service is a realtime
             (speech-to-speech) LLM service.
+
+            .. deprecated:: 1.20.0
+                Use ``kind`` instead: a realtime service has
+                ``LLMServiceKind.REALTIME``. To act on one thing a kind
+                implies, read the kind's property for it, such as
+                :attr:`LLMServiceKind.keeps_own_conversation_history`. Will be
+                removed in 2.0.0.
+
+        kind: The kind of the broadcasting service.
     """
 
-    is_realtime_service: bool = False
+    # An init-only argument, so that code that copies a frame field by field,
+    # as FrameProcessor.broadcast_frame_instance() does, neither reads it nor
+    # passes it on. __getattribute__ answers a read of it from ``kind``.
+    is_realtime_service: InitVar[bool] = False
+    kind: LLMServiceKind = field(default=LLMServiceKind.CASCADE, kw_only=True)
+
+    def __post_init__(self, is_realtime_service: bool):
+        super().__post_init__()
+        if not is_realtime_service:
+            return
+        if self.kind is LLMServiceKind.AUDIO_INPUT:
+            raise ValueError(
+                "is_realtime_service=True contradicts kind=LLMServiceKind.AUDIO_INPUT: "
+                "an LLM service has one kind"
+            )
+        warn_deprecated(
+            "`LLMServiceMetadataFrame(is_realtime_service=True)` is deprecated since 1.20.0 "
+            "and will be removed in 2.0.0. Use `kind=LLMServiceKind.REALTIME` instead.",
+            # The caller of the generated __init__ that calls __post_init__.
+            stacklevel=3,
+        )
+        self.kind = LLMServiceKind.REALTIME
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "is_realtime_service":
+            warn_deprecated(
+                "`LLMServiceMetadataFrame.is_realtime_service` is deprecated since 1.20.0 "
+                "and will be removed in 2.0.0. Use `LLMServiceMetadataFrame.kind` instead. "
+                "To act on one thing a kind implies, read the kind's property for it, such "
+                "as `kind.keeps_own_conversation_history`.",
+                stacklevel=2,
+            )
+            return object.__getattribute__(self, "kind") is LLMServiceKind.REALTIME
+        return object.__getattribute__(self, name)
 
 
 @dataclass
@@ -2308,9 +2568,12 @@ class TTSMetadataFrame(ServiceMetadataFrame):
     Parameters:
         expression: The expression tags the service can perform, or None when
             it performs none. Part of expressive conversation (alpha).
+        speakers: The names of the speakers the service voices, for a service
+            that voices several, or None for a single voice.
     """
 
     expression: ExpressionCapabilities | None = None
+    speakers: list[str] | None = None
 
 
 @dataclass
@@ -2660,11 +2923,32 @@ class BotConnectedFrame(SystemFrame):
 class ClientConnectedFrame(SystemFrame):
     """Frame indicating that a client has connected to the transport.
 
-    Pushed downstream by the input transport when a client (participant)
-    connects. Used by observers to measure transport readiness timing.
+    Every transport with a remote or local user pushes it downstream from
+    its input when that user connects, alongside the transport's
+    ``on_client_connected`` event. A transport with several participants
+    pushes it for each one. Local transports push it when their input
+    starts, since the user is present from the beginning.
     """
 
     pass
+
+
+@dataclass
+class ClientDisconnectedFrame(SystemFrame):
+    """Frame indicating that a client has disconnected from the transport.
+
+    Transports that carry RTVI messages broadcast it from their input when a
+    client leaves, alongside the transport's ``on_client_disconnected``
+    event, so it reaches ``RTVIProcessor`` wherever it sits in the pipeline.
+    ``RTVIProcessor`` clears the client's negotiated protocol version on it,
+    so the next client starts from its own ``client-ready``.
+
+    Parameters:
+        client_id: The participant that left, on transports with several
+            participants. None when the transport has a single client.
+    """
+
+    client_id: str | None = None
 
 
 @dataclass
@@ -2876,6 +3160,12 @@ class FunctionCallInProgressFrame(ControlFrame):
         group_id: Identifier shared by all function calls originating from the
             same LLM response batch. Used to determine when the last call in a
             group completes so the LLM can be triggered exactly once.
+        client_function: Whether the client executes the call: the function
+            was registered with
+            :meth:`~pipecat.services.llm_service.LLMService.register_client_function`.
+            Whatever speaks the client's protocol sends the client the call's
+            name, id and arguments, and returns its answer as a
+            :class:`ClientFunctionCallResultFrame`.
     """
 
     interruptible: bool = field(default=False, init=False)
@@ -2885,6 +3175,7 @@ class FunctionCallInProgressFrame(ControlFrame):
     arguments: Any
     cancel_on_interruption: bool = False
     group_id: str | None = None
+    client_function: bool = False
 
 
 @dataclass
@@ -3086,9 +3377,13 @@ class VADParamsUpdateFrame(ControlFrame):
 
 @dataclass
 class FilterControlFrame(ControlFrame):
-    """Base control frame for audio filter operations."""
+    """Base control frame for audio filter operations.
 
-    pass
+    A filter setting holds until the next one changes it, so an interruption
+    doesn't drop the frame.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass
@@ -3129,9 +3424,13 @@ class AudioBufferStopRecordingFrame(ControlFrame):
 
 @dataclass
 class MixerControlFrame(ControlFrame):
-    """Base control frame for audio mixer operations."""
+    """Base control frame for audio mixer operations.
 
-    pass
+    The frame takes effect in order with the audio before it, and an
+    interruption doesn't drop it.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass

@@ -20,10 +20,10 @@ from pipecat.classifiers.base_classifier import (
     YesNoQuestion,
     YesNoResult,
 )
+from pipecat.classifiers.voice import classifier as voice_classifier
 from pipecat.classifiers.voice import model as voice_model
 from pipecat.classifiers.voice.classifier import PipecatVoiceClassifier
 from pipecat.classifiers.voice.model import PipecatVoiceReaderModel
-from pipecat.utils import models
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 SAMPLE_RATE = 16000
@@ -61,8 +61,15 @@ class FakeVoiceModel:
 
 @pytest.fixture(autouse=True)
 def _unshared_models(monkeypatch):
-    """Each test loads its own model."""
-    monkeypatch.setattr(models, "_models", {})
+    """Each test loads its own models, shared only within the test."""
+    loaded = {}
+
+    async def load_shared_model(key, load):
+        if key not in loaded:
+            loaded[key] = load()
+        return loaded[key]
+
+    monkeypatch.setattr(voice_classifier, "load_shared_model", load_shared_model)
 
 
 def _pcm(secs: float, *, rate: int = SAMPLE_RATE, hz: float = 220.0, offset: float = 0.0) -> bytes:
@@ -309,9 +316,15 @@ class FakeSession:
 def _model(monkeypatch, tmp_path, **config) -> tuple[PipecatVoiceReaderModel, FakeSession]:
     """A model loaded from a folder with CONFIG, changed by ``config``, and its session."""
     (tmp_path / "config.json").write_text(json.dumps({**CONFIG, **config}), encoding="utf-8")
-    monkeypatch.setattr(voice_model.ort, "InferenceSession", FakeSession)
+    sessions: list[FakeSession] = []
+
+    def session(*args, **kwargs) -> FakeSession:
+        sessions.append(FakeSession(*args, **kwargs))
+        return sessions[-1]
+
+    monkeypatch.setattr(voice_model.ort, "InferenceSession", session)
     model = PipecatVoiceReaderModel(tmp_path)
-    return model, model._session
+    return model, sessions[0]
 
 
 def test_the_model_names_each_value_by_its_output(monkeypatch, tmp_path):

@@ -1136,6 +1136,17 @@
       "location": "pipecat/frames/frames.py"
     },
     {
+      "subject": "LLMServiceMetadataFrame.is_realtime_service",
+      "module": "pipecat.frames.frames",
+      "kind": "parameter",
+      "deprecated_in": "1.20.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "kind",
+      "message": "Use ``kind`` instead: a realtime service has ``LLMServiceKind.REALTIME``. To act on one thing a kind implies, read the kind's property for it, such as :attr:`LLMServiceKind.keeps_own_conversation_history`. Will be removed in 2.0.0.",
+      "location": "pipecat/frames/frames.py"
+    },
+    {
       "subject": "ServiceUpdateSettingsFrame.settings",
       "module": "pipecat.frames.frames",
       "kind": "parameter",
@@ -3050,6 +3061,17 @@
       "location": "pipecat/services/fish/tts.py"
     },
     {
+      "subject": "CustomVocabularyItem.language",
+      "module": "pipecat.services.gladia.config",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.",
+      "location": "pipecat/services/gladia/config.py"
+    },
+    {
       "subject": "GladiaInputParams",
       "module": "pipecat.services.gladia.config",
       "kind": "class",
@@ -3058,6 +3080,39 @@
       "relation": "use_existing",
       "replacement": "GladiaSTTService.Settings",
       "message": "`GladiaInputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. Use `GladiaSTTService.Settings` instead.",
+      "location": "pipecat/services/gladia/config.py"
+    },
+    {
+      "subject": "RealtimeProcessingConfig.words_accurate_timestamps",
+      "module": "pipecat.services.gladia.config",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.",
+      "location": "pipecat/services/gladia/config.py"
+    },
+    {
+      "subject": "TranslationConfig.lipsync",
+      "module": "pipecat.services.gladia.config",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.",
+      "location": "pipecat/services/gladia/config.py"
+    },
+    {
+      "subject": "TranslationConfig.match_original_utterances",
+      "module": "pipecat.services.gladia.config",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.",
       "location": "pipecat/services/gladia/config.py"
     },
     {
@@ -3080,6 +3135,17 @@
       "relation": "use_existing",
       "replacement": "settings=GladiaSTTService.Settings(...)",
       "message": "Use ``settings=GladiaSTTService.Settings(...)`` for runtime-updatable fields and direct init parameters for encoding/bit_depth/channels. Will be removed in 2.0.0.",
+      "location": "pipecat/services/gladia/stt.py"
+    },
+    {
+      "subject": "GladiaSTTService.region",
+      "module": "pipecat.services.gladia.stt",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "url",
+      "message": "Use ``url`` instead. Will be removed in 2.0.0.",
       "location": "pipecat/services/gladia/stt.py"
     },
     {
@@ -3469,47 +3535,47 @@
     },
     {
       "subject": "GradiumTTSService.InputParams",
-      "module": "pipecat.services.gradium.tts",
+      "module": "pipecat.services.gradium.tts.single",
       "kind": "class",
       "deprecated_in": "0.0.105",
       "removed_in": "2.0.0",
       "relation": "use_existing",
       "replacement": "GradiumTTSService.Settings",
       "message": "`GradiumTTSService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. Use `GradiumTTSService.Settings` instead.",
-      "location": "pipecat/services/gradium/tts.py"
+      "location": "pipecat/services/gradium/tts/single.py"
     },
     {
       "subject": "GradiumTTSService.model",
-      "module": "pipecat.services.gradium.tts",
+      "module": "pipecat.services.gradium.tts.single",
       "kind": "parameter",
       "deprecated_in": "0.0.105",
       "removed_in": "2.0.0",
       "relation": "use_existing",
       "replacement": "settings=GradiumTTSService.Settings(model=...)",
       "message": "Use ``settings=GradiumTTSService.Settings(model=...)`` instead. Will be removed in 2.0.0.",
-      "location": "pipecat/services/gradium/tts.py"
+      "location": "pipecat/services/gradium/tts/single.py"
     },
     {
       "subject": "GradiumTTSService.params",
-      "module": "pipecat.services.gradium.tts",
+      "module": "pipecat.services.gradium.tts.single",
       "kind": "parameter",
       "deprecated_in": "0.0.105",
       "removed_in": "2.0.0",
       "relation": "use_existing",
       "replacement": "settings=GradiumTTSService.Settings(...)",
       "message": "Use ``settings=GradiumTTSService.Settings(...)`` instead. Will be removed in 2.0.0.",
-      "location": "pipecat/services/gradium/tts.py"
+      "location": "pipecat/services/gradium/tts/single.py"
     },
     {
       "subject": "GradiumTTSService.voice_id",
-      "module": "pipecat.services.gradium.tts",
+      "module": "pipecat.services.gradium.tts.single",
       "kind": "parameter",
       "deprecated_in": "0.0.105",
       "removed_in": "2.0.0",
       "relation": "use_existing",
       "replacement": "settings=GradiumTTSService.Settings(voice=...)",
       "message": "Use ``settings=GradiumTTSService.Settings(voice=...)`` instead. Will be removed in 2.0.0.",
-      "location": "pipecat/services/gradium/tts.py"
+      "location": "pipecat/services/gradium/tts/single.py"
     },
     {
       "subject": "pipecat.services.grok.llm",
@@ -5393,6 +5459,61 @@
       "location": "pipecat/transports/base_input.py"
     },
     {
+      "subject": "BaseOutputTransport.send_message",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_frame",
+      "message": "`BaseOutputTransport.send_message` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `write_frame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
+      "subject": "BaseOutputTransport.write_audio_frame",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_frame",
+      "message": "`BaseOutputTransport.write_audio_frame` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `write_frame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
+      "subject": "BaseOutputTransport.write_dtmf",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "OutputDTMFUrgentFrame",
+      "message": "`BaseOutputTransport.write_dtmf` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `OutputDTMFUrgentFrame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
+      "subject": "BaseOutputTransport.write_transport_frame",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_frame",
+      "message": "`BaseOutputTransport.write_transport_frame` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `write_frame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
+      "subject": "BaseOutputTransport.write_video_frame",
+      "module": "pipecat.transports.base_output",
+      "kind": "method",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_frame",
+      "message": "`BaseOutputTransport.write_video_frame` is deprecated since 1.19.0 and will be removed in 2.0.0. Use `write_frame` instead.",
+      "location": "pipecat/transports/base_output.py"
+    },
+    {
       "subject": "BaseTransport.capture_participant_video.framerate",
       "module": "pipecat.transports.base_transport",
       "kind": "parameter",
@@ -5401,6 +5522,17 @@
       "relation": "use_existing",
       "replacement": "on_request_only=True",
       "message": "Use ``on_request_only=True`` instead of a ``framerate`` of ``0``. Will be removed in 2.0.0.",
+      "location": "pipecat/transports/base_transport.py"
+    },
+    {
+      "subject": "TransportParams.audio_out_write_timeout_secs",
+      "module": "pipecat.transports.base_transport",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "write_timeout_secs",
+      "message": "Use ``write_timeout_secs`` instead. Will be removed in 2.0.0.",
       "location": "pipecat/transports/base_transport.py"
     },
     {
@@ -5426,6 +5558,28 @@
       "location": "pipecat/transports/moq/transport.py"
     },
     {
+      "subject": "SCREEN_VIDEO_JITTER_BUFFER_CAPACITY",
+      "module": "pipecat.transports.smallwebrtc.connection",
+      "kind": "attribute",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. aiortc's video receivers hold 512 packets. Will be removed in 2.0.0.",
+      "location": "pipecat/transports/smallwebrtc/connection.py"
+    },
+    {
+      "subject": "SmallWebRTCTrack.jitter_buffer_capacity",
+      "module": "pipecat.transports.smallwebrtc.connection",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "none",
+      "replacement": null,
+      "message": "No replacement. Will be removed in 2.0.0.",
+      "location": "pipecat/transports/smallwebrtc/connection.py"
+    },
+    {
       "subject": "SmallWebRTCTransport.capture_participant_video.participant_id",
       "module": "pipecat.transports.smallwebrtc.transport",
       "kind": "parameter",
@@ -5435,6 +5589,17 @@
       "replacement": "participant_id",
       "message": "Pass ``participant_id`` first, as on other transports. Calls without it, ``capture_participant_video(video_source=...)`` or ``capture_participant_video(\"camera\")``, keep their old meaning, passing on every frame unless ``framerate`` is given. Will be removed in 2.0.0.",
       "location": "pipecat/transports/smallwebrtc/transport.py"
+    },
+    {
+      "subject": "TavusParams.audio_out_faster_than_realtime",
+      "module": "pipecat.transports.tavus.transport",
+      "kind": "parameter",
+      "deprecated_in": "1.19.0",
+      "removed_in": "2.0.0",
+      "relation": "use_existing",
+      "replacement": "audio_out_skip_pacing",
+      "message": "Use ``audio_out_skip_pacing`` instead. Will be removed in 2.0.0.",
+      "location": "pipecat/transports/tavus/transport.py"
     },
     {
       "subject": "WebsocketServerCallbacks",

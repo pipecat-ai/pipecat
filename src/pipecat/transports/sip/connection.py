@@ -55,10 +55,12 @@ from pipecat.utils.shared import acquires, releases
 try:
     from baresip import (
         Account,
+        AudioBridged,
         AudioNotActive,
         AudioRestarted,
         BaresipError,
         Call,
+        CallFailed,
         CloseCause,
         Config,
         Event,
@@ -347,6 +349,23 @@ class _RuntimeSettings:
         return _STDLIB_LOG_LEVELS.get(self.native_log_level, logging.WARNING)
 
 
+def _failed(future: asyncio.Future) -> bool:
+    """Whether a finished future ended in an error or a cancellation."""
+    return future.done() and (future.cancelled() or future.exception() is not None)
+
+
+def _consume_exception(future: asyncio.Future):
+    """Mark a background future's error as seen; its awaiters report it."""
+    if not future.cancelled():
+        future.exception()
+
+
+def _cancel_registration(entry: tuple | None):
+    """Cancel an account's registration that nobody is left to wait for."""
+    if entry is not None and not entry[1].done():
+        entry[1].cancel()
+
+
 class _SharedRuntime:
     """The process-wide SIP stack, shared by every connection.
 
@@ -366,6 +385,7 @@ class _SharedRuntime:
         self._ua_accounts: dict = {}
         self._ua_users: dict = {}
         self._bindings: dict = {}
+        self._registrations: dict = {}
         self._pending_tasks: set = set()
 
     async def acquire(self, settings: _RuntimeSettings) -> Runtime:
@@ -418,6 +438,9 @@ class _SharedRuntime:
             self._ua_accounts.clear()
             self._ua_users.clear()
             self._bindings.clear()
+            for entry in self._registrations.values():
+                _cancel_registration(entry)
+            self._registrations.clear()
         if runtime is not None:
             await runtime.close()
 
@@ -464,13 +487,47 @@ class _SharedRuntime:
                 connections.append(connection)
             return self._uas[aor]
 
+    async def register_ua(self, aor: str, ua: UserAgent):
+        """Register an account's user agent once for all its connections.
+
+        Every register request makes the stack replace the account's
+        registration, and the replaced one is withdrawn with an
+        ``expires=0`` REGISTER for the same contact, which a registrar can
+        apply after the new binding and so remove it. The first connection
+        to need the registration sends it; the others await its outcome.
+        A failed registration is not kept, so a later connection tries
+        again.
+
+        The registration runs in its own task, so a connection cancelled
+        while it waits leaves the registration to the others. The
+        account's last connection cancels a registration still in flight
+        when it unbinds.
+
+        Args:
+            aor: The account's address-of-record.
+            ua: The account's shared user agent, from :meth:`bind_ua`.
+
+        Raises:
+            RegistrationError: The registration failed.
+        """
+        async with self._lock:
+            entry = self._registrations.get(aor)
+            if entry is None or entry[0] is not ua or _failed(entry[1]):
+                registration = asyncio.create_task(ua.register(), name=f"sip-register-{aor}")
+                registration.add_done_callback(_consume_exception)
+                self._registrations[aor] = (ua, registration)
+            else:
+                registration = entry[1]
+        await asyncio.shield(registration)
+
     async def unbind(self, aor: str, connection: "SIPConnection"):
         """Stop routing inbound calls to a connection.
 
         The account's last connection also unregisters the user agent, so
         the registrar stops forwarding calls to a bot that is gone. A
         failed or unanswered unregister is logged and otherwise ignored:
-        the binding expires at the registrar on its own.
+        the binding expires at the registrar on its own. A registration
+        still in flight is cancelled, since nobody is left to wait for it.
         """
         async with self._lock:
             connections = self._bindings.get(aor)
@@ -483,6 +540,7 @@ class _SharedRuntime:
             self._ua_users.pop(aor, None)
             ua = self._uas.pop(aor, None)
             self._ua_accounts.pop(aor, None)
+            _cancel_registration(self._registrations.pop(aor, None))
         if ua is None:
             return
         try:
@@ -528,6 +586,8 @@ class SIPConnection(BaseObject):
       ``sipTo``, ``displayName``, ``sipHeaders``).
     - call_progress: the outbound call is ringing or in early dialog;
       receives a payload dict.
+    - call_answered: the far end answered an outbound call, whether or not
+      audio flows yet; receives a payload dict.
     - call_established: media is up — the call is answered and audio RTP
       flows (not merely the SIP handshake); receives a payload dict.
     - call_closed: the call ended; receives a payload dict with ``reason``
@@ -894,6 +954,7 @@ class SIPConnection(BaseObject):
         self._register_event_handler("remote_hold")
         self._register_event_handler("renegotiated")
         self._register_event_handler("call_progress")
+        self._register_event_handler("call_answered")
         self._register_event_handler("call_established")
         self._register_event_handler("call_closed")
         self._register_event_handler("call_failed")
@@ -986,7 +1047,7 @@ class SIPConnection(BaseObject):
         self._ua = ua
         try:
             if self._account.reg_interval != 0:
-                await ua.register()
+                await _SHARED.register_ua(self.aor, ua)
                 await self._call_event_handler("registered", self.aor)
         except BaseException:
             await _SHARED.unbind(self.aor, self)
@@ -1025,12 +1086,18 @@ class SIPConnection(BaseObject):
         self._ua = None
         await self._call_event_handler("disconnected")
 
-    async def dial(self, uri: str, headers: dict | None = None, video: bool | str = False) -> str:
+    async def dial(
+        self,
+        uri: str,
+        headers: dict | None = None,
+        video: bool | str = False,
+        display_name: str | None = None,
+    ) -> str:
         """Start an outbound call.
 
         Returns as soon as the INVITE is on its way; the outcome arrives
-        as events — ``call_progress``, then ``call_established``, or
-        ``call_failed``.
+        as events — ``call_progress``, then ``call_answered`` and
+        ``call_established``, or ``call_failed``.
 
         Args:
             uri: The SIP URI to call.
@@ -1041,12 +1108,18 @@ class SIPConnection(BaseObject):
                 activating it, so :meth:`set_video_direction` can bring
                 video up mid-call. ``False`` dials with no video stream
                 at all (it can never be added later).
+            display_name: The name the far end sees beside this side's
+                address, for this call. The address stays the
+                account's. None sends the account's own name, if any.
 
         Returns:
             The new call's session id.
 
         Raises:
             RuntimeError: Not connected, or a call is already active.
+            ValueError: A display name the binding refuses: empty, longer
+                than 70 UTF-16 units, or holding a double quote, a
+                backslash or a control character.
         """
         if not self._connected or self._ua is None:
             raise RuntimeError("SIPConnection is not connected")
@@ -1054,7 +1127,8 @@ class SIPConnection(BaseObject):
             raise RuntimeError("SIPConnection already has an active call")
         self._dialing = True
         try:
-            call = await self._ua.dial(uri, headers=headers, video=video)
+            extra = {} if display_name is None else {"display_name": display_name}
+            call = await self._ua.dial(uri, headers=headers, video=video, **extra)
             self._attach_call(call, incoming=False)
         finally:
             self._dialing = False
@@ -1237,6 +1311,45 @@ class SIPConnection(BaseObject):
             raise RuntimeError("consult SIPConnection has no active call")
         await call.attended_transfer(consult_call)
 
+    async def bridge(self, other: "SIPConnection"):
+        """Connect this connection's call to another connection's call.
+
+        Each far end then hears the other, whatever codecs, sample rates
+        and encryption the two calls use. The audio is carried inside the
+        SIP stack: while the calls are bridged :meth:`read_audio` returns
+        nothing and :meth:`write_audio` accepts nothing, on both
+        connections. DTMF digits are not carried.
+
+        The bridge ends with :meth:`unbridge`, or by itself when either
+        call closes; the other call stays up.
+
+        Args:
+            other: The connection holding the other call. Both calls must
+                be established.
+
+        Raises:
+            RuntimeError: A connection has no active call.
+            BridgeError: The binding refused: a call is not established,
+                is bridged already, or the two calls' sample rates cannot
+                be converted.
+        """
+        call = self._require_call()
+        other_call = other._call
+        if other_call is None:
+            raise RuntimeError("the other SIPConnection has no active call")
+        await call.bridge(other_call)
+
+    async def unbridge(self):
+        """End the bridge the active call is in; nothing happens without one."""
+        call = self._call
+        if call is not None:
+            await call.unbridge()
+
+    @property
+    def bridged(self) -> bool:
+        """Whether the active call is bridged to another call (:meth:`bridge`)."""
+        return self._call is not None and self._call.bridged_with is not None
+
     @staticmethod
     def _default_registrar(
         domain: str, transport: str, reg_interval: int, extra_params: tuple | None
@@ -1318,8 +1431,8 @@ class SIPConnection(BaseObject):
         ``len(pcm)`` when the transmit buffer is full, in which case the
         remainder was not taken and should be offered again once the
         transmit clock drains the buffer. Returns 0 with no call,
-        transmit not up, or a renegotiation in progress (which also
-        fires ``media_restarted``).
+        transmit not up, the call bridged to another (:meth:`bridge`), or
+        a renegotiation in progress (which also fires ``media_restarted``).
         """
         call = self._call
         if call is None:
@@ -1329,7 +1442,7 @@ class SIPConnection(BaseObject):
         except AudioRestarted:
             self._emit_media_restarted("audio")
             return 0
-        except AudioNotActive:
+        except (AudioNotActive, AudioBridged):
             return 0
 
     def flush_tx(self):
@@ -1346,7 +1459,7 @@ class SIPConnection(BaseObject):
             call.audio.flush_tx()
         except AudioRestarted:
             self._emit_media_restarted("audio")
-        except AudioNotActive:
+        except (AudioNotActive, AudioBridged):
             pass
 
     async def set_video_direction(self, direction: str):
@@ -1459,6 +1572,15 @@ class SIPConnection(BaseObject):
             return None
         return "in" if self._call_incoming else "out"
 
+    def call_data(self) -> dict:
+        """What the active call's events report about it.
+
+        The payload of ``call_established``, with ``established`` added:
+        ``sessionId``, ``sipCallId``, ``direction`` and the parties.
+        ``sessionId`` is None without a call.
+        """
+        return self._call_payload(established=self._call_established)
+
     def _call_payload(self, **extra) -> dict:
         call = self._call
         payload: dict = {"sessionId": str(call.handle) if call else None}
@@ -1544,6 +1666,7 @@ class SIPConnection(BaseObject):
             # answer() instead — CALL_ANSWERED is the outbound analog.
             logger.debug("SIP: call answered (CALL_ANSWERED)")
             self._answered = True
+            self._emit("call_answered", self._call_payload())
             self._maybe_emit_connected()
         elif event.event is Event.CALL_RTPESTAB:
             # RTP established, fired once per stream with the media name — a
@@ -1567,6 +1690,14 @@ class SIPConnection(BaseObject):
             # answer fire this too and are not "updates".
             if self._call_established:
                 self._emit("renegotiated", self._call_payload(sdp=event.text or ""))
+        elif event.event is Event.CALL_TRANSFER:
+            # The far end asks this call to move elsewhere (a REFER). A
+            # bridged call has another party on it, who would be left
+            # behind, so the request is refused.
+            if call.bridged_with is not None:
+                task = asyncio.create_task(self._refuse_transfer_request(call))
+                self._emit_tasks.add(task)
+                task.add_done_callback(self._emit_tasks.discard)
         elif event.event is Event.CALL_CLOSED:
             self._final_stats = call.final_stats
             reason = event.text or ""
@@ -1611,14 +1742,21 @@ class SIPConnection(BaseObject):
         except BaresipError as e:
             if self._hangup_requested:
                 return
-            await self._call_event_handler(
-                "call_failed",
-                {
-                    "sessionId": str(call.handle),
-                    "error": type(e).__name__,
-                    "message": str(e),
-                },
-            )
+            failed: dict = {
+                "sessionId": str(call.handle),
+                "error": type(e).__name__,
+                "message": str(e),
+            }
+            if isinstance(e, CallFailed) and e.status is not None:
+                failed["sipStatusCode"] = e.status
+                failed["sipReasonPhrase"] = e.reason
+            await self._call_event_handler("call_failed", failed)
+
+    async def _refuse_transfer_request(self, call: Call):
+        try:
+            await call.reject_transfer(603)
+        except BaresipError as e:
+            logger.debug(f"SIP: refusing a transfer request on a bridged call: {e}")
 
     def _emit_media_restarted(self, kind: str):
         self._emit("media_restarted", kind)
