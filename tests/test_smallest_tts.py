@@ -222,6 +222,22 @@ async def test_complete_backoff_is_sent_when_set(smallest):
 
 
 @pytest.mark.asyncio
+async def test_pronunciation_dicts_are_omitted_by_default(smallest):
+    """No dictionary is applied unless the IDs are set."""
+    assert "pronunciation_dicts" not in await _first_text_message(smallest)
+
+
+@pytest.mark.asyncio
+async def test_pronunciation_dicts_are_sent_when_set(smallest):
+    message = await _first_text_message(
+        smallest,
+        settings=SmallestTTSService.Settings(pronunciation_dicts=["dict-1", "dict-2"]),
+    )
+
+    assert message["pronunciation_dicts"] == ["dict-1", "dict-2"]
+
+
+@pytest.mark.asyncio
 async def test_word_timestamps_offset_across_requests(smallest):
     """Later requests in a turn are shifted onto the turn's playback timeline.
 

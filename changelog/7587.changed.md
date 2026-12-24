@@ -1,0 +1,1 @@
+- `OpenAIImageGenService` now defaults to `gpt-image-2.6-flare`, the model OpenAI's Images API reference tells callers to use for quick iterations and names as the replacement for every image model it has scheduled for shutdown.

@@ -81,6 +81,13 @@ def create_stt(name: str) -> STTService:
                 show_speaker_label=True, speaker_format=SPEAKER_FORMAT
             ),
         )
+    if name == "inworld":
+        from pipecat.services.inworld.stt import InworldSTTService
+
+        return InworldSTTService(
+            api_key=os.environ["INWORLD_API_KEY"],
+            settings=InworldSTTService.Settings(diarize=True, speaker_format=SPEAKER_FORMAT),
+        )
     if name == "meta":
         from pipecat.services.meta.stt import MetaSTTService
 

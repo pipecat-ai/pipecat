@@ -34,6 +34,7 @@ from pydantic import BaseModel, ConfigDict, model_validator
 from pipecat.frames.frames import (
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
@@ -2503,6 +2504,8 @@ class MOQTransport(BaseTransport):
 
     async def _on_client_disconnected(self):
         """Handle the peer's broadcast going away."""
+        if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame)
         await self._call_event_handler("on_client_disconnected", {"id": self._params.peer_id})
 
     async def _on_track_subscribed(self, track: MOQTrack):

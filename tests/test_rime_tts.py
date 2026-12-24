@@ -26,6 +26,7 @@ from pipecat.services.rime.tts import (
     RimeNonJsonTTSService,
     RimeTTSService,
 )
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
@@ -276,3 +277,25 @@ async def test_spell_tag_aggregator_keeps_the_settings_language(monkeypatch):
         texts = [msg["text"] for msg in await connection.wait_for_texts(2)]
 
     assert texts[0].strip() == "Voir p. ex. ceci."
+
+
+@pytest.mark.asyncio
+async def test_http_default_language_is_sent_as_rime_code_and_read_by_text_transforms():
+    languages = []
+
+    async def record(text, text_type, language):
+        languages.append(language)
+        return text
+
+    session = _CapturingSession()
+    service = RimeHttpTTSService(
+        api_key="test-api-key",
+        aiohttp_session=session,
+        sample_rate=24000,
+        text_transforms=[("*", record)],
+    )
+
+    await run_test(service, frames_to_send=[TTSSpeakFrame("Hello"), SleepFrame(sleep=0.2)])
+
+    assert session.payload["lang"] == "eng"
+    assert languages == [Language.EN]

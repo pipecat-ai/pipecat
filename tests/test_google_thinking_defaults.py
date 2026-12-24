@@ -134,6 +134,13 @@ async def test_gemini_4_models_use_the_lowest_level_they_accept(model):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gemini-helium", "gemini-4-helium"])
+async def test_helium_uses_the_minimal_level(model):
+    """Helium accepts minimal, where the other Gemini 4 models stop at low."""
+    assert await _applied_thinking_config(model) == ThinkingConfig(thinking_level="minimal")
+
+
+@pytest.mark.asyncio
 async def test_every_id_form_of_a_listed_model_is_recognized():
     """Resource paths and version suffixes name the same model."""
     assert await _applied_thinking_config("models/gemini-3.6-flash") == ThinkingConfig(
@@ -312,6 +319,21 @@ def test_thinking_budget_on_a_gemini_4_model_warns():
             api_key="test-key",
             settings=GoogleLLMService.Settings(
                 model="gemini-4-argon",
+                thinking=GoogleLLMService.ThinkingConfig(thinking_budget=0),
+            ),
+        )
+    )
+
+    assert "thinking_budget" in output
+
+
+def test_thinking_budget_on_helium_warns():
+    """Helium takes a level, under a name that carries no family prefix."""
+    output = _warnings_from(
+        lambda: GoogleLLMService(
+            api_key="test-key",
+            settings=GoogleLLMService.Settings(
+                model="gemini-helium",
                 thinking=GoogleLLMService.ThinkingConfig(thinking_budget=0),
             ),
         )

@@ -213,8 +213,8 @@ class DeepgramTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Disconnect from Deepgram WebSocket and clean up tasks."""
@@ -390,10 +390,6 @@ class DeepgramTTSService(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech, plus start/stop frames.
         """
         try:
-            # Reconnect if the websocket is closed
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             # Send text message to Deepgram
             # Note: We don't send Flush here - that should only be sent when the
             # LLM finishes a complete response via flush_audio()

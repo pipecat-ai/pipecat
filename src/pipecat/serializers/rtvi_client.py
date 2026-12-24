@@ -106,7 +106,8 @@ class RTVIClientSerializer(FrameSerializer):
         """
         try:
             message = json.loads(data)
-        except (json.JSONDecodeError, TypeError) as e:
+        # ValueError also covers bytes that aren't UTF-8 (UnicodeDecodeError).
+        except (ValueError, TypeError) as e:
             logger.warning(f"RTVIClientSerializer: dropping non-JSON message: {e}")
             return []
 

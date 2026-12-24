@@ -334,7 +334,8 @@ class ElevenLabsDialogueTTSService(ElevenLabsTTSBase):
         return url
 
     async def _on_websocket_connected(self):
-        # run_tts can reconnect in place, bypassing the disconnect that clears this.
+        # Getting ready to speak can reconnect in place, bypassing the disconnect
+        # that clears this.
         self._clear_connection_state()
         await self._register_keepalive_context()
 
