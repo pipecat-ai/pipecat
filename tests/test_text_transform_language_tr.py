@@ -43,6 +43,15 @@ CASES = {
         (TR, "2026'da", "2 0 2 6'da"),
     ],
     "expand_percentages": [
+        (TR, "%1000 artış", "yüzde bin artış"),
+        (TR, "%12.5 faiz", "%12.5 faiz"),
+        (TR, "%2.5-3.5 arası", "%2.5 ile %3.5 arası"),
+        (TR, "2.5-3.5% faiz", "2.5 ila 3.5% faiz"),
+        (TR, "%5-%10 indirim", "yüzde beş ila on indirim"),
+        (TR, "İndirim %5-10. Sonra", "İndirim yüzde beş ila on. Sonra"),
+        (TR, "Yıllık -%5 düşüş", "Yıllık eksi yüzde beş düşüş"),
+        (TR, "-%5-10 arası", "eksi yüzde beş ile on arası"),
+        (TR, "-%12.5 faiz", "-%12.5 faiz"),
         (TR, "%18 KDV", "yüzde on sekiz KDV"),
         (TR, "%50 indirim var.", "yüzde elli indirim var."),
         (TR, "%20'si", "yüzde yirmisi"),
@@ -57,6 +66,7 @@ CASES = {
         (TR, "%1,10", "yüzde bir virgül bir sıfır"),
     ],
     "expand_currency": [
+        (TR, "2.50-3.50 TL", "2.50 ila üç Türk lirası elli kuruş"),
         (TR, "Bakiye 2.500 TL.", "Bakiye iki bin beş yüz Türk lirası."),
         (
             TR,
