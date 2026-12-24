@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Image encoding helpers."""
+"""Image encoding and decoding helpers."""
 
 import asyncio
 import io
@@ -38,3 +38,28 @@ async def encode_image(
         return buffer.getvalue()
 
     return await asyncio.to_thread(encode), "image/jpeg"
+
+
+async def decode_image(
+    data: bytes, format: str | None = None
+) -> tuple[bytes, tuple[int, int], str]:
+    """Decode an encoded image, such as a PNG or a JPEG, into raw pixels.
+
+    Decoding runs in a thread, since a large image takes long enough to stall
+    audio on the event loop.
+
+    Args:
+        data: The encoded image.
+        format: The pixel format to convert to, such as ``"RGB"``. The image
+            keeps its own format when not given.
+
+    Returns:
+        The pixels, the image's width and height, and their pixel format.
+    """
+
+    def decode() -> tuple[bytes, tuple[int, int], str]:
+        with Image.open(io.BytesIO(data)) as image:
+            converted = image.convert(format) if format else image
+            return converted.tobytes(), converted.size, converted.mode
+
+    return await asyncio.to_thread(decode)
