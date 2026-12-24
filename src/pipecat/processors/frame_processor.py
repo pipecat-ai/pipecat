@@ -867,6 +867,7 @@ class FrameProcessor(BaseObject):
             await self.__start(frame)
         elif isinstance(frame, InterruptionFrame):
             await self._start_interruption()
+            await self.cancel_ttfb_metrics()
             await self.stop_all_metrics()
         elif isinstance(frame, CancelFrame):
             await self.__cancel(frame)
@@ -1049,6 +1050,7 @@ class FrameProcessor(BaseObject):
         """Broadcast an `InterruptionFrame` both upstream and downstream."""
         logger.debug(f"{self}: broadcasting interruption")
         self.__reset_process_task()
+        await self.cancel_ttfb_metrics()
         await self.stop_all_metrics()
         await self.broadcast_frame(InterruptionFrame)
 
