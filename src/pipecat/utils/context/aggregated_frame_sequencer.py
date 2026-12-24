@@ -22,6 +22,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
 from pipecat.utils.string import match_endofsentence
+from pipecat.utils.text.alnum_utils import alnum_only
 from pipecat.utils.text.markup_utils import strip_complete_markup
 from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
 
@@ -697,19 +698,26 @@ class AggregatedFrameSequencer:
                     strip = not slot.includes_inter_frame_spaces
                     remaining_text = slot.tracker.get_remaining_tts_text(strip=strip).rstrip()
                     raw_remaining = slot.tracker.get_remaining_llm_text(strip=strip)
+                    # Read before the check below, which also sets None when it rejects.
+                    nothing_to_record = raw_remaining is None
                     if raw_remaining is not None:
                         raw_remaining = raw_remaining.rstrip()
                     if not remaining_text.strip():
                         remaining_text = ""
-                    # The words left, not the markup the service was sent for its
-                    # tags, are what the LLM's text has to hold, read without its
-                    # own tags.
-                    remaining_words = " ".join(strip_complete_markup(remaining_text).split())
+                    # The LLM's text must hold what the client was shown, which a
+                    # transform does not reword, or else the TTS text left to say,
+                    # which is recorded in its place. Letters and digits only: the
+                    # LLM's text carries its own delimiters and spacing.
+                    user_facing_remaining = slot.tracker.get_remaining_user_facing_text()
                     llm_words = raw_remaining or ""
                     if self.llm_markup:
                         llm_words = self.llm_markup.sub("", llm_words)
-                    llm_words = " ".join(llm_words.split())
-                    if raw_remaining and remaining_words and remaining_words not in llm_words:
+                    llm_words = alnum_only(llm_words)
+                    if (
+                        raw_remaining
+                        and alnum_only(user_facing_remaining) not in llm_words
+                        and alnum_only(remaining_text) not in llm_words
+                    ):
                         logger.warning(
                             f"{self._name} force-complete: raw_remaining {repr(raw_remaining)} "
                             f"does not contain remaining_text {repr(remaining_text)}, discarding"
@@ -736,6 +744,7 @@ class AggregatedFrameSequencer:
                                 slot.context_id,
                                 segment_id=slot.frame.id,
                                 raw_text=raw_remaining,
+                                suppress_in_context=nothing_to_record,
                                 includes_inter_frame_spaces=slot.includes_inter_frame_spaces,
                                 speaker=slot.frame.speaker,
                             )

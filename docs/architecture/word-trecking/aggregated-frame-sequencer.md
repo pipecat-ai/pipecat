@@ -52,7 +52,7 @@ Two flags control whether a word is recorded at all:
 | Flag | Set when | Effect |
 | --- | --- | --- |
 | `append_to_context` | Per context, at registration | Whole context excluded from the transcript |
-| `suppress_in_context` | Tracker is mid-transformed-segment | This word excluded; only the completing word carries the original span |
+| `suppress_in_context` | Tracker is mid-transformed-segment in a frame not ended early, or none of the LLM's text is left for the word to record | This word excluded; only the word completing the segment, or ending the frame early, carries the original span |
 
 That second one is why `forty-two`, `dollars`, `and` and `fifty` never reach the context —
 only `cents` does, carrying `raw_text='$42.50'`.
@@ -83,9 +83,10 @@ and the example used throughout, but nothing here is UI- or RTVI-specific; see
 is covered in [RTVI integration](./rtvi-integration.md).
 
 A progress frame accompanies a word frame whenever the word was matched to a real slot and
-`suppress_in_context()` is False. Two cases produce a word frame alone: a word held
-mid-transform (no meaningful position to report yet), and a word emitted beside the queue
-because no slot is active at all (no segment to report progress against).
+`suppress_in_context()` is False. Three cases in `process_word` produce a word frame alone:
+a word held mid-transform (no meaningful position to report yet), a word with none of the
+LLM's text left to record, and a word emitted beside the queue because no slot is active at
+all (no segment to report progress against).
 
 ---
 
