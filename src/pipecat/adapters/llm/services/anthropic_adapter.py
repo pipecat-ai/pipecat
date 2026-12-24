@@ -379,7 +379,7 @@ class AnthropicLLMAdapter(BaseLLMAdapter[AnthropicLLMInvocationParams]):
             ret = {"role": "assistant", "content": []}
             for tool_call in tc:
                 function = tool_call["function"]
-                arguments = json.loads(function["arguments"])
+                arguments = json.loads(function["arguments"] or "{}")
                 new_tool_use = {
                     "type": "tool_use",
                     "id": tool_call["id"],
