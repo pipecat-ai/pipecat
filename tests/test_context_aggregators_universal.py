@@ -96,7 +96,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.turns.empty_user_turn import DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT
-from pipecat.turns.types import UserTurnResumedParams
 from pipecat.turns.user_mute import (
     FirstSpeechUserMuteStrategy,
     FunctionCallUserMuteStrategy,
@@ -208,104 +207,73 @@ async def _run_user_turns(
 
 
 class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
-    async def _push_interrupted_mid_commit(self, interruption_phase: str):
-        """Push a transcript while the user resumes during the given phase."""
-        context = LLMContext()
-        aggregator = LLMUserAggregator(context)
-        await aggregator._handle_transcription(
-            TranscriptionFrame(text="Book a table", user_id="", timestamp="now")
+    async def _resume_while_the_turn_is_written(self, *after: Frame) -> list[Frame]:
+        """Have the user speak again while the turn's words are being written.
+
+        The aggregator awaits ``on_before_push_frame`` while it broadcasts the
+        user turn. The handler starts the user speaking again there, so the
+        speech lands after inference was triggered but before it runs.
+        """
+        user_aggregator = LLMUserAggregator(
+            LLMContext(),
+            params=LLMUserAggregatorParams(
+                user_turn_strategies=FilterIncompleteUserTurnStrategies(
+                    stop=[
+                        SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+                    ]
+                ),
+            ),
         )
-        broadcast_frames: list[type[Frame]] = []
-        interruptions = 0
-        llm_runs = 0
-        original_reset = aggregator.reset
+        resumed = False
 
-        async def interrupt_turn():
-            # The user resumes once, during the first push only.
-            nonlocal interruptions
-            if interruptions:
-                return
-            interruptions += 1
-            await aggregator._on_user_turn_resumed(
-                None,
-                UserTurnResumedParams(enable_interruptions=True, inference_triggered=True),
-            )
+        @user_aggregator.event_handler("on_before_push_frame")
+        async def on_before_push_frame(processor, frame):
+            nonlocal resumed
+            if isinstance(frame, LLMContextUserTurnFrame) and not resumed:
+                resumed = True
+                await user_aggregator.queue_frame(VADUserStartedSpeakingFrame())
+                await asyncio.sleep(0.05)
 
-        async def no_broadcast_interruption():
-            pass
+        down, _ = await run_test(
+            user_aggregator,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(),
+                _transcription("Book a table"),
+                SleepFrame(),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+                *after,
+            ],
+        )
+        self.assertTrue(resumed)
+        return down
 
-        async def reset():
-            await original_reset()
-            if interruption_phase == "reset":
-                await interrupt_turn()
+    async def test_speech_while_the_turn_is_written_defers_its_answer(self):
+        """The words are kept, and the answer runs once, with the words that follow."""
+        down = await self._resume_while_the_turn_is_written(
+            _transcription("for two"),
+            SleepFrame(),
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+        )
 
-        async def broadcast_frame(frame_cls: type[Frame], **kwargs):
-            broadcast_frames.append(frame_cls)
-            if interruption_phase == "broadcast" and frame_cls is LLMContextUserTurnFrame:
-                await interrupt_turn()
+        answers = [f for f in down if isinstance(f, LLMContextFrame)]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(
+            [m["content"] for m in answers[0].context.messages if m["role"] == "user"],
+            ["Book a table", "for two"],
+        )
 
-        async def run_llm():
-            nonlocal llm_runs
-            llm_runs += 1
-            aggregator._user_turn_answer_pending = False
+    async def test_speech_without_words_while_the_turn_is_written_answers_it(self):
+        """With nothing new, the deferred answer runs on the words already written."""
+        down = await self._resume_while_the_turn_is_written(
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+        )
 
-        aggregator.reset = reset
-        aggregator.broadcast_frame = broadcast_frame
-        aggregator.broadcast_interruption = no_broadcast_interruption
-        aggregator._run_llm = run_llm
-
-        result = await aggregator._push_aggregation()
-        return aggregator, context, result, interruptions, lambda: llm_runs
-
-    async def test_push_aggregation_skips_stale_inference_but_keeps_words(self):
-        for interruption_phase in ("reset", "broadcast"):
-            with self.subTest(interruption_phase=interruption_phase):
-                (
-                    aggregator,
-                    context,
-                    result,
-                    interruptions,
-                    llm_runs,
-                ) = await self._push_interrupted_mid_commit(interruption_phase)
-
-                self.assertEqual(interruptions, 1)
-                # The words stay in the context and the transcript...
-                self.assertEqual(result, "Book a table")
-                self.assertEqual(context.messages, [{"role": "user", "content": "Book a table"}])
-                # ...but no answer starts for the superseded segment.
-                self.assertEqual(llm_runs(), 0)
-
-                # When the user adds words, the next push answers both segments.
-                await aggregator._handle_transcription(
-                    TranscriptionFrame(text="for two", user_id="", timestamp="now")
-                )
-                self.assertEqual(await aggregator._push_aggregation(), "for two")
-                self.assertEqual(
-                    [m["content"] for m in context.messages], ["Book a table", "for two"]
-                )
-                self.assertEqual(llm_runs(), 1)
-
-    async def test_push_aggregation_answers_pending_words_when_nothing_follows(self):
-        aggregator, context, _, _, llm_runs = await self._push_interrupted_mid_commit("broadcast")
-        self.assertEqual(llm_runs(), 0)
-
-        # The resumed turn ends without new words: answer the words already
-        # written instead of asking the user to repeat them.
-        self.assertEqual(await aggregator._push_aggregation(), "")
-        self.assertEqual(llm_runs(), 1)
-        self.assertEqual(context.messages, [{"role": "user", "content": "Book a table"}])
-
-    async def test_push_aggregation_without_interruption_runs_llm_once(self):
-        (
-            aggregator,
-            context,
-            result,
-            interruptions,
-            llm_runs,
-        ) = await self._push_interrupted_mid_commit("none")
-        self.assertEqual(interruptions, 0)
-        self.assertEqual(result, "Book a table")
-        self.assertEqual(llm_runs(), 1)
+        answers = [f for f in down if isinstance(f, LLMContextFrame)]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(answers[0].context.messages, [{"role": "user", "content": "Book a table"}])
 
     async def test_llm_run(self):
         context = LLMContext()
