@@ -378,9 +378,9 @@ class FishAudioTTSService(WebsocketTTSService):
 
         # Fish Audio's finish message ends each audio context, so this only ends
         # the one of a session that stalls. It is longer than the default because
-        # with latency="normal" a long sentence can take over 3 seconds to
-        # synthesize.
-        kwargs.setdefault("stop_frame_timeout_s", 10.0)
+        # the first audio can take over 10 seconds, and audio that arrives after
+        # the timeout is dropped.
+        kwargs.setdefault("stop_frame_timeout_s", 15.0)
 
         super().__init__(
             push_text_frames=False,
