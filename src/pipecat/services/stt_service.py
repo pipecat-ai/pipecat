@@ -211,6 +211,7 @@ class STTService(AIService):
         self._init_sample_rate = sample_rate
         self._sample_rate = 0
         self._send_resampler = create_stream_resampler()
+        self._send_resampler_rates: tuple[int, int] | None = None
 
         self._muted: bool = False
         self._user_id: str = ""
@@ -340,9 +341,22 @@ class STTService(AIService):
 
     async def _resample_audio_frame(self, frame: InputAudioRawFrame) -> bytes:
         """Return the frame's audio at the send sample rate."""
-        return await self._send_resampler.resample(
-            frame.audio, frame.sample_rate, self.send_sample_rate
-        )
+        send_rate = self.send_sample_rate
+        rates = (frame.sample_rate, send_rate)
+        tail = b""
+        if self._send_resampler_rates is not None and self._send_resampler_rates != rates:
+            # Delayed samples precede the new audio, even when it arrives at
+            # the native rate. Only combine samples at the same send rate.
+            if self._send_resampler_rates[1] == send_rate:
+                tail = await self._send_resampler.flush()
+            self._send_resampler = create_stream_resampler()
+            self._send_resampler_rates = None
+
+        if frame.sample_rate == send_rate:
+            return tail + frame.audio
+
+        self._send_resampler_rates = rates
+        return tail + await self._send_resampler.resample(frame.audio, frame.sample_rate, send_rate)
 
     def _record_stt_audio_usage(self, audio: bytes | bytearray):
         """Accumulate client-measured audio seconds for usage metrics.
