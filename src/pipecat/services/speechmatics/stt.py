@@ -203,6 +203,8 @@ class SpeechmaticsSTTSettings(STTSettings):
     See ``SpeechmaticsSTTService.InputParams`` for detailed descriptions of each field.
 
     Parameters:
+        language: Language code for transcription. ``None`` transcribes any language on
+            ``linden-2`` and falls back to English on other models.
         domain: Domain for Speechmatics API.
         turn_detection_mode: Endpoint handling mode.
         speaker_format: Optional format string for diarized transcripts. Use ``{speaker}`` for the
@@ -326,9 +328,7 @@ class SpeechmaticsSTTService(STTService):
         Parameters:
             domain: Domain for Speechmatics API. Defaults to None.
 
-            language: Language code for transcription. Defaults to `Language.EN`. ``None``
-                transcribes any language on ``linden-2`` and falls back to English on
-                other models.
+            language: Language code for transcription. Defaults to `Language.EN`.
 
             turn_detection_mode: How turns are closed. `TurnDetectionMode.EXTERNAL`
                 closes a turn when a `VADUserStoppedSpeakingFrame` arrives (e.g. from
