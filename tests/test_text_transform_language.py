@@ -373,7 +373,7 @@ _PIECES = [
     " mil", "k", "bn", " km", "km", " mi", " kg", "°C", " °F", "/h", " mph", "05/10/2023",
     "2023-05-10", "01/01/2000", "ana@x.es", "14:30", "9.05", "3rd", "º", ".ª", "3. ",
     " kerta", "XIV.", "'ssa", "’lla", "%18", " EUR", "05.03.2026", "13:00-17:00", "%5-10",
-    " välillä", " - ",
+    " välillä", " - ", "1h", " 30m", " 30s",
 ]  # fmt: skip
 
 
@@ -675,6 +675,8 @@ def marked():
         (expand_units, "5 mn, 5 km/mn", "<5> <mins>, <5> <kms> <per> <min>"),
         (expand_units, "5V, 5 V ja 5 kWh", "<5> <vs>, <5> <vs> ja <5> <kwhs>"),
         (expand_units, "5 v, 5 m ja 5m", "5 v, 5 m ja <5> <ms>"),
+        # A duration is read only by a language that names hours, minutes and seconds.
+        (expand_units, "1h 30m", "1h <30> <ms>"),
         (
             expand_units,
             "5-10 V, -5 V ja 5 Volvoa",

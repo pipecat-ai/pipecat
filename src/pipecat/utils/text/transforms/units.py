@@ -98,6 +98,14 @@ _PER_UNITS = {
 # (SpokenLanguage.spaced_units).
 _AMBIGUOUS_UNITS = {"in": ("in",), "m": ("m",), "g": ("g",), "l": ("l", "L"), "v": ("V",)}
 
+# A duration: "1h 30m", "1hr 30m 10s", "45m 30s". Its minutes and seconds are below 60, so
+# "100m 12s" and "1 hour 500m" keep their meters.
+_DURATION = re.compile(
+    rf"(?<![\w.,])(?:(\d+(?:[.,]\d+)*)\s*(?:h|(?i:hrs?|hours?)){SPACES}*)?"
+    rf"([0-5]?\d)\s*(?:m|mins?)"
+    rf"(?:{SPACES}*([0-5]?\d(?:[.,]\d+)?)\s*(?:s|secs?))?\b"
+)
+
 
 def _degree_tail(scale: str) -> str:
     """Build the regex for a degree sign and its optional scale letter."""
@@ -292,6 +300,20 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         word = spoken.range_word(word_after(match.string, match.end(4)))
         return f"{first_minus}{first} {word} {second_minus}"
 
+    def _replace_duration(match: re.Match) -> str:
+        hours, minutes, seconds = match.groups()
+        if not (hours or seconds) or patterns.rate.match(match.string, match.start(2)):
+            # "45m" on its own is meters, and so is the "m" of a rate ("1h 5m/s").
+            return match.group(0)
+        if not is_sure_at(spoken, TransformCategory.UNITS, match.string, *match.span()):
+            return match.group(0)
+        # The patterns below read these abbreviations, which only stand for time.
+        parts = ((hours, "hr"), (minutes, "min"), (seconds, "sec"))
+        return " ".join(f"{number} {unit}" for number, unit in parts if number)
+
+    # Durations are read only by a language that names hours, minutes and seconds.
+    if RATE_UNITS <= set(names):
+        text = _DURATION.sub(_replace_duration, text)
     text = patterns.missing_zero.sub("0", text)
     text = patterns.range.sub(_replace_range, text)
     text = say_minus(patterns.negative, text, spoken.minus)
@@ -309,6 +331,8 @@ async def expand_units(
     A quantity of exactly one takes the singular form of the unit. The number is
     kept as written unless the language spells it: Spanish spells a whole number in
     agreement with the unit (``"1 mi"`` is ``"una milla"``) and keeps a decimal.
+
+    ``m`` is minutes in a duration (``"1h 30m"``, ``"5m 30s"``) and meters anywhere else.
 
     Args:
         text: Input text possibly containing unit expressions.
@@ -329,6 +353,9 @@ async def expand_units(
 
         result = await expand_units("Only 1km left", "*")
         # "Only 1 kilometer left"
+
+        result = await expand_units("It takes 1h 30m", "*")
+        # "It takes 1 hour 30 minutes"
 
         result = await expand_units("Faltan 2,5 km", "*", Language.ES)
         # "Faltan 2,5 kilómetros"

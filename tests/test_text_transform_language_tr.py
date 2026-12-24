@@ -132,6 +132,11 @@ CASES = {
         (TR, "25 °C", "yirmi beş derece Santigrat"),
         (TR, "2,5 km", "iki virgül beş kilometre"),
         (TR, "5 dk ve 30 sn", "beş dakika ve otuz saniye"),
+        # "m" is minutes in a duration.
+        (TR, "1h 30m", "bir saat otuz dakika"),
+        (TR, "1h 30m'de", "bir saat otuz dakikada"),
+        (TR, "5m 30s", "beş dakika otuz saniye"),
+        (TR, "1h 5m/sn", "1h beş metre saniye"),
         (TR, "5 km/sa", "beş kilometre saat"),
         (TR, "75 kW'tan", "yetmiş beş kilovattan"),
         (TR, "10 kWh'ten", "on kilovat saatten"),
@@ -305,6 +310,11 @@ EVERYDAY = [
         "Hava bugün yirmi beş derece Santigrat.",
     ),
     ("Mağaza 5 km uzakta.", "Mağaza beş kilometre uzakta.", "Mağaza beş kilometre uzakta."),
+    (
+        "Uçuşunuz 1h 30m sürüyor.",
+        "Uçuşunuz bir saat otuz dakika sürüyor.",
+        "Uçuşunuz bir saat otuz dakika sürüyor.",
+    ),
     (
         "Kargonuz 2-3 gün içinde gelir.",
         "Kargonuz 2-3 gün içinde gelir.",
