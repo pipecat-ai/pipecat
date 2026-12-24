@@ -23,6 +23,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     InterruptionFrame,
+    LLMMarkerFrame,
     LLMMessagesTransformFrame,
     PipelineFlushFrame,
     TTSAudioRawFrame,
@@ -178,6 +179,7 @@ class DeepgramFluxTTSBase(TTSService):
         self._pending_interrupts: deque[str | None] = deque()
         self._held_flush_probes: list[PipelineFlushFrame] = []
         self._flush_hold_task: asyncio.Task | None = None
+        self._seen_turn_markers: set[str] = set()
         self._reset_playback_state()
 
     def _reset_playback_state(self):
@@ -383,6 +385,8 @@ class DeepgramFluxTTSBase(TTSService):
                 prefix = " ".join(frame.text.split())
                 if prefix and not self._played.prefix:
                     self._played.prefix = prefix
+            elif isinstance(frame, LLMMarkerFrame):
+                self._seen_turn_markers.add(" ".join(frame.marker.split()))
             elif (
                 isinstance(frame, PipelineFlushFrame)
                 and not frame.returning
@@ -591,10 +595,18 @@ class DeepgramFluxTTSBase(TTSService):
                 content = message.get("content")
                 if not isinstance(content, str):
                     continue
-                if " ".join(content.split()).startswith(prefix):
-                    replacement = cast(LLMContextMessage, {**message, "content": spoken})
-                    return messages[:index] + [replacement] + messages[index + 1 :]
-                break
+                text = " ".join(content.split())
+                if text.startswith(prefix):
+                    corrected = spoken
+                elif marker := next(
+                    (m for m in self._seen_turn_markers if text.startswith(f"{m} {prefix}")), None
+                ):
+                    # A turn-completion marker (e.g. "●") opens the reply but is never spoken.
+                    corrected = f"{marker} {spoken}"
+                else:
+                    break
+                replacement = cast(LLMContextMessage, {**message, "content": corrected})
+                return messages[:index] + [replacement] + messages[index + 1 :]
             return messages
 
         await self.push_frame(LLMMessagesTransformFrame(transform))
