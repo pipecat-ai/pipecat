@@ -1191,68 +1191,16 @@ def traced_gemini_live(operation: str) -> Callable:
 
                         if operation == "llm_setup":
                             # Capture detailed tool information
-                            tools = getattr(self, "_tools", None)
-                            if tools:
-                                # Handle different tool formats
-                                tools_list = []
-                                tools_serialized = None
-
-                                try:
-                                    if hasattr(tools, "standard_tools"):
-                                        # ToolsSchema object
-                                        tools_list = tools.standard_tools
-                                        # Serialize the tools for detailed inspection
-                                        tools_serialized = json.dumps(
-                                            [
-                                                {
-                                                    "name": tool.name
-                                                    if hasattr(tool, "name")
-                                                    else tool.get("name", "unknown"),
-                                                    "description": tool.description
-                                                    if hasattr(tool, "description")
-                                                    else tool.get("description", ""),
-                                                    "properties": tool.properties
-                                                    if hasattr(tool, "properties")
-                                                    else tool.get("properties", {}),
-                                                    "required": tool.required
-                                                    if hasattr(tool, "required")
-                                                    else tool.get("required", []),
-                                                }
-                                                for tool in tools_list
-                                            ]
-                                        )
-                                    elif isinstance(tools, list):
-                                        # List of tool dictionaries or objects
-                                        tools_list = tools
-                                        tools_serialized = json.dumps(
-                                            [
-                                                {
-                                                    "name": tool.get("name", "unknown")
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "name", "unknown"),
-                                                    "description": tool.get("description", "")
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "description", ""),
-                                                    "properties": tool.get("properties", {})
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "properties", {}),
-                                                    "required": tool.get("required", [])
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "required", []),
-                                                }
-                                                for tool in tools_list
-                                            ]
-                                        )
-
-                                    if tools_list:
-                                        operation_attrs["tools"] = tools_list
-                                        operation_attrs["tools_serialized"] = tools_serialized
-
-                                except Exception as e:
-                                    logging.warning(f"Error serializing tools for tracing: {e}")
-                                    # Fallback to basic tool count
-                                    if tools_list:
-                                        operation_attrs["tools"] = tools_list
+                            tools = []
+                            try:
+                                for tool in getattr(self, "_sent_tools", None) or []:
+                                    if isinstance(tool, dict):
+                                        tools.extend(tool.get("function_declarations") or [])
+                                if tools:
+                                    operation_attrs["tools"] = tools
+                                    operation_attrs["tools_serialized"] = json.dumps(tools)
+                            except Exception as e:
+                                logging.warning(f"Error serializing tools for tracing: {e}")
 
                             # Capture the effective system instruction:
                             # settings.system_instruction takes priority, else
