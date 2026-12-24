@@ -2352,6 +2352,32 @@ async def test_settings_change_mid_turn_ends_the_turn(sarvam_server):
 
 
 @pytest.mark.asyncio
+async def test_settings_change_while_a_lost_turn_is_ending_still_ends_it(sarvam_server):
+    service = _reconnecting_stt(settings=SarvamSTTService.Settings(vad_signals=True))
+    ending = asyncio.Event()
+
+    @service.event_handler("on_before_push_frame")
+    async def delay_speech_stop(_service, frame):
+        if isinstance(frame, ProposedUserStoppedSpeakingFrame):
+            ending.set()
+            await asyncio.sleep(0.05)
+
+    async with _running(service) as (_, after):
+        await _until(lambda: len(sarvam_server.connections) == 1)
+        await sarvam_server.send_vad_signal(0, "START_SPEECH")
+        await after.wait_for(ProposedUserStartedSpeakingFrame)
+        await sarvam_server.reach_session_limit(0)
+        await asyncio.wait_for(ending.wait(), 2)
+        # Cancels the receive task, which is what noticed the close.
+        await _send(service, _update(STTSettings(language=Language.HI_IN)))
+
+        assert _speech_boundaries(after.frames) == [
+            ProposedUserStartedSpeakingFrame,
+            ProposedUserStoppedSpeakingFrame,
+        ]
+
+
+@pytest.mark.asyncio
 async def test_audio_and_turn_ends_are_dropped_quietly_while_reconnecting(sarvam_server):
     # Long enough that the service is still waiting to retry when the test ends.
     service = _reconnecting_stt(reconnect_backoff_min_wait=30, reconnect_backoff_max_wait=30)
@@ -2377,6 +2403,7 @@ async def test_audio_and_turn_ends_are_dropped_quietly_while_reconnecting(sarvam
 async def test_settings_rejected_on_connecting_are_not_retried(sarvam_server):
     sarvam_server.close_on_connect = (4000, "Invalid model")
     service = _reconnecting_stt()
+    connection_errors = _count_event(service, "on_connection_error")
 
     async with _running(service) as (before, _):
         await _until(lambda: not service.is_usable)
@@ -2386,6 +2413,7 @@ async def test_settings_rejected_on_connecting_are_not_retried(sarvam_server):
         errors = before.of(ErrorFrame)
         assert [error.category for error in errors] == [ErrorCategory.INVALID_REQUEST]
         assert "Invalid model" in errors[0].error
+        assert len(connection_errors) == 1
     assert sarvam_server.attempts == 1
 
 

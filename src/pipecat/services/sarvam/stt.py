@@ -22,7 +22,7 @@ import base64
 import io
 import json
 import wave
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Coroutine
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal, cast
 from urllib.parse import urlencode
@@ -475,7 +475,8 @@ class SarvamSTTService(WebsocketSTTService):
         self._websocket_context = None
         self._socket_client = None
         self._receive_task: asyncio.Task | None = None
-        # Messages still being handled, each in a task of its own.
+        # Messages, and turn ends made up for a lost connection, still being
+        # handled, each in a task of its own.
         self._message_tasks: set[asyncio.Task] = set()
         # Whether Sarvam's VAD has reported speech starting but not stopping.
         self._provider_speech_active = False
@@ -740,9 +741,7 @@ class SarvamSTTService(WebsocketSTTService):
 
             def _message_handler(message):
                 """Handle each message in a task, since the SDK's callbacks are synchronous."""
-                task = self.create_task(self._handle_message(message))
-                self._message_tasks.add(task)
-                task.add_done_callback(self._message_tasks.discard)
+                self._create_message_task(self._handle_message(message))
 
             socket_client.on(EventType.MESSAGE, _message_handler)
 
@@ -823,12 +822,21 @@ class SarvamSTTService(WebsocketSTTService):
             and error.rcvd is not None
             and error.rcvd.code == _REJECTED_SETTINGS_CLOSE_CODE
         ):
-            await self.push_error(
-                error_msg=f"Sarvam rejected the connection: {error.rcvd.reason}",
-                exception=error,
-                category=ErrorCategory.INVALID_REQUEST,
+            await self._report_error(
+                ErrorFrame(
+                    f"Sarvam rejected the connection: {error.rcvd.reason}",
+                    exception=error,
+                    category=ErrorCategory.INVALID_REQUEST,
+                )
             )
         raise error
+
+    def _create_message_task(self, coroutine: Coroutine) -> asyncio.Task:
+        """Run a coroutine in a task that ``_end_open_speech`` waits for."""
+        task = self.create_task(coroutine)
+        self._message_tasks.add(task)
+        task.add_done_callback(self._message_tasks.discard)
+        return task
 
     async def _end_open_speech(self):
         """End speech whose connection closed before Sarvam reported its end.
@@ -840,7 +848,10 @@ class SarvamSTTService(WebsocketSTTService):
         if self._message_tasks:
             await asyncio.wait(self._message_tasks)
         if self._provider_speech_active:
-            await self._handle_speech_stopped()
+            # In a task, so a settings change that cancels the receive task
+            # meanwhile doesn't lose the end of speech. asyncio.wait() leaves
+            # the task running when it is cancelled.
+            await asyncio.wait([self._create_message_task(self._handle_speech_stopped())])
 
     async def _handle_speech_stopped(self):
         """Report that the user stopped speaking."""
