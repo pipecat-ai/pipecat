@@ -1,0 +1,1 @@
+- `FishAudioTTSService` now stops the bot as soon as the user interrupts, instead of after it has reconnected. It reconnects only when Fish Audio is still generating the reply.

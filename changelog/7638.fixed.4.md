@@ -1,0 +1,1 @@
+- Fixed `FishAudioTTSService` speaking each token as a separate phrase when `text_aggregation_mode` is `TextAggregationMode.TOKEN`.
