@@ -519,8 +519,8 @@ class HeyGenTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
         if self._websocket:
             self._create_keepalive_task(_KEEPALIVE_INTERVAL_S)
@@ -612,10 +612,6 @@ class HeyGenTTSService(WebsocketTTSService):
         if self._websocket:
             return self._websocket
         raise Exception("Websocket not connected")
-
-    @property
-    def _is_connected(self) -> bool:
-        return self._websocket is not None and self._websocket.state is State.OPEN
 
     async def _send(self, context_id: str, **message: Any):
         if not self._websocket:
@@ -750,14 +746,6 @@ class HeyGenTTSService(WebsocketTTSService):
             Frame: Nothing directly; audio arrives on the receive task.
         """
         try:
-            # A handshake during a reconnect, or while failed handshakes hold
-            # back another, spends the rate limit.
-            if (
-                not self._is_connected
-                and not self._reconnect_in_progress
-                and not self._connect_held_back
-            ):
-                await self._connect()
             try:
                 await self._get_websocket().send(
                     json.dumps({"context_id": context_id, "text": text})

@@ -416,7 +416,10 @@ async def test_heygen_websocket_refusal_loses_the_turn_not_the_service(close_cod
 
 @pytest.mark.asyncio
 async def test_heygen_websocket_reconnect_waits_as_long_as_a_refused_handshake_asks():
-    """A handshake refused with Retry-After is retried once, after that wait."""
+    """A handshake refused with Retry-After is retried once, after that wait.
+
+    Text that arrives meanwhile waits for the reconnect and is spoken on it.
+    """
     heygen = _FakeHeyGen(refused_sockets=1, close_code=1008)
     handshakes = []
 
@@ -434,7 +437,7 @@ async def test_heygen_websocket_reconnect_waits_as_long_as_a_refused_handshake_a
             frames_to_send=[
                 TTSSpeakFrame(text="Lost."),
                 SleepFrame(sleep=0.2),
-                TTSSpeakFrame(text="Not connected."),
+                TTSSpeakFrame(text="Waits."),
                 SleepFrame(sleep=1.2),
                 TTSSpeakFrame(text="Spoken."),
                 SleepFrame(sleep=0.5),
@@ -444,7 +447,7 @@ async def test_heygen_websocket_reconnect_waits_as_long_as_a_refused_handshake_a
     assert tts.is_usable
     assert len(handshakes) == 3
     assert handshakes[2] - handshakes[1] >= 1.0
-    assert [f.text for f in down_frames if isinstance(f, TTSTextFrame)] == ["Spoken."]
+    assert [f.text for f in down_frames if isinstance(f, TTSTextFrame)] == ["Waits.", "Spoken."]
 
 
 @pytest.mark.asyncio

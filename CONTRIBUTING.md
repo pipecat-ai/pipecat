@@ -191,6 +191,18 @@ A voice agent depends on a fast first response, so LLM services send each model 
 - **Configured settings win.** If the developer sets any reasoning control, such as `thinking` or `effort`, directly or through `extra`, the service sends exactly that and logs nothing.
 - **Log once per model.** The first request for a listed model logs at INFO the value sent, when more reasoning helps, and the setting that changes it. The first request for an unlisted model that can reason logs a WARNING that it runs at the provider's default. A model that can't reason logs nothing.
 
+## Adding a Language to the Text Transforms
+
+The built-in transforms that write words (`expand_numbers`, `expand_currency`, `expand_units`, `normalize_dates`, `normalize_times`, `expand_ordinals` and the others `VoiceFormatter` bundles) say each language the way it is spoken, through a `SpokenLanguage` class per language in `src/pipecat/utils/text/transforms/languages/`. The transforms find what to rewrite; the language says it. Adding a language takes no change to any transform.
+
+1. **Write its data from CLDR.** Copy `languages/es.py` to `languages/<code>.py`, and take the separators, percent, date and time conventions, month names, plural rules, and unit and currency names from CLDR through [Babel](https://babel.pocoo.org/), which the `add-transform-language` skill shows how to query (`uv run --with babel==2.17.0 ...`, so Pipecat doesn't depend on it). CLDR's names are written forms: correct them for what is said.
+2. **Write its grammar.** Set the words CLDR doesn't have, and override a method of `SpokenLanguage` only where the language differs from the default: agreement, plural forms, suffixes, regional conventions. `languages/es.py` is the worked example. Where a reading is likely wrong ("5m" before "users"), `is_sure()` says so, and the text is left for the TTS service. A language with a library of its own for a category overrides `rewrite()`.
+3. **Register it** in `languages/__init__.py`. `register_language()` checks every region against the categories the class claims, and names anything missing.
+4. **Give it its own test file,** `tests/test_text_transform_language_<code>.py`, copied from the English one, with cases for every category it claims. The shared tests fail until it exists, and fuzz every region of the language.
+5. **Ask for a native speaker's review.** List in the PR description every reading decided without a source.
+
+In Claude Code, `/add-transform-language <code>` walks through these steps.
+
 ## Code Style and Documentation
 
 ### Python Code Style

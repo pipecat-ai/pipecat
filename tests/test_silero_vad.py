@@ -106,6 +106,24 @@ class TestSileroVAD(unittest.TestCase):
         np.testing.assert_array_equal(self.model.inputs[-1], expected)
 
 
+class TestSileroVADBuffering(unittest.IsolatedAsyncioTestCase):
+    async def test_batched_audio_preserves_partial_windows(self):
+        """Every complete window reaches the model once, even across uneven chunks."""
+        analyzer, model = recording_analyzer(SAMPLE_RATE)
+        self.addAsyncCleanup(analyzer.cleanup)
+        window = analyzer.num_frames_required()
+        samples = np.arange(5 * window, dtype=np.int16)
+
+        await analyzer.analyze_audio(samples[:17].tobytes())
+        self.assertEqual(len(model.inputs), 0)
+        await analyzer.analyze_audio(samples[17:-23].tobytes())
+        self.assertEqual(len(model.inputs), 4)
+        await analyzer.analyze_audio(samples[-23:].tobytes())
+
+        expected = samples.astype(np.float32).reshape(5, window) / 32768.0
+        np.testing.assert_array_equal(np.stack(model.inputs), expected)
+
+
 class TestSileroVADLongStreams(unittest.IsolatedAsyncioTestCase):
     """Silero VAD over long streams, where the model's recurrent state persists.
 

@@ -268,6 +268,8 @@ suite:
     scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-mistral.py
     scenarios: [scripted/weather_function_call]
+  - bot: function-calling/function-calling-modal.py
+    scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-nebius.py
     scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-novita.py
@@ -342,6 +344,13 @@ suite:
   - bot: realtime/realtime-rime-async-tool.py
     concurrency: 1
     scenarios: [scripted/async_tool]
+
+  #
+  # Client functions: the bot's client runs the function. The harness plays the
+  # client, answering the call or, to exercise the timeout, leaving it unanswered.
+  #
+  - bot: function-calling/function-calling-client.py
+    scenarios: [scripted/client_function_call]
 
   #
   # Function calling with video: the bot calls a vision function that requests a
@@ -493,6 +502,11 @@ suite:
     name: speaker-diarization/deepgram
     runner_body:
       data: {stt: deepgram}
+    scenarios: [scripted/speaker_diarization]
+  - bot: features/features-speaker-diarization.py
+    name: speaker-diarization/inworld
+    runner_body:
+      data: {stt: inworld}
     scenarios: [scripted/speaker_diarization]
   - bot: features/features-speaker-diarization.py
     name: speaker-diarization/meta

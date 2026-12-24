@@ -17,7 +17,11 @@ from websockets.protocol import State
 
 from pipecat.frames.frames import InputAudioRawFrame, STTUpdateSettingsFrame
 from pipecat.services.settings import STTSettings
-from pipecat.services.websocket_service import WS_CLOSE_TIMEOUT, WS_SEND_TIMEOUT
+from pipecat.services.websocket_service import (
+    WS_CLOSE_TIMEOUT,
+    WS_RECONNECT_OPEN_TIMEOUT,
+    WS_SEND_TIMEOUT,
+)
 from tests.websocket_service_helpers import (
     FAIL_PREFIX,
     START,
@@ -160,27 +164,61 @@ async def test_a_connect_that_reports_its_own_error_fails_verification(clock, se
         server.refuse_every = Refusal(503)
         first.drop()
 
-        await clock.run_until(lambda: len(run.connection_errors) == 4, "giving up")
+        await clock.run_until(lambda: len(run.connection_errors) == 6, "giving up")
 
         service = run.service
         unverified = f"{service} websocket reconnection failed verification"
         unable = f"Unable to connect: {REFUSED_503}"
         assert run.connection_errors == [
-            f"{service} reconnection attempt 1 failed: {unverified}",
-            f"{service} reconnection attempt 2 failed: {unverified}",
-            f"{service} reconnection attempt 3 failed: {unverified}",
-            f"{service} failed to reconnect after 3 attempts: {unverified}",
+            *[f"{service} reconnection attempt {n} failed: {unverified}" for n in range(1, 6)],
+            f"{service} failed to reconnect after 5 attempts: {unverified}",
         ]
         assert [(e.message, e.usable) for e in run.errors] == [
-            (unable, True),
-            (run.connection_errors[0], True),
-            (unable, True),
-            (run.connection_errors[1], True),
-            (unable, True),
-            (run.connection_errors[2], True),
-            (run.connection_errors[3], False),
+            *[
+                error
+                for failed in run.connection_errors[:5]
+                for error in ((unable, True), (failed, True))
+            ],
+            (run.connection_errors[5], False),
         ]
-        assert len(server.handshakes) == 4
+        assert len(server.handshakes) == 6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "jitter, sleeps",
+    [(0.0, [0.5, 1.0, 2.0, 4.0]), (1.0, [0.75, 1.5, 3.0, 6.0])],
+    ids=["none", "most"],
+)
+async def test_reconnects_back_off_from_half_a_second_by_default(clock, server, jitter, sleeps):
+    """The first attempt is immediate, each wait doubles, and none follows the last failure."""
+    clock.jitter = jitter
+    async with running(server, EchoSTTService, clock) as run:
+        first = await server.connection(0)
+        server.refuse_every = Refusal(503)
+        first.drop()
+
+        await clock.run_until(lambda: run.usable_changes == [False], "giving up")
+
+        assert clock.sleeps == sleeps
+        reconnects = [START + sum(sleeps[:n]) for n in range(5)]
+        assert server.handshake_times == [START, *reconnects]
+
+
+@pytest.mark.asyncio
+async def test_jitter_keeps_a_wait_within_the_maximum(clock, server):
+    clock.jitter = 1.0
+    make = lambda uri: EchoSTTService(
+        uri, reconnect_backoff_min_wait=1.0, reconnect_backoff_max_wait=2.5
+    )
+    async with running(server, make, clock) as run:
+        first = await server.connection(0)
+        server.refuse_every = Refusal(503)
+        first.drop()
+
+        await clock.run_until(lambda: run.usable_changes == [False], "giving up")
+
+        assert clock.sleeps == [1.5, 2.5, 2.5, 2.5]
 
 
 @pytest.mark.asyncio
@@ -431,6 +469,26 @@ async def test_connections_get_the_close_timeout(server, service_kwargs, close_t
             await server.connection(0)
 
     assert [kwargs["close_timeout"] for _, kwargs in connects.calls] == [close_timeout]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "connect_kwargs, open_timeouts",
+    [
+        ({}, [None, WS_RECONNECT_OPEN_TIMEOUT]),
+        ({"open_timeout": 7.5}, [7.5, 7.5]),
+    ],
+    ids=["default", "connect override"],
+)
+async def test_only_a_reconnect_shortens_the_open_timeout(server, connect_kwargs, open_timeouts):
+    """A first connection keeps the websockets default unless its connect passes its own."""
+    make = lambda uri: EchoSTTService(uri, connect_kwargs=connect_kwargs)
+    with ConnectRecorder().patching() as connects:
+        async with running(server, make):
+            (await server.connection(0)).drop()
+            await server.connection(1)
+
+    assert [kwargs.get("open_timeout") for _, kwargs in connects.calls] == open_timeouts
 
 
 @pytest.mark.asyncio

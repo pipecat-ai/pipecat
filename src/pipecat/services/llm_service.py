@@ -53,6 +53,7 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     InterruptionFrame,
+    LLMCancelFunctionCallsFrame,
     LLMConfigureOutputFrame,
     LLMContextFrame,
     LLMContextSummaryRequestFrame,
@@ -1050,6 +1051,25 @@ class LLMService(AIService, Generic[TAdapter]):
             logger.warning(f"{self}: {warning}")
         self._policy_warning = warning
 
+    def set_system_instruction(self, instruction: str | None) -> None:
+        """Set the user's prompt on a service whose pipeline isn't running yet.
+
+        For code that is handed an LLM service and configures it before frames
+        can reach it. Does the work of an
+        :class:`~pipecat.frames.frames.LLMUpdateSettingsFrame` whose delta sets
+        ``system_instruction``; once the pipeline runs, use that frame. Text
+        from :meth:`append_system_instruction` still composes after the prompt.
+
+        Args:
+            instruction: The prompt, in place of the one the service has, or
+                None for no prompt.
+        """
+        # apply_update() also reaches settings that keep their own copy of the
+        # prompt, such as a realtime service's session properties.
+        self._settings.apply_update(type(self._settings)(system_instruction=instruction))
+        self._base_system_instruction = instruction
+        self._compose_system_instruction()
+
     def append_system_instruction(self, instruction: str) -> None:
         """Append durable text to the system instruction, preserving the user's prompt.
 
@@ -1216,6 +1236,11 @@ class LLMService(AIService, Generic[TAdapter]):
             await self._handle_summary_request(frame)
         elif isinstance(frame, ClientFunctionCallResultFrame):
             self._handle_client_function_call_result(frame)
+        elif isinstance(frame, LLMCancelFunctionCallsFrame):
+            tool_call_ids = set(frame.tool_call_ids)
+            await self._cancel_function_call_tasks(
+                lambda item: item.tool_call_id in tool_call_ids, reason=frame.reason
+            )
         elif isinstance(frame, TTSMetadataFrame):
             self._handle_tts_metadata(frame)
         elif isinstance(frame, PerceptionMetadataFrame) and self._expressive:
@@ -1641,16 +1666,20 @@ class LLMService(AIService, Generic[TAdapter]):
         )
         self._functions[function_name].client_function = True
 
+    def _awaits_client_function_result(self, tool_call_id: str) -> bool:
+        """Whether a client function call with this id is waiting for the client's answer."""
+        future = self._client_function_calls.get(tool_call_id)
+        return future is not None and not future.done()
+
     def _handle_client_function_call_result(self, frame: ClientFunctionCallResultFrame):
-        future = self._client_function_calls.get(frame.tool_call_id)
-        if future is None or future.done():
+        if not self._awaits_client_function_result(frame.tool_call_id):
             logger.warning(
                 f"{self} Ignoring client result for function call [{frame.tool_call_id}]: no"
                 " client function call is waiting for it. It may have timed out or been"
                 " cancelled, or it isn't registered with register_client_function()."
             )
             return
-        future.set_result(frame.result)
+        self._client_function_calls[frame.tool_call_id].set_result(frame.result)
 
     @deprecated(
         "`LLMService.register_direct_function` is deprecated since 1.4.0 and will be removed in "
@@ -2768,6 +2797,9 @@ class LLMService(AIService, Generic[TAdapter]):
 
         Its handler is thrown ``asyncio.CancelledError``, the call is settled
         downstream as cancelled, and ``on_function_calls_cancelled`` fires.
+
+        Does the work of :class:`~pipecat.frames.frames.LLMCancelFunctionCallsFrame`,
+        for code that holds the service.
 
         Args:
             tool_call_id: The call to cancel.

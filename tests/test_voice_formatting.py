@@ -234,6 +234,9 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
 
     async def test_horizontal_rules(self):
         cases = {
+            "First\r\n---\r\nSecond": "First\r\nSecond",
+            "* * *\r\nNext": "Next",
+            "___\r\n": "",
             "First part.\n\n---\n\nSecond part.": "First part.\n\n\nSecond part.",
             "* * *\ntext": "text",
             "___\ntext": "text",

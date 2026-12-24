@@ -112,7 +112,7 @@ async def test_default_model_is_sent_without_response_format():
     await _frames(service)
 
     kwargs = client.images.generate.call_args.kwargs
-    assert kwargs["model"] == "gpt-image-2.5-flare"
+    assert kwargs["model"] == "gpt-image-2.6-flare"
     assert kwargs["quality"] is None
     assert "response_format" not in kwargs
 

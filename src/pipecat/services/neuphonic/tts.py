@@ -119,7 +119,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
         api_key: str,
         voice_id: str | None = None,
         url: str = "wss://api.neuphonic.com",
-        sample_rate: int | None = 22050,
+        sample_rate: int | None = None,
         encoding: str = "pcm_linear",
         params: InputParams | None = None,
         settings: Settings | None = None,
@@ -138,7 +138,8 @@ class NeuphonicTTSService(InterruptibleTTSService):
                     Will be removed in 2.0.0.
 
             url: WebSocket URL for the Neuphonic API.
-            sample_rate: Audio sample rate in Hz. Defaults to 22050.
+            sample_rate: Audio sample rate in Hz. Neuphonic offers 8000, 16000,
+                22050 and 24000. Defaults to the pipeline's output sample rate.
             encoding: Audio encoding format. Defaults to "pcm_linear".
             params: Additional input parameters for TTS configuration.
 
@@ -200,7 +201,6 @@ class NeuphonicTTSService(InterruptibleTTSService):
         self._url = url
         self._receive_task = None
         self._encoding = encoding
-        self._sampling_rate = sample_rate
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -251,8 +251,8 @@ class NeuphonicTTSService(InterruptibleTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
         if self._websocket:
             self._create_keepalive_task(interval=10)
@@ -282,7 +282,7 @@ class NeuphonicTTSService(InterruptibleTTSService):
                 "speed": self._settings.speed,
                 "temperature": self._settings.temperature,
                 "encoding": self._encoding,
-                "sampling_rate": self._sampling_rate,
+                "sampling_rate": self.sample_rate,
                 "voice_id": self._settings.voice,
                 "ipa_key": self._settings.ipa_key,
             }
@@ -365,9 +365,6 @@ class NeuphonicTTSService(InterruptibleTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 await self._send_text(text)
                 await self.start_tts_usage_metrics(text)
@@ -419,7 +416,7 @@ class NeuphonicHttpTTSService(TTSService):
         voice_id: str | None = None,
         aiohttp_session: aiohttp.ClientSession,
         url: str = "https://api.neuphonic.com",
-        sample_rate: int | None = 22050,
+        sample_rate: int | None = None,
         encoding: str | None = "pcm_linear",
         params: InputParams | None = None,
         settings: Settings | None = None,
@@ -437,7 +434,8 @@ class NeuphonicHttpTTSService(TTSService):
 
             aiohttp_session: Shared aiohttp session for HTTP requests.
             url: Base URL for the Neuphonic HTTP API.
-            sample_rate: Audio sample rate in Hz. Defaults to 22050.
+            sample_rate: Audio sample rate in Hz. Neuphonic offers 8000, 16000,
+                22050 and 24000. Defaults to the pipeline's output sample rate.
             encoding: Audio encoding format. Defaults to "pcm_linear".
             params: Additional input parameters for TTS configuration.
 
