@@ -10,6 +10,7 @@ What each language says is tested in its own file, ``test_text_transform_languag
 """
 
 import importlib.util
+import itertools
 import random
 
 import pytest
@@ -365,6 +366,26 @@ def test_every_built_in_language_has_its_own_test_file(language_class):
     assert importlib.util.find_spec(name) is not None, f"{name} is missing"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language_class", registered_languages(), ids=lambda c: c.language.value)
+async def test_a_duration_takes_every_abbreviation_for_its_parts(language_class):
+    language = language_class.language
+    own = spoken_language(language).unit_abbreviations
+    hours, minutes, seconds = (
+        [*shared, *(a for a, u in own.items() if u is unit)]
+        for unit, shared in (
+            (Unit.HOUR, ("h", "hr", "hrs")),
+            (Unit.MINUTE, ("m", "min", "mins")),
+            (Unit.SECOND, ("s", "sec", "secs")),
+        )
+    )
+    expected = await expand_units("2hr 30min 10sec", "*", language)
+
+    for h, m, s in itertools.product(hours, minutes, seconds):
+        written = f"2{h} 30{m} 10{s}"
+        assert await expand_units(written, "*", language) == expected, written
+
+
 # Text made of the pieces the transforms read, joined at random.
 _PIECES = [
     "5", "10", "21", "200", "1", "2023", "3.5", "3,5", "1,000", "1.000", ".5", ",5",
@@ -717,6 +738,20 @@ def test_registering_checks_the_new_categories(category, attributes, problem):
 
     with pytest.raises(ValueError, match=problem):
         register_language(language_class)
+
+
+@pytest.mark.asyncio
+async def test_a_duration_takes_a_languages_own_abbreviations():
+    class _Abbreviating(Spanish):
+        unit_abbreviations = {"std": Unit.HOUR, "sek": Unit.SECOND}
+
+    register_language(_Abbreviating)
+    try:
+        for written in ("1std 30m", "30m 10sek"):
+            said = await expand_units(written, "*", Language.ES)
+            assert "minutos" in said and "metros" not in said, said
+    finally:
+        register_language(Spanish)
 
 
 def test_registering_a_language_again_replaces_it():

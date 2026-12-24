@@ -700,6 +700,8 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
             "Uptime is 1,234h 56m": "Uptime is 1,234 hours 56 minutes",
             "He finished in 2h 0m 35s": "He finished in 2 hours 0 minutes 35 seconds",
             "a 3m12.5s song": "a 3 minutes 12.5 seconds song",
+            "Hold for 5m 30 seconds": "Hold for 5 minutes 30 seconds",
+            "a 5m 1 Second delay": "a 5 minutes 1 Second delay",
             "Hold it for 1 min 30 s": "Hold it for 1 minute 30 seconds",
             "1h 15m – 1h 30m": "1 hour 15 minutes to 1 hour 30 minutes",
             "a pace of 4m 30s/km": "a pace of 4 minutes 30 seconds/km",
@@ -721,6 +723,9 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
             "In 24h 10m users joined": "In 24h 10m users joined",
             "In 2H 30M units shipped": "In 2H 30M units shipped",
             "2h-3h, 90s, 1h/day": "2h-3h, 90s, 1h/day",
+            "Team 5 HR 30m budget": "Team 5 HR 30 meters budget",
+            "a 1 hour 30 minute flight": "a 1 hour 30 minute flight",
+            "Run 30m 90 seconds apart": "Run 30 meters 90 seconds apart",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):

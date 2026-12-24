@@ -136,6 +136,8 @@ CASES = {
         (TR, "1h 30m", "bir saat otuz dakika"),
         (TR, "1h 30m'de", "bir saat otuz dakikada"),
         (TR, "5m 30s", "beş dakika otuz saniye"),
+        (TR, "5m 30sn", "beş dakika otuz saniye"),
+        (TR, "1sa 30m", "bir saat otuz dakika"),
         (TR, "1h 5m/sn", "1h beş metre saniye"),
         (TR, "5 km/sa", "beş kilometre saat"),
         (TR, "75 kW'tan", "yetmiş beş kilovattan"),

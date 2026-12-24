@@ -98,14 +98,6 @@ _PER_UNITS = {
 # (SpokenLanguage.spaced_units).
 _AMBIGUOUS_UNITS = {"in": ("in",), "m": ("m",), "g": ("g",), "l": ("l", "L"), "v": ("V",)}
 
-# A duration: "1h 30m", "1hr 30m 10s", "45m 30s". Its minutes and seconds are below 60, so
-# "100m 12s" and "1 hour 500m" keep their meters.
-_DURATION = re.compile(
-    rf"(?<![\w.,])(?:(\d+(?:[.,]\d+)*)\s*(?:h|(?i:hrs?|hours?)){SPACES}*)?"
-    rf"([0-5]?\d)\s*(?:m|mins?)"
-    rf"(?:{SPACES}*([0-5]?\d(?:[.,]\d+)?)\s*(?:s|secs?))?\b"
-)
-
 
 def _degree_tail(scale: str) -> str:
     """Build the regex for a degree sign and its optional scale letter."""
@@ -146,6 +138,7 @@ class _UnitPatterns:
     missing_zero: re.Pattern[str]
     range: re.Pattern[str]
     negative: re.Pattern[str]
+    duration: re.Pattern[str]
 
 
 @cache
@@ -195,7 +188,27 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
     )
     quantity = grouped + attached
 
+    def written(unit: Unit) -> str:
+        """The language's and the shared abbreviations for *unit*, none in capitals."""
+        abbreviations = alternation(a for a, u in units.items() if u is unit and a != "m")
+        return rf"{_NOT_ACRONYM_UNIT}(?i:{abbreviations})"
+
+    # A duration: "1h 30m", "1hr 30m 10s", "45m 30s". Its minutes and seconds are below
+    # 60, so "100m 12s" and "1 hour 500m" keep their meters.
+    hour = rf"(?:h|(?i:hours?)|{written(Unit.HOUR)})"
+    minute = rf"(?:m|{written(Unit.MINUTE)})"
+    second = rf"(?:s|{written(Unit.SECOND)})"
+    below_60 = r"[0-5]?\d"
+    duration = re.compile(
+        rf"(?<![\w.,])(?:(\d+(?:[.,]\d+)*)\s*{hour}{SPACES}*)?"
+        rf"({below_60})\s*{minute}"
+        rf"(?:{SPACES}*({below_60}(?:[.,]\d+)?)\s*{second})?\b"
+        # Seconds spelled out mark a duration and stay as written.
+        rf"(?P<spelled>(?={SPACES}*{below_60}(?:[.,]\d+)?\s*(?i:seconds?)\b))?"
+    )
+
     return _UnitPatterns(
+        duration=duration,
         # A rate expands whole, so it is matched before single units. The slash
         # marks any unit as one, so even an ambiguous unit may follow a space
         # ("9.8 m/s"). Optional spaces around the slash cover the common written
@@ -301,8 +314,10 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         return f"{first_minus}{first} {word} {second_minus}"
 
     def _replace_duration(match: re.Match) -> str:
-        hours, minutes, seconds = match.groups()
-        if not (hours or seconds) or patterns.rate.match(match.string, match.start(2)):
+        hours, minutes, seconds = match.group(1, 2, 3)
+        if not (hours or seconds or match["spelled"] is not None) or patterns.rate.match(
+            match.string, match.start(2)
+        ):
             # "45m" on its own is meters, and so is the "m" of a rate ("1h 5m/s").
             return match.group(0)
         if not is_sure_at(spoken, TransformCategory.UNITS, match.string, *match.span()):
@@ -313,7 +328,7 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
 
     # Durations are read only by a language that names hours, minutes and seconds.
     if RATE_UNITS <= set(names):
-        text = _DURATION.sub(_replace_duration, text)
+        text = patterns.duration.sub(_replace_duration, text)
     text = patterns.missing_zero.sub("0", text)
     text = patterns.range.sub(_replace_range, text)
     text = say_minus(patterns.negative, text, spoken.minus)
