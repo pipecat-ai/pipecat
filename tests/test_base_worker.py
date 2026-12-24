@@ -30,7 +30,7 @@ from pipecat.bus import (
 )
 from pipecat.bus.subscriber import BusSubscriber
 from pipecat.frames.frames import EndFrame, Frame, TextFrame, TTSSpeakFrame
-from pipecat.pipeline.job_context import JobGroupParams, JobParams, JobStatus
+from pipecat.pipeline.job_context import JobGroupError, JobGroupParams, JobParams, JobStatus
 from pipecat.pipeline.job_decorator import job
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import FLUSH_PROGRESS_PERIOD_SECS, PipelineWorker
@@ -1784,6 +1784,72 @@ class TestJobLifecycle(unittest.IsolatedAsyncioTestCase):
 
         group = parent.job_groups[job_id]
         self.assertIsNone(group.timeout_task)
+
+
+class WatchCountingRegistry(WorkerRegistry):
+    """Registry that reports its watches, and can fail to watch one worker."""
+
+    def __init__(self):
+        super().__init__(runner_name="test-runner")
+        self.failing_watch: str | None = None
+
+    async def watch(self, worker_name, handler):
+        await super().watch(worker_name, handler)
+        if worker_name == self.failing_watch:
+            raise RuntimeError(f"cannot watch '{worker_name}'")
+
+    def watch_counts(self) -> dict[str, int]:
+        return {name: len(handlers) for name, handlers in self._watches.items()}
+
+
+class TestJobReadinessWatches(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        bus, tm = await create_test_bus()
+        self.registry = WatchCountingRegistry()
+        self.parent = BaseWorker("parent")
+        runner = WorkerRunner(bus=bus, handle_sigint=False)
+        await self.parent.attach(registry=self.registry, bus=bus, worker_runner=runner)
+        await self.parent.setup(tm)
+
+    async def test_timed_out_request_leaves_no_watches(self):
+        """A request times out while any of its workers isn't ready, and leaves no watch behind."""
+        await register_tasks(self.registry, "w1", "w2")
+
+        with self.assertRaises(JobGroupError):
+            await self.parent.request_job_group(
+                "w1", "ghost", "w2", params=JobGroupParams(timeout=0.01)
+            )
+
+        self.assertEqual(self.registry.watch_counts(), {})
+
+    async def test_cancelled_request_leaves_no_watches(self):
+        """A request cancelled while waiting for its worker leaves no watch behind."""
+        request = asyncio.create_task(self.parent.request_job("ghost"))
+        await asyncio.sleep(0)
+        self.assertEqual(self.registry.watch_counts(), {"ghost": 1})
+
+        request.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await request
+
+        self.assertEqual(self.registry.watch_counts(), {})
+
+    async def test_job_group_leaves_no_watches(self):
+        """A group request leaves no watch behind for any of its workers."""
+        await register_tasks(self.registry, "w1", "w2")
+
+        await self.parent.request_job_group("w1", "w2")
+
+        self.assertEqual(self.registry.watch_counts(), {})
+
+    async def test_watch_failing_partway_leaves_no_watches(self):
+        """The watches already made are removed when watching a later worker fails."""
+        self.registry.failing_watch = "w2"
+
+        with self.assertRaises(RuntimeError):
+            await self.parent.request_job_group("w1", "w2", "w3")
+
+        self.assertEqual(self.registry.watch_counts(), {})
 
 
 class TestJobDecorator(unittest.IsolatedAsyncioTestCase):
