@@ -904,6 +904,9 @@ class LLMUserAggregator(LLMContextAggregator):
         # that hears the user's audio has been handled this session — see
         # _handle_llm_service_metadata.
         self._realtime_metadata_handled = False
+        # The ServiceSwitcher whose service recommended the strategies in force.
+        self._recommending_switcher_name: str | None = None
+        self._llm_recommends_user_turn_strategies = False
         # Realtime-mode deferred-flush state. Realtime mode treats the
         # assistant response start as the "user turn ended" signal for
         # context-writing purposes, then waits up to this many seconds
@@ -1269,7 +1272,7 @@ class LLMUserAggregator(LLMContextAggregator):
         service type or realtime mode — then run type-specific handling.
         """
         await self._handle_service_user_turn_strategies(
-            frame.service_name, frame.user_turn_strategies
+            frame.service_name, frame.user_turn_strategies, frame.switcher_name
         )
         if isinstance(frame, STTMetadataFrame):
             await self._handle_stt_metadata(frame)
@@ -1282,11 +1285,32 @@ class LLMUserAggregator(LLMContextAggregator):
         Captures the STT TTFS P99 so the realtime-mode deferred handoff flush can
         size itself to the real transcript-arrival latency. Any recommended user
         turn strategies were already applied by ``_handle_service_metadata``.
+        The defaults apply again when the ServiceSwitcher whose service
+        recommended the strategies in force switches to an STT recommending none.
         """
         self._ttfs_p99_latency = frame.ttfs_p99_latency
 
+        if (
+            frame.user_turn_strategies is None
+            and frame.switcher_name is not None
+            and frame.switcher_name == self._recommending_switcher_name
+            and not self._llm_recommends_user_turn_strategies
+        ):
+            self._recommending_switcher_name = None
+            # Building the defaults loads a turn analyzer model.
+            strategies = await asyncio.to_thread(UserTurnStrategies)
+            if self._llm_kind.user_transcript_can_arrive_after_turn_end:
+                self._apply_realtime_mode_strategy_mutations(
+                    strategies, are_user_provided_custom_strategies=False
+                )
+            await self._user_turn_controller.update_strategies(strategies)
+            self._update_default_vad()
+
     async def _handle_service_user_turn_strategies(
-        self, service_name: str, user_turn_strategies: UserTurnStrategies | None
+        self,
+        service_name: str,
+        user_turn_strategies: UserTurnStrategies | None,
+        switcher_name: str | None,
     ):
         """Apply user turn strategies a service recommends via its metadata frame.
 
@@ -1314,6 +1338,7 @@ class LLMUserAggregator(LLMContextAggregator):
         )
         await self._user_turn_controller.update_strategies(strategies)
         self._update_default_vad()
+        self._recommending_switcher_name = None if provided else switcher_name
 
     def _create_vad_controller(self, vad_analyzer: VADAnalyzer) -> VADController:
         controller = VADController(vad_analyzer, audio_idle_timeout=self._params.audio_idle_timeout)
@@ -1421,6 +1446,10 @@ class LLMUserAggregator(LLMContextAggregator):
         in an ``LLMContextRealtimeAttachFrame``, on every broadcast, so that
         a service a ServiceSwitcher switches to gets it too.
         """
+        # A cascade LLM recommending nothing may be another LLM in the pipeline.
+        if frame.user_turn_strategies is not None or frame.kind is not LLMServiceKind.CASCADE:
+            self._llm_recommends_user_turn_strategies = frame.user_turn_strategies is not None
+
         if frame.kind is LLMServiceKind.CASCADE:
             return
 
