@@ -102,6 +102,29 @@ def _model_name(model: str) -> str:
     return re.sub(r"-\d{8}$", "", name)
 
 
+def _apply_extra(params: dict[str, Any], extra: dict[str, Any]):
+    """Apply ``Settings.extra`` to a request.
+
+    ``extra`` overrides every other request parameter, with two exceptions.
+    Its ``betas`` are added to the ones the service sends, and its
+    ``output_config`` is merged key by key, so passing a beta or an
+    ``output_config`` option through ``extra`` doesn't drop the interleaved
+    thinking beta, the ``effort`` setting or a response schema.
+
+    Args:
+        params: Request parameters, updated in place.
+        extra: The ``extra`` settings to apply.
+    """
+    extra = dict(extra)
+    betas = extra.pop("betas", None)
+    output_config = extra.pop("output_config", None)
+    params.update(extra)
+    if betas:
+        params["betas"] = list(dict.fromkeys([*params.get("betas", []), *betas]))
+    if output_config:
+        params["output_config"] = {**params.get("output_config", {}), **output_config}
+
+
 def _apply_sampling_settings(params: dict[str, Any], settings: "AnthropicLLMSettings"):
     """Carry the sampling settings into a request through ``extra_body``.
 
@@ -520,7 +543,7 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
         if output_config:
             params["output_config"] = output_config
 
-        params.update(self._settings.extra)
+        _apply_extra(params, self._settings.extra)
         _apply_sampling_settings(params, self._settings)
 
         # Applied last, so an explicit thinking or effort setting, from the
@@ -613,17 +636,17 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
             # Messages, system, tools
             params.update(params_from_context)
 
-            params.update(self._settings.extra)
+            # "Interleaved thinking" needed to allow thinking between sequences
+            # of function calls, when extended thinking is enabled.
+            # Note that this requires us to use `client.beta`, below.
+            params["betas"] = ["interleaved-thinking-2025-05-14"]
+
+            _apply_extra(params, self._settings.extra)
             _apply_sampling_settings(params, self._settings)
 
             # Applied last, so an explicit thinking or effort setting, from the
             # settings or from extra, wins over the low-latency default.
             self._maybe_apply_thinking_default(params)
-
-            # "Interleaved thinking" needed to allow thinking between sequences
-            # of function calls, when extended thinking is enabled.
-            # Note that this requires us to use `client.beta`, below.
-            params.update({"betas": ["interleaved-thinking-2025-05-14"]})
 
             response = await self._create_message_stream(self._client.beta.messages.create, params)
 
