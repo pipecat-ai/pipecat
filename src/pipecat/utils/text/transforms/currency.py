@@ -267,14 +267,17 @@ def _say_amount(
         words = [scales.get(word, word) for word in scale.lower().split()]
         fraction = (frac_str or "").rstrip("0")
         said = spoken.say_scaled_amount(whole, fraction, words, currency, context)
-    return said, _last_noun(said, currency)
+    return said, _last_noun(spoken, said, currency, context)
 
 
-def _last_noun(said: str, currency: CurrencyName) -> Noun:
+def _last_noun(spoken: SpokenLanguage, said: str, currency: CurrencyName, context: Context) -> Noun:
     """The noun an amount ends with: its subunit when cents are said, else its unit."""
     subunit = currency.subunit
-    forms = [subunit.form(c) for c in PluralCategory] if subunit else []
-    return subunit if subunit and said.endswith(tuple(forms)) else currency.unit
+    if subunit is None:
+        return currency.unit
+    forms = {subunit.form(c) for c in PluralCategory}
+    forms |= {spoken.noun_form(subunit, c, context) for c in PluralCategory}
+    return subunit if said.endswith(tuple(forms)) else currency.unit
 
 
 def _range_start(spoken: SpokenLanguage, number: str, written: str, context: Context) -> str:
@@ -336,7 +339,9 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         name = match["name"]
         currency = _currency_named(spoken, written, whole, name)
         if name and currency is None:
-            # A word that names another currency, or something else, is kept.
+            # A word that names another currency, or something else, is kept, so the
+            # amount ends before it.
+            context = context_at(match.string, match.start(), match.start("named"))
             own = _currency_of(spoken, written)
             said, _ = _say_amount(spoken, own, whole, fraction, scale, context)
             return said + match["named"], None

@@ -45,6 +45,7 @@ from pipecat.utils.text.transforms.languages import (
     Currency,
     CurrencyName,
     EmailWords,
+    English,
     Noun,
     PluralCategory,
     Spanish,
@@ -831,6 +832,12 @@ class _Surrounded(_Marked):
         (expand_ordinals, "die 3. kerta", "die <die |3| kerta> kerta"),
         (expand_currency, "mit 1 EUR", "mit <1|mit> <euro>|mit"),
         (expand_currency, "mit €1.50", "mit <1|mit> <euro>|mit <50|mit> <cs>|mit"),
+        # The suffix follows the cents, whatever form noun_form() gives them.
+        (
+            expand_currency,
+            "mit 1,50 EUR'sta",
+            "mit <1|mit> <euro>|mit <50|mit> <cs>|mit[sta:<c>]",
+        ),
         (expand_currency, "mit 2 milj EUR", "mit <2|mit> <milj> <euros>|mit"),
         (expand_currency, "mit 1-2 EUR", "mit <1|mit|True> <to> <2|None> <euros>|None"),
         (expand_units, "mit 1 km", "mit <1|mit> <km>|mit"),
@@ -846,6 +853,33 @@ async def test_a_language_is_given_what_surrounds_what_it_says(transform, writte
         assert await transform(written, "*", Language.FI) == spoken
     finally:
         unregister_language(_Surrounded)
+
+
+class _Priced(English):
+    language = Language.FI
+
+    def say_amount(
+        self, whole: int, fraction: str, currency: CurrencyName, context: Context
+    ) -> str:
+        return f"<{context.written}|{context.after}>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("a $5 bag of coffee", "a <$5|bag> bag of coffee"),
+        # "pound" is what is bought, so it is after the amount and not part of it.
+        ("a $5 pound of coffee", "a <$5|pound> pound of coffee"),
+        ("it costs $5 dollars today", "it costs <$5 dollars|today> today"),
+    ],
+)
+async def test_a_word_kept_after_an_amount_surrounds_it(written, spoken):
+    register_language(_Priced)
+    try:
+        assert await expand_currency(written, "*", Language.FI) == spoken
+    finally:
+        unregister_language(_Priced)
 
 
 @pytest.mark.parametrize(
