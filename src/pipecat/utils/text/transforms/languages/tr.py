@@ -315,11 +315,11 @@ class Turkish(SpokenLanguage):
                 break
         return " ".join(w for group in groups for w in group)
 
-    def spell_quantity(self, whole: int, fraction: str, noun: Noun) -> str:
+    def spell_quantity(self, whole: int, fraction: str, noun: Noun, context: Context) -> str:
         """Spell a number before its unit ("beş kilometre", "iki virgül beş kilometre")."""
         return self.spell_decimal(whole, fraction)
 
-    def spell_range_start(self, n: int, noun: Noun) -> str:
+    def spell_range_start(self, n: int, noun: Noun, context: Context) -> str:
         """Spell a range's first number ("on ila on beş kilometre")."""
         return self.cardinal(n)
 
@@ -327,7 +327,7 @@ class Turkish(SpokenLanguage):
         """Read a range's dash "ila", or "ile" before "arası" and its forms."""
         return "ile" if _lower(following or "") in _BETWEEN else "ila"
 
-    def say_percent_range(self, low: str, high: str, word: str) -> str:
+    def say_percent_range(self, low: str, high: str, word: str, context: Context) -> str:
         """Say a range of percentages, its word once and first ("yüzde beş ila on")."""
         return f"{self.percent} {low} {word} {high}"
 
@@ -367,26 +367,26 @@ class Turkish(SpokenLanguage):
                 return False
         return super().is_sure(category, context)
 
-    def say_percent(self, whole: int, fraction: str) -> str:
+    def say_percent(self, whole: int, fraction: str, context: Context) -> str:
         """Say a percentage, its word first ("yüzde on iki virgül beş")."""
         return f"{self.percent} {self.spell_decimal(whole, fraction)}"
 
     def say_scaled_amount(
-        self, whole: int, fraction: str, scale: list[str], currency: CurrencyName
+        self, whole: int, fraction: str, scale: list[str], currency: CurrencyName, context: Context
     ) -> str:
         """Say an amount written with scale words ("iki virgül beş milyon Türk lirası")."""
         if whole == 1 and not fraction and scale[0] == "bin":
             # "bin Türk lirası", not "bir bin".
             return self.with_noun(" ".join(scale), currency.unit.other)
-        return super().say_scaled_amount(whole, fraction, scale, currency)
+        return super().say_scaled_amount(whole, fraction, scale, currency, context)
 
-    def say_date(self, date: datetime) -> str:
+    def say_date(self, date: datetime, context: Context) -> str:
         """Say a date ("beş Mart iki bin yirmi altı")."""
         return (
             f"{self.cardinal(date.day)} {_MONTH_NAMES[date.month - 1]} {self.cardinal(date.year)}"
         )
 
-    def say_time(self, hour: int, minute: int) -> str:
+    def say_time(self, hour: int, minute: int, context: Context) -> str:
         """Say a clock time ("on dört otuz", "dokuz sıfır beş", "on dört")."""
         if minute == 0:
             return self.cardinal(hour)
@@ -394,7 +394,7 @@ class Turkish(SpokenLanguage):
         zero = "sıfır " if minute < 10 else ""
         return f"{self.cardinal(hour)} {zero}{self.cardinal(minute)}"
 
-    def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
+    def say_ordinal(self, n: int, gender: Gender | None, context: Context) -> str:
         """Say an ordinal ("üçüncü", "yirmi birinci")."""
         words = self.cardinal(n)
         high = _HIGH[_last_vowel(words)]

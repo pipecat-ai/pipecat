@@ -575,6 +575,7 @@ class _Marked(SpokenLanguage):
     day_first = True
     date_separators = "./"
     time_separators = ":."
+    time_words = frozenset({"Uhr"})
     ordinal_marks = {".": None}
     roman_ordinals = True
     abbreviations = {"ALV": Noun("<alv>", "<alvs>"), "EU": "<eu>"}
@@ -583,19 +584,19 @@ class _Marked(SpokenLanguage):
     def cardinal(self, n: int) -> str:
         return f"<{n}>"
 
-    def say_date(self, date) -> str:
+    def say_date(self, date, context: Context) -> str:
         return f"<{date.day}/{date.month}/{date.year}>"
 
-    def say_time(self, hour: int, minute: int) -> str:
+    def say_time(self, hour: int, minute: int, context: Context) -> str:
         return f"<{hour}h{minute:02}>"
 
-    def spell_quantity(self, whole: int, fraction: str, noun: Noun) -> str:
+    def spell_quantity(self, whole: int, fraction: str, noun: Noun, context: Context) -> str:
         return f"<{whole},{fraction}>" if fraction else f"<{whole}>"
 
     def range_word(self, following: str | None) -> str:
         return "<with>" if following == "between" else self.to
 
-    def say_percent_range(self, low: str, high: str, word: str) -> str:
+    def say_percent_range(self, low: str, high: str, word: str, context: Context) -> str:
         return f"{self.percent} {low} {word} {high}"
 
     def is_sure(self, category: TransformCategory, context: Context) -> bool:
@@ -611,8 +612,8 @@ class _Marked(SpokenLanguage):
             return context.after != "x"
         return super().is_sure(category, context)
 
-    def say_ordinal(self, n: int, gender, before_noun: bool) -> str:
-        return f"<{n}th{'+' if before_noun else ''}>"
+    def say_ordinal(self, n: int, gender, context: Context) -> str:
+        return f"<{n}th{'+' if context.after else ''}>"
 
     def attach_suffix(self, words: str, suffix: str, noun: Noun | None) -> str:
         return f"{words}[{suffix}:{noun.one if noun else ''}]"
@@ -668,6 +669,8 @@ def marked():
         (normalize_times, "13:00-17:00 between", "<13h00> <with> <17h00> between"),
         (normalize_times, "13.00 - 17.30'lla", "<13h00> <to> <17h30>[lla:]"),
         (normalize_times, "25:00-17:00", "25:00-<17h00>"),
+        (normalize_times, "14:30 Uhr, 9:05Uhr ja 9:05 Uhren", "<14h30>, <9h05> ja <9h05> Uhren"),
+        (normalize_times, "13:00 Uhr - 17:30 Uhr", "<13h00> <to> <17h30>"),
         (normalize_times, "Oli 14.30 ja klo 14.30", "Oli 14.30 ja klo <14h30>"),
         (expand_numbers(digit_cutoff=None), "versio 2,5 ja 3", "versio 2,5 ja <3>"),
         (expand_units, "10-15 km x ja 5 km", "10-15 km x ja <5> <kms>"),
@@ -698,6 +701,73 @@ def marked():
 )
 async def test_a_language_sets_how_it_writes_each_category(marked, transform, written, spoken):
     assert await transform(written, "*", Language.FI) == spoken
+
+
+class _Surrounded(_Marked):
+    def say_date(self, date, context: Context) -> str:
+        return f"<{context.before}|{context.after}>"
+
+    def say_time(self, hour: int, minute: int, context: Context) -> str:
+        return f"<{context.before}|{context.is_range}|{'Uhr' in context.written}>"
+
+    def say_ordinal(self, n: int, gender, context: Context) -> str:
+        return f"<{context.text_before}|{n}|{context.text_after}>"
+
+    def count(self, n: int, gender, context: Context) -> str:
+        return f"<{n}|{context.before}>"
+
+    def noun_form(self, noun: Noun, category: PluralCategory, context: Context) -> str:
+        return f"{noun.form(category)}|{context.before}"
+
+    def spell_quantity(self, whole: int, fraction: str, noun: Noun, context: Context) -> str:
+        return self.count(whole, noun.gender, context)
+
+    def spell_range_start(self, n: int, noun: Noun, context: Context) -> str:
+        return f"<{n}|{context.before}|{context.is_range}>"
+
+    def say_percent(self, whole: int, fraction: str, context: Context) -> str:
+        return f"{self.count(whole, None, context)} {self.percent}"
+
+    def say_number(self, whole: int, fraction: str, context: Context) -> str:
+        return f"<{whole}|{fraction}|{context.before}|{context.after}>"
+
+    def say_percent_range(self, low: str, high: str, word: str, context: Context) -> str:
+        return f"{low} {word} {high} {self.percent}|{context.before}|{context.is_range}"
+
+    def is_sure(self, category: TransformCategory, context: Context) -> bool:
+        return SpokenLanguage.is_sure(self, category, context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transform", "written", "spoken"),
+    [
+        (normalize_dates, "am 05.03.2026 noch", "am <am|noch> noch"),
+        (normalize_dates, "2026-03-05", "<None|None>"),
+        (normalize_times, "um 14:30 Uhr", "um <um|False|True>"),
+        (
+            normalize_times,
+            "von 9:00-10:00",
+            "von <von|True|False> <to> <von|True|False>",
+        ),
+        (expand_ordinals, "die 3. kerta", "die <die |3| kerta> kerta"),
+        (expand_currency, "mit 1 EUR", "mit <1|mit> <euro>|mit"),
+        (expand_currency, "mit €1.50", "mit <1|mit> <euro>|mit <50|mit> <cs>|mit"),
+        (expand_currency, "mit 2 milj EUR", "mit <2|mit> <milj> <euros>|mit"),
+        (expand_currency, "mit 1-2 EUR", "mit <1|mit|True> <to> <2|None> <euros>|None"),
+        (expand_units, "mit 1 km", "mit <1|mit> <km>|mit"),
+        (expand_units, "mit 1-2 km", "mit <1|mit|True> <to> <2|None> <kms>|None"),
+        (expand_percentages(), "mit 1 %", "mit <1|mit> <percent>"),
+        (expand_numbers(digit_cutoff=None), "am 3 maja", "am <3||am|maja> maja"),
+        (expand_percentages(), "mit 5-10 %", "mit <5> <to> <10> <percent>|mit|True"),
+    ],
+)
+async def test_a_language_is_given_what_surrounds_what_it_says(transform, written, spoken):
+    register_language(_Surrounded)
+    try:
+        assert await transform(written, "*", Language.FI) == spoken
+    finally:
+        unregister_language(_Surrounded)
 
 
 @pytest.mark.parametrize(

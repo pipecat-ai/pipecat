@@ -67,7 +67,11 @@ Override a method only where the language differs from the base class's default.
 | A range of percentages said whole, the percent word once | `say_percent_range` |
 | Amounts with scale words ("2 millones") | `say_scaled_amount` |
 | Word order of a percentage, the percent word first | `say_percent` |
-| Ordinals that agree, or shorten before a noun | `say_ordinal`, and `precedes_noun` for the words after an ordinal that aren't its noun |
+| Ordinals that agree, or shorten before a noun | `say_ordinal`, given the words around the ordinal in its `Context` |
+| A date, a time or an ordinal said differently after some words (a case, an article) | `say_date`, `say_time`, `say_ordinal`: `context.before` and `context.after` are the words beside it, `context.text_before` and `context.text_after` all the text on each side |
+| A currency, a unit or its number said differently after some words ("od 1 zł") | `count` and `noun_form`; a `Noun` subclass can carry a form for each case |
+| A plain number said differently beside some words (a day before a month's name) | `say_number`; the words themselves stay as written |
+| A word written after a time that is said as part of it ("14:30 Uhr") | `time_words`, so it is replaced with the time rather than said twice |
 | A reading the language isn't sure of without a cue: "5m" before "users", a number after "version", "9:30" without a word such as "at", an ordinal mark not before one of the nouns ordinals are written with | `is_sure`, given what was written, the word before and after, and any suffix; answer `False` only where a reading is likely wrong, citing the source of the cue |
 | Unit abbreviations of the language's own ("seg" for seconds) | `unit_abbreviations` |
 | "m", "g", "l" or "V" isn't a word of the language, so it may follow a space ("5 V") | `spaced_units` |

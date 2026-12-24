@@ -97,20 +97,12 @@ def is_period_ordinal(spoken: SpokenLanguage, text: str, end: int) -> bool:
     )
 
 
-def is_sure_at(
-    spoken: SpokenLanguage,
-    category: TransformCategory,
-    text: str,
-    start: int,
-    end: int,
-    suffix: str | None = None,
-    is_range: bool = False,
-) -> bool:
-    """Whether the language is sure of what is written in ``text[start:end]``.
+def context_at(
+    text: str, start: int, end: int, suffix: str | None = None, is_range: bool = False
+) -> Context:
+    """What is written in ``text[start:end]``, with what surrounds it.
 
     Args:
-        spoken: The language of the text.
-        category: The category the transform reads it as.
         text: The text.
         start: Where what was written starts.
         end: Where it ends, before any suffix.
@@ -118,25 +110,40 @@ def is_sure_at(
         is_range: Whether it is a range.
 
     Returns:
-        What :meth:`~pipecat.utils.text.transforms.languages.SpokenLanguage.is_sure`
-        answers, or ``False`` for a number too long to say.
+        The context a language is given.
     """
-    if sum(c.isdigit() for c in text[start:end]) > _MAX_DIGITS:
-        return False
     after_end = end + len(suffix) + 1 if suffix else end
-    context = Context(
+    return Context(
         written=text[start:end],
         before=word_before(text, start),
         after=word_after(text, after_end),
         suffix=suffix,
         is_range=is_range,
+        text_before=text[:start],
+        text_after=text[after_end:],
     )
+
+
+def is_sure_of(spoken: SpokenLanguage, category: TransformCategory, context: Context) -> bool:
+    """Whether the language is sure of what was found.
+
+    Args:
+        spoken: The language of the text.
+        category: The category the transform reads it as.
+        context: What was found, and what surrounds it.
+
+    Returns:
+        What :meth:`~pipecat.utils.text.transforms.languages.SpokenLanguage.is_sure`
+        answers, or ``False`` for a number too long to say.
+    """
+    if sum(c.isdigit() for c in context.written) > _MAX_DIGITS:
+        return False
     return spoken.is_sure(category, context)
 
 
 def say_matches(
     pattern: re.Pattern[str],
-    say: Callable[[re.Match], str | tuple[str, Noun | None]],
+    say: Callable[[re.Match, Context], str | tuple[str, Noun | None]],
     text: str,
     spoken: SpokenLanguage,
     category: TransformCategory,
@@ -144,7 +151,8 @@ def say_matches(
 ) -> str:
     """Replace each match of *pattern* the language is sure of with what *say* returns.
 
-    Like ``pattern.sub(say, text)``, but a match the language isn't sure of (see
+    Like ``pattern.sub(say, text)``, but *say* is also given what surrounds the match,
+    and a match the language isn't sure of (see
     :meth:`~pipecat.utils.text.transforms.languages.SpokenLanguage.is_sure`) is left
     as written for the TTS service to read. In a language with suffix marks, a suffix
     written right after a match ("EU:n") is joined to what was said with
@@ -153,8 +161,8 @@ def say_matches(
 
     Args:
         pattern: What to replace.
-        say: Says a match: the words, or the words and the noun they end with,
-            which is given to ``attach_suffix``.
+        say: Says a match, given with its context: the words, or the words and the
+            noun they end with, which is given to ``attach_suffix``.
         text: The text.
         spoken: The language of the text.
         category: The category the transform reads the matches as.
@@ -172,10 +180,10 @@ def say_matches(
             continue
         written = suffix.match(text, match.end()) if suffix else None
         written_suffix = written.group(1) if written else None
-        start, end = match.span()
-        if not is_sure_at(spoken, category, text, start, end, written_suffix, is_range):
+        context = context_at(text, *match.span(), written_suffix, is_range)
+        if not is_sure_of(spoken, category, context):
             continue
-        words, noun = _words(say(match))
+        words, noun = _words(say(match, context))
         end = match.end()
         if written and words != match.group(0):
             words = spoken.attach_suffix(words, written.group(1), noun)

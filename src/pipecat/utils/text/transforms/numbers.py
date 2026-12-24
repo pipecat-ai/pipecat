@@ -18,16 +18,17 @@ from pipecat.utils.text.transforms._amount import (
     minus_before,
     missing_zero,
     say_minus,
-    word_after,
 )
 from pipecat.utils.text.transforms._matches import (
+    context_at,
     is_period_ordinal,
-    is_sure_at,
+    is_sure_of,
     number_separators,
     say_matches,
     unread_prices,
 )
 from pipecat.utils.text.transforms.languages import (
+    Context,
     SpokenLanguage,
     TransformCategory,
     write_in_language,
@@ -129,7 +130,7 @@ def expand_numbers(
         # "Room forty-two has one thousand, two hundred and thirty-four seats and opens in 2 0 2 6"
     """
 
-    def _num_to_words(match: re.Match, spoken: SpokenLanguage) -> str:
+    def _num_to_words(match: re.Match, spoken: SpokenLanguage, context: Context) -> str:
         whole_str = match.group(1).replace(spoken.group, "")
         frac_str = match.group(2)
         whole = int(whole_str)
@@ -148,19 +149,17 @@ def expand_numbers(
         # Reading the fraction one digit at a time keeps trailing zeros audible,
         # which also keeps a decimal agreeing with the plural unit expand_units
         # picks for it ("1.0 kilometers").
-        return spoken.spell_decimal(whole, frac_str or "")
+        return spoken.say_number(whole, frac_str or "", context)
 
     def _range(match: re.Match, spoken: SpokenLanguage) -> str:
         # A range the language is sure of has its dash read as the range word; each
         # number is then read on its own.
-        end = match.end(2)
         if _has_leading_zero(match.group(1)) or _has_leading_zero(match.group(2)):
             return match.group(0)
-        if not is_sure_at(
-            spoken, TransformCategory.NUMBERS, match.string, match.start(), end, is_range=True
-        ):
+        context = context_at(match.string, match.start(), match.end(2), is_range=True)
+        if not is_sure_of(spoken, TransformCategory.NUMBERS, context):
             return match.group(0)
-        return f"{match.group(1)} {spoken.range_word(word_after(match.string, end))} "
+        return f"{match.group(1)} {spoken.range_word(context.after)} "
 
     async def _transform(
         text: str, text_type: str | TextType, language: Language | str | None = None
@@ -174,10 +173,12 @@ def expand_numbers(
         text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
         left_whole = [m.span() for m in _DATE_RE.finditer(text)] + unread_prices(spoken, text)
 
-        def _say(match: re.Match) -> str:
+        def _say(match: re.Match, context: Context) -> str:
             is_left = any(start <= match.start() < end for start, end in left_whole)
             is_ordinal = not match.group(2) and is_period_ordinal(spoken, text, match.end())
-            return match.group(0) if is_left or is_ordinal else _num_to_words(match, spoken)
+            if is_left or is_ordinal:
+                return match.group(0)
+            return _num_to_words(match, spoken, context)
 
         return say_matches(
             patterns.number,

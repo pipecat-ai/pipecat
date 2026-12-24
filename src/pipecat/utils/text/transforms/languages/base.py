@@ -203,6 +203,9 @@ class Context:
         suffix: The suffix written right after it, without its mark ("n" in
             "EU:n"), or ``None``.
         is_range: Whether it is a range ("2-3").
+        text_before: All the text before it, for a language that needs more than the
+            word right before it ("am Montag, 10.05.2026").
+        text_after: All the text after it, and after its suffix.
     """
 
     written: str
@@ -210,6 +213,8 @@ class Context:
     after: str | None
     suffix: str | None = None
     is_range: bool = False
+    text_before: str = ""
+    text_after: str = ""
 
 
 CURRENCY_SYMBOLS: Mapping[str, Currency] = {
@@ -244,9 +249,18 @@ _SPELLS_NUMBERS = frozenset(
 
 # What problems() calls to check a category's method works, with its name.
 _TRIALS: Mapping[TransformCategory, tuple[str, Callable[["SpokenLanguage"], object]]] = {
-    TransformCategory.DATES: ("say_date", lambda s: s.say_date(datetime(2023, 5, 1))),
-    TransformCategory.TIMES: ("say_time", lambda s: s.say_time(14, 5)),
-    TransformCategory.ORDINALS: ("say_ordinal", lambda s: s.say_ordinal(3, None, True)),
+    TransformCategory.DATES: (
+        "say_date",
+        lambda s: s.say_date(datetime(2023, 5, 1), Context("2023-05-01", None, None)),
+    ),
+    TransformCategory.TIMES: (
+        "say_time",
+        lambda s: s.say_time(14, 5, Context("14:05", None, None)),
+    ),
+    TransformCategory.ORDINALS: (
+        "say_ordinal",
+        lambda s: s.say_ordinal(3, None, Context("3", None, None)),
+    ),
 }
 
 RATE_UNITS = frozenset({Unit.HOUR, Unit.MINUTE, Unit.SECOND})
@@ -288,7 +302,8 @@ class SpokenLanguage:
     - Email: :attr:`email_words`.
     - Dates: :attr:`day_first` and :meth:`say_date`. :attr:`date_separators` is
       optional.
-    - Times: :attr:`to` and :meth:`say_time`. :attr:`time_separators` is optional.
+    - Times: :attr:`to` and :meth:`say_time`. :attr:`time_separators` and
+      :attr:`time_words` are optional.
     - Ordinals: a mark in :attr:`ordinal_marks`, and :meth:`say_ordinal`.
     - Abbreviations: an entry in :attr:`abbreviations`.
 
@@ -429,6 +444,10 @@ class SpokenLanguage:
 
     time_separators: str = ":"
     """The characters that separate a clock time's hours from its minutes ("9:05")."""
+
+    time_words: frozenset[str] = frozenset()
+    """The words written after a clock time that :meth:`say_time` says itself ("Uhr" in
+    "14:30 Uhr", said "vierzehn Uhr dreißig"). One is replaced along with the time."""
 
     # Ordinals
 
@@ -578,7 +597,7 @@ class SpokenLanguage:
         """
         return num2words(n, lang=self.language.value)
 
-    def count(self, n: int, gender: Gender | None) -> str:
+    def count(self, n: int, gender: Gender | None, context: Context) -> str:
         """Spell a whole number said before a noun of *gender*.
 
         Spells it as :meth:`cardinal` does; a language where a number agrees with
@@ -587,6 +606,8 @@ class SpokenLanguage:
         Args:
             n: The number, zero or more.
             gender: The noun's gender, or ``None``.
+            context: The whole amount or quantity as written, and the words around it,
+                for a language where they change the number ("mit einem Euro").
 
         Returns:
             The number in words.
@@ -608,6 +629,23 @@ class SpokenLanguage:
         """
         return PluralCategory.ONE if n == 1 and not fraction else PluralCategory.OTHER
 
+    def noun_form(self, noun: Noun, category: PluralCategory, context: Context) -> str:
+        """The form of a currency or a unit said after a number.
+
+        A language where the words around it change the noun overrides this ("1 zł" is
+        "jeden złoty", "od 1 zł" is "od jednego złotego"); a subclass of :class:`Noun`
+        can carry the forms.
+
+        Args:
+            noun: The currency, its subunit or the unit.
+            category: The number's plural category.
+            context: The whole amount or quantity as written, and the words around it.
+
+        Returns:
+            The noun's form for *category*.
+        """
+        return noun.form(category)
+
     def spell_decimal(self, whole: int, fraction: str = "") -> str:
         """Spell a whole part and the digits of a fraction, one at a time.
 
@@ -627,6 +665,22 @@ class SpokenLanguage:
             words = f"{words} {self.point} {digits}"
         return words
 
+    def say_number(self, whole: int, fraction: str, context: Context) -> str:
+        """Say a plain number, one with no currency, unit or percent sign.
+
+        Says it as :meth:`spell_decimal` does; a language where the words around a
+        number change it overrides this ("3 maja" is "trzeciego maja").
+
+        Args:
+            whole: The number's whole part.
+            fraction: The digits written after its decimal separator, or ``""``.
+            context: The number as written, and the words around it.
+
+        Returns:
+            The number in words.
+        """
+        return self.spell_decimal(whole, fraction)
+
     def with_noun(self, number: str, noun: str) -> str:
         """Put a number before its noun.
 
@@ -639,7 +693,7 @@ class SpokenLanguage:
         """
         return f"{number} {noun}"
 
-    def spell_quantity(self, whole: int, fraction: str, noun: Noun) -> str | None:
+    def spell_quantity(self, whole: int, fraction: str, noun: Noun, context: Context) -> str | None:
         """Spell a number written before a unit, or ``None`` to keep its digits.
 
         Keeps the digits for the TTS service to read; a language where a number
@@ -651,13 +705,14 @@ class SpokenLanguage:
             whole: The number's whole part.
             fraction: The digits written after its decimal separator, or ``""``.
             noun: The unit.
+            context: The quantity as written, and the words around it.
 
         Returns:
             The spelled number, or ``None``.
         """
         return None
 
-    def spell_range_start(self, n: int, noun: Noun) -> str | None:
+    def spell_range_start(self, n: int, noun: Noun, context: Context) -> str | None:
         """Spell the first number of a range whose noun follows the second, or ``None``.
 
         The number doesn't come right before its noun ("una a dos millas"), so it
@@ -666,6 +721,7 @@ class SpokenLanguage:
         Args:
             n: The range's first number.
             noun: The noun after the second.
+            context: The range as written, and the words around it.
 
         Returns:
             The spelled number, or ``None`` to keep its digits.
@@ -688,19 +744,20 @@ class SpokenLanguage:
 
     # Percentages
 
-    def say_percent(self, whole: int, fraction: str) -> str:
+    def say_percent(self, whole: int, fraction: str, context: Context) -> str:
         """Say a percentage ("twelve point five percent").
 
         Args:
             whole: The number's whole part.
             fraction: The fraction digits to read, or ``""``.
+            context: The percentage as written, and the words around it.
 
         Returns:
             The spoken percentage.
         """
         return f"{self.spell_decimal(whole, fraction)} {self.percent}"
 
-    def say_percent_range(self, low: str, high: str, word: str) -> str | None:
+    def say_percent_range(self, low: str, high: str, word: str, context: Context) -> str | None:
         """Say a range of percentages ("5-10%", "%5-10") whole, or ``None``.
 
         With ``None``, the range is read as the transform reads any range: its dash
@@ -711,6 +768,7 @@ class SpokenLanguage:
             low: The first number, spelled ("five").
             high: The second number, spelled ("ten").
             word: The range's word, from :meth:`range_word`.
+            context: The range as written, and the words around it.
 
         Returns:
             The spoken range, or ``None``.
@@ -719,38 +777,42 @@ class SpokenLanguage:
 
     # Currency
 
-    def say_amount(self, whole: int, fraction: str, currency: CurrencyName) -> str:
+    def say_amount(
+        self, whole: int, fraction: str, currency: CurrencyName, context: Context
+    ) -> str:
         """Say an amount of a currency ("forty-two dollars and fifty cents").
 
         Args:
             whole: The whole units.
             fraction: The digits written after the decimal separator, or ``""``.
             currency: The currency's name.
+            context: The amount as written, and the words around it.
 
         Returns:
             The spoken amount.
         """
         unit = currency.unit
         result = self.with_noun(
-            self.count(whole, unit.gender), unit.form(self.plural_category(whole))
+            self.count(whole, unit.gender, context),
+            self.noun_form(unit, self.plural_category(whole), context),
         )
         subunit = currency.subunit
         if not fraction or not subunit:
             return result
         cents = int(fraction[:2].ljust(2, "0"))
         if cents > 0:
-            spoken_cents = self.count(cents, subunit.gender)
-            cent = subunit.form(self.plural_category(cents))
+            spoken_cents = self.count(cents, subunit.gender, context)
+            cent = self.noun_form(subunit, self.plural_category(cents), context)
             return " ".join(w for w in (result, self.cents_joiner, spoken_cents, cent) if w)
         if fraction.strip("0"):
             # No whole cents but a non-zero fraction ("$0.0085"): "zero dollars" would
             # misstate the price, so read the amount as a decimal.
             decimal = self.spell_decimal(whole, fraction.rstrip("0"))
-            return self.with_noun(decimal, unit.form(PluralCategory.OTHER))
+            return self.with_noun(decimal, self.noun_form(unit, PluralCategory.OTHER, context))
         return result
 
     def say_scaled_amount(
-        self, whole: int, fraction: str, scale: list[str], currency: CurrencyName
+        self, whole: int, fraction: str, scale: list[str], currency: CurrencyName, context: Context
     ) -> str:
         """Say an amount written with scale words ("$2.5 billion").
 
@@ -762,21 +824,29 @@ class SpokenLanguage:
             fraction: Its fraction digits, without trailing zeros, or ``""``.
             scale: The spoken scale words, in order.
             currency: The currency's name.
+            context: The amount as written, and the words around it.
 
         Returns:
             The spoken amount.
         """
         unit = currency.unit
-        number = self.spell_decimal(whole, fraction) if fraction else self.count(whole, unit.gender)
-        return self.with_noun(f"{number} {' '.join(scale)}", unit.form(PluralCategory.OTHER))
+        number = (
+            self.spell_decimal(whole, fraction)
+            if fraction
+            else self.count(whole, unit.gender, context)
+        )
+        noun = self.noun_form(unit, PluralCategory.OTHER, context)
+        return self.with_noun(f"{number} {' '.join(scale)}", noun)
 
     # Dates
 
-    def say_date(self, date: datetime) -> str:
+    def say_date(self, date: datetime, context: Context) -> str:
         """Say a date ("May 10th, twenty twenty-three").
 
         Args:
             date: The date; its time is not used.
+            context: The date as written, and the words around it, for a language where
+                they change how it is said ("der dritte Mai", "am dritten Mai").
 
         Returns:
             The spoken date.
@@ -788,12 +858,14 @@ class SpokenLanguage:
 
     # Times
 
-    def say_time(self, hour: int, minute: int) -> str:
+    def say_time(self, hour: int, minute: int, context: Context) -> str:
         """Say a clock time ("nine oh five").
 
         Args:
             hour: The hour, from 0 to 23.
             minute: The minute, from 0 to 59.
+            context: The time as written, with any of :attr:`time_words` after it, and
+                the words around it. Each time of a range is given the whole range's.
 
         Returns:
             The spoken time.
@@ -805,28 +877,15 @@ class SpokenLanguage:
 
     # Ordinals
 
-    def precedes_noun(self, following: str | None) -> bool:
-        """Whether an ordinal is said before its noun, given the word after it.
-
-        Any word counts as one; a language that shortens an ordinal before its noun
-        overrides this to leave out the words that aren't ("1.º de mayo").
-
-        Args:
-            following: The word right after the ordinal, or ``None``.
-
-        Returns:
-            What :meth:`say_ordinal` is given as *before_noun*.
-        """
-        return following is not None
-
-    def say_ordinal(self, n: int, gender: Gender | None, before_noun: bool) -> str:
+    def say_ordinal(self, n: int, gender: Gender | None, context: Context) -> str:
         """Say an ordinal ("third").
 
         Args:
             n: The number.
             gender: The gender its mark shows, or ``None``.
-            before_noun: Whether its noun follows it, as in "3rd place", where some
-                languages shorten it ("tercer puesto"). See :meth:`precedes_noun`.
+            context: The ordinal as written, and the words around it, for a language
+                that shortens it before its noun ("tercer puesto") or where it agrees
+                with them ("am dritten Tag").
 
         Returns:
             The ordinal, from num2words for the language.

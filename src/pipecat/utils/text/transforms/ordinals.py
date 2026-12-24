@@ -11,9 +11,10 @@ from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._amount import alternation, word_after
+from pipecat.utils.text.transforms._amount import alternation
 from pipecat.utils.text.transforms._matches import say_matches
 from pipecat.utils.text.transforms.languages import (
+    Context,
     SpokenLanguage,
     TransformCategory,
     write_in_language,
@@ -54,19 +55,22 @@ def _patterns(spoken: SpokenLanguage) -> tuple[re.Pattern[str], re.Pattern[str] 
 def _write_ordinals(spoken: SpokenLanguage, text: str) -> str:
     digits, roman = _patterns(spoken)
 
-    def say(match: re.Match, n: int | None, mark: str) -> str:
+    def say(n: int | None, mark: str, context: Context) -> str:
         if n is None:
-            return match.group(0)
-        before_noun = spoken.precedes_noun(word_after(match.string, match.end()))
-        return spoken.say_ordinal(n, spoken.ordinal_marks[mark], before_noun)
+            return context.written
+        return spoken.say_ordinal(n, spoken.ordinal_marks[mark], context)
 
     text = say_matches(
-        digits, lambda m: say(m, int(m[1]), m[2]), text, spoken, TransformCategory.ORDINALS
+        digits,
+        lambda m, context: say(int(m[1]), m[2], context),
+        text,
+        spoken,
+        TransformCategory.ORDINALS,
     )
     if roman:
         text = say_matches(
             roman,
-            lambda m: say(m, roman_value(m[1]), "."),
+            lambda m, context: say(roman_value(m[1]), ".", context),
             text,
             spoken,
             TransformCategory.ORDINALS,

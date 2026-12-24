@@ -11,9 +11,10 @@ from functools import cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._amount import word_after
+from pipecat.utils.text.transforms._amount import alternation
 from pipecat.utils.text.transforms._matches import say_matches
 from pipecat.utils.text.transforms.languages import (
+    Context,
     SpokenLanguage,
     TransformCategory,
     write_in_language,
@@ -33,43 +34,46 @@ def _is_hour_with_am_pm(match: re.Match, minute: str) -> bool:
 
 
 @cache
-def _patterns(separators: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+def _patterns(separators: str, words: frozenset[str]) -> tuple[re.Pattern[str], re.Pattern[str]]:
     """A clock time ("9:05", "14:30"), and a range of two, written with these separators.
+
+    One of *words* right after a time is part of it ("14:30 Uhr").
 
     Hours and minutes stand alone: no part of a longer number, a date ("05.03.2026")
     or a ratio with more parts ("1:2:3") is read. A range's dash is unspaced or
     spaced on both sides ("13:00-17:00", "13:00 - 17:00").
     """
     time = rf"(\d{{1,2}})[{re.escape(separators)}](\d{{2}})"
-    before, after = r"(?<![\w.,:])", r"(?![\w:]|[.,]\d)"
+    before = r"(?<![\w.,:])"
+    word = rf"\s?(?:{alternation(words)})(?!\w)"
+    after = rf"(?:{word}|(?![\w:]|[.,]\d))"
     return (
         re.compile(before + time + after),
-        re.compile(before + time + r"(?:[-–]|\s[-–]\s)" + time + after),
+        re.compile(before + time + rf"(?:{word})?(?:[-–]|\s[-–]\s)" + time + after),
     )
 
 
 def _write_times(spoken: SpokenLanguage, text: str) -> str:
-    time, time_range = _patterns(spoken.time_separators)
+    time, time_range = _patterns(spoken.time_separators, spoken.time_words)
 
-    def said(hour: str, minute: str) -> str | None:
+    def said(hour: str, minute: str, context: Context) -> str | None:
         h, m = int(hour), int(minute)
-        return spoken.say_time(h, m) if h <= 23 and m <= 59 else None
+        return spoken.say_time(h, m, context) if h <= 23 and m <= 59 else None
 
-    def say(match: re.Match) -> str:
+    def say(match: re.Match, context: Context) -> str:
         in_range = any(start <= match.start() < end for start, end in ranges_left)
         if in_range or _is_hour_with_am_pm(match, match[2]):
             return match.group(0)
-        return said(match[1], match[2]) or match.group(0)
+        return said(match[1], match[2], context) or match.group(0)
 
-    def say_range(match: re.Match) -> str:
+    def say_range(match: re.Match, context: Context) -> str:
         if _is_hour_with_am_pm(match, match[4]):
             return match.group(0)
         # A range with a time that isn't one is left for each time to be read alone.
-        first, second = said(match[1], match[2]), said(match[3], match[4])
+        first, second = said(match[1], match[2], context), said(match[3], match[4], context)
         if first is None or second is None:
             return match.group(0)
-        word = spoken.range_word(word_after(match.string, match.end()))
-        return f"{first} {word} {second}"
+        return f"{first} {spoken.range_word(context.after)} {second}"
 
     text = say_matches(time_range, say_range, text, spoken, TransformCategory.TIMES, is_range=True)
     ranges_left = [m.span() for m in time_range.finditer(text) if _is_hour_with_am_pm(m, m[4])]

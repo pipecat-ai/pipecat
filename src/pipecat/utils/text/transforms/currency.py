@@ -20,15 +20,16 @@ from pipecat.utils.text.transforms._amount import (
     minus_before,
     say_minus,
     ungroup,
-    word_after,
 )
 from pipecat.utils.text.transforms._matches import (
-    is_sure_at,
+    context_at,
+    is_sure_of,
     may_be_thousands,
     number_separators,
     say_matches,
 )
 from pipecat.utils.text.transforms.languages import (
+    Context,
     Currency,
     CurrencyName,
     Noun,
@@ -250,20 +251,22 @@ def _say_amount(
     which: Currency,
     whole_str: str,
     frac_str: str | None,
-    scale: str | None = None,
+    scale: str | None,
+    context: Context,
 ) -> tuple[str, Noun]:
     """Say an amount of a currency, and the noun it ends with."""
     currency = spoken.currency_names[which]
     # An amount without a leading zero ("$.99") has no whole part.
     whole = int(ungroup(whole_str, spoken.group) or "0")
     if not scale:
-        said = spoken.say_amount(whole, frac_str or "", currency)
+        said = spoken.say_amount(whole, frac_str or "", currency, context)
     else:
         # IGNORECASE also matches look-alike letters ("thouſand"), which are read as
         # written.
         scales = {**spoken.scale_words, **spoken.scale_abbreviations}
         words = [scales.get(word, word) for word in scale.lower().split()]
-        said = spoken.say_scaled_amount(whole, (frac_str or "").rstrip("0"), words, currency)
+        fraction = (frac_str or "").rstrip("0")
+        said = spoken.say_scaled_amount(whole, fraction, words, currency, context)
     return said, _last_noun(said, currency)
 
 
@@ -274,7 +277,7 @@ def _last_noun(said: str, currency: CurrencyName) -> Noun:
     return subunit if subunit and said.endswith(tuple(forms)) else currency.unit
 
 
-def _range_start(spoken: SpokenLanguage, number: str, written: str) -> str:
+def _range_start(spoken: SpokenLanguage, number: str, written: str, context: Context) -> str:
     """Say the first number of a range written with its symbol after the second.
 
     A whole number agrees with the currency where the language makes it ("una a dos
@@ -285,14 +288,13 @@ def _range_start(spoken: SpokenLanguage, number: str, written: str) -> str:
         return number
     whole = ungroup(number, spoken.group)
     noun = spoken.currency_names[_currency_of(spoken, written)].unit
-    return spoken.spell_range_start(int(whole), noun) or number
+    return spoken.spell_range_start(int(whole), noun, context) or number
 
 
 def _repeat_symbol(match: re.Match, spoken: SpokenLanguage) -> str:
     """Write a range with one symbol ("$10-20") in full ("$10 to $20")."""
-    if not is_sure_at(
-        spoken, TransformCategory.CURRENCY, match.string, *match.span(), is_range=True
-    ):
+    context = context_at(match.string, *match.span(), is_range=True)
+    if not is_sure_of(spoken, TransformCategory.CURRENCY, context):
         return match.group(0)
     first, symbol, whole, fraction = match.group(1, 2, 3, 4)
     second, second_scale = match.group(7), match.group(8) or ""
@@ -305,7 +307,7 @@ def _repeat_symbol(match: re.Match, spoken: SpokenLanguage) -> str:
         first += second_scale
     elif not second_scale:
         return match.group(0)
-    word = spoken.range_word(word_after(match.string, match.end()))
+    word = spoken.range_word(context.after)
     return f"{first} {word} {symbol}{second}{second_scale}"
 
 
@@ -324,17 +326,23 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
     patterns = _patterns(spoken)
 
     def say_named(
-        match: re.Match, written: str, whole: str, fraction: str | None, scale: str | None
+        match: re.Match,
+        written: str,
+        whole: str,
+        fraction: str | None,
+        scale: str | None,
+        context: Context,
     ) -> tuple[str, Noun | None]:
         name = match["name"]
         currency = _currency_named(spoken, written, whole, name)
         if name and currency is None:
             # A word that names another currency, or something else, is kept.
-            said, _ = _say_amount(spoken, _currency_of(spoken, written), whole, fraction, scale)
+            own = _currency_of(spoken, written)
+            said, _ = _say_amount(spoken, own, whole, fraction, scale, context)
             return said + match["named"], None
         if currency is None:
             currency = range_currency(match, written) or _currency_of(spoken, written)
-        return _say_amount(spoken, currency, whole, fraction, scale)
+        return _say_amount(spoken, currency, whole, fraction, scale, context)
 
     def range_currency(match: re.Match, written: str) -> Currency | None:
         # The first amount of a range takes the name after the second ("$10 a $20 dólares").
@@ -358,20 +366,21 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         named = _currency_named(spoken, _DOLLAR_SIGN, second.group(2), second["name"])
         return named not in (None, _currency_of(spoken, _DOLLAR_SIGN))
 
-    def say(match: re.Match) -> str | tuple[str, Noun | None]:
+    def say(match: re.Match, context: Context) -> str | tuple[str, Noun | None]:
         scale = match.group(4) or match.group(5)
         if not scale and may_be_thousands(spoken, match.group(2), match.group(3)):
             return match.group(0)
         if is_unclear_dollar(match):
             return match.group(0)
-        said, noun = say_named(match, match.group(1), match.group(2), match.group(3), scale)
+        written, whole, fraction = match.group(1, 2, 3)
+        said, noun = say_named(match, written, whole, fraction, scale, context)
         return _keep_code_apart(match, said), noun
 
-    def say_after(match: re.Match) -> str | tuple[str, Noun | None]:
+    def say_after(match: re.Match, context: Context) -> str | tuple[str, Noun | None]:
         whole, fraction, scale, written = match.group(1, 2, 3, 4)
         if not scale and may_be_thousands(spoken, whole, fraction):
             return match.group(0)
-        return say_named(match, written, whole, fraction, scale)
+        return say_named(match, written, whole, fraction, scale, context)
 
     text = patterns.shared_symbol_range.sub(lambda m: _repeat_symbol(m, spoken), text)
 
@@ -380,11 +389,10 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         # end of the match.
         second = patterns.amount.match(match.string, match.end())
         end = second.end() if second else match.end()
-        if not is_sure_at(
-            spoken, TransformCategory.CURRENCY, match.string, match.start(), end, is_range=True
-        ):
+        context = context_at(match.string, match.start(), end, is_range=True)
+        if not is_sure_of(spoken, TransformCategory.CURRENCY, context):
             return match.group(0)
-        return f"{match.group(1)} {spoken.range_word(word_after(match.string, end))} "
+        return f"{match.group(1)} {spoken.range_word(context.after)} "
 
     text = patterns.range.sub(range_word, text)
     text = say_minus(patterns.negative, text, spoken.minus)
@@ -392,15 +400,14 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
     if patterns.amount_after and patterns.range_after and patterns.negative_after:
 
         def range_after(m: re.Match) -> str:
-            if not is_sure_at(
-                spoken, TransformCategory.CURRENCY, m.string, m.start(), m.end(3), is_range=True
-            ):
+            context = context_at(m.string, m.start(), m.end(3), is_range=True)
+            if not is_sure_of(spoken, TransformCategory.CURRENCY, context):
                 return m.group(0)
-            word = spoken.range_word(word_after(m.string, m.end(3)))
+            word = spoken.range_word(context.after)
             if m.group(2):
                 # The first amount has its own symbol, and is said with it below.
                 return f"{m.group(1)}{m.group(2)} {word} "
-            return f"{_range_start(spoken, m.group(1), m.group(4))} {word} "
+            return f"{_range_start(spoken, m.group(1), m.group(4), context)} {word} "
 
         text = patterns.range_after.sub(range_after, text)
         text = say_minus(patterns.negative_after, text, spoken.minus)

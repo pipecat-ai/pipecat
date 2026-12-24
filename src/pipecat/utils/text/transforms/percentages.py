@@ -21,10 +21,10 @@ from pipecat.utils.text.transforms._amount import (
     grouped_digits,
     missing_zero,
     say_minus,
-    word_after,
 )
-from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
+from pipecat.utils.text.transforms._matches import context_at, is_sure_of, say_matches
 from pipecat.utils.text.transforms.languages import (
+    Context,
     SpokenLanguage,
     TransformCategory,
     write_in_language,
@@ -151,18 +151,15 @@ def expand_percentages(
 def _percent_transform(
     read_trailing_zeros: bool,
 ) -> Callable[[str, str | TextType, Language | str | None], Awaitable[str]]:
-    def _sure(spoken: SpokenLanguage, match: re.Match) -> bool:
-        return is_sure_at(
-            spoken, TransformCategory.PERCENTAGES, match.string, *match.span(), is_range=True
-        )
-
     def _spell(spoken: SpokenLanguage, number: str) -> str:
         whole, _, fraction = number.replace(spoken.group, "").partition(spoken.decimal)
         if not read_trailing_zeros:
             fraction = fraction.rstrip("0")
         return spoken.spell_decimal(int(whole), fraction)
 
-    def _say_range(match: re.Match, spoken: SpokenLanguage, low: str, high: str) -> str:
+    def _say_range(
+        match: re.Match, spoken: SpokenLanguage, low: str, high: str, context: Context
+    ) -> str:
         """Say a range whole, as the language says it, or leave it as written.
 
         A range with a number not written with the language's separators is left too.
@@ -170,8 +167,8 @@ def _percent_transform(
         number = _patterns(spoken.decimal, spoken.group).number
         if not (number.fullmatch(low) and number.fullmatch(high)):
             return match.group(0)
-        word = spoken.range_word(word_after(match.string, match.end()))
-        said = spoken.say_percent_range(_spell(spoken, low), _spell(spoken, high), word)
+        word = spoken.range_word(context.after)
+        said = spoken.say_percent_range(_spell(spoken, low), _spell(spoken, high), word, context)
         return match.group(0) if said is None else said
 
     def _write_ranges(spoken: SpokenLanguage, patterns: _PercentPatterns, text: str) -> str:
@@ -179,7 +176,7 @@ def _percent_transform(
         # range is: its dash as the range word, then each percentage on its own.
         text = say_matches(
             patterns.range,
-            lambda m: _say_range(m, spoken, m[1], m[3]),
+            lambda m, context: _say_range(m, spoken, m[1], m[3], context),
             text,
             spoken,
             TransformCategory.PERCENTAGES,
@@ -187,22 +184,24 @@ def _percent_transform(
         )
 
         def dash(m: re.Match) -> str:
-            if not _sure(spoken, m):
+            context = context_at(m.string, *m.span(), is_range=True)
+            if not is_sure_of(spoken, TransformCategory.PERCENTAGES, context):
                 return m.group(0)
-            word = spoken.range_word(word_after(m.string, m.end()))
+            word = spoken.range_word(context.after)
             return f"{(m[1] + (m[2] or '')).rstrip()} {word} {m[3]}{m[4]}"
 
         def dash_first(m: re.Match) -> str:
-            if not _sure(spoken, m):
+            context = context_at(m.string, *m.span(), is_range=True)
+            if not is_sure_of(spoken, TransformCategory.PERCENTAGES, context):
                 return m.group(0)
-            return f"%{m[1]} {spoken.range_word(word_after(m.string, m.end()))} %{m[2]}"
+            return f"%{m[1]} {spoken.range_word(context.after)} %{m[2]}"
 
         text = patterns.range.sub(dash, text)
         if not spoken.percent_before:
             return text
         text = say_matches(
             patterns.range_first,
-            lambda m: _say_range(m, spoken, m[1], m[2]),
+            lambda m, context: _say_range(m, spoken, m[1], m[2], context),
             text,
             spoken,
             TransformCategory.PERCENTAGES,
@@ -210,13 +209,13 @@ def _percent_transform(
         )
         return patterns.range_first.sub(dash_first, text)
 
-    def _percent_to_words(match: re.Match, spoken: SpokenLanguage) -> str:
+    def _percent_to_words(match: re.Match, spoken: SpokenLanguage, context: Context) -> str:
         whole = int(match.group(1).replace(spoken.group, ""))
         # By default a decimal is read as a quantity, without its trailing zeros.
         fraction = match.group(2) or ""
         if not read_trailing_zeros:
             fraction = fraction.rstrip("0")
-        return spoken.say_percent(whole, fraction)
+        return spoken.say_percent(whole, fraction, context)
 
     def _write(spoken: SpokenLanguage, text: str) -> str:
         patterns = _patterns(spoken.decimal, spoken.group)
@@ -228,14 +227,14 @@ def _percent_transform(
         if spoken.percent_before:
             text = say_matches(
                 patterns.percent_first,
-                lambda m: _percent_to_words(m, spoken),
+                lambda m, context: _percent_to_words(m, spoken, context),
                 text,
                 spoken,
                 TransformCategory.PERCENTAGES,
             )
         return say_matches(
             patterns.percent,
-            lambda m: _percent_to_words(m, spoken),
+            lambda m, context: _percent_to_words(m, spoken, context),
             text,
             spoken,
             TransformCategory.PERCENTAGES,
