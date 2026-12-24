@@ -514,6 +514,12 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             frame: The frame to process.
             direction: The direction of frame flow in the pipeline.
         """
+        # Ask before the base class handles the interruption, which ends bot
+        # speech and would hide that the carrier may still be playing it.
+        may_hold_speech = (
+            self.may_hold_buffered_speech() if isinstance(frame, InterruptionFrame) else True
+        )
+
         await super().process_frame(frame, direction)
 
         if isinstance(frame, InterruptionFrame):
@@ -521,8 +527,11 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             if self._params.fixed_audio_packet_size:
                 self._audio_send_buffer.clear()
 
-            await self._send_frame(frame)
-            self._next_send_time = 0
+            # With a mixer and a silent bot, a clear would only make the
+            # carrier drop the background audio, so leave it be.
+            if may_hold_speech:
+                await self._send_frame(frame)
+                self._next_send_time = 0
 
     async def write_frame(self, frame: Frame) -> bool:
         """Write a frame to the WebSocket through the serializer.
