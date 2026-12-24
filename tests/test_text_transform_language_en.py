@@ -105,6 +105,7 @@ CASES = {
         (Language.EN, "The call is at 9:05", "The call is at nine oh five"),
         (Language.EN, "Open 9:00 to 14:30", "Open nine o'clock to fourteen thirty"),
         (Language.EN, "Lands at 14:00", "Lands at fourteen hundred"),
+        (Language.EN, "Closes at 00:00", "Closes at midnight"),
         # Not "nine o'clock am".
         (Language.EN, "Open 9:00 am to 5:00 PM", "Open 9:00 am to 5:00 PM"),
         (Language.EN, "Call at 9:00 a.m.", "Call at 9:00 a.m."),
@@ -119,6 +120,7 @@ CASES = {
         (Language.EN, "It takes about 1:30 hours", "It takes about 1:30 hours"),
         (Language.EN, "Doors open 7:30 pm", "Doors open seven thirty pm"),
         (Language.EN, "Open 9:00-17:30", "Open nine o'clock to seventeen thirty"),
+        (Language.EN, "Open 18:00-00:00", "Open eighteen hundred to midnight"),
     ],
     "expand_ordinals": [
         (Language.EN, "She finished 3rd", "She finished third"),
