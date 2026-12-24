@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     Frame,
     InterimTranscriptionFrame,
+    InterruptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     ServiceSwitcherRequestMetadataFrame,
@@ -28,6 +29,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     TranscriptionSpeaker,
     UserBackchannelFrame,
+    UserStoppedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -143,7 +145,7 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
       :class:`ProposedUserStoppedSpeakingFrame`, when Fish Audio commits the
       turn.
     - A :class:`UserBackchannelFrame` for an acknowledgment, such as "mm-hm",
-      while the bot is speaking. The bot goes on.
+      while the bot is speaking or about to answer. The bot goes on.
 
     Speech that Fish Audio judges isn't meant for the bot is an aside: somebody
     else in the room, a TV, or at times the user from far away. It doesn't
@@ -171,7 +173,9 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
     Acknowledgments depend on the TTS service reporting when its audio ends. With
     one that relies on ``stop_frame_timeout_s`` for that, the bot still counts as
     speaking for up to a few seconds after a short reply, and a short answer in
-    that time, such as "yes", can go unanswered.
+    that time, such as "yes", can go unanswered. A reply that takes more than 2
+    seconds to start doesn't count as speaking until its audio plays, so an
+    acknowledgment before then is a turn.
 
     A new ``model`` or ``verbatim`` setting reconnects. Other settings are updated
     on the open session, from the user's next turn on.
@@ -207,6 +211,9 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
     _AUDIO_GAP_TIMEOUT = 1.0
     # Seconds of silence after which Fish Audio has ended any turn.
     _CLOSING_SILENCE = 3.0
+    # Seconds to count the bot as speaking while its reply is on the way. Fish
+    # Audio asks for a longer wait to count as a pause.
+    _REPLY_WAIT_TIMEOUT = 2.0
 
     def __init__(
         self,
@@ -299,7 +306,13 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
         # restored if Fish Audio refuses the update.
         self._unanswered_updates: deque[dict[str, Any]] = deque()
         self._turn: _Turn | None = None
+        # Whether the last turn to end has words for the bot to answer.
+        self._turn_has_words = False
         self._bot_speaking = False
+        # Runs while a reply is on the way and none of its audio has played.
+        self._reply_wait_task: asyncio.Task | None = None
+        # What Fish Audio was last told: the bot is speaking or about to.
+        self._agent_speaking = False
         # The latest of the conversation, which each new session starts with.
         self._history: deque[dict[str, str]] = deque(maxlen=_MAX_HISTORY_ITEMS)
 
@@ -351,8 +364,13 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
         await super().setup(setup)
         await self._connect()
 
+    async def cleanup(self):
+        """Clean up the service, no longer waiting for a reply."""
+        await self._stop_reply_wait()
+        await super().cleanup()
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
-        """Process frames, telling Fish Audio when the bot speaks.
+        """Process frames, telling Fish Audio when the bot speaks or is about to.
 
         With ``vad_force_turn_endpoint``, each VAD stop ends the open turn.
 
@@ -369,17 +387,56 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
                 # Fish Audio may have a turn open that it hasn't reported yet. It
                 # ignores a finalize otherwise.
                 await self._send({"type": "finalize"})
+        elif isinstance(frame, UserStoppedSpeakingFrame):
+            # The pipeline answers the turn from here on, and releases a reply
+            # prepared on a predicted end of turn.
+            if self._turn_has_words:
+                self._turn_has_words = False
+                await self._start_reply_wait()
+        elif isinstance(frame, InterruptionFrame):
+            # A reply that is playing ends with a BotStoppedSpeakingFrame.
+            await self._stop_reply_wait()
         elif isinstance(frame, BotStartedSpeakingFrame):
-            await self._set_bot_speaking(True)
-        elif isinstance(frame, (BotStoppedSpeakingFrame, ServiceSwitcherRequestMetadataFrame)):
+            self._bot_speaking = True
+            await self._stop_reply_wait()
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self._bot_speaking = False
+        elif isinstance(frame, ServiceSwitcherRequestMetadataFrame):
             # A service that has just been switched to may have missed the bot stopping.
-            await self._set_bot_speaking(False)
+            self._bot_speaking = False
+            await self._stop_reply_wait()
+        await self._update_agent_speaking()
 
-    async def _set_bot_speaking(self, speaking: bool):
-        """Tell Fish Audio whether the bot is speaking, so an acknowledgment isn't an interruption."""
-        if speaking == self._bot_speaking:
+    async def _start_reply_wait(self):
+        """Count the bot as speaking until its reply plays, for a limited time.
+
+        No frame says that a turn gets no reply, or that a function call holds
+        it up.
+        """
+        previous = self._reply_wait_task
+        self._reply_wait_task = self.create_task(self._reply_wait_handler(), "reply_wait")
+        if previous:
+            await self.cancel_task(previous)
+
+    async def _stop_reply_wait(self):
+        if self._reply_wait_task:
+            task, self._reply_wait_task = self._reply_wait_task, None
+            await self.cancel_task(task)
+
+    async def _reply_wait_handler(self):
+        await asyncio.sleep(self._REPLY_WAIT_TIMEOUT)
+        self._reply_wait_task = None
+        await self._update_agent_speaking()
+
+    async def _update_agent_speaking(self):
+        """Tell Fish Audio when the bot starts or stops speaking, the wait for its reply included.
+
+        An acknowledgment in that time isn't an interruption.
+        """
+        speaking = self._bot_speaking or self._reply_wait_task is not None
+        if speaking == self._agent_speaking:
             return
-        self._bot_speaking = speaking
+        self._agent_speaking = speaking
         await self._send({"type": "agent_speaking", "speaking": speaking})
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
@@ -547,7 +604,7 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
             # configuration.
             self._websocket = websocket
             # A new session starts as if the bot weren't speaking.
-            if self._bot_speaking:
+            if self._agent_speaking:
                 await self._send({"type": "agent_speaking", "speaking": True})
         except Exception as e:
             self._websocket = None
@@ -762,6 +819,7 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
         if not turn.started:
             return
         logger.debug(f"{self}: User stopped speaking")
+        self._turn_has_words = turn.taken and bool(turn.text)
         if not self._vad_force_turn_endpoint:
             self._can_reconnect = True
             await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)

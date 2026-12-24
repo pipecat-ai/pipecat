@@ -23,6 +23,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     InterimTranscriptionFrame,
+    InterruptionFrame,
     LLMContextAssistantTurnFrame,
     ManuallySwitchServiceFrame,
     MetricsFrame,
@@ -35,6 +36,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     UserAudioRawFrame,
     UserBackchannelFrame,
+    UserStoppedSpeakingFrame,
     UserTurnResponseCancelFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -471,6 +473,159 @@ async def test_a_new_session_is_told_that_the_bot_is_speaking():
     assert sent == ["config", True, "config", True]
 
 
+async def user_turn(server: FakeFish, stt: FishAudioSTTService, downstream: Capture, text: str):
+    """Have Fish Audio commit a user's turn, and the pipeline end it."""
+    ended = len(downstream.of(ProposedUserStoppedSpeakingFrame))
+    draft = {"type": "draft", "text": "Uh"}
+    await server.send("speech_start", "user_turn_taken", draft, committed(text))
+    await downstream.wait_for(ProposedUserStoppedSpeakingFrame, ended + 1)
+    await stt.process_frame(UserStoppedSpeakingFrame(), FrameDirection.UPSTREAM)
+
+
+def speaking(server: FakeFish) -> list[bool]:
+    return [message["speaking"] for message in server.of("agent_speaking")]
+
+
+@pytest.mark.asyncio
+async def test_the_bot_counts_as_speaking_from_the_end_of_the_users_turn():
+    async with FakeFish().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await user_turn(server, stt, downstream, "What's the weather like?")
+            await server.wait_for("agent_speaking")
+            await push(stt, audio(), BotStartedSpeakingFrame(), audio())
+            await push(stt, BotStoppedSpeakingFrame(), audio())
+            await server.wait_for("audio", 3)
+
+    sent = [message.get("speaking", message["type"]) for message in server.received[1:6]]
+    assert sent == [True, "audio", "audio", False, "audio"]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_does_not_start_in_time_no_longer_counts_as_speaking():
+    async with FakeFish().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await user_turn(server, stt, downstream, "Look up my order.")
+            await server.wait_for("agent_speaking")
+            sent_at = asyncio.get_running_loop().time()
+            await server.wait_for("agent_speaking", 2)
+            waited = asyncio.get_running_loop().time() - sent_at
+            # The reply comes after all, and lasts longer than the wait for it.
+            await push(stt, BotStartedSpeakingFrame())
+            await server.wait_for("agent_speaking", 3)
+            await asyncio.sleep(2.2)
+            during_reply = speaking(server)
+            await push(stt, BotStoppedSpeakingFrame())
+            await server.wait_for("agent_speaking", 4)
+
+    assert waited == pytest.approx(2.0, abs=0.3)
+    assert during_reply == [True, False, True]
+    assert speaking(server) == [True, False, True, False]
+
+
+@pytest.mark.asyncio
+async def test_an_interruption_cancels_the_reply_on_its_way():
+    async with FakeFish().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await user_turn(server, stt, downstream, "Book a table.")
+            await push(stt, InterruptionFrame(), audio())
+            await server.wait_for("audio")
+            await user_turn(server, stt, downstream, "No, two tables.")
+            await server.wait_for("agent_speaking", 3)
+
+    sent = [message.get("speaking", message["type"]) for message in server.received[1:5]]
+    assert sent == [True, False, "audio", True]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_on_its_way_outlasts_the_one_before_it():
+    async with FakeFish().serving() as server:
+        stt = service(server, should_interrupt=False)
+        async with started(stt) as (_, downstream):
+            await push(stt, BotStartedSpeakingFrame())
+            await user_turn(server, stt, downstream, "And tomorrow?")
+            await push(stt, BotStoppedSpeakingFrame(), audio())
+            await push(stt, BotStartedSpeakingFrame(), BotStoppedSpeakingFrame(), audio())
+            await server.wait_for("audio", 2)
+
+    sent = [message.get("speaking", message["type"]) for message in server.received[1:5]]
+    assert sent == [True, "audio", False, "audio"]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_words_has_no_reply_on_its_way():
+    async with FakeFish().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await user_turn(server, stt, downstream, "")
+            await push(stt, audio())
+            await server.wait_for("audio")
+            before = speaking(server)
+            await user_turn(server, stt, downstream, "Yes.")
+            await server.wait_for("agent_speaking")
+
+    assert before == []
+
+
+@pytest.mark.asyncio
+async def test_a_turn_the_pipeline_does_not_end_has_no_reply_on_its_way():
+    async with FakeFish().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            # As when the user is muted, or nothing answers them.
+            await server.send("speech_start", committed("Hello."))
+            await downstream.wait_for(ProposedUserStoppedSpeakingFrame)
+            await push(stt, audio())
+            await server.wait_for("audio")
+
+    assert speaking(server) == []
+
+
+@pytest.mark.asyncio
+async def test_a_predicted_end_of_turn_does_not_count_as_speaking():
+    async with FakeFish().serving() as server:
+        stt = service(server, enable_eager_end_of_turn=True)
+        async with started(stt) as (_, downstream):
+            await server.send(
+                "speech_start",
+                "user_turn_taken",
+                {"type": "eager_end_of_turn", "text": "Book a table."},
+            )
+            await downstream.wait_for(EagerTranscriptionFrame)
+            await push(stt, audio())
+            await server.send("turn_resumed")
+            await downstream.wait_for(UserTurnResponseCancelFrame)
+            await push(stt, audio())
+            await server.send(
+                {"type": "eager_end_of_turn", "text": "Book a table for two."},
+                committed("Book a table for two."),
+            )
+            await downstream.wait_for(ProposedUserStoppedSpeakingFrame)
+            await push(stt, audio())
+            await stt.process_frame(UserStoppedSpeakingFrame(), FrameDirection.UPSTREAM)
+            await server.wait_for("agent_speaking")
+
+    sent = [message.get("speaking", message["type"]) for message in server.received[1:5]]
+    assert sent == ["audio", "audio", "audio", True]
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_is_told_that_a_reply_is_on_its_way():
+    async with FakeFish().serving() as server:
+        stt = service(server)
+        async with started(stt) as (_, downstream):
+            await user_turn(server, stt, downstream, "What's the weather like?")
+            await server.wait_for("agent_speaking")
+            await server.drop()
+            # The reply never starts, which the new session is told too.
+            await server.wait_for("agent_speaking", 3)
+
+    sent = [message.get("speaking", message["type"]) for message in server.received[:5]]
+    assert sent == ["config", True, "config", True, False]
+
+
 @pytest.mark.asyncio
 async def test_the_bot_may_stop_speaking_while_another_service_is_active():
     async with FakeFish().serving() as server:
@@ -589,6 +744,8 @@ async def test_vad_stops_finalize_the_open_turn():
             await server.wait_for("finalize", 3)
             await server.send(committed(""))
             await downstream.wait_for(TranscriptionFinalizedFrame)
+            await push(stt, UserStoppedSpeakingFrame(), audio())
+            await server.wait_for("audio")
 
     # Fish Audio isn't the one to decide whether the user interrupts the bot.
     assert not server.of("agent_speaking")
