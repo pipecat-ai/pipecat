@@ -6,7 +6,9 @@
 
 """Deepgram speech-to-text service implementation."""
 
+import asyncio
 import json
+import time
 import urllib.parse
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, fields
@@ -36,6 +38,16 @@ from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 USER_AGENT = f"pipecat/{pipecat_version()}"
+
+# Deepgram accepts a mid-stream ``Configure`` on ``/v1/listen`` only on its global
+# endpoint and only for Nova-3 models.
+CONFIGURE_HOST = "api.deepgram.com"
+CONFIGURE_MODEL_PREFIX = "nova-3"
+
+# Deepgram processes one ``Configure`` at a time and rejects another sent before
+# the answer. One with no answer after this long is treated as lost, so it can't
+# block every later update.
+CONFIGURE_ACK_TIMEOUT_SECONDS = 5.0
 
 
 @deprecated(
@@ -333,6 +345,7 @@ class DeepgramSTTService(WebsocketSTTService):
         addons: dict | None = None,
         settings: Settings | None = None,
         ttfs_p99_latency: float | None = DEEPGRAM_TTFS_P99,
+        live_keyterm_updates: bool | None = None,
         **kwargs,
     ):
         """Initialize the Deepgram STT service.
@@ -365,6 +378,13 @@ class DeepgramSTTService(WebsocketSTTService):
                 after the ``live_options`` merge).
             ttfs_p99_latency: P99 latency from speech end to final transcript in seconds.
                 Override for your deployment. See https://github.com/pipecat-ai/stt-benchmark
+            live_keyterm_updates: Apply a ``keyterm`` change on Nova-3 models with a
+                ``Configure`` message on the open connection instead of reconnecting.
+                Defaults to None, which turns it on only for Deepgram's global
+                endpoint (``api.deepgram.com``), the only one Deepgram documents
+                support for. If Deepgram replies ``CONFIGURE_KEYTERMS_NOT_SUPPORTED``,
+                the service reconnects to apply the change, and later changes
+                reconnect too.
             **kwargs: Additional arguments passed to the parent STTService.
         """
         # 1. Initialize default_settings with hardcoded defaults
@@ -466,6 +486,15 @@ class DeepgramSTTService(WebsocketSTTService):
         self._mip_opt_out = mip_opt_out
         self._receive_task = None
 
+        if live_keyterm_updates is None:
+            live_keyterm_updates = urllib.parse.urlsplit(self._url).hostname == CONFIGURE_HOST
+        self._live_keyterm_updates = live_keyterm_updates
+        self._accepted_keyterm: Any = None
+        self._configure_sent_keyterm: Any = None
+        self._configure_sent_at: float | None = None
+        self._has_pending_configure = False
+        self._keyterm_reconnect_task: asyncio.Task | None = None
+
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
 
@@ -475,7 +504,11 @@ class DeepgramSTTService(WebsocketSTTService):
         return True
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
-        """Apply a settings delta and reconnect if a connection setting changed."""
+        """Apply a settings delta.
+
+        A keyterm-only change goes out in a ``Configure`` when the connection
+        supports it; any other connection change reconnects.
+        """
         if isinstance(delta, self.Settings):
             delta = delta.copy()
             delta._sync_extra_to_fields()
@@ -489,10 +522,79 @@ class DeepgramSTTService(WebsocketSTTService):
         if isinstance(self._settings, self.Settings):
             self._settings._sync_extra_to_fields()
 
-        if changed.keys() - self.Settings.LOCAL_FIELDS:
+        connection_fields = changed.keys() - self.Settings.LOCAL_FIELDS
+        if connection_fields == {"keyterm"} and self._can_configure_keyterms():
+            await self._send_keyterm_configure()
+        elif connection_fields:
             await self._request_reconnect()
 
         return changed
+
+    def _can_configure_keyterms(self) -> bool:
+        return (
+            self._live_keyterm_updates
+            and str(self._settings.model).startswith(CONFIGURE_MODEL_PREFIX)
+            and self._websocket is not None
+            and self._websocket.state is State.OPEN
+        )
+
+    async def _send_keyterm_configure(self):
+        """Send the current keyterms in a ``Configure``, or queue them behind the one in flight.
+
+        https://developers.deepgram.com/docs/configure
+        """
+        if (
+            self._configure_sent_at is not None
+            and time.monotonic() - self._configure_sent_at < CONFIGURE_ACK_TIMEOUT_SECONDS
+        ):
+            self._has_pending_configure = True
+            return
+        assert self._websocket is not None
+        self._has_pending_configure = False
+        keyterm = self._settings.keyterm
+        self._configure_sent_keyterm = keyterm
+        self._configure_sent_at = time.monotonic()
+        keyterms = [] if keyterm is None else _query_values(keyterm)
+        try:
+            await self._websocket.send(json.dumps({"type": "Configure", "keyterms": keyterms}))
+        except Exception as e:
+            logger.warning(f"{self}: Configure send failed, connection will reconnect: {e}")
+
+    async def _on_configure_success(self):
+        self._accepted_keyterm = self._configure_sent_keyterm
+        await self._finish_configure()
+
+    async def _on_configure_failure(self, message: dict):
+        code = message.get("code", "unknown")
+        description = message.get("description", "no description")
+        if code == "CONFIGURE_ALREADY_PENDING":
+            # Sent after an earlier Configure timed out; resend once that one is answered.
+            logger.warning(f"{self}: Configure sent while another was pending; will resend")
+            self._has_pending_configure = True
+            return
+        await self.push_error(error_msg=f"{self} Configure rejected: [{code}] {description}")
+        if code == "CONFIGURE_KEYTERMS_NOT_SUPPORTED":
+            self._live_keyterm_updates = False
+            self._configure_sent_at = None
+            self._has_pending_configure = False
+            # The settings hold the latest keyterms, so the new connection's URL
+            # applies them. The reconnect runs in its own task because it stops
+            # this receive loop.
+            if self._keyterm_reconnect_task is None or self._keyterm_reconnect_task.done():
+                self._keyterm_reconnect_task = self.create_task(
+                    self._request_reconnect(), name="keyterm_reconnect"
+                )
+            return
+        if not self._has_pending_configure:
+            # Deepgram kept its previous keyterms. Keep the settings in step, so a
+            # later reconnect doesn't send the rejected ones.
+            self._settings.keyterm = self._accepted_keyterm
+        await self._finish_configure()
+
+    async def _finish_configure(self):
+        self._configure_sent_at = None
+        if self._has_pending_configure and self._can_configure_keyterms():
+            await self._send_keyterm_configure()
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the service and connect.
@@ -590,6 +692,9 @@ class DeepgramSTTService(WebsocketSTTService):
     async def _disconnect(self):
         """Stop the receive loop, then close the connection."""
         await super()._disconnect()
+        task, self._keyterm_reconnect_task = self._keyterm_reconnect_task, None
+        if task and not task.done() and task is not asyncio.current_task():
+            await self.cancel_task(task)
         if self._receive_task:
             await self.cancel_task(self._receive_task)
             self._receive_task = None
@@ -601,11 +706,15 @@ class DeepgramSTTService(WebsocketSTTService):
                 return
             logger.debug(f"{self}: Connecting to Deepgram")
             query = urllib.parse.urlencode(self._query_params())
+            connected_keyterm = self._settings.keyterm
             self._websocket = await self._websocket_connect(
                 f"{self._url}?{query}",
                 additional_headers={"Authorization": f"Token {self._api_key}"},
                 user_agent_header=USER_AGENT,
             )
+            self._accepted_keyterm = connected_keyterm
+            self._configure_sent_at = None
+            self._has_pending_configure = False
             request_id = None
             if self._websocket.response:
                 request_id = self._websocket.response.headers.get("dg-request-id")
@@ -667,8 +776,17 @@ class DeepgramSTTService(WebsocketSTTService):
         pass
 
     async def _on_message(self, message: dict):
-        if message.get("type") != "Results":
-            return
+        match message.get("type"):
+            case "ConfigureSuccess":
+                await self._on_configure_success()
+                return
+            case "ConfigureFailure":
+                await self._on_configure_failure(message)
+                return
+            case "Results":
+                pass
+            case _:
+                return
         alternatives = (message.get("channel") or {}).get("alternatives") or []
         if not alternatives:
             return
