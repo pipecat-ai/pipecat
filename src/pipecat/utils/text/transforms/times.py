@@ -86,13 +86,13 @@ async def normalize_times(
     joined by a dash are a range, its dash read as the language's range word
     (``"9:00-17:00"`` is ``"nine o'clock to seventeen hundred"``). A time on the hour
     before "am" or "pm" (``"9:00 am"``) is left as written, and so is what a language isn't
-    sure is a time: English and Spanish read one beside a cue such as "at", "las" or "pm",
+    sure is a time: each built-in language reads one beside a cue such as "at" or "las",
     and leave ``"John 3:16"``.
 
     Args:
         text: Input text possibly containing clock times.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English, Spanish and any language
+        language: Language of the text. English, Spanish, Turkish and any language
             registered with
             :func:`~pipecat.utils.text.transforms.languages.register_language` that
             writes times are supported; text in any other language is left

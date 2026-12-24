@@ -278,11 +278,12 @@ def _range_start(spoken: SpokenLanguage, number: str, written: str) -> str:
     """Say the first number of a range written with its symbol after the second.
 
     A whole number agrees with the currency where the language makes it ("una a dos
-    libras"); any other number is left for the TTS service, or expand_numbers, to read.
+    libras"); any other number, such as "2.50" in Spanish, is left for the TTS service, or
+    expand_numbers, to read.
     """
-    whole = ungroup(number, spoken.group)
-    if not whole.isdigit():
+    if not re.fullmatch(spoken.grouped_digits, number):
         return number
+    whole = ungroup(number, spoken.group)
     noun = spoken.currency_names[_currency_of(spoken, written)].unit
     return spoken.spell_range_start(int(whole), noun) or number
 
@@ -421,7 +422,7 @@ async def expand_currency(
     Args:
         text: Input text possibly containing currency expressions.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English, Spanish and any language
+        language: Language of the text. English, Spanish, Turkish and any language
             registered with
             :func:`~pipecat.utils.text.transforms.languages.register_language` are
             supported, each read with its own separators; text in any other

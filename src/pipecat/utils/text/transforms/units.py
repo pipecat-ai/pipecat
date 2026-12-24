@@ -313,7 +313,7 @@ async def expand_units(
     Args:
         text: Input text possibly containing unit expressions.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English, Spanish and any language
+        language: Language of the text. English, Spanish, Turkish and any language
             registered with
             :func:`~pipecat.utils.text.transforms.languages.register_language` are
             supported, each read with its own decimal separator; text in any other

@@ -82,15 +82,15 @@ async def expand_ordinals(
     An ordinal is a number followed by a mark the language writes it with:
     ``"3rd"`` in English, ``"3.º"`` or ``"3.ª"`` in Spanish, ``"3."`` in a language
     that writes ordinals with a period.
-    A mark that ends in a period makes an ordinal only before a lowercase word, so
-    a number that ends a sentence is left as written; a language can narrow when a
-    mark makes an ordinal with
+    By default, a mark that ends in a period makes an ordinal only before a lowercase
+    word, so a number that ends a sentence is left as written; a language can change
+    when a mark makes an ordinal with
     :meth:`~pipecat.utils.text.transforms.languages.SpokenLanguage.is_sure`.
 
     Args:
         text: Input text possibly containing ordinals.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English, Spanish and any language
+        language: Language of the text. English, Spanish, Turkish and any language
             registered with
             :func:`~pipecat.utils.text.transforms.languages.register_language` that
             writes ordinals are supported; text in any other language is left

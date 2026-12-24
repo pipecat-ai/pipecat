@@ -96,8 +96,8 @@ class VoiceFormatter:
                 ``"third"``, ``"1.º piso"`` → ``"primer piso"`` in Spanish).
                 Disabled by default.
             expand_abbreviations: Expand the abbreviations a registered language lists
-                in its ``abbreviations``. Disabled by default; English and Spanish list
-                none, so their text is left unchanged.
+                in its ``abbreviations``, as Turkish does. Disabled by default; English
+                and Spanish list none, so their text is left unchanged.
             custom_replacements: List of ``(regex_pattern, replacement)`` pairs applied
                 after all other transforms.
         """

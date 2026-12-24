@@ -46,7 +46,7 @@ async def email_to_speech(
     Args:
         text: Input text possibly containing email addresses.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English, Spanish and any language
+        language: Language of the text. English, Spanish, Turkish and any language
             registered with
             :func:`~pipecat.utils.text.transforms.languages.register_language` are
             supported; text in any other language is left unchanged. ``None``

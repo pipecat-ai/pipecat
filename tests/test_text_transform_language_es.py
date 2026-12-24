@@ -78,6 +78,7 @@ CASES = {
         (Language.ES, "Sube un 1,10 %", "Sube un uno coma uno cero por ciento"),
     ],
     "expand_currency": [
+        (Language.ES, "2.50-3.50 €", "2.50 a 3.50 €"),
         (Language.ES, "Cuesta 500 US$", "Cuesta quinientos dólares"),
         (
             Language.ES,
