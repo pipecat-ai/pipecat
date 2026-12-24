@@ -11,6 +11,7 @@ import pytest
 from openai.types.audio import Transcription, TranscriptionDiarized
 
 from pipecat.frames.frames import (
+    ErrorFrame,
     InputAudioRawFrame,
     MetricsFrame,
     TranscriptionFrame,
@@ -19,7 +20,7 @@ from pipecat.frames.frames import (
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.metrics.metrics import STTUsageMetricsData
+from pipecat.metrics.metrics import ProcessingMetricsData, STTUsageMetricsData
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
 from pipecat.tests.utils import run_test
@@ -34,10 +35,13 @@ class FakeOpenAIClient:
     def __init__(self):
         self.requests: list[dict] = []
         self.response = Transcription(text="hello world")
+        self.error: Exception | None = None
         self.audio = SimpleNamespace(transcriptions=SimpleNamespace(create=self.create))
 
     async def create(self, **kwargs):
         self.requests.append(kwargs)
+        if self.error is not None:
+            raise self.error
         return self.response
 
 
@@ -228,3 +232,31 @@ async def test_segments_without_speakers_are_not_split(openai_client):
     frames = await transcribe(service)
 
     assert [(f.speaker, f.text) for f in frames] == [(None, "Hi there. Hello.")]
+
+
+@pytest.mark.asyncio
+async def test_segment_stops_processing_metrics_on_failure(openai_client):
+    openai_client.error = RuntimeError("transcription failed")
+    service = OpenAISTTService(api_key="test-key", trailing_silence_secs=0)
+
+    pcm = b"\x01\x02" * SAMPLE_RATE
+    received_down, received_up = await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(),
+            InputAudioRawFrame(audio=pcm, sample_rate=SAMPLE_RATE, num_channels=1),
+            VADUserStoppedSpeakingFrame(),
+        ],
+        pipeline_params=PipelineParams(enable_metrics=True),
+    )
+
+    assert any(isinstance(f, ErrorFrame) and "transcription failed" in f.error for f in received_up)
+    assert not any(isinstance(f, TranscriptionFrame) for f in received_down)
+    processing_metrics = [
+        f.data[0]
+        for f in received_down
+        if isinstance(f, MetricsFrame)
+        and len(f.data) == 1
+        and isinstance(f.data[0], ProcessingMetricsData)
+    ]
+    assert len(processing_metrics) == 1

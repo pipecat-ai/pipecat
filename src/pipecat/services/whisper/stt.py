@@ -434,50 +434,55 @@ class WhisperSTTService(SegmentedSTTService):
             yield ErrorFrame("Whisper model not available")
             return
 
-        await self.start_processing_metrics()
+        try:
+            await self.start_processing_metrics()
 
-        # Divide by 32768 because we have signed 16-bit data.
-        audio_float = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
+            # Divide by 32768 because we have signed 16-bit data.
+            audio_float = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
 
-        # The stored language is a Whisper code rather than a Language, but
-        # Language is a StrEnum so downstream handles either.
-        language = cast("Language | None", assert_given(self._settings.language))
-        model = self._model
-        hotwords = assert_given(self._settings.hotwords)
-        initial_prompt = assert_given(self._settings.initial_prompt)
+            # The stored language is a Whisper code rather than a Language, but
+            # Language is a StrEnum so downstream handles either.
+            language = cast("Language | None", assert_given(self._settings.language))
+            model = self._model
+            hotwords = assert_given(self._settings.hotwords)
+            initial_prompt = assert_given(self._settings.initial_prompt)
 
-        def transcribe():
-            # `transcribe` returns a lazy generator that decodes as it is consumed,
-            # so consume it here, in the worker thread, not on the event loop.
-            segments, _ = model.transcribe(
-                audio_float,
-                language=language,
-                hotwords=hotwords,
-                initial_prompt=initial_prompt,
-            )
-            return list(segments)
+            def transcribe():
+                # `transcribe` returns a lazy generator that decodes as it is consumed,
+                # so consume it here, in the worker thread, not on the event loop.
+                segments, _ = model.transcribe(
+                    audio_float,
+                    language=language,
+                    hotwords=hotwords,
+                    initial_prompt=initial_prompt,
+                )
+                return list(segments)
 
-        segments = await asyncio.to_thread(transcribe)
-        text: str = ""
-        no_speech_prob_threshold = assert_given(self._settings.no_speech_prob)
-        for segment in segments:
-            if (
-                no_speech_prob_threshold is not None
-                and segment.no_speech_prob < no_speech_prob_threshold
-            ):
-                text += f"{segment.text} "
+            segments = await asyncio.to_thread(transcribe)
+            text: str = ""
+            no_speech_prob_threshold = assert_given(self._settings.no_speech_prob)
+            for segment in segments:
+                if (
+                    no_speech_prob_threshold is not None
+                    and segment.no_speech_prob < no_speech_prob_threshold
+                ):
+                    text += f"{segment.text} "
 
-        await self.stop_processing_metrics()
+            await self.stop_processing_metrics()
 
-        if text:
-            await self._handle_transcription(text, True, language)
-            logger.debug(f"Transcription: [{text}]")
-            yield TranscriptionFrame(
-                text,
-                self._user_id,
-                time_now_iso8601(),
-                language,
-            )
+            if text.strip():
+                await self._handle_transcription(text, True, language)
+                logger.debug(f"Transcription: [{text}]")
+                yield TranscriptionFrame(
+                    text,
+                    self._user_id,
+                    time_now_iso8601(),
+                    language,
+                )
+
+        except Exception as e:
+            await self.stop_processing_metrics()
+            yield ErrorFrame(error=f"Unknown error occurred: {e}")
 
 
 class WhisperSTTServiceMLX(WhisperSTTService):
@@ -648,4 +653,5 @@ class WhisperSTTServiceMLX(WhisperSTTService):
                 )
 
         except Exception as e:
+            await self.stop_processing_metrics()
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
