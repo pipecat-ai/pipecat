@@ -6,6 +6,7 @@
 
 """Tests for the LiveKit transport, run on a fake LiveKit room."""
 
+import asyncio
 import json
 from unittest.mock import patch
 
@@ -38,6 +39,7 @@ from tests.livekit_transport_helpers import (
     ROOM_NAME,
     TOKEN,
     URL,
+    FakeClock,
     FakeParticipant,
     FakePublication,
     FakeTrack,
@@ -1220,3 +1222,92 @@ async def test_audio_frames_are_published_to_the_audio_source():
     ((frame,),) = [source.frames for source in call.rtc.audio_sources]
     assert (frame.sample_rate, frame.num_channels, frame.samples_per_channel) == (16000, 1, 160)
     assert set(samples(frame.data.tobytes()).tolist()) == {500}
+
+
+@pytest.fixture
+def audio_clock():
+
+    clock = FakeClock()
+
+    async def sleep(delay):
+        clock.advance(delay)
+
+    with (
+        patch("pipecat.transports.livekit.transport.time", clock, create=True),
+        patch("pipecat.transports.livekit.transport.asyncio", wraps=asyncio) as scheduler,
+    ):
+        scheduler.sleep = sleep
+        yield clock, scheduler
+
+
+@pytest.mark.asyncio
+async def test_sample_clock_across_queue_clears(audio_clock):
+    clock, _ = audio_clock
+    call = LiveKitCall(audio_out_sample_rate=24000, audio_out_sample_clock=True)
+    frame = OutputAudioRawFrame(bytes(960), 24000, 1)
+    async with call.running():
+        (source,) = call.rtc.audio_sources
+        start = queued_until = clock.now
+
+        async def capture(audio):
+            nonlocal queued_until
+            duration = audio.samples_per_channel / audio.sample_rate
+            queued_until = max(clock.now, queued_until) + duration
+            clock.now = max(clock.now, queued_until - source.queue_size_ms / 1000)
+
+        source.capture_frame = capture
+        for i in range(6000):
+            if i % 500 == 250:
+                await call.send(InterruptionFrame())
+                assert source.cleared == i // 500 + 1
+                queued_until = clock.now
+            assert await call.transport.output().write_frame(frame)
+            assert clock.now - start == pytest.approx(i * 0.02, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_sample_clock_restarts_after_idle(audio_clock):
+    clock, _ = audio_clock
+    call = LiveKitCall(
+        audio_out_sample_rate=24000, audio_out_channels=2, audio_out_sample_clock=True
+    )
+    frame = OutputAudioRawFrame(bytes(1920), 24000, 2)
+    async with call.running():
+        output = call.transport.output()
+        assert await output.write_frame(frame)
+        clock.advance(1)
+        restart = clock.now
+        assert await output.write_frame(frame)
+        assert clock.now == restart
+        assert await output.write_frame(frame)
+        assert clock.now - restart == pytest.approx(0.02)
+
+
+@pytest.mark.asyncio
+async def test_sample_clock_cancelled_wait(audio_clock):
+    clock, scheduler = audio_clock
+    call = LiveKitCall(audio_out_sample_rate=24000, audio_out_sample_clock=True)
+    frame = OutputAudioRawFrame(bytes(960), 24000, 1)
+    async with call.running():
+        output = call.transport.output()
+        start = clock.now
+        assert await output.write_frame(frame)
+        with patch.object(scheduler, "sleep", side_effect=asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await output.write_frame(frame)
+        assert await output.write_frame(frame)
+        assert clock.now - start == pytest.approx(0.02)
+        assert len(call.rtc.audio_sources[0].frames) == 2
+
+
+@pytest.mark.asyncio
+async def test_sample_clock_disabled_by_default(audio_clock):
+    clock, _ = audio_clock
+    assert LiveKitParams().audio_out_sample_clock is False
+    call = LiveKitCall(audio_out_sample_rate=24000)
+    frame = OutputAudioRawFrame(bytes(960), 24000, 1)
+    async with call.running():
+        start = clock.now
+        for _ in range(3):
+            assert await call.transport.output().write_frame(frame)
+        assert clock.now == start

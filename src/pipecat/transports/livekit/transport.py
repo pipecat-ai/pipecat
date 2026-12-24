@@ -14,6 +14,7 @@ event handling for conversational AI applications.
 import asyncio
 import functools
 import json
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -169,6 +170,9 @@ class LiveKitParams(TransportParams):
             ``InputAudioRawFrame``s.
         audio_out_queue_size_ms: Buffer size of the outgoing audio source, in milliseconds
             (LiveKit's default is 1000).
+        audio_out_sample_clock: Pace audio by sample duration across interruptions.
+            Defaults to False for native queue pacing. The clock restarts when
+            a frame arrives at least 100 ms late.
         video_out_max_bitrate: Maximum bitrate of the published video track, in bits
             per second, capped at ``video_out_framerate``. LiveKit chooses the encoding
             from the track resolution when unset.
@@ -181,6 +185,7 @@ class LiveKitParams(TransportParams):
 
     audio_in_user_tracks: bool = True
     audio_out_queue_size_ms: int = 1000
+    audio_out_sample_clock: bool = False
     video_out_max_bitrate: int | None = None
     room_options: rtc.RoomOptions | None = None
 
@@ -1399,6 +1404,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
         super().__init__(params, **kwargs)
         self._transport = transport
         self._client = client
+        self._next_audio_time: float | None = None
         # Formats already reported as unsupported, so the error is logged once
         # per format instead of once per frame.
         self._unsupported_video_formats: set[str | None] = set()
@@ -1415,6 +1421,7 @@ class LiveKitOutputTransport(BaseOutputTransport):
 
         await self._client.connect()
 
+        self._next_audio_time = None
         logger.info("LiveKitOutputTransport connected")
 
     async def cleanup(self):
@@ -1518,7 +1525,23 @@ class LiveKitOutputTransport(BaseOutputTransport):
             True if the audio frame was written successfully, False otherwise.
         """
         livekit_audio = self._convert_pipecat_audio_to_livekit(frame.audio)
-        return await self._client.publish_audio(livekit_audio)
+        if not self._params.audio_out_sample_clock:
+            return await self._client.publish_audio(livekit_audio)
+
+        now = time.monotonic()
+        deadline = self._next_audio_time
+        if deadline is None or now - deadline >= 0.1:
+            deadline = now
+        elif deadline > now:
+            await asyncio.sleep(deadline - now)
+
+        # Only captured samples advance the clock, even when an interruption
+        # cancels the audio task and clears the native queue.
+        if not await self._client.publish_audio(livekit_audio):
+            return False
+        duration = livekit_audio.samples_per_channel / livekit_audio.sample_rate
+        self._next_audio_time = deadline + duration
+        return True
 
     async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the LiveKit room's published camera track.
