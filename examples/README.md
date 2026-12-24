@@ -20,7 +20,7 @@ This directory contains examples showing how to build voice and multimodal agent
 3. Run any example:
 
    ```bash
-   uv run python getting-started/01-say-one-thing.py
+   uv run python examples/getting-started/01-say-one-thing.py
    ```
 
 4. Open the web interface at http://localhost:7860/client/ and click "Connect"
@@ -34,7 +34,7 @@ Most examples support running with other transports, like Twilio or Daily.
 You need to create a Daily account at https://dashboard.daily.co/u/signup. Once signed up, you can create your own room from the dashboard and set the environment variables `DAILY_ROOM_URL` and `DAILY_API_KEY`. Alternatively, you can let the example create a room for you (still needs `DAILY_API_KEY` environment variable). Then, start any example with `-t daily`:
 
 ```bash
-uv run getting-started/06-voice-agent.py -t daily
+uv run examples/getting-started/06-voice-agent.py -t daily
 ```
 
 ### Twilio
@@ -52,7 +52,7 @@ ngrok http 7860
 Then, run the example with:
 
 ```bash
-uv run getting-started/06-voice-agent.py -t twilio -x NGROK_HOST_NAME
+uv run examples/getting-started/06-voice-agent.py -t twilio -x NGROK_HOST_NAME
 ```
 
 ## Directory Structure
