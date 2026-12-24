@@ -9,7 +9,7 @@
 import asyncio
 import contextlib
 import io
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from loguru import logger
@@ -432,3 +432,20 @@ async def test_interruption_is_sent_only_when_speech_may_be_buffered(may_hold_sp
 
     assert websocket.sent == (["clear"] if may_hold_speech else [])
     assert output._next_send_time == (0 if may_hold_speech else 123.0)
+
+
+@pytest.mark.asyncio
+async def test_the_decision_is_made_before_the_base_class_ends_bot_speech():
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(return_value=["clear"])
+    output, websocket = await _make_output(serializer)
+    state = {"speaking": True}
+    output.may_hold_buffered_speech = lambda: state["speaking"]
+
+    async def end_speech(self, frame, direction):
+        state["speaking"] = False
+
+    with patch.object(type(output).__mro__[1], "process_frame", end_speech):
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    assert websocket.sent == ["clear"]
