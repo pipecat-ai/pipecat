@@ -32,7 +32,7 @@ try:
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared.exceptions import MCPError
-    from mcp.types import CONNECTION_CLOSED, TextContent
+    from mcp.types import CONNECTION_CLOSED, PaginatedRequestParams, TextContent
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use an MCP client, you need to `uv add "pipecat-ai[mcp]"`.')
@@ -226,6 +226,10 @@ class _ToolWrapperWithCleanup:
     async def __call__(self, params: FunctionCallParams) -> None:
         """Handle a tool call."""
         await self._call_tool(params)
+
+
+# Upper bound on tools/list pages, so a server that never stops returning cursors cannot hang the client.
+_MAX_TOOL_LIST_PAGES = 1000
 
 
 class MCPClient(BaseObject):
@@ -703,13 +707,33 @@ class MCPClient(BaseObject):
             if self._active_session is session:
                 await self._close_locked()
 
+    async def _list_all_tools(self, session) -> list:
+        """Return every tool the server lists, following ``next_cursor`` across pages."""
+        result = await session.list_tools()
+        tools = list(result.tools)
+        seen_cursors: set[str] = set()
+        while (cursor := getattr(result, "next_cursor", None)) is not None:
+            if cursor in seen_cursors:
+                logger.warning(f"{self} MCP server repeated tools/list cursor {cursor!r}")
+                break
+            if len(seen_cursors) + 1 >= _MAX_TOOL_LIST_PAGES:
+                logger.warning(
+                    f"{self} MCP tools/list returned more than {_MAX_TOOL_LIST_PAGES} pages, "
+                    "using the tools read so far"
+                )
+                break
+            seen_cursors.add(cursor)
+            result = await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+            tools.extend(result.tools)
+        return tools
+
     async def _list_tools_helper(self, session, attach_handlers: bool = False):
-        available_tools = await session.list_tools()
+        available_tools = await self._list_all_tools(session)
         tool_schemas: list[FunctionSchema] = []
 
-        logger.debug(f"Found {len(available_tools.tools)} available tools")
+        logger.debug(f"Found {len(available_tools)} available tools")
 
-        available_names = {tool.name for tool in available_tools.tools}
+        available_names = {tool.name for tool in available_tools}
         unknown = [name for name in self._tools_arguments if name not in available_names]
         if unknown:
             logger.warning(
@@ -717,7 +741,7 @@ class MCPClient(BaseObject):
                 f"advertise: {', '.join(unknown)}"
             )
 
-        for tool in available_tools.tools:
+        for tool in available_tools:
             tool_name = tool.name
 
             # Apply tools filter if configured

@@ -72,6 +72,8 @@ class _FakeServer:
 
     def __init__(self, tools):
         self.tools = tools
+        self.tool_pages = None
+        self.list_cursors = []
         self.fail_initializes = 0
         self.cancel_initialize = False
         self.transport_exit_error = None
@@ -122,8 +124,14 @@ class _FakeSession:
             raise RuntimeError("connect failed")
         server.initializes += 1
 
-    async def list_tools(self):
-        return SimpleNamespace(tools=self._server.tools)
+    async def list_tools(self, params=None):
+        server = self._server
+        cursor = params.cursor if params else None
+        server.list_cursors.append(cursor)
+        if server.tool_pages is not None:
+            tools, next_cursor = server.tool_pages[cursor]
+            return SimpleNamespace(tools=tools, next_cursor=next_cursor)
+        return SimpleNamespace(tools=server.tools)
 
     async def call_tool(self, name, arguments=None):
         server = self._server
@@ -1057,6 +1065,56 @@ class TestLifecycle(MCPClientTestBase):
             tools_schema = await mcp.tools()
             self.assertEqual({s.name for s in tools_schema.standard_tools}, {"tool_a"})
         self.assertEqual(server.exits, 1)
+
+
+class TestToolListPagination(MCPClientTestBase):
+    """tools/list is paginated: every page the server lists reaches the LLM."""
+
+    async def test_tools_follows_next_cursor_across_pages(self):
+        client, server = self._make_client([])
+        server.tool_pages = {
+            None: ([_tool("tool_a")], "page-2"),
+            "page-2": ([_tool("tool_b")], "page-3"),
+            "page-3": ([_tool("tool_c")], None),
+        }
+        async with client as mcp:
+            tools_schema = await mcp.tools()
+        self.assertEqual(
+            [s.name for s in tools_schema.standard_tools], ["tool_a", "tool_b", "tool_c"]
+        )
+        self.assertEqual(server.list_cursors, [None, "page-2", "page-3"])
+
+    async def test_tools_stops_when_the_server_repeats_a_cursor(self):
+        client, server = self._make_client([])
+        server.tool_pages = {
+            None: ([_tool("tool_a")], "page-2"),
+            "page-2": ([_tool("tool_b")], "page-2"),
+        }
+        async with client as mcp:
+            tools_schema = await mcp.tools()
+        self.assertEqual([s.name for s in tools_schema.standard_tools], ["tool_a", "tool_b"])
+        self.assertEqual(server.list_cursors, [None, "page-2"])
+
+
+class _EndlessPages(dict):
+    """tools/list pages that always point at a fresh next cursor."""
+
+    def __missing__(self, cursor):
+        n = 1 if cursor is None else int(cursor.split("-")[1])
+        return ([_tool(f"tool_{n}")], f"page-{n + 1}")
+
+
+class TestToolListPageCap(MCPClientTestBase):
+    async def test_tools_stops_at_the_page_cap(self):
+        client, server = self._make_client([])
+        server.tool_pages = _EndlessPages()
+        with patch.object(mcp_service, "_MAX_TOOL_LIST_PAGES", 3):
+            async with client as mcp:
+                tools_schema = await mcp.tools()
+        self.assertEqual(
+            [s.name for s in tools_schema.standard_tools], ["tool_1", "tool_2", "tool_3"]
+        )
+        self.assertEqual(len(server.list_cursors), 3)
 
 
 class TestDeprecatedRegistrationApi(MCPClientTestBase):
