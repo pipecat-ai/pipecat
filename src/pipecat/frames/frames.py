@@ -26,7 +26,7 @@ import time
 import warnings
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -2233,6 +2233,27 @@ class InputTextRawFrame(SystemFrame, TextFrame, InputFrame):
 
 
 @dataclass
+class STTAudioGatingFrame(SystemFrame):
+    """Says which input audio an ``STTAudioGate`` gates, from here on.
+
+    Applies to the audio frames that follow it, until the next one. The STT
+    service skips gated audio its ``audio_gating`` allows it to skip, and still
+    passes every audio frame on. It keeps the last ``preroll_secs`` of the
+    silence it skips, which may hold the start of speech, and transcribes it
+    when silence is no longer gated.
+
+    Parameters:
+        gated: What the following audio is: ``STTAudioGating.FULL`` for
+            silence, ``STTAudioGating.MUTE`` for audio while the user is muted,
+            or None for audio to transcribe.
+        preroll_secs: How much of the latest skipped silence to keep.
+    """
+
+    gated: STTAudioGating | None = None
+    preroll_secs: float = 0.0
+
+
+@dataclass
 class UserAudioRawFrame(InputAudioRawFrame):
     """Raw audio input frame associated with a specific user.
 
@@ -2398,10 +2419,14 @@ class SpeechControlParamsFrame(SystemFrame):
     Parameters:
         vad_params: Current VAD parameters.
         turn_params: Current turn-taking analysis parameters.
+        vad_active: Whether the VAD is analyzing audio, when the sender says
+            so: False once it stops, True once it starts again. None leaves it
+            unstated, which a frame with ``vad_params`` means as running.
     """
 
     vad_params: VADParams | None = None
     turn_params: BaseTurnParams | None = None
+    vad_active: bool | None = None
 
 
 @dataclass
@@ -2424,6 +2449,36 @@ class ServiceMetadataFrame(SystemFrame):
     user_turn_strategies: UserTurnStrategies | None = field(default=None, kw_only=True)
 
 
+class STTAudioGating(StrEnum):
+    """How far an ``STTAudioGate`` may withhold audio from an STT service.
+
+    Parameters:
+        NONE: The service needs every audio frame, e.g. to keep its connection
+            or its clock alive. The gate passes all audio.
+        MUTE: The service tolerates long stretches without audio, but decides
+            turn boundaries from the audio itself. The gate withholds audio
+            only while the user is muted.
+        FULL: The service tolerates long stretches without audio and lets local
+            VAD decide speech boundaries. The gate also withholds silence.
+    """
+
+    NONE = "none"
+    MUTE = "mute"
+    FULL = "full"
+
+    def allows(self, gating: STTAudioGating) -> bool:
+        """Whether a service with this gating may skip audio that requires ``gating``.
+
+        Args:
+            gating: The gating an audio frame requires, from its mark.
+
+        Returns:
+            True if this gating is at least ``gating``.
+        """
+        order = (STTAudioGating.NONE, STTAudioGating.MUTE, STTAudioGating.FULL)
+        return order.index(self) >= order.index(gating)
+
+
 @dataclass
 class STTMetadataFrame(ServiceMetadataFrame):
     """Metadata from STT service.
@@ -2435,9 +2490,12 @@ class STTMetadataFrame(ServiceMetadataFrame):
         ttfs_p99_latency: Time to final segment P99 latency in seconds.
             This is the expected time from when speech ends to when the
             final transcript is received, at the 99th percentile.
+        audio_gating: How far an upstream ``STTAudioGate`` may withhold audio
+            from this service without breaking it.
     """
 
     ttfs_p99_latency: float
+    audio_gating: STTAudioGating = STTAudioGating.NONE
 
 
 class LLMServiceKind(Enum):

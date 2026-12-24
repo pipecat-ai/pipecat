@@ -297,6 +297,11 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             return
         await self._websocket.send(json.dumps(message))
 
+    @property
+    def _needs_every_frame(self) -> bool:
+        # The websocket's pings keep the connection open without audio.
+        return False
+
     def _transport_is_active(self) -> bool:
         return self._websocket is not None and self._websocket.state is State.OPEN
 

@@ -491,6 +491,11 @@ class NvidiaSTTService(STTService):
         """
         return True
 
+    @property
+    def _needs_silence(self) -> bool:
+        # Riva ends an utterance on the silence it hears.
+        return True
+
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta, then reconnect so the stream picks it up.
 

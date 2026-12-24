@@ -25,7 +25,9 @@ from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies, UserT
 def vad_params_announced(frames) -> list[VADParams]:
     """The VAD params a running VAD analyzer announced, in order."""
     return [
-        f.vad_params for f in frames if isinstance(f, SpeechControlParamsFrame) and f.vad_params
+        f.vad_params
+        for f in frames
+        if isinstance(f, SpeechControlParamsFrame) and f.vad_params and f.vad_active is not False
     ]
 
 
@@ -80,8 +82,11 @@ class TestDefaultVAD(unittest.IsolatedAsyncioTestCase):
         down, _ = await run_test(
             Pipeline([aggregator]), frames_to_send=[external_turns_metadata(), update]
         )
-        # The analyzer announced its params on start, then stopped handling frames.
+        # The analyzer announced its params on start, then that it stopped, and
+        # stopped handling frames.
         self.assertEqual(vad_params_announced(down), [SileroVADAnalyzer().params])
+        controls = [f for f in down if isinstance(f, SpeechControlParamsFrame)]
+        self.assertIs(controls[-1].vad_active, False)
 
     async def test_users_vad_keeps_running_when_service_recommends_external_turns(self):
         aggregator = LLMUserAggregator(

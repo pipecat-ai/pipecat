@@ -74,6 +74,7 @@ from pipecat.frames.frames import (
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     ServiceMetadataFrame,
+    SpeechControlParamsFrame,
     StartFrame,
     STTMetadataFrame,
     TextFrame,
@@ -1313,7 +1314,7 @@ class LLMUserAggregator(LLMContextAggregator):
             provided.merge_with(user_turn_strategies, params) if provided else user_turn_strategies
         )
         await self._user_turn_controller.update_strategies(strategies)
-        self._update_default_vad()
+        await self._update_default_vad()
 
     def _create_vad_controller(self, vad_analyzer: VADAnalyzer) -> VADController:
         controller = VADController(vad_analyzer, audio_idle_timeout=self._params.audio_idle_timeout)
@@ -1342,13 +1343,20 @@ class LLMUserAggregator(LLMContextAggregator):
         self._vad_controller = self._create_vad_controller(vad_analyzer)
         logger.debug(f"{self}: no VAD analyzer given; using SileroVADAnalyzer.")
 
-    def _update_default_vad(self):
+    async def _update_default_vad(self):
         """Run the default VAD analyzer only while the active strategies need it."""
-        if not self._vad_is_default:
+        if not self._vad_is_default or not self._vad_controller:
             return
         active = self._user_turn_controller.user_turn_strategies.requires_vad
         if active != self._vad_active:
             self._vad_active = active
+            # Processors that rely on VAD frames, such as an STTAudioGate, learn
+            # that they stop or start coming.
+            await self.broadcast_frame(
+                SpeechControlParamsFrame,
+                vad_params=self._vad_controller._vad_analyzer.params,
+                vad_active=active,
+            )
             if active:
                 logger.debug(
                     f"{self}: default VAD analyzer running; the active strategies need it."
@@ -1452,7 +1460,7 @@ class LLMUserAggregator(LLMContextAggregator):
                 are_user_provided_custom_strategies=self._params.user_turn_strategies is not None,
             )
             await self._user_turn_controller.update_strategies(strategies)
-            self._update_default_vad()
+            await self._update_default_vad()
 
     async def _realtime_handoff_flush(self) -> None:
         """Commit the user message in realtime mode, allowing for late transcripts.
