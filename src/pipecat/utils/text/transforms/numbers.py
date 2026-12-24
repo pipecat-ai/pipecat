@@ -62,10 +62,18 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
     # Spain). A clock time ("9:05") or ratio ("3:1") is not two numbers. No part of any
     # of them matches.
     joined = re.escape(number_separators(spoken)) + ":"
+    # A trailing group that would continue the number, so a grouped number touching a
+    # letter ("330,000kg") is left whole instead of backtracking to "330".
+    group_sep = re.escape(spoken.group)
+    more_groups = (
+        rf"(?:{group_sep}\d{{2}})*{group_sep}\d{{3}}"
+        if spoken.lakh_grouping
+        else rf"{group_sep}\d{{3}}"
+    )
     # A number grouped with spaces ("10 000") is left whole rather than read as two.
     number = (
         rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?\b"
-        rf"(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
+        rf"(?![{joined}]\d)(?!{more_groups}){NOT_BEFORE_SPACE_GROUP}"
     )
     return _NumberPatterns(
         # An integer or a decimal, with the language's grouping ("1,000,000", and
