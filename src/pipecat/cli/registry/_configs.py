@@ -59,7 +59,7 @@ SERVICE_CONFIGS = {
     "gladia_stt": (
         "GladiaSTTService(\n"
         '        api_key=os.environ["GLADIA_API_KEY"],\n'
-        '        url=os.getenv("GLADIA_URL", "https://eu.api.gladia.io/v2/live")\n'
+        '        url=os.getenv("GLADIA_URL")\n'
         "    )\n"
     ),
     "google_stt": 'GoogleSTTService(credentials=os.getenv("GOOGLE_APPLICATION_CREDENTIALS"))',
