@@ -167,6 +167,8 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
             "Use the * key, then * again": "Use the * key, then * again",
             "2*3*4 is 24": "2*3*4 is 24",
             "2**3 is 8": "2**3 is 8",
+            "10*(2+3)*4 is 200": "10*(2+3)*4 is 200",
+            "f(x)*g(x)*h(x)": "f(x)*g(x)*h(x)",
             "Type \\*literal\\* asterisks": "Type *literal* asterisks",
         }
         for text, expected in cases.items():
