@@ -16,6 +16,7 @@ from enum import Enum, auto
 
 from pipecat.utils.string import (
     SENTENCE_ENDING_PUNCTUATION,
+    is_closing_punctuation,
     match_endofsentence,
     open_emphasis_runs,
 )
@@ -170,8 +171,8 @@ class SimpleTextAggregator(BaseTextAggregator):
         """Advance the pending candidate and decide whether to check its boundary.
 
         Check once at the first non-whitespace character after any closing
-        Markdown marker, then once more when the following word ends. Opening
-        quotes or symbols do not start a word.
+        quotes, brackets or Markdown markers, then once more when the following
+        word ends. Opening quotes or symbols do not start a word.
 
         If the first tokenizer check finds no boundary::
 
@@ -194,7 +195,10 @@ class SimpleTextAggregator(BaseTextAggregator):
                 return False
 
             case _LookaheadState.AWAITING_CHARACTER:
-                if char.isspace() or is_punctuation:
+                # After a space, a closing quote such as "»" can open the next
+                # sentence (German »Hallo«), so only an adjacent one is skipped.
+                closes = is_closing_punctuation(char) and not self._text[-2:-1].isspace()
+                if char.isspace() or is_punctuation or closes:
                     return False
                 # Wait for the rest of a closing marker ("**Hi!**") while a span is open.
                 if (
