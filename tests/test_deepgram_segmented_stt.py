@@ -24,6 +24,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.deepgram.stt import DeepgramSegmentedSTTService
 from pipecat.services.stt_latency import DEEPGRAM_SEGMENTED_TTFS_P99
+from pipecat.services.whisper.utils import extract_deepgram_probability
 from pipecat.tests.utils import run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
@@ -282,6 +283,7 @@ async def test_run_stt_yields_a_transcription_frame(aiohttp_client):
     assert frames[0].text == "Hello there."
     assert frames[0].language == "en"
     assert frames[0].result == _result()
+    assert extract_deepgram_probability(frames[0]) == 0.99
 
 
 @pytest.mark.asyncio
