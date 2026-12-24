@@ -195,6 +195,11 @@ EVERYDAY = [
     ),
     ("Your code is 004512.", "Your code is 004512.", "Your code is 004512."),
     (
+        "Your plan covers type II diabetes.",
+        "Your plan covers type II diabetes.",
+        "Your plan covers type II diabetes.",
+    ),
+    (
         "Call 415-555-0132.",
         "Call 4 1 5 5 5 5 0 1 3 2.",
         "Call four one five five five five zero one three two.",
