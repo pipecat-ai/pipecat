@@ -22,9 +22,10 @@ from pipecat.frames.frames import (
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
 )
+from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.google.stt import GoogleSTTService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 
 
@@ -44,6 +45,7 @@ class FakeStream:
 
     It answers each audio chunk with the client's ``reply``, and once the
     request stream half-closes, with the client's ``on_close`` before ending.
+    A ``None`` in a reply ends the call there, with the request stream still open.
     """
 
     def __init__(self, client: "FakeSpeechClient", requests):
@@ -66,6 +68,8 @@ class FakeStream:
                 self.chunks += 1
                 for item in self.client.reply(self):
                     self.responses.put_nowait(item)
+                    if item is None:
+                        return
         for item in self.client.on_close(self):
             self.responses.put_nowait(item)
         self.responses.put_nowait(None)
@@ -108,6 +112,18 @@ def make_service(client: FakeSpeechClient, **kwargs) -> GoogleSTTService:
 
 def audio():
     return InputAudioRawFrame(audio=b"\x01\x02" * 160, sample_rate=16000, num_channels=1)
+
+
+class TranscriptObserver(BaseObserver):
+    """Collects the transcripts that have left the service so far."""
+
+    def __init__(self):
+        super().__init__()
+        self.texts: list[str] = []
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, TranscriptionFrame) and isinstance(data.source, GoogleSTTService):
+            self.texts.append(data.frame.text)
 
 
 def transcriptions(frames):
@@ -162,6 +178,37 @@ async def test_google_results_past_the_streaming_limit_reach_the_pipeline():
     frames = transcriptions(downstream)
     assert [f.text for f in frames] == ["hel", "hello there"]
     assert frames[1].finalized is True
+
+
+@pytest.mark.asyncio
+async def test_google_stream_ending_before_the_limit_is_reopened():
+    """Audio sent after Google ends a stream early is transcribed by a new one."""
+
+    def reply(stream):
+        if stream is client.streams[0]:
+            return [response(transcript="hello", is_final=True), None]
+        if stream.chunks == 2:
+            return [response(transcript="there", is_final=True)]
+        return []
+
+    client = FakeSpeechClient(reply=reply)
+    observer = TranscriptObserver()
+
+    downstream, upstream = await run_test(
+        make_service(client),
+        frames_to_send=[
+            audio(),
+            WaitUntilFrame(condition=lambda: observer.texts == ["hello"]),
+            audio(),
+            audio(),
+            WaitUntilFrame(condition=lambda: observer.texts == ["hello", "there"]),
+        ],
+        observers=[observer],
+    )
+
+    assert [f.text for f in transcriptions(downstream)] == ["hello", "there"]
+    assert len(client.streams) == 2
+    assert not any(isinstance(f, ErrorFrame) for f in upstream)
 
 
 def test_adaptation_accepts_native_message():
