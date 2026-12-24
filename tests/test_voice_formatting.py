@@ -326,6 +326,30 @@ class TestNormalizeAcronyms(unittest.IsolatedAsyncioTestCase):
         result = await normalize_acronyms(text, "*")
         self.assertEqual(result, text)
 
+    async def test_roman_numeral_left_as_written(self):
+        for text in (
+            "World War II ended in 1945",
+            "Henry VIII and Elizabeth II's court",
+            "Type II diabetes, stage IV",
+            "Super Bowl LIX",
+            # "IV" may be "intravenous" as well as 4.
+            "You may need an IV drip",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await normalize_acronyms(text, "*"), text)
+
+    async def test_acronym_of_roman_numeral_letters_spaced(self):
+        cases = {
+            # These are also 400, 105 and 1500.
+            "A CD, a CV and an MD": "A C D, a C V and an M D",
+            # And this is 40, but "XXL" isn't a numeral.
+            "In XL or XXL": "In X L or X X L",
+            "The VIX": "The V I X",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await normalize_acronyms(text, "*"), expected)
+
 
 class TestReplaceText(unittest.IsolatedAsyncioTestCase):
     async def test_exact_match(self):

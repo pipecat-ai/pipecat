@@ -204,6 +204,7 @@ CASES = {
     ],
     "VoiceFormatter": [
         (TR, "**%50** indirim, 5 km", "yüzde elli indirim, beş kilometre"),
+        (TR, "II. Dünya Savaşı", "II. Dünya Savaşı"),
     ],
     "VoiceFormatter(all)": [
         (

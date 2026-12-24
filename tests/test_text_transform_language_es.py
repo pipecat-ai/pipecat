@@ -314,6 +314,11 @@ EVERYDAY = [
         "Los precios son:\nuno. Café: dos euros\ndos. Té: tres euros\ntres. Zumo: cuatro euros",
     ),
     (
+        "La catedral es del siglo XIII.",
+        "La catedral es del siglo XIII.",
+        "La catedral es del siglo XIII.",
+    ),
+    (
         "Total: 12 €\n2 cafés y 1 té",
         "Total: doce euros\n2 cafés y 1 té",
         "Total: doce euros\ndos cafés y 1 té",
