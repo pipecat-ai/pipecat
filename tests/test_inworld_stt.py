@@ -374,3 +374,57 @@ async def test_a_setting_changed_mid_turn_reconnects_after_the_user_stops():
             await eventually(lambda: len(server.configs) == 2)
 
     assert server.configs[1]["transcribeConfig"]["inworldSttV1Config"] == {"maxTurnSilence": 900}
+
+
+@pytest.mark.asyncio
+async def test_audio_arriving_during_settings_replay_keeps_its_wire_order(monkeypatch):
+    from websockets.asyncio.client import ClientConnection
+
+    from pipecat.frames.frames import InputAudioRawFrame
+
+    a, b, c = [bytes([n, 0]) * 160 for n in (1, 2, 3)]
+    configuring, resume, first_sent, drain = [asyncio.Event() for _ in range(4)]
+    received = []
+
+    class Recorder(FakeInworld):
+        async def handle(self, websocket):
+            async for message in websocket:
+                if isinstance(message, bytes):
+                    received.append(message)
+
+    async with asyncio.timeout(8), Recorder().serving() as server:
+        stt = service(server)
+        async with started(stt):
+            original_send = ClientConnection.send
+
+            async def gated_send(connection, message, *args, **kwargs):
+                if isinstance(message, str) and "transcribeConfig" in message:
+                    configuring.set()
+                    await resume.wait()
+                await original_send(connection, message, *args, **kwargs)
+                if message == a:
+                    first_sent.set()
+                    await drain.wait()
+
+            async def deliver(pcm):
+                processed = asyncio.Event()
+
+                async def acknowledge(*args):
+                    processed.set()
+
+                await stt.queue_frame(InputAudioRawFrame(pcm, 16000, 1), callback=acknowledge)
+                await processed.wait()
+
+            monkeypatch.setattr(ClientConnection, "send", gated_send)
+            await stt.queue_frame(STTUpdateSettingsFrame(delta=stt.Settings(language=Language.ES)))
+            await configuring.wait()
+            await deliver(a)
+            await deliver(b)
+            resume.set()
+            await first_sent.wait()
+            await deliver(c)
+            drain.set()
+            await eventually(lambda: len(received) == 3)
+
+    assert [chunk[0] for chunk in received] == [1, 2, 3]
+    assert received == [a, b, c]

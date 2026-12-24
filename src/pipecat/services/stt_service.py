@@ -9,6 +9,7 @@
 import asyncio
 import time
 from abc import abstractmethod
+from collections import deque
 from collections.abc import AsyncGenerator
 from enum import StrEnum
 from typing import Any, TypeVar
@@ -248,7 +249,7 @@ class STTService(AIService):
         # Whether a reconnect cycle is currently in progress.
         self._reconnecting: bool = False
         # Audio frames received while _reconnecting is True, replayed after reconnect.
-        self._reconnect_audio_buffer: list[tuple[InputAudioRawFrame, FrameDirection]] = []
+        self._reconnect_audio_buffer: deque[InputAudioRawFrame] = deque()
 
         self._register_event_handler("on_connected")
         self._register_event_handler("on_disconnected")
@@ -731,9 +732,13 @@ class STTService(AIService):
             direction: The direction of frame processing.
         """
         if self._reconnecting:
-            self._reconnect_audio_buffer.append((frame, direction))
+            self._reconnect_audio_buffer.append(frame)
             return
 
+        await self._send_audio_frame(frame)
+
+    async def _send_audio_frame(self, frame: InputAudioRawFrame):
+        """Process one live or buffered input frame for the recognizer."""
         if self._muted:
             return
 
@@ -1049,13 +1054,13 @@ class STTService(AIService):
             await self._call_event_handler("on_connection_error", str(e))
             await self.push_error(f"{self} reconnect failed: {e}", exception=e)
             return
+        else:
+            # Keep buffering live audio while a replayed send yields.
+            while self._reconnect_audio_buffer:
+                await self._send_audio_frame(self._reconnect_audio_buffer.popleft())
         finally:
+            self._reconnect_audio_buffer.clear()
             self._reconnecting = False
-
-        # Replay audio frames that arrived while the connection was down.
-        for buffered_frame, buffered_direction in self._reconnect_audio_buffer:
-            await self.process_audio_frame(buffered_frame, buffered_direction)
-        self._reconnect_audio_buffer.clear()
 
     async def _do_reconnect(self):
         """Perform the service-specific connection reset.
