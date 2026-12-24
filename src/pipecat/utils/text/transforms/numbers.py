@@ -63,9 +63,10 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
     # of them matches.
     joined = re.escape(number_separators(spoken)) + ":"
     # A number grouped with spaces ("10 000") is left whole rather than read as two.
+    # Match an attached word character too, so "6,000kg" can't backtrack to "6".
     number = (
-        rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?\b"
-        rf"(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
+        rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?"
+        rf"(?!\d|[{joined}]\d){NOT_BEFORE_SPACE_GROUP}(?P<suffix>\w)?"
     )
     return _NumberPatterns(
         # An integer or a decimal, with the language's grouping ("1,000,000", and
@@ -130,6 +131,9 @@ def expand_numbers(
     """
 
     def _num_to_words(match: re.Match, spoken: SpokenLanguage) -> str:
+        if match.group("suffix"):
+            return match.group(0)
+
         whole_str = match.group(1).replace(spoken.group, "")
         frac_str = match.group(2)
         whole = int(whole_str)
