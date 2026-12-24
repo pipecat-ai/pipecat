@@ -119,24 +119,23 @@ def extract_deepgram_probability(frame: TranscriptionFrame) -> float | None:
     if not isinstance(frame.result, dict):
         return None
 
-    if frame.result.get("type") == "TurnInfo":
+    result = frame.result
+    if result.get("type") == "TurnInfo":
         # A Flux turn has no alternatives: its words carry the confidences.
-        alternatives = [frame.result]
-    elif isinstance(frame.result.get("results"), dict):
-        channels = frame.result["results"].get("channels") or []
-        alternatives = channels[0].get("alternatives") or [] if channels else []
+        alternative = result
     else:
-        alternatives = (frame.result.get("channel") or {}).get("alternatives") or []
-    if not alternatives:
-        return None
+        if "results" in result:  # pre-recorded response
+            channel = next(iter(result["results"].get("channels") or []), {})
+        else:  # live result
+            channel = result.get("channel") or {}
+        alternative = next(iter(channel.get("alternatives") or []), {})
 
-    alt = alternatives[0]
-    conf = alt.get("confidence")
+    conf = alternative.get("confidence")
     if conf is not None:
         return float(conf)
 
     word_confs = [
-        w["confidence"] for w in alt.get("words") or [] if w.get("confidence") is not None
+        w["confidence"] for w in alternative.get("words") or [] if w.get("confidence") is not None
     ]
     if word_confs:
         return float(sum(word_confs) / len(word_confs))
