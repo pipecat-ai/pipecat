@@ -15,7 +15,14 @@ import pytest
 from loguru import logger
 from starlette.websockets import WebSocketDisconnect
 
-from pipecat.frames.frames import Frame, InputAudioRawFrame, OutputAudioRawFrame, TextFrame
+from pipecat.frames.frames import (
+    Frame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+    OutputAudioRawFrame,
+    TextFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.transports.websocket.fastapi import (
@@ -410,3 +417,18 @@ async def test_a_frame_is_not_written_when_serializing_fails():
     assert not written
     assert clock.sleeps == []
     assert websocket.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("may_hold_speech", [True, False])
+async def test_interruption_is_sent_only_when_speech_may_be_buffered(may_hold_speech):
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(return_value=["clear"])
+    output, websocket = await _make_output(serializer)
+    output.may_hold_buffered_speech = lambda: may_hold_speech
+    output._next_send_time = 123.0
+
+    await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    assert websocket.sent == (["clear"] if may_hold_speech else [])
+    assert output._next_send_time == (0 if may_hold_speech else 123.0)

@@ -521,8 +521,11 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             if self._params.fixed_audio_packet_size:
                 self._audio_send_buffer.clear()
 
-            await self._send_frame(frame)
-            self._next_send_time = 0
+            # With a mixer and a silent bot, a clear would only make the
+            # carrier drop the background audio, so leave it be.
+            if self.may_hold_buffered_speech():
+                await self._send_frame(frame)
+                self._next_send_time = 0
 
     async def write_frame(self, frame: Frame) -> bool:
         """Write a frame to the WebSocket through the serializer.

@@ -9,6 +9,7 @@
 import asyncio
 import hashlib
 import io
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -344,6 +345,36 @@ class TestBaseOutputTransportInterruptions(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
             self.assertGreater(transport.write_frame.call_count, count_after_interruption)
             self.assertFalse(any(task.done() for task in tasks))
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_buffered_speech_is_assumed_without_a_mixer(self):
+        transport = await self._make_transport()
+        try:
+            self.assertTrue(transport.may_hold_buffered_speech())
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_mixer_background_alone_holds_no_buffered_speech(self):
+        transport = await self._make_transport(mixer=_PassthroughMixer())
+        try:
+            await asyncio.sleep(0.1)
+            self.assertFalse(transport.may_hold_buffered_speech())
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_recent_speech_may_still_be_buffered_with_a_mixer(self):
+        transport = await self._make_transport(mixer=_PassthroughMixer())
+        try:
+            audio = TTSAudioRawFrame(b"\x01\x00" * 3200, sample_rate=16000, num_channels=1)
+            await transport.process_frame(audio, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+            self.assertTrue(transport.may_hold_buffered_speech())
+
+            sender = transport._media_senders[None]
+            sender._bot_speaking = False
+            sender._bot_speech_last_time = time.time() - 1
+            self.assertFalse(transport.may_hold_buffered_speech())
         finally:
             await transport.cancel(CancelFrame())
 
