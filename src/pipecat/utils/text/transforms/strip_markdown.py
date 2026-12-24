@@ -124,8 +124,12 @@ class StripMarkdown:
         # asterisk ("Press * then #") is not an opener or a closer. As in
         # CommonMark, an asterisk between a letter or digit and punctuation only
         # faces the punctuation, so "10*(2+3)*4" is left as it is.
+        # The span ends at the first asterisk that follows a non-space: searching past
+        # a rejected one would rescan the rest of the text for every opener.
         text = re.sub(
-            r"\*(?!(?<=\w\*)[^\w\s])(?=\S)(.+?)(?<=\S)\*(?!(?<=[^\w\s]\*)\w)", r"\1", text
+            r"\*(?!(?<=\w\*)[^\w\s])(?=\S)(.(?:(?!(?<=\S)\*).)*?)(?<=\S)\*(?!(?<=[^\w\s]\*)\w)",
+            r"\1",
+            text,
         )
         text = re.sub(r"\b_(.+?)_\b", r"\1", text)
         text = text.replace(_STAR, "*")
