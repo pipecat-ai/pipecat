@@ -63,9 +63,6 @@ class FastAPIWebsocketParams(TransportParams):
         session_timeout: Session timeout in seconds, None for no timeout.
         fixed_audio_packet_size: Optional fixed-size packetization for raw PCM audio payloads.
             Useful when the remote WebSocket media endpoint requires strict audio framing.
-        audio_out_skip_pacing: Whether to send audio as soon as it is produced instead of at
-            the speed it plays. For peers that buffer audio and need to be kept ahead of
-            realtime.
         allowed_origins: List of allowed origins. Empty list allows all
             origins. When set, connections with a missing or disallowed Origin header
             are rejected. Defaults to ``PIPECAT_ALLOWED_ORIGINS`` env var
@@ -85,7 +82,6 @@ class FastAPIWebsocketParams(TransportParams):
     serializer: FrameSerializer | None = None
     session_timeout: int | None = None
     fixed_audio_packet_size: int | None = None
-    audio_out_skip_pacing: bool = False
     allowed_origins: list[str] = Field(default_factory=default_allowed_origins)
     ws_close_timeout: float = _WS_CLOSE_TIMEOUT_DEFAULT
 

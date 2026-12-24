@@ -6,8 +6,6 @@
 
 """Tests for the token usage reported by GoogleLLMService."""
 
-from unittest.mock import AsyncMock, patch
-
 import pytest
 from google.genai.types import (
     Candidate,
@@ -17,33 +15,26 @@ from google.genai.types import (
     Part,
 )
 
-from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.google.llm import GoogleLLMService
+from pipecat.frames.frames import MetricsFrame
+from pipecat.metrics.metrics import LLMUsageMetricsData
+from tests.google_llm_helpers import FakeGenaiModels, chunks, google_llm_service, run_context
 
 
-async def _reported_usage(*chunks):
+async def _reported_usage(*responses):
     """Stream canned chunks through the service and return the usage it reported."""
-    service = GoogleLLMService(api_key="test-key")
-    service.start_llm_usage_metrics = AsyncMock()
+    service = google_llm_service(FakeGenaiModels(chunks(*responses)))
 
-    async def generator():
-        for chunk in chunks:
-            yield chunk
+    frames, _ = await run_context(service, usage_metrics=True)
 
-    async def fake_stream(context):
-        return generator()
-
-    async def capture_frame(frame, direction=None):
-        pass
-
-    with (
-        patch.object(service, "push_frame", capture_frame),
-        patch.object(service, "_stream_content", fake_stream),
-    ):
-        await service._process_context(LLMContext())
-
-    service.start_llm_usage_metrics.assert_called_once()
-    return service.start_llm_usage_metrics.call_args.args[0]
+    usage = [
+        data.value
+        for frame in frames
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, LLMUsageMetricsData)
+    ]
+    assert len(usage) == 1
+    return usage[0]
 
 
 @pytest.mark.asyncio

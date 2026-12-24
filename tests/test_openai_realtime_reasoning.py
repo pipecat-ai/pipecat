@@ -19,10 +19,11 @@ import io
 import pytest
 from loguru import logger
 
-from pipecat.frames.frames import LLMUpdateSettingsFrame
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.frames.frames import Frame, LLMUpdateSettingsFrame
 from pipecat.services.openai.realtime import events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+from pipecat.tests.utils import SleepFrame
+from tests.openai_realtime_helpers import SESSION_CREATED, FakeRealtimeServer, run_realtime
 
 # ---------------------------------------------------------------------------
 # Pure data: SessionProperties round-trip
@@ -67,22 +68,31 @@ def _capture_warnings():
     return sink, handler_id
 
 
-class _EventRecorder:
-    def __init__(self):
-        self.events: list[events.ClientEvent] = []
+async def _session_updates(
+    service: OpenAIRealtimeLLMService, *frames: Frame
+) -> list[events.SessionProperties]:
+    """Connect the service, run frames through it and return the sessions it sends.
 
-    async def __call__(self, event: events.ClientEvent):
-        self.events.append(event)
+    The server greets the service with ``session.created``, which it answers
+    with its first ``session.update``.
+    """
+    server = FakeRealtimeServer(greeting=[SESSION_CREATED])
+    await run_realtime(service, server, [SleepFrame(sleep=0.05), *frames, SleepFrame(sleep=0.05)])
+    return [
+        events.SessionProperties.model_validate(e["session"])
+        for e in server.events("session.update")
+    ]
 
 
 async def _send_and_capture(service: OpenAIRealtimeLLMService) -> events.SessionProperties:
-    """Run ``_send_session_update`` and return the outgoing session payload."""
-    sent = _EventRecorder()
-    service.send_client_event = sent
-    await service._send_session_update()
-    session_updates = [e for e in sent.events if isinstance(e, events.SessionUpdateEvent)]
-    assert len(session_updates) == 1
-    return session_updates[0].session
+    """Connect the service and return the session payload of its first session update."""
+    [session] = await _session_updates(service)
+    return session
+
+
+def _service_settings(service: OpenAIRealtimeLLMService) -> OpenAIRealtimeLLMService.Settings:
+    assert isinstance(service.settings, OpenAIRealtimeLLMService.Settings)
+    return service.settings
 
 
 @pytest.mark.asyncio
@@ -110,9 +120,11 @@ async def test_outgoing_session_update_strips_reasoning_on_unsupported_model():
     text = sink.getvalue()
     assert "stripping `reasoning`" in text
     assert "gpt-realtime-1.5" in text
-    # Stored config preserved — strip happens on a copy.
-    assert service._settings.session_properties.reasoning is not None
-    assert service._settings.session_properties.reasoning.effort == "high"
+    # Stored config preserved: the strip happens on a copy.
+    session_properties = _service_settings(service).session_properties
+    assert isinstance(session_properties, events.SessionProperties)
+    assert session_properties.reasoning is not None
+    assert session_properties.reasoning.effort == "high"
 
 
 @pytest.mark.asyncio
@@ -202,20 +214,14 @@ async def test_runtime_settings_update_with_reasoning_triggers_session_update():
         ),
     )
 
-    sent = _EventRecorder()
-    service.send_client_event = sent
-
     # Send a runtime update that changes reasoning effort.
     new_sp = events.SessionProperties(reasoning=events.Reasoning(effort="high"))
     delta = OpenAIRealtimeLLMService.Settings(session_properties=new_sp)
-    await service.process_frame(
-        LLMUpdateSettingsFrame(delta=delta),
-        FrameDirection.DOWNSTREAM,
-    )
+    session_updates = await _session_updates(service, LLMUpdateSettingsFrame(delta=delta))
 
-    session_updates = [e for e in sent.events if isinstance(e, events.SessionUpdateEvent)]
-    assert len(session_updates) == 1
-    sent_session = session_updates[0].session
+    # The first update is sent on connect, the second for the runtime update.
+    assert len(session_updates) == 2
+    sent_session = session_updates[1]
     assert sent_session.reasoning is not None
     assert sent_session.reasoning.effort == "high"
 
@@ -231,22 +237,15 @@ async def test_runtime_settings_update_strips_reasoning_on_unsupported_model():
         ),
     )
 
-    sent = _EventRecorder()
-    service.send_client_event = sent
-
     new_sp = events.SessionProperties(reasoning=events.Reasoning(effort="high"))
     delta = OpenAIRealtimeLLMService.Settings(session_properties=new_sp)
 
     sink, handler_id = _capture_warnings()
     try:
-        await service.process_frame(
-            LLMUpdateSettingsFrame(delta=delta),
-            FrameDirection.DOWNSTREAM,
-        )
+        session_updates = await _session_updates(service, LLMUpdateSettingsFrame(delta=delta))
     finally:
         logger.remove(handler_id)
 
-    session_updates = [e for e in sent.events if isinstance(e, events.SessionUpdateEvent)]
-    assert len(session_updates) == 1
-    assert session_updates[0].session.reasoning is None
+    assert len(session_updates) == 2
+    assert session_updates[1].reasoning is None
     assert "stripping `reasoning`" in sink.getvalue()

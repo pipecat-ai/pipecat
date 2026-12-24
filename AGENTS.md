@@ -236,9 +236,22 @@ A TTS service performs expressive conversation's tags through an expression adap
 - Set markup apart from the words with spaces, and have the service report provider markup in its word timestamps as one bracketed word, so word tracking lines up.
 - Add an example in `examples/expressive-conversation/` and an entry in `evals/release/manifest.yaml`.
 
+### Realtime services and context edits
+
+`docs/architecture/realtime-context-edits/README.md` records what each realtime (speech-to-speech) LLM service does in its provider's conversation with an `LLMMessagesAppendFrame`, an `LLMMessagesUpdateFrame` or an `LLMMessagesTransformFrame`: one table row per service, with a notes column for what is particular to it.
+
+- A change to how a service appends, removes or inserts messages, to the role a message gets at the provider, or to how a session starts from a history, changes that service's row.
+- A new realtime service gets a row, and its class docstring points to the file. `tests/test_realtime_context_edits_table.py` checks both.
+- A new limit gets its reason in the file: in the row's notes when the provider imposes it, or as an entry under "Known gaps" when the service could do more.
+- A service whose provider deletes items reports the item of a turn the user spoke as soon as the provider creates it (`RealtimeContextSync.record_user_speech_provider_item`), so an `LLMMessagesUpdateFrame` that arrives before the turn reaches the `LLMContext` deletes it too.
+
 ## Testing
 
 **Unit tests.** Test utilities live in `src/pipecat/tests/utils.py`. Use `run_test()` to send frames through a pipeline and assert expected output frames in each direction. Use `SleepFrame(sleep=N)` to add delays between frames.
+
+**Tests use the public API.** A test that reads private state or patches private methods checks how the code works rather than what it does, and breaks when the internals change. So a test reads and sets state only through public classes, methods, events and frames: no `obj._x`, no private import from `pipecat`, no patching a private method or attribute. A test's own subclass may still use its base class's protected members through `self`. Don't make something public only so a test can reach it; test the behavior it produces instead. `scripts/check-test-private-access.py` enforces this (pre-commit and CI) against `scripts/test-private-access-baseline.txt`, the accesses that predate the rule, which can only shrink: after removing some, run the script with `--update`.
+
+To test code that talks to something outside (an SDK client, a WebSocket, an HTTP session), fake that thing and put the fake in at the public name the module imports, such as `pipecat.transports.daily.transport.CallClient`, or pass it to the constructor. The fake records what it is asked to do and fires the outside's events the way the real one does, from another thread if the real one does. Run the code in a pipeline, with `run_test()` or a `PipelineWorker`, and drive it with frames, public methods and the fake's events. Then check the frames it pushes, the events it emits (`add_event_handler`) and what the fake received. For timing, patch the module's `time` or `asyncio` with a fake clock rather than a private constant, and wait for a condition rather than a fixed sleep. To check that something did not happen, let the pipeline drain first (`flush_pipeline()`).
 
 **Behavioral evals.** `pipecat.evals` (`src/pipecat/evals/`) drives a *real bot* end-to-end and checks its behavior — use it to confirm a feature works (interruptions, function calls, vision, multi-turn, transcription, DTMF) rather than only checking frame plumbing. A **scenario** is one such check: a conversation to hold with the bot and how to decide whether the bot behaved properly. A YAML file lists one or more under `scenarios:`, each with a `name:`, and any scenario key at the file's top level is the default for all of them (a scenario that sets the same key replaces it whole). Each runs on its own, against its own bot, named `<file>/<scenario>`. The harness connects to the bot's **eval transport** as an RTVI client, plays the user's side (synthesizing audio in audio mode), and judges the bot's side.
 
@@ -246,6 +259,8 @@ There are two kinds of scenario, told apart by the scenario's keys:
 
 - A **scripted** scenario (`turns:`) writes the user's turns out, each with `expect:` assertions on the events the bot emits back: latency, `text_contains` and `text_excludes`, `text_matches` regular expressions the text must match, an expected `function_call` (with an `eval:` to judge the call by its name and arguments, where `args:` cannot match verbatim), the turn-completion `marker` the LLM produced (`llm_marker` with `marker: complete | short | long | incomplete`, plus `marker_first`, `markers` and `text_after` checks on the response's raw text), or an LLM judge of the reply. Deterministic input, so it pins one behavior; scenarios are reusable across bots. A run's result records each turn's expectations with what they matched, so a passed run keeps the marker it saw.
 - A **simulated** scenario, a simulation for short (`persona:` and `goal:`), lets an LLM play a caller who pursues the goal and hangs up with an `end_call` tool. A judge then reads the whole conversation, the bot's tool calls in place, and decides whether the bot did its job (`success:`, prose) and how each reply scored on the `metrics:`. A judged metric (`criterion`, optionally `min_score`) says what every reply should be and scores the share of turns that satisfied it; a measured one (`measure: turns | duration | words | latency` with `min_value` / `max_value`, or `measure: function_calls` with the `calls` the bot should make, `[]` for none) is computed from the run. A run passes when the goal is met and no metric falls short, and a simulation's `runs` must all pass.
+
+Either kind may list `client_functions:`, the functions a bot registered with `register_client_function()`, each with the `result:` the harness answers its calls with, as the bot's client would.
 
 To confirm a behavior while developing:
 
