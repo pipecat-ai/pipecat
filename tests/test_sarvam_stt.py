@@ -28,7 +28,6 @@ from websockets.protocol import State
 pytest.importorskip("sarvamai")
 
 from sarvamai import AsyncSarvamAI
-from sarvamai.core.events import EventType
 from sarvamai.environment import SarvamAIEnvironment
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
@@ -305,15 +304,13 @@ class _FakeSarvamSocket:
     """The SDK's streaming socket: records requests and delivers test messages."""
 
     def __init__(self):
-        self.handlers = {}
+        self.messages: asyncio.Queue = asyncio.Queue()
         self.transcribed = []
         self.flushes = 0
 
-    def on(self, event, handler):
-        self.handlers[event] = handler
-
-    async def start_listening(self):
-        await asyncio.Event().wait()
+    async def __aiter__(self):
+        while True:
+            yield await self.messages.get()
 
     async def transcribe(self, **kwargs):
         self.transcribed.append(kwargs)
@@ -322,7 +319,7 @@ class _FakeSarvamSocket:
         self.flushes += 1
 
     def deliver(self, message):
-        self.handlers[EventType.MESSAGE](message)
+        self.messages.put_nowait(message)
 
 
 class _FakeSarvamAI:

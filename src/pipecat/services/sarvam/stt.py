@@ -22,7 +22,7 @@ import base64
 import io
 import json
 import wave
-from collections.abc import AsyncGenerator, Coroutine
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal, cast
 from urllib.parse import urlencode
@@ -66,7 +66,6 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 try:
     from sarvamai import AsyncSarvamAI
     from sarvamai.core.api_error import ApiError
-    from sarvamai.core.events import EventType
     from sarvamai.core.request_options import RequestOptions
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
@@ -475,9 +474,6 @@ class SarvamSTTService(WebsocketSTTService):
         self._websocket_context = None
         self._socket_client = None
         self._receive_task: asyncio.Task | None = None
-        # Messages, and turn ends made up for a lost connection, still being
-        # handled, each in a task of its own.
-        self._message_tasks: set[asyncio.Task] = set()
         # Whether Sarvam's VAD has reported speech starting but not stopping.
         self._provider_speech_active = False
         # Warn only once per unrecognized language code, so a session stuck
@@ -739,12 +735,6 @@ class SarvamSTTService(WebsocketSTTService):
 
             socket_client = await websocket_context.__aenter__()
 
-            def _message_handler(message):
-                """Handle each message in a task, since the SDK's callbacks are synchronous."""
-                self._create_message_task(self._handle_message(message))
-
-            socket_client.on(EventType.MESSAGE, _message_handler)
-
             self._websocket_context = websocket_context
             self._socket_client = socket_client
 
@@ -790,9 +780,7 @@ class SarvamSTTService(WebsocketSTTService):
             await self.set_usable(False)
 
     async def _receive_messages(self):
-        """Receive messages until the connection closes.
-
-        Messages are handled by the callback registered on connecting.
+        """Receive and handle messages until the connection closes.
 
         Raises:
             ConnectionError: If there is no connection to receive from.
@@ -803,40 +791,23 @@ class SarvamSTTService(WebsocketSTTService):
         if not self._socket_client:
             raise ConnectionError("not connected to Sarvam")
 
-        # start_listening() returns normally however the connection closes, and
-        # reports an error close only through this event.
-        errors: list[Exception] = []
-        self._socket_client.on(EventType.ERROR, errors.append)
         try:
-            await self._socket_client.start_listening()
+            async for message in self._socket_client:
+                await self._handle_message(message)
+        except ConnectionClosedError as e:
+            if e.rcvd is not None and e.rcvd.code == _REJECTED_SETTINGS_CLOSE_CODE:
+                await self._report_error(
+                    ErrorFrame(
+                        f"Sarvam rejected the connection: {e.rcvd.reason}",
+                        exception=e,
+                        category=ErrorCategory.INVALID_REQUEST,
+                    )
+                )
+            raise
         finally:
             if not self._disconnecting:
                 await self._disconnect_websocket()
                 await self._end_open_speech()
-
-        if not errors:
-            return
-        error = errors[0]
-        if (
-            isinstance(error, ConnectionClosedError)
-            and error.rcvd is not None
-            and error.rcvd.code == _REJECTED_SETTINGS_CLOSE_CODE
-        ):
-            await self._report_error(
-                ErrorFrame(
-                    f"Sarvam rejected the connection: {error.rcvd.reason}",
-                    exception=error,
-                    category=ErrorCategory.INVALID_REQUEST,
-                )
-            )
-        raise error
-
-    def _create_message_task(self, coroutine: Coroutine) -> asyncio.Task:
-        """Run a coroutine in a task that ``_end_open_speech`` waits for."""
-        task = self.create_task(coroutine)
-        self._message_tasks.add(task)
-        task.add_done_callback(self._message_tasks.discard)
-        return task
 
     async def _end_open_speech(self):
         """End speech whose connection closed before Sarvam reported its end.
@@ -844,21 +815,17 @@ class SarvamSTTService(WebsocketSTTService):
         A new connection never reports the end of speech the old one started,
         so without this the user would be left speaking.
         """
-        # The last messages may still be starting or ending speech.
-        if self._message_tasks:
-            await asyncio.wait(self._message_tasks)
         if self._provider_speech_active:
-            # In a task, so a settings change that cancels the receive task
-            # meanwhile doesn't lose the end of speech. asyncio.wait() leaves
-            # the task running when it is cancelled.
-            await asyncio.wait([self._create_message_task(self._handle_speech_stopped())])
+            await self._handle_speech_stopped()
 
     async def _handle_speech_stopped(self):
         """Report that the user stopped speaking."""
-        self._provider_speech_active = False
         logger.debug("User stopped speaking")
         await self._call_event_handler("on_speech_stopped")
         await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
+        # Cleared last, so if a disconnect cancels this midway,
+        # _end_open_speech still ends the speech.
+        self._provider_speech_active = False
 
     async def _handle_message(self, message):
         """Handle incoming WebSocket message from Sarvam SDK.
