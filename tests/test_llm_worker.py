@@ -9,13 +9,13 @@ import unittest
 from collections.abc import Awaitable, Callable
 from unittest.mock import patch
 
-from pipecat.frames.frames import Frame, LLMMessagesAppendFrame
+from pipecat.frames.frames import Frame, LLMMessagesAppendFrame, PipelineFlushFrame
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallFromLLM, FunctionCallParams, LLMService
 from pipecat.services.settings import LLMSettings
-from pipecat.workers.llm import LLMContextWorker, LLMWorker, tool
+from pipecat.workers.llm import LLMContextWorker, LLMWorker, LLMWorkerActivationArgs, tool
 from pipecat.workers.runner import WorkerRunner
 
 
@@ -342,6 +342,230 @@ class TestToolCallTracking(unittest.IsolatedAsyncioTestCase):
         await _run(worker, body=body)
 
         self.assertFalse(worker.tool_call_active)
+
+    async def test_end_delivers_the_frames_the_tool_queued(self):
+        """Frames a tool queued before and after calling end() arrive before the session ends."""
+        worker = _ToolWorker("worker")
+        frame_a = _make_frame("before", run_llm=False)
+        frame_b = _make_frame("after", run_llm=False)
+
+        async def ending(params):
+            await worker.queue_frame(frame_a)
+            await worker.end()
+            await worker.queue_frame(frame_b)
+
+        worker.handlers["first"] = ending
+
+        async def body():
+            await _call(worker, "first")
+            await worker.wait()
+
+        await _run(worker, body=body)
+
+        self.assertEqual(worker.appended, [frame_a, frame_b])
+
+    async def test_end_keeps_frames_held_until_the_last_tool_finishes(self):
+        """A tool calling end() releases nothing early, neither its own frames nor another tool's."""
+        worker = _ToolWorker("worker")
+        frame_a = _make_frame("from the tool that ends", run_llm=False)
+        frame_b = _make_frame("from the other tool", run_llm=False)
+        ended = asyncio.Event()
+        queued = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def ending(params):
+            await worker.end()
+            await worker.queue_frame(frame_a)
+            ended.set()
+
+        async def queueing(params):
+            await ended.wait()
+            await worker.queue_frame(frame_b)
+            queued.set()
+            await gate.wait()
+
+        worker.handlers["first"] = queueing
+        worker.handlers["second"] = ending
+
+        async def body():
+            await _call(worker, "first", "call_1")
+            await _until(lambda: worker.tool_call_active)
+            await _call(worker, "second", "call_2")
+            await queued.wait()
+            await worker.flush_pipeline()
+            self.assertEqual(worker.appended, [])
+
+            gate.set()
+            await worker.wait()
+
+        await _run(worker, body=body)
+
+        self.assertEqual(worker.appended, [frame_a, frame_b])
+
+    async def test_end_delivers_the_frames_of_a_tool_called_during_the_flush(self):
+        """A tool called while held frames are flushed delivers its own after them.
+
+        The session ends while that tool is still running, so its frames can't
+        wait for it to finish.
+        """
+        frame_a = _make_frame("held", run_llm=False)
+        frame_b = _make_frame("queued during the flush", run_llm=False)
+        queued = asyncio.Event()
+
+        class _CallingWorker(_ToolWorker):
+            async def process_deferred_tool_frames(self, frames):
+                if not queued.is_set():
+                    await _call(self, "second", "call_2")
+                    await queued.wait()
+                return frames
+
+        worker = _CallingWorker("worker")
+
+        async def ending(params):
+            await worker.queue_frame(frame_a)
+            await worker.end()
+
+        async def lingering(params):
+            await worker.queue_frame(frame_b)
+            queued.set()
+            await asyncio.Event().wait()
+
+        worker.handlers["first"] = ending
+        worker.handlers["second"] = lingering
+
+        async def body():
+            await _call(worker, "first", "call_1")
+            await worker.wait()
+
+        await _run(worker, body=body)
+
+        self.assertEqual(worker.appended, [frame_a, frame_b])
+
+    async def test_cancelled_end_leaves_another_end_under_way(self):
+        """A tool's end() being cancelled does not undo the one the application called.
+
+        The session still ends, so a tool called meanwhile does not hold frames.
+        """
+        worker = _ToolWorker("worker")
+        frame = _make_frame("queued during the ending", run_llm=False)
+        asked = asyncio.Event()
+        queued = asyncio.Event()
+
+        async def ending(params):
+            await worker.end()
+            asked.set()
+
+        async def lingering(params):
+            await worker.queue_frame(frame)
+            queued.set()
+            await asyncio.Event().wait()
+
+        async def keep_draining(_, frame):
+            if isinstance(frame, PipelineFlushFrame):
+                await queued.wait()
+
+        worker.handlers["first"] = ending
+        worker.handlers["second"] = lingering
+        worker.llm.add_event_handler("on_before_process_frame", keep_draining)
+
+        async def body():
+            await _call(worker, "first", "call_1")
+            await asked.wait()
+            application_end = asyncio.create_task(worker.end())
+            await asyncio.sleep(0)
+            self.assertTrue(await worker.llm.cancel_function_calls(reason="interrupted"))
+
+            await _call(worker, "second", "call_2")
+            await application_end
+            await worker.wait()
+
+        await _run(worker, body=body)
+
+        self.assertEqual(worker.appended, [frame])
+
+    async def test_session_goes_on_after_a_cancelled_end(self):
+        """After an end() is cancelled the session goes on, and a later tool's frames are held."""
+        worker = _ToolWorker("worker")
+        frame = _make_frame("from the later tool", run_llm=False)
+        asked = asyncio.Event()
+        queued = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def ending(params):
+            await worker.end()
+            asked.set()
+
+        async def queueing_and_ending(params):
+            await worker.queue_frame(_make_frame("held"))
+            await ending(params)
+
+        async def queueing(params):
+            await worker.queue_frame(frame)
+            queued.set()
+            await gate.wait()
+
+        worker.handlers["second"] = queueing
+
+        async def body():
+            # The first call is cancelled while the pipeline drains, and the
+            # second one while its frame is flushed.
+            for handler in (ending, queueing_and_ending):
+                worker.handlers["first"] = handler
+                await _call(worker, "first")
+                await asked.wait()
+                asked.clear()
+                self.assertTrue(await worker.llm.cancel_function_calls(reason="interrupted"))
+
+            await _call(worker, "second")
+            await queued.wait()
+            await worker.flush_pipeline()
+            self.assertEqual(worker.appended, [])
+
+            gate.set()
+            await _until(lambda: worker.appended == [frame])
+            await worker.flush_pipeline()
+            self.assertFalse(worker.has_finished())
+
+        await _run(worker, body=body)
+
+    async def test_cancelled_tool_leaves_no_handover_behind(self):
+        """A handover asked for by a cancelled tool does not run once a later tool finishes."""
+        worker = _ToolWorker("worker")
+        other = _ToolWorker("other")
+        asked = asyncio.Event()
+
+        def activation(content: str) -> LLMWorkerActivationArgs:
+            return LLMWorkerActivationArgs(messages=[{"role": "developer", "content": content}])
+
+        async def handing_over(params):
+            await worker.queue_frame(_make_frame("held"))
+            await worker.activate_worker("other", args=activation("from the cancelled tool"))
+            asked.set()
+
+        async def finishing(params):
+            await params.result_callback("done")
+
+        worker.handlers["first"] = handing_over
+        worker.handlers["second"] = finishing
+
+        async def body():
+            await _call(worker, "first", "call_1")
+            await asked.wait()
+            cancelled = await worker.llm.cancel_function_calls(reason="interrupted")
+            self.assertEqual([call.tool_call_id for call in cancelled], ["call_1"])
+
+            await _call(worker, "second", "call_2")
+            await _until(lambda: not worker.llm.running_function_calls())
+
+            # Activations arrive in order, so one left behind would come first.
+            await worker.activate_worker("other", args=activation("from the application"))
+            await _until(lambda: len(other.appended) > 0)
+
+        await _run(worker, other, body=body)
+
+        self.assertEqual(
+            [frame.messages[0]["content"] for frame in other.appended], ["from the application"]
+        )
 
 
 def _pipeline_worker_arguments(build: Callable[[], PipelineWorker]) -> dict:
