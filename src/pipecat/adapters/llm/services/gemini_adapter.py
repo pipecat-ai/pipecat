@@ -26,7 +26,15 @@ from pipecat.processors.aggregators.llm_context import (
 )
 
 try:
-    from google.genai.types import Blob, Content, FileData, FunctionCall, FunctionResponse, Part
+    from google.genai.types import (
+        Blob,
+        Content,
+        FileData,
+        FunctionCall,
+        FunctionResponse,
+        Part,
+        Schema,
+    )
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use Google AI, you need to `uv add "pipecat-ai[google]"`.')
@@ -86,18 +94,30 @@ def gemini_function_declarations(
     return declarations
 
 
+# Every key Gemini's schema object has a field for, in both spellings the SDK takes.
+_GEMINI_SCHEMA_KEYS = {
+    key for name, field in Schema.model_fields.items() for key in (name, field.alias or name)
+}
+
+
 def _adapt_gemini_schema(schema: Any, notes: set[str]) -> Any:
     """Recursively adapt a JSON schema to the subset Gemini accepts.
 
     Tool schemas are JSON Schema, but Gemini takes only a limited subset of it
     — its schema object follows OpenAPI 3.0's, which predates JSON Schema
-    alignment — and it rejects anything outside that subset. Three constructs
+    alignment — and it rejects anything outside that subset. These constructs
     need adapting:
 
-    - Keys it has no field for, namely ``additionalProperties`` and vendor
+    - Keys it has no field for, such as ``exclusiveMinimum`` and vendor
       extensions (``x-`` prefixed, such as the ``x-mcp-header`` GitHub's MCP
-      server attaches to its tool properties), are dropped.
+      server attaches to its tool properties), are dropped, and so is
+      ``additionalProperties``.
     - A union ``type`` (a list of types) becomes the equivalent ``anyOf``.
+    - ``oneOf`` becomes ``anyOf``, and a string ``const`` becomes an ``enum``
+      with one member.
+    - An array with a type per position (a tuple) takes any of those types at
+      every position.
+    - A boolean schema (``true`` allows any value) becomes an empty one.
     - ``enum`` members must be strings, so an ``enum`` holding other values is
       dropped and its constraint lost.
 
@@ -108,14 +128,37 @@ def _adapt_gemini_schema(schema: Any, notes: set[str]) -> Any:
     Returns:
         The schema, in the form Gemini accepts.
     """
+    if isinstance(schema, bool):
+        return {}
     if not isinstance(schema, dict):
         return schema
+
+    if isinstance(schema.get("prefixItems"), list):
+        # "items" then describes only the positions after the listed ones, and
+        # false means there are none.
+        rest = schema.get("items", False)
+        items = schema["prefixItems"] + ([] if rest is False else [rest])
+        schema = {k: v for k, v in schema.items() if k != "prefixItems"} | {"items": items}
 
     result: dict[str, Any] = {}
 
     for key, value in schema.items():
-        if key == "additionalProperties" or key.startswith("x-"):
+        if key == "oneOf" and isinstance(value, list):
+            notes.add("converted 'oneOf' to 'anyOf'")
+            result["anyOf"] = [_adapt_gemini_schema(item, notes) for item in value]
+        elif key == "const" and isinstance(value, str):
+            notes.add("converted 'const' to 'enum'")
+            result["enum"] = [value]
+        elif key == "items" and isinstance(value, list):
+            notes.add("converted a tuple's item types to 'anyOf'")
+            result[key] = {"anyOf": [_adapt_gemini_schema(item, notes) for item in value]}
+        elif key == "items":
+            result[key] = _adapt_gemini_schema(value, notes)
+        elif key == "additionalProperties" or key not in _GEMINI_SCHEMA_KEYS:
             notes.add(f"dropped unsupported key '{key}'")
+        elif key in ("default", "example"):
+            # A value the parameter can take, not a schema.
+            result[key] = value
         elif key == "properties" and isinstance(value, dict):
             # Keys here name the tool's parameters rather than schema keywords,
             # so adapt the values but keep every key.
