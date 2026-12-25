@@ -2097,6 +2097,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Cancels that overtook their call's in-progress frame (a cancel is a
         # system frame), each settled once that frame lands.
         self._cancels_awaiting_in_progress: dict[str, FunctionCallCancelFrame] = {}
+        # Running calls whose placeholder a thinking reply has seen.
+        self._function_calls_seen_by_thinking: set[str] = set()
+        # Results that arrive while a cascade LLM's response streams wait for it
+        # to end, so they follow its thought in the context: providers such as
+        # Anthropic reject a thought that has content added before it.
+        self._llm_responding: bool = False
+        self._results_held_for_response: list[FunctionCallResultFrame] = []
         self._function_calls_image_results: dict[str, UserImageRawFrame] = {}
         # Markers seen on LLMMarkerFrames: the only text stripped from
         # transcripts, whatever marker set the service is configured with.
@@ -2536,9 +2543,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
             return
         await self._trigger_assistant_turn_stopped(interrupted=True)
         await self.reset()
+        await self._handle_results_held_for_response()
 
     async def _handle_end_or_cancel(self, frame: Frame):
         await self._trigger_assistant_turn_stopped(interrupted=isinstance(frame, CancelFrame))
+        await self._handle_results_held_for_response()
         await self._cleanup()
 
     async def _cleanup(self):
@@ -2614,6 +2623,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self._handle_function_call_cancel(cancel)
 
     async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
+        if self._llm_responding:
+            self._results_held_for_response.append(frame)
+            return
+
         logger.debug(
             f"{self} FunctionCallResultFrame: [{frame.function_name}:{frame.tool_call_id}]"
         )
@@ -2719,8 +2732,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
         response. It is held while more results or edits are queued, so that
         they share one run, and while the bot is speaking.
         """
-        if self._has_queued_context_push():
-            # Another result or context edit is already queued. Defer the context push
+        if self._results_held_for_response or self._has_queued_context_push():
+            # Another result or context edit is already queued or held. Defer the context push
             # to bundle them all into a single LLM call instead of triggering one
             # inference pass per frame. The push is owed until it happens, so the last
             # frame in the queue makes it whether or not that frame asks to run —
@@ -2765,7 +2778,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         triggers LLM inference when appropriate.
         """
         deferred = self._is_deferred(in_progress_frame)
-        del self._function_calls_in_progress[frame.tool_call_id]
+        self._forget_function_call(frame.tool_call_id)
 
         result = (
             json.dumps(frame.result, ensure_ascii=False)
@@ -2804,8 +2817,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # Update context with the function call cancellation. An async call is
         # settled with a developer message, the same channel its results use,
         # whether or not the conversation moved on, since the notice says the
-        # call did not complete and asks for the user to be told.
-        if function_call.cancel_on_interruption:
+        # call did not complete and asks for the user to be told. So is a call
+        # a thinking reply has seen (see _is_deferred).
+        if function_call.cancel_on_interruption and not self._is_deferred(function_call):
             self._update_function_call_result(frame.function_name, frame.tool_call_id, "CANCELLED")
         else:
             self._context.add_message(
@@ -2813,7 +2827,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             )
 
         group_id = function_call.group_id
-        del self._function_calls_in_progress[frame.tool_call_id]
+        self._forget_function_call(frame.tool_call_id)
 
         if not frame.run_llm or self._user_speaking:
             return
@@ -2910,6 +2924,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             await self._realtime_handle_llm_start()
             return
+        self._llm_responding = True
         await self._trigger_assistant_turn_started()
 
     async def _realtime_handle_llm_start(self):
@@ -2937,6 +2952,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
         ):
             await self._paired_user_aggregator._realtime_handoff_flush_immediate()
         await self._trigger_assistant_turn_stopped()
+        await self._handle_results_held_for_response()
+
+    async def _handle_results_held_for_response(self):
+        self._llm_responding = False
+        while self._results_held_for_response:
+            await self._handle_function_call_result(self._results_held_for_response.pop(0))
 
     async def _handle_tts_started(self, frame: TTSStartedFrame):
         # If this TTS output will be written to context and we don't already have an
@@ -3051,6 +3072,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # an empty string here for typing purposes.
         self._thought_llm = frame.llm or ""
         self._thought_start_time = time_now_iso8601()
+        if frame.append_to_context:
+            # This reply sees every running call's placeholder.
+            self._function_calls_seen_by_thinking.update(
+                tool_call_id
+                for tool_call_id, in_progress_frame in self._function_calls_in_progress.items()
+                if in_progress_frame is not None
+            )
 
     async def _handle_thought_text(self, frame: LLMThoughtTextFrame):
         # Make sure we really have text (spaces count, too!)
@@ -3118,12 +3146,18 @@ class LLMAssistantAggregator(LLMContextAggregator):
         runs inference; the result still settles in place. Other calls'
         placeholders, results, and deferred messages are ignored too.
 
+        Any call, synchronous or async, also defers once a thinking reply has
+        seen its placeholder: providers such as Anthropic bind that thinking to
+        the placeholder and reject it once the placeholder is rewritten.
+
         Args:
             in_progress_frame: The call's in-progress frame.
 
         Returns:
             True when the result goes into a developer message.
         """
+        if in_progress_frame.tool_call_id in self._function_calls_seen_by_thinking:
+            return True
         if in_progress_frame.cancel_on_interruption:
             return False
         tool_call_id = in_progress_frame.tool_call_id
@@ -3147,6 +3181,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
             return True
         return not after_placeholder
 
+    def _forget_function_call(self, tool_call_id: str):
+        del self._function_calls_in_progress[tool_call_id]
+        self._function_calls_seen_by_thinking.discard(tool_call_id)
+
     def _forget_if_removed_from_context(self, tool_call_id: str) -> bool:
         """Stop tracking a call whose tool message a context edit removed.
 
@@ -3158,7 +3196,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if tool_call_id in self._pending_tool_call_ids():
             return False
         logger.debug(f"{self}: Function call [{tool_call_id}] is no longer in the context")
-        del self._function_calls_in_progress[tool_call_id]
+        self._forget_function_call(tool_call_id)
         return True
 
     def _update_function_call_result(self, function_name: str, tool_call_id: str, result: Any):
