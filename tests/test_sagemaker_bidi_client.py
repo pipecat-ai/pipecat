@@ -79,11 +79,18 @@ class _Stream:
 
 
 class FakeSDKClient:
-    """Stands in for the SDK client, failing each session start with the next queued error."""
+    """Stands in for the SDK client, failing each session start with the next queued error.
+
+    ``backoffs`` records the bounds of each jittered backoff the client draws
+    between attempts, and ``sleeps`` how long it then waits; the draw is the
+    upper bound and the wait returns at once.
+    """
 
     errors: list[Exception] = []
     fail_forever: Exception | None = None
     attempts = 0
+    backoffs: list[tuple[float, float]] = []
+    sleeps: list[float] = []
 
     def __init__(self, config=None):
         pass
@@ -97,13 +104,35 @@ class FakeSDKClient:
         return _Stream()
 
 
+class _ModuleRandom:
+    """The module's ``random``, drawing the top of every range."""
+
+    def uniform(self, low: float, high: float) -> float:
+        FakeSDKClient.backoffs.append((low, high))
+        return high
+
+
+class _ModuleAsyncio:
+    """The module's ``asyncio``, whose sleeps are recorded and return at once."""
+
+    def __getattr__(self, name: str):
+        return getattr(asyncio, name)
+
+    async def sleep(self, delay: float):
+        FakeSDKClient.sleeps.append(delay)
+        await asyncio.sleep(0)
+
+
 @pytest.fixture
 def fake_sdk(monkeypatch):
     FakeSDKClient.errors = []
     FakeSDKClient.fail_forever = None
     FakeSDKClient.attempts = 0
+    FakeSDKClient.backoffs = []
+    FakeSDKClient.sleeps = []
     monkeypatch.setattr(bidi_client, "SageMakerRuntimeHTTP2Client", FakeSDKClient)
-    monkeypatch.setattr(bidi_client, "_CONNECT_BACKOFF_MULTIPLIER", 0)
+    monkeypatch.setattr(bidi_client, "random", _ModuleRandom())
+    monkeypatch.setattr(bidi_client, "asyncio", _ModuleAsyncio())
     return FakeSDKClient
 
 
@@ -153,7 +182,22 @@ async def test_start_session_retries_throttling(fake_sdk):
     await client.start_session()
 
     assert fake_sdk.attempts == 3
+    # Jittered between none and a backoff that doubles from half a second.
+    assert fake_sdk.backoffs == [(0, 0.5), (0, 1.0)]
+    assert fake_sdk.sleeps == [0.5, 1.0]
     assert client.is_active
+
+
+@pytest.mark.asyncio
+async def test_start_session_backoff_is_capped(fake_sdk):
+    fake_sdk.fail_forever = throttled()
+    client = make_client(max_connect_attempts=5)
+
+    with pytest.raises(SageMakerBidiSessionError):
+        await client.start_session()
+
+    assert fake_sdk.attempts == 5
+    assert fake_sdk.sleeps == [0.5, 1.0, 2.0, 2.0]
 
 
 @pytest.mark.asyncio
@@ -165,6 +209,7 @@ async def test_start_session_gives_up_after_max_attempts(fake_sdk):
         await client.start_session()
 
     assert fake_sdk.attempts == 3
+    assert fake_sdk.sleeps == [0.5, 1.0]
     assert raised.value.error_id == "ThrottlingException"
     assert raised.value.http_status == 400
     assert raised.value.attempts == 3

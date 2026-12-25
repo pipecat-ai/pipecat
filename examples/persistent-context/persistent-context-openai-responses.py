@@ -12,26 +12,23 @@ from datetime import datetime
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
-from pipecat.frames.frames import LLMRunFrame, TTSSpeakFrame
-from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
-from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
+from pipecat.frames.frames import (
+    FunctionCallResultProperties,
+    LLMMessagesUpdateFrame,
+    LLMRunFrame,
+    TTSSpeakFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.responses.llm import OpenAIResponsesLLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.livekit.transport import LiveKitParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -79,9 +76,8 @@ async def save_conversation(params: FunctionCallParams):
     )
     try:
         with open(filename, "w") as file:
-            messages = params.context.get_messages()
-            # remove the last message, which is the instruction we just gave to save the conversation
-            messages.pop()
+            # Leave out the last message, which is the request to save.
+            messages = params.context.get_messages()[:-1]
             json.dump(messages, file, indent=2)
         await params.result_callback({"success": True})
     except Exception as e:
@@ -94,46 +90,30 @@ async def load_conversation(params: FunctionCallParams, filename: str):
     Args:
         filename: The filename of the conversation history to load.
     """
-    global tts
     logger.debug(f"loading conversation from {filename}")
     try:
         with open(filename) as file:
-            params.context.set_messages(json.load(file))
-            logger.debug(
-                f"loaded conversation from {filename}\n{json.dumps(params.context.get_messages(), indent=4)}"
-            )
-        await params.llm.queue_frame(TTSSpeakFrame("Ok, I've loaded that conversation."))
+            messages = json.load(file)
     except Exception as e:
         await params.result_callback({"success": False, "error": str(e)})
+        return
+
+    async def replace_context():
+        await params.pipeline_worker.queue_frames(
+            [
+                LLMMessagesUpdateFrame(messages=messages),
+                TTSSpeakFrame("Ok, I've loaded that conversation."),
+            ]
+        )
+
+    # This call belongs to the conversation being replaced, so let it finish first.
+    await params.result_callback(
+        {"success": True},
+        properties=FunctionCallResultProperties(run_llm=False, on_context_updated=replace_context),
+    )
 
 
 system_instruction = "You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Respond to what the user said in a creative, helpful, and brief way."
-
-
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "livekit": lambda: LiveKitParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -163,10 +143,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             load_conversation,
         ]
     )
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
@@ -182,10 +159,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
@@ -210,7 +183,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

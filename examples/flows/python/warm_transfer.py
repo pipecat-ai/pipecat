@@ -53,11 +53,10 @@ from dotenv import load_dotenv
 from loguru import logger
 from utils import create_llm
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.flows import ContextStrategyConfig, FlowManager, NodeConfig
 from pipecat.flows.types import ActionConfig, ContextStrategy
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -596,7 +595,6 @@ async def main():
         context_aggregator = LLMContextAggregatorPair(
             context,
             user_params=LLMUserAggregatorParams(
-                vad_analyzer=SileroVADAnalyzer(),
                 filter_incomplete_user_turns=True,
             ),
         )
@@ -616,10 +614,6 @@ async def main():
 
         worker = PipelineWorker(
             pipeline,
-            params=PipelineParams(
-                enable_metrics=True,
-                enable_usage_metrics=True,
-            ),
             processor_unusable_policy=ProcessorUnusablePolicy.END,
         )
 

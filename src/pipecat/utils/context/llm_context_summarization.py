@@ -10,7 +10,8 @@ This module provides reusable functionality for automatically compressing conver
 context when token limits are reached, enabling efficient long-running conversations.
 """
 
-import json
+import base64
+import struct
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
 
@@ -19,6 +20,7 @@ if TYPE_CHECKING:
 
 from loguru import logger
 
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
@@ -33,6 +35,8 @@ DEFAULT_SUMMARIZATION_TIMEOUT = 120.0
 CHARS_PER_TOKEN = 4  # Industry-standard heuristic: 1 token ≈ 4 characters
 TOKEN_OVERHEAD_PER_MESSAGE = 10  # Estimated structural overhead per message
 IMAGE_TOKEN_ESTIMATE = 500  # Rough estimate for image content
+AUDIO_TOKENS_PER_SECOND = 32  # Gemini's rate for audio; OpenAI's is 10/s, so this errs high
+WAV_HEADER_BASE64_CHARS = 1024  # Base64 prefix decoded to read a WAV header
 SUMMARY_TOKEN_BUFFER = 0.8  # Keep summary at 80% of available space for safety
 MIN_SUMMARY_TOKENS = 100  # Minimum tokens to allocate for summary
 
@@ -339,8 +343,8 @@ class LLMContextSummarizationUtil:
             context: LLM context to estimate.
 
         Returns:
-            The estimated total token count, covering message content (text and
-            images), tool calls and their arguments, tool results, and
+            The estimated total token count, covering message content (text,
+            images and audio), tool calls and their arguments, tool results, and
             ``TOKEN_OVERHEAD_PER_MESSAGE`` of structural overhead per message.
         """
         total = 0
@@ -371,6 +375,11 @@ class LLMContextSummarizationUtil:
                         elif item_type in ("image_url", "image"):
                             # Images are expensive, rough estimate
                             total += IMAGE_TOKEN_ESTIMATE
+                        # Audio content
+                        elif item_type == "input_audio":
+                            total += LLMContextSummarizationUtil._estimate_audio_tokens(
+                                item.get("input_audio")
+                            )
 
             # Tool calls
             if "tool_calls" in message:
@@ -391,33 +400,46 @@ class LLMContextSummarizationUtil:
         return total
 
     @staticmethod
-    def _is_tool_message_pending(content: str) -> bool:
-        """Return True if a tool message content represents an unresolved call.
+    def _estimate_audio_tokens(input_audio: object) -> int:
+        """Estimate token count for an ``input_audio`` part from the audio's duration.
 
-        A tool message is considered pending (unresolved) when its content is
-        the synchronous ``"IN_PROGRESS"`` sentinel or the async
-        ``{"type": "async_tool", "status": "started"}`` marker — both indicate
-        that the actual result has not yet been written back to the context.
+        The duration is the payload's decoded size over the byte rate in its
+        WAV header. Only the header is decoded, since this runs over the whole
+        context on every LLM response. A part that isn't a readable WAV,
+        whatever its ``format`` says, counts as 0.
 
         Args:
-            content: The ``content`` field of a tool-role context message.
+            input_audio: The ``input_audio`` value of the content part.
 
         Returns:
-            True if the tool call should be treated as still in progress.
+            Estimated token count, ``AUDIO_TOKENS_PER_SECOND`` per second of audio.
         """
-        if content == "IN_PROGRESS":
-            return True
+        data = input_audio.get("data") if isinstance(input_audio, dict) else None
+        if not isinstance(data, str):
+            return 0
+
         try:
-            parsed = json.loads(content)
-            if (
-                isinstance(parsed, dict)
-                and parsed.get("type") == "async_tool"
-                and parsed.get("status") == "started"
-            ):
-                return True
-        except (json.JSONDecodeError, ValueError):
-            pass
-        return False
+            header = base64.b64decode(data[:WAV_HEADER_BASE64_CHARS])
+        except ValueError:
+            return 0
+
+        if header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+            return 0
+
+        offset = 12
+        while offset + 20 <= len(header):
+            chunk_id, chunk_size = struct.unpack_from("<4sI", header, offset)
+            if chunk_id == b"fmt ":
+                # Average bytes per second, 8 bytes into the chunk's data
+                (byte_rate,) = struct.unpack_from("<I", header, offset + 16)
+                if not byte_rate:
+                    return 0
+                # Size of the decoded payload, computed without decoding it
+                num_bytes = len(data) * 3 // 4 - data[-2:].count("=")
+                return num_bytes * AUDIO_TOKENS_PER_SECOND // byte_rate
+            offset += 8 + chunk_size + (chunk_size & 1)
+
+        return 0
 
     @staticmethod
     def _get_earliest_function_call_not_resolved_in_range(
@@ -470,37 +492,18 @@ class LLMContextSummarizationUtil:
                             if tool_call_id:
                                 pending_tool_calls[tool_call_id] = i
 
-            # Check for tool results — treat IN_PROGRESS and async "started"
-            # messages as still pending so they are not summarized away before
-            # their results arrive.
-            if role == "tool":
+            # A tool result resolves its call, unless it is still the
+            # placeholder of a call in progress, which must not be summarized
+            # away before its result arrives.
+            if role == "tool" and not async_tool_messages.is_pending_tool_message(msg):
                 tool_call_id = msg.get("tool_call_id")
-                if tool_call_id and tool_call_id in pending_tool_calls:
-                    content = msg.get("content", "")
-                    if not isinstance(content, str):
-                        content = ""
-                    if not LLMContextSummarizationUtil._is_tool_message_pending(content):
-                        pending_tool_calls.pop(tool_call_id)
+                if tool_call_id:
+                    pending_tool_calls.pop(tool_call_id, None)
 
-            # Check for async tool completion — a developer message with
-            # {"type": "async_tool", "status": "finished"} signals that the
-            # async result has arrived and the call is now resolved.
-            if role == "developer":
-                try:
-                    content = msg.get("content", "")
-                    if not isinstance(content, str):
-                        continue
-                    parsed = json.loads(content)
-                    if (
-                        isinstance(parsed, dict)
-                        and parsed.get("type") == "async_tool"
-                        and parsed.get("status") == "finished"
-                    ):
-                        tool_call_id = parsed.get("tool_call_id")
-                        if tool_call_id and tool_call_id in pending_tool_calls:
-                            pending_tool_calls.pop(tool_call_id)
-                except (json.JSONDecodeError, ValueError):
-                    pass
+            # An async call's final message resolves it.
+            payload = async_tool_messages.parse_message(msg)
+            if payload is not None and payload.kind == "final":
+                pending_tool_calls.pop(payload.tool_call_id, None)
 
         # If we have pending tool calls, return the earliest index
         if pending_tool_calls:
@@ -605,7 +608,8 @@ class LLMContextSummarizationUtil:
                 continue
 
             role = msg.get("role", "unknown")
-            content = msg.get("content", "")
+            # A message that only makes tool calls can have a null content.
+            content = msg.get("content") or ""
 
             # Handle different content types
             if isinstance(content, str):

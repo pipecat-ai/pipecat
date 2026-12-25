@@ -154,6 +154,10 @@ def _resolve_model(
     return resolved.value if isinstance(resolved, Model) else resolved
 
 
+# The only model that takes "multi" as its language.
+_MULTILINGUAL_MODEL = "linden-2"
+
+
 def _warn_speaker_active_format(stacklevel: int) -> None:
     warn_deprecated(
         "`speaker_active_format` is deprecated since 1.16.0 and will be removed in 2.0.0. "
@@ -199,6 +203,8 @@ class SpeechmaticsSTTSettings(STTSettings):
     See ``SpeechmaticsSTTService.InputParams`` for detailed descriptions of each field.
 
     Parameters:
+        language: Language code for transcription. ``None`` transcribes any language on
+            ``linden-2`` and falls back to English on other models.
         domain: Domain for Speechmatics API.
         turn_detection_mode: Endpoint handling mode.
         speaker_format: Optional format string for diarized transcripts. Use ``{speaker}`` for the
@@ -930,8 +936,13 @@ class SpeechmaticsSTTService(STTService):
 
         # The stored language may be a plain code rather than a Language, but the
         # mapping keys compare equal either way.
-        language = cast(Language, assert_given(s.language))
-        sm_language = self._language_to_speechmatics_language(language)
+        language = cast("Language | None", assert_given(s.language))
+        if language:
+            sm_language = self._language_to_speechmatics_language(language)
+            output_locale = self._locale_to_speechmatics_locale(sm_language, language)
+        else:
+            sm_language = self._unset_language_code(cast(str, assert_given(s.model)))
+            output_locale = None
 
         return TranscriptionConfig(
             language=sm_language,
@@ -941,7 +952,7 @@ class SpeechmaticsSTTService(STTService):
             diarization="speaker" if s.enable_diarization else None,
             speaker_diarization_config=_build_diarization_config(s),
             additional_vocab=[*s.additional_vocab] if s.additional_vocab else None,
-            output_locale=self._locale_to_speechmatics_locale(sm_language, language),
+            output_locale=output_locale,
             domain=s.domain or None,
             enable_partials=assert_given(s.enable_partials),
             emit_sentences=assert_given(s.emit_sentences),
@@ -1122,9 +1133,7 @@ class SpeechmaticsSTTService(STTService):
         ``language`` has no wire field, so it comes from the configured setting;
         ``result`` has no wire field and is left unset.
         """
-        # The stored language may be a plain code rather than a Language; the frame
-        # carries it as-is.
-        language = cast(Language, assert_given(self._settings.language))
+        language = self._transcript_language()
         speaker = self._speaker(segment.speaker or None)
         active_format = self._settings.speaker_active_format
         if isinstance(active_format, str):
@@ -1157,7 +1166,7 @@ class SpeechmaticsSTTService(STTService):
 
         if finalized:
             await self._handle_transcription(
-                segment.transcript, is_final=True, language=assert_given(self._settings.language)
+                segment.transcript, is_final=True, language=self._transcript_language()
             )
             # Report usage before the transcription frame so tracing can attach it to the
             # STT span the frame closes.
@@ -1215,7 +1224,9 @@ class SpeechmaticsSTTService(STTService):
         return True
 
     @traced_stt
-    async def _handle_transcription(self, transcript: str, is_final: bool, language: Language):
+    async def _handle_transcription(
+        self, transcript: str, is_final: bool, language: Language | None
+    ):
         """Record transcription event for tracing."""
         pass
 
@@ -1239,6 +1250,27 @@ class SpeechmaticsSTTService(STTService):
     # ============================================================================
     # HELPERS
     # ============================================================================
+
+    def _unset_language_code(self, model: str) -> str:
+        """Return the language code to request when no language is set.
+
+        Args:
+            model: The transcription model in use.
+
+        Returns:
+            str: ``"multi"`` for a model that transcribes any language, else ``"en"``.
+        """
+        if model == _MULTILINGUAL_MODEL:
+            return "multi"
+        logger.warning(f"Speechmatics model {model!r} requires a language; using 'en'")
+        return "en"
+
+    def _transcript_language(self) -> Language | None:
+        """Return the language that transcription frames carry."""
+        language = cast("Language | None", assert_given(self._settings.language))
+        # The stored language may be a plain code rather than a Language; a frame
+        # carries it as-is.
+        return language or self._frame_language(self._config.language)
 
     def _language_to_speechmatics_language(self, language: Language) -> str:
         """Convert a Language enum to a Speechmatics language code.

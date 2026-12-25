@@ -6,28 +6,19 @@
 
 """``pipecat init`` — the single starting point for building a Pipecat app.
 
-``pipecat init`` initializes a new Pipecat project, then routes you to a build method:
+``pipecat init`` scaffolds a runnable Pipecat bot and sets the project up for coding
+agents, so an agent starts from a known-good project that follows Pipecat's conventions:
 
-- ``AGENTS.md`` — the coding-agent guide (read natively by most coding agents).
-- ``CLAUDE.md`` — a one-line ``@AGENTS.md`` import so Claude Code loads it too.
-- ``GETTING_STARTED.md`` — for the *developer*: how to drive the agent well
-  (MCP setup, how to write the first prompt, what to expect in a session).
-  Deliberately not in CLAUDE.md/AGENTS.md — those cost agent context every
-  session, and this guidance is for the human. Written only on the coding-agent
-  path: it's onboarding for commissioning a build, so it doesn't fit a project
-  that's already been scaffolded (where the README is the start-here).
+- the scaffold itself (:mod:`pipecat.cli.scaffold`), from the interactive wizard, or from
+  flags or a config file (``pipecat init . --transport daily …``) for coding agents and
+  automation, which have no terminal to answer questions in;
+- ``AGENTS.md``, the coding-agent guide, read natively by Claude Code, Codex, and most
+  other coding agents;
+- the Context Hub MCP server, registered with the developer's coding agents. Its index
+  takes minutes to build, so init prints the command rather than building it.
 
-``init`` is also the scaffolder. After writing AGENTS.md + CLAUDE.md it either:
-
-- builds the project from flags or a config file when any scaffold option is given
-  (``pipecat init . --bot-type web -t daily …``) — the non-interactive path coding
-  agents and automation use;
-- or, interactively, asks how you want to build: hand off to a coding agent, or scaffold
-  a runnable bot right now (the wizard, in-place in the same directory).
-
-``pipecat init quickstart`` skips the question and scaffolds the canned quickstart bot
-in-place — the coding-agent guide *and* a runnable bot in one step. The scaffolding
-itself lives in :mod:`pipecat.cli.scaffold`.
+``pipecat init quickstart`` scaffolds a fixed preset bot into ``pipecat-quickstart/``.
+Re-running ``init`` in a scaffolded project refreshes its agent setup only.
 
 Editing policy for the bundled guide: keep API specifics (signatures, imports,
 parameter names) out of AGENTS.md — it is a static snapshot, so anything that
@@ -37,16 +28,15 @@ churns belongs in the live sources the guide's §3 points agents at.
 import re
 import subprocess
 import sys
-import tempfile
-import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import TextIO
+from typing import TypeVar
 
 import typer
 from rich.console import Console
-from rich.markup import escape
 
 import pipecat.cli
+from pipecat.cli.generators import ProjectGenerator
 from pipecat.cli.scaffold import (
     generate_scaffold,
     list_options_callback,
@@ -56,13 +46,11 @@ from pipecat.cli.scaffold import (
 console = Console()
 
 
-# Directory holding the bundled AGENTS.md / CLAUDE.md (shipped as package data; see
+# Directory holding the bundled guide files (shipped as package data; see
 # pyproject [tool.setuptools.package-data] "pipecat.cli" and MANIFEST.in).
 _AGENT_TEMPLATES = Path(pipecat.cli.__file__).parent / "agent_templates"
 
 _AGENTS_FILE = "AGENTS.md"
-_CLAUDE_FILE = "CLAUDE.md"
-_GETTING_STARTED_FILE = "GETTING_STARTED.md"
 
 # Fixed destination for `pipecat init quickstart`.
 _QUICKSTART_DIR = "pipecat-quickstart"
@@ -81,19 +69,7 @@ _FOOTER_VERSION_RE = re.compile(r"pipecat-ai ([^)]+)\)")
 # to tell that outcome from a successful one.
 _HUB_MANUAL_SETUP = 3
 
-# How often the Context Hub index build refreshes its status line, the width below which
-# the hub's current step is dropped rather than trimmed to nothing, and how much of a
-# failed build's output to show — enough for the error, short of a wall of text.
-_INDEX_BUILD_POLL_SECONDS = 0.5
-_INDEX_DETAIL_MIN_CHARS = 20
-_INDEX_ERROR_LINES = 10
-
-# Leading `<timestamp> <logger> <LEVEL> ` of a hub log line. Stripping it leaves the
-# message, which is the only part worth echoing; a line that doesn't match is shown
-# whole, so a change to the hub's log format costs legibility rather than correctness.
-_LOG_PREFIX_RE = re.compile(
-    r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[,.]\d+ \S+ (?:DEBUG|INFO|WARNING|ERROR|CRITICAL) "
-)
+_T = TypeVar("_T")
 
 
 def _guide_footer() -> str:
@@ -116,19 +92,18 @@ def _stamped_version(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _write_guide_file(path: Path, content: str, *, stamped: bool, overwrite: bool) -> str:
+def _write_guide_file(path: Path, content: str, *, overwrite: bool) -> str:
     """Write one guide file under the uniform preserve-by-default rule.
 
     Absent → write it. Present → keep it (never clobber silently) unless ``overwrite``.
-    ``stamped`` appends the provenance footer, so the file can be recognized and
-    version-checked on a later run; pass it for pipecat-owned guides (AGENTS.md,
-    GETTING_STARTED.md), not the trivial ``@AGENTS.md`` pointer in CLAUDE.md.
+    The written file ends with a provenance footer, so it can be recognized and
+    version-checked on a later run.
 
     Prints a per-file line and returns a status — ``"wrote"``, ``"overwrote"``,
     ``"kept"``, or ``"kept-stale"`` (kept, but written by a different pipecat-ai) — that
     the caller folds into a single refresh summary. Raises ``OSError`` on a write failure.
     """
-    body = content + _guide_footer() if stamped else content
+    body = content + _guide_footer()
 
     if not path.exists():
         path.write_text(body, encoding="utf-8")
@@ -146,7 +121,7 @@ def _write_guide_file(path: Path, content: str, *, stamped: bool, overwrite: boo
     if stamped_ver is not None and stamped_ver != pipecat.__version__:
         console.print(f"[yellow]•[/yellow] Kept {path} (written by pipecat-ai {stamped_ver})")
         return "kept-stale"
-    if stamped and stamped_ver is None:
+    if stamped_ver is None:
         console.print(f"[yellow]•[/yellow] Kept {path} (your own file)")
         return "kept"
     console.print(f"[yellow]•[/yellow] Kept {path}")
@@ -161,13 +136,13 @@ def _print_refresh_summary(statuses: list[str]) -> None:
     """
     if any(s == "kept-stale" for s in statuses):
         console.print(
-            "[yellow]⚠[/yellow]  Your guide was written by an older Pipecat. Run "
+            f"[yellow]⚠[/yellow]  {_AGENTS_FILE} was written by an older Pipecat. Run "
             "[bold]`pipecat init --overwrite-guide`[/bold] to update it."
         )
     elif statuses and all(s.startswith("kept") for s in statuses):
         console.print(
-            "Guide files already in place. Run "
-            "[bold]`pipecat init --overwrite-guide`[/bold] to refresh them."
+            f"{_AGENTS_FILE} is already in place. Run "
+            "[bold]`pipecat init --overwrite-guide`[/bold] to refresh it."
         )
 
 
@@ -176,15 +151,15 @@ def _offer_refresh(target_dir: Path) -> bool:
 
     Someone re-running ``init`` on a project whose guide predates their current Pipecat
     almost always wants the new guide, so turn the passive nudge into a one-keystroke
-    action. Returns True if the guide was refreshed (the caller then refreshes the rest of
-    the guide too). Non-interactive callers don't reach here — they get the printed nudge.
+    action. Returns True if the guide was refreshed. Non-interactive callers don't reach
+    here — they get the printed nudge.
     """
     import questionary
 
     from pipecat.cli.prompts.questions import custom_style
 
     refresh = questionary.confirm(
-        "A guide file is from an older Pipecat. Refresh the guide files now?",
+        f"{_AGENTS_FILE} is from an older Pipecat. Refresh it now?",
         default=True,
         style=custom_style,
     ).ask()
@@ -196,60 +171,21 @@ def _offer_refresh(target_dir: Path) -> bool:
 
 
 def _write_agent_guide(target_dir: Path, overwrite: bool) -> list[str]:
-    """Write the core agent guide — AGENTS.md and CLAUDE.md — into a directory.
+    """Write the coding-agent guide, AGENTS.md, into a directory.
 
-    Wanted on *every* path (coding agent, scaffold-now, quickstart), so they're written
-    upfront. Both follow the uniform rule (:func:`_write_guide_file`): an existing file is
-    kept unless ``overwrite``. AGENTS.md carries a provenance footer (so a re-run can spot
-    a stale guide); CLAUDE.md is the trivial ``@AGENTS.md`` pointer and is left unstamped.
-
-    Returns the per-file statuses so the caller can follow up — a passive refresh nudge,
-    or an interactive offer to refresh. The developer guide (``GETTING_STARTED.md``) is
-    written separately, by :func:`_write_developer_guide`, only on the coding-agent path.
-    Exits non-zero on a read/write error.
+    Follows the uniform rule (:func:`_write_guide_file`): an existing file is kept unless
+    ``overwrite``. Returns the per-file statuses so the caller can follow up with a
+    refresh nudge or an interactive offer to refresh. Exits non-zero on a read/write error.
     """
     try:
         agents_src = (_AGENT_TEMPLATES / _AGENTS_FILE).read_text(encoding="utf-8")
-        claude_src = (_AGENT_TEMPLATES / _CLAUDE_FILE).read_text(encoding="utf-8")
     except OSError as e:  # bundled data missing — a packaging regression
         console.print(f"[red]Error: bundled agent guide not found:[/red] {e}")
         raise typer.Exit(1)
 
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        return [
-            _write_guide_file(
-                target_dir / _AGENTS_FILE, agents_src, stamped=True, overwrite=overwrite
-            ),
-            _write_guide_file(
-                target_dir / _CLAUDE_FILE, claude_src, stamped=False, overwrite=overwrite
-            ),
-        ]
-    except OSError as e:
-        console.print(f"[red]Error writing files:[/red] {e}")
-        raise typer.Exit(1)
-
-
-def _write_developer_guide(target_dir: Path, overwrite: bool) -> None:
-    """Write GETTING_STARTED.md — from-scratch developer onboarding — into a directory.
-
-    Written only on the coding-agent path, where the developer is about to commission a
-    build. It does *not* fit a project that's just been scaffolded (``Scaffold a runnable
-    bot now`` or ``pipecat init quickstart``): there the bot already exists and the
-    scaffold's README is the start-here. Follows the same preserve-by-default rule as the
-    rest of the guide; exits non-zero on a read/write error.
-    """
-    try:
-        src = (_AGENT_TEMPLATES / _GETTING_STARTED_FILE).read_text(encoding="utf-8")
-    except OSError as e:  # bundled data missing — a packaging regression
-        console.print(f"[red]Error: bundled agent guide not found:[/red] {e}")
-        raise typer.Exit(1)
-
-    try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        _write_guide_file(
-            target_dir / _GETTING_STARTED_FILE, src, stamped=True, overwrite=overwrite
-        )
+        return [_write_guide_file(target_dir / _AGENTS_FILE, agents_src, overwrite=overwrite)]
     except OSError as e:
         console.print(f"[red]Error writing files:[/red] {e}")
         raise typer.Exit(1)
@@ -272,152 +208,16 @@ def _register_context_hub() -> subprocess.CompletedProcess[str]:
     register here — which is why the exit code has to carry the meaning.
     """
     return subprocess.run(
-        [sys.executable, "-m", "pipecat_context_hub", "install", "--no-refresh"],
+        # -P keeps the working directory off the module path, so a
+        # `pipecat_context_hub` folder there can't stand in for the installed package.
+        [sys.executable, "-P", "-m", "pipecat_context_hub", "install", "--no-refresh"],
         capture_output=True,
         text=True,
     )
 
 
-def _format_duration(seconds: float) -> str:
-    """Elapsed time as ``2m 47s`` or ``47s``."""
-    minutes, secs = divmod(int(seconds), 60)
-    return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
-
-
-def _latest_log_line(reader: TextIO, carried: str) -> tuple[str, str]:
-    """Newest complete line the hub has written since the last read.
-
-    Returns the still-unterminated remainder to carry into the next read, and the
-    message of the newest complete line (empty when the hub hasn't finished one).
-    """
-    carried += reader.read()
-    if "\n" not in carried:
-        return carried, ""
-    body, _, carried = carried.rpartition("\n")
-    lines = [line for line in body.splitlines() if line.strip()]
-    return carried, _LOG_PREFIX_RE.sub("", lines[-1].strip()) if lines else ""
-
-
-def _index_status(detail: str) -> str:
-    """The build's status line: the step the hub is on."""
-    label = "Building the Context Hub index..."
-    # Keep it to one row. The spinner redraws in place, so a wrapped line leaves the
-    # overflow behind on screen; the margin covers the spinner and its padding.
-    room = console.width - len(label) - len(" · ") - 4
-    if not detail or room < _INDEX_DETAIL_MIN_CHARS:
-        return label
-    if len(detail) > room:
-        detail = detail[: room - 1].rstrip() + "…"
-    # The hub quotes bracketed values that Rich would otherwise read as markup.
-    return f"{label} · {escape(detail)}"
-
-
-def _build_context_hub_index() -> bool:
-    """Build the index, showing progress in place of the hub's own log stream.
-
-    The hub's own log stream is the right output for ``pipecat context-hub refresh`` run
-    directly and the wrong output here: a wall of module paths and chunk counts for a
-    step the user answered one question about. Only its newest line is echoed, which is
-    enough to show which source is being indexed during the stretches of tens of seconds
-    when nothing else surfaces.
-
-    No progress estimate: most of the build is embedding ~17k records on the CPU, so the
-    total tracks single-core speed and any fixed target would read as an overrun on a
-    slower machine. The duration is reported once the build ends.
-
-    The whole stream is kept regardless, and shown if the build fails.
-
-    Returns True if the index was built.
-    """
-    started = time.monotonic()
-    with tempfile.TemporaryDirectory() as workspace:
-        log_path = Path(workspace) / "refresh.log"
-        # Both streams into one file, so a failure reads in the order it happened
-        # whichever stream carried it. A file rather than a pipe because nothing drains a
-        # pipe while we poll, and a chatty failure would then deadlock the build. The
-        # reader is a second handle because the child's descriptor is a dup of the
-        # writer's and shares its offset — seeking to read would move where it writes.
-        # The child writes the log in its own locale encoding, so both handles use it too.
-        with open(log_path, "w") as sink, open(log_path, errors="replace") as reader:  # noqa: PLW1514
-            process = subprocess.Popen(
-                [sys.executable, "-m", "pipecat_context_hub", "--log-level", "INFO", "refresh"],
-                stdout=sink,
-                stderr=sink,
-            )
-            carried, detail = "", ""
-            with console.status(_index_status(""), spinner="dots") as status:
-                while process.poll() is None:
-                    time.sleep(_INDEX_BUILD_POLL_SECONDS)
-                    carried, line = _latest_log_line(reader, carried)
-                    if line:
-                        detail = line
-                        status.update(_index_status(detail))
-
-        elapsed = _format_duration(time.monotonic() - started)
-        if process.returncode == 0:
-            console.print(f"[green]✓[/green] Built the Context Hub index ({elapsed})")
-            return True
-
-        details = log_path.read_text(errors="replace").strip().splitlines()
-
-    console.print(f"\n[yellow]⚠[/yellow]  The Context Hub index could not be built ({elapsed}).")
-    # The tail carries the failure; earlier lines are progress the user didn't ask for.
-    for line in details[-_INDEX_ERROR_LINES:]:
-        console.print(f"    {line}", markup=False, highlight=False)
-    console.print(
-        "\n  Retry before your first coding session:\n"
-        "      [bold]pipecat context-hub refresh[/bold]"
-    )
-    return False
-
-
-def _offer_context_hub_index() -> None:
-    """Offer to build the local index, or say how, when there isn't one yet.
-
-    The index is the only expensive part of setup — a few minutes and roughly 900 MB —
-    so it is the only part worth a question. Its absence is also the whole signal: an
-    index cannot exist unless someone ran ``refresh``, so having one means this has
-    already been dealt with, here or in another project.
-
-    Defaults to yes because ``serve`` refuses to start against an empty index. Skipping
-    leaves the MCP server dead and the agent relying on it having read AGENTS.md, which
-    is a weaker path than tools it can always see.
-    """
-    from pipecat.cli.hub_status import index_is_built
-
-    if index_is_built():
-        return
-
-    build_now = False
-    if _is_interactive():
-        import questionary
-
-        from pipecat.cli.prompts.questions import custom_style
-
-        console.print(
-            "\n  Your agent uses up-to-date knowledge of Pipecat APIs from Context Hub's"
-            "\n  local index, rather than relying on stale training data."
-        )
-        build_now = bool(
-            questionary.confirm(
-                "Build it now? (3+ minutes, ~900 MB of disk)",
-                default=True,
-                style=custom_style,
-            ).ask()
-        )
-
-    if not build_now:
-        console.print(
-            "\n  Build the index before your first coding session:\n"
-            "      [bold]pipecat context-hub refresh[/bold]"
-        )
-        return
-
-    _build_context_hub_index()
-
-
 def _setup_context_hub() -> None:
-    """Wire the Context Hub up for the coding-agent path.
+    """Register the Context Hub MCP server with the developer's coding agents.
 
     Never fatal: this is setup for a tool the developer can also configure by hand, so a
     failure here must not fail the command that scaffolded their project.
@@ -425,91 +225,84 @@ def _setup_context_hub() -> None:
     try:
         result = _register_context_hub()
         if result.returncode == 0:
-            console.print("[green]✓[/green] Registered the Context Hub MCP server")
+            console.print("[green]✔[/green] Registered the Context Hub MCP server")
         elif result.returncode == _HUB_MANUAL_SETUP:
             # Editors configured by hand — Cursor, VS Code, Zed — and machines with no
-            # agent CLI at all. `install` prints the config block to paste; run directly
-            # so the developer sees it rather than having it captured here.
+            # agent CLI at all. `--print-config` prints the block to paste and nothing
+            # else; a bare `install` would go on to build the index.
             console.print(
                 "\n  No coding agent CLI found. To add the Context Hub to Cursor,\n"
                 "  VS Code, or Zed, print the config to paste with:\n"
-                "      [bold]pipecat context-hub install[/bold]"
+                "      [bold]pipecat context-hub install --print-config[/bold]"
             )
         else:
+            # `install` fails when any one client fails, so other clients may have
+            # registered. Its last line names the clients that failed.
             detail = (result.stderr or result.stdout or "").strip().splitlines()
-            console.print("\n[yellow]⚠[/yellow]  Could not register the Context Hub MCP server.")
+            console.print(
+                "\n[yellow]⚠[/yellow]  Could not register the Context Hub MCP server with "
+                "every coding agent."
+            )
             if detail:
                 console.print(f"    {detail[-1]}", markup=False, highlight=False)
-            console.print("      Retry with: [bold]pipecat context-hub install[/bold]")
-        _offer_context_hub_index()
+            console.print("      Retry with: [bold]pipecat context-hub install --no-refresh[/bold]")
     except Exception:
         console.print(
             "\n  Set up the Context Hub for your coding agent with:\n"
-            "      [bold]pipecat context-hub install[/bold]"
+            "      [bold]pipecat context-hub install --no-refresh[/bold]"
         )
 
 
-def _print_ready(target_dir: Path) -> None:
-    """Print the guidance shown when the developer keeps the coding-agent path.
+def _write_guides(target_dir: Path, overwrite_guide: bool) -> None:
+    """Write AGENTS.md, then follow up on a guide that was kept.
 
-    Names the project directory so the developer knows where to open their session,
-    except when init targeted the current directory (``pipecat init .``), where "here"
-    reads better than "in .". The agent runs ``pipecat init`` itself to scaffold (per
-    AGENTS.md), so that's left out of this human-facing message.
+    A guide from an older Pipecat is worth refreshing: interactively, offer to do it now;
+    otherwise print the nudge.
+    """
+    statuses = _write_agent_guide(target_dir, overwrite_guide)
+    if not overwrite_guide and "kept-stale" in statuses and _is_interactive():
+        _offer_refresh(target_dir)
+    else:
+        _print_refresh_summary(statuses)
+
+
+def _print_agent_next_steps(target_dir: Path, context_hub: bool) -> None:
+    """Print how to carry on with a coding agent, after the scaffold's own next steps.
+
+    The Context Hub index takes several minutes to build, so the developer is pointed at
+    the command to run in another terminal rather than made to wait for it here. The step
+    is left out once an index exists, which can be from another project.
     """
     where = "here" if target_dir.resolve() == Path.cwd() else f"in [bold]{target_dir}[/bold]"
+    console.print("[bold]Build it with a coding agent:[/bold]\n")
+    if context_hub and not _index_is_built():
+        console.print(
+            "  • Build the Context Hub index once, in another terminal (5-10 minutes): "
+            "[bold cyan]pipecat context-hub refresh[/bold cyan]\n"
+            "    Your agent queries it for current Pipecat APIs instead of relying on "
+            "training data."
+        )
     console.print(
-        f"\n[bold]Your project is ready.[/bold]\n\n"
-        f"Read [bold]{_GETTING_STARTED_FILE}[/bold] for how to prompt your agent, then open a "
-        f"coding session {where} to start building."
+        f"  • Open your coding agent {where} and describe what to build, for example:\n"
+        '    [italic]"Make this a receptionist for a dental office that books '
+        'appointments."[/italic]\n'
     )
 
 
-def _route_build_method(target_dir: Path, overwrite_guide: bool, context_hub: bool) -> None:
-    """Ask whether to build with a coding agent or scaffold a runnable bot now.
-
-    The coding-agent path adds the developer guide (GETTING_STARTED.md) and points the
-    developer at their coding session. It's also the default when there's no interactive
-    terminal (automation, tests, piped input) or when re-running in an already-scaffolded
-    project to refresh the guide. The scaffold path runs the `create` wizard in-place and
-    skips the developer guide — the scaffold's README is the start-here for a built bot.
-    """
-    already_scaffolded = (target_dir / "server").exists()
-    if already_scaffolded or not _is_interactive():
-        _write_developer_guide(target_dir, overwrite_guide)
-        if context_hub:
-            _setup_context_hub()
-        _print_ready(target_dir)
-        return
-
-    import questionary
-
-    from pipecat.cli.prompts.questions import custom_style
-
-    choice = questionary.select(
-        "How do you want to build?",
-        choices=[
-            questionary.Choice("Build with a coding agent (recommended)", value="agent"),
-            questionary.Choice("Scaffold a runnable bot now", value="scaffold"),
-        ],
-        style=custom_style,
-    ).ask()
-
-    # `ask()` returns None on Ctrl-C / EOF — fall through to the safe agent path.
-    if choice != "scaffold":
-        _write_developer_guide(target_dir, overwrite_guide)
-        if context_hub:
-            _setup_context_hub()
-        _print_ready(target_dir)
-        return
-
-    # Scaffold now: run the wizard in-place. The scaffold lands in the same directory that
-    # already holds AGENTS.md/CLAUDE.md (in-place mode preserves CLAUDE.md), and its README
-    # carries the start-here guidance — so no GETTING_STARTED.md here.
-    from pipecat.cli.scaffold import scaffold_interactive
-
+def _index_is_built() -> bool:
+    """Whether a Context Hub index exists; True when that can't be determined."""
     try:
-        scaffold_interactive(target_dir, target_dir.name, in_place=True)
+        from pipecat.cli.hub_status import index_is_built
+
+        return index_is_built()
+    except Exception:
+        return True
+
+
+def _run_scaffold(scaffold: Callable[[], _T]) -> _T:
+    """Run a scaffold step, turning its failures into a clean non-zero exit."""
+    try:
+        return scaffold()
     except KeyboardInterrupt:
         console.print("\n[yellow]Project creation cancelled.[/yellow]")
         raise typer.Exit(1)
@@ -523,38 +316,70 @@ def _route_build_method(target_dir: Path, overwrite_guide: bool, context_hub: bo
         raise typer.Exit(1)
 
 
+def _finish(
+    target_dir: Path, generator: ProjectGenerator, *, overwrite_guide: bool, context_hub: bool
+) -> None:
+    """Set a freshly scaffolded project up for coding agents and print the next steps.
+
+    Runs only after the scaffold succeeds, so a cancelled or failed scaffold leaves no
+    guide behind.
+    """
+    # A blank line sets init's own setup apart from the wizard's answers above it.
+    console.print()
+    _write_guides(target_dir, overwrite_guide)
+    if context_hub:
+        _setup_context_hub()
+    generator.print_next_steps(target_dir)
+    _print_agent_next_steps(target_dir, context_hub)
+
+
+def _init_interactive(
+    target_dir: Path, overwrite_guide: bool, context_hub: bool, *, welcomed: bool
+) -> None:
+    """Run the wizard, scaffold the project in place, and set it up for coding agents.
+
+    ``welcomed`` says the wizard already opened by asking for the directory; otherwise it
+    opens here, showing the directory given on the command line as its first answer.
+    """
+    from pipecat.cli.prompts.questions import print_welcome
+    from pipecat.cli.scaffold import scaffold_interactive
+
+    if not welcomed:
+        print_welcome()
+        console.print(f"[green]✔[/green] Project directory: [cyan]{target_dir}[/cyan]")
+
+    generator = _run_scaffold(
+        lambda: scaffold_interactive(target_dir, target_dir.resolve().name, in_place=True)
+    )
+    _finish(target_dir, generator, overwrite_guide=overwrite_guide, context_hub=context_hub)
+
+
+def _refresh_scaffolded(target_dir: Path, overwrite_guide: bool, context_hub: bool) -> None:
+    """Re-run in a project that's already scaffolded: refresh its agent setup only."""
+    _write_guides(target_dir, overwrite_guide)
+    if context_hub:
+        _setup_context_hub()
+    console.print()
+    _print_agent_next_steps(target_dir, context_hub)
+
+
 def _init_quickstart(overwrite_guide: bool) -> None:
     """``pipecat init quickstart``: the canned quickstart, with the coding-agent guide.
 
-    Writes the agent guide into ``pipecat-quickstart/`` and scaffolds the quickstart
-    bot in-place there, so the learner's first project is both runnable and set up for
-    coding agents. Non-interactive — it's a fixed preset, so there's no build-method
-    question.
-
-    Skips ``GETTING_STARTED.md`` (the from-scratch developer onboarding): the bot
-    already exists, so the scaffold's README is the start-here.
+    Scaffolds the quickstart bot into ``pipecat-quickstart/`` and writes the agent guide
+    there. A fixed, non-interactive preset for a first run, so it leaves the Context Hub
+    alone.
     """
     from pipecat.cli.scaffold import scaffold_quickstart
 
     target_dir = Path(_QUICKSTART_DIR)
-    # AGENTS.md + CLAUDE.md only — _write_agent_guide never writes GETTING_STARTED.md.
-    # Quickstart is a fixed, non-interactive preset, so a stale guide just gets the nudge.
-    _print_refresh_summary(_write_agent_guide(target_dir, overwrite_guide))
-    try:
-        scaffold_quickstart(dest=target_dir, in_place=True)
-    except typer.Exit:
-        raise
-    except FileExistsError as e:
-        console.print(f"\n[red]Error: {e}[/red]")
-        raise typer.Exit(1)
-    except Exception as e:
-        console.print(f"\n[red]Error creating project: {e}[/red]")
-        raise typer.Exit(1)
+    generator = _run_scaffold(lambda: scaffold_quickstart(dest=target_dir, in_place=True))
+    _finish(target_dir, generator, overwrite_guide=overwrite_guide, context_hub=False)
 
 
 # Scaffold options that, when present, switch `init` to non-interactive scaffolding.
-# A truthy/non-None value on any of these (or `--config`) means "build the project now"
-# rather than just writing the guide and prompting.
+# A truthy/non-None value on any of these (or `--config`) means "build from the flags"
+# rather than asking in the wizard.
 def _scaffold_requested(*, config, name, bot_type, transport, mode, stt, llm, tts, realtime, video):
     return (
         config is not None
@@ -567,9 +392,9 @@ def _scaffold_requested(*, config, name, bot_type, transport, mode, stt, llm, tt
 # explicitly typed (vs. defaulted) so `init quickstart` can flag the ones it ignores.
 _SCAFFOLD_PARAM_NAMES = (
     "name", "bot_type", "transport", "mode", "stt", "llm", "tts", "realtime", "video",
-    "client_framework", "client_server", "daily_pstn_mode", "twilio_daily_sip_mode", "config",
+    "client_framework", "client_server", "daily_pstn_mode", "sip_mode", "config",
     "recording", "transcription", "video_input", "video_output", "deploy_to_cloud",
-    "enable_krisp", "observability", "enable_eval",
+    "enable_krisp", "min_agents", "observability", "enable_eval",
 )  # fmt: skip
 
 
@@ -589,21 +414,18 @@ def init_command(
     ctx: typer.Context,
     target: str | None = typer.Argument(
         None,
-        help="Project directory: initialized, and scaffolded in place when scaffold options "
-        "are given. Use '.' for the current directory; created if missing. Pass 'quickstart' "
-        "for the canned bot.",
+        help="Project directory to scaffold into. Use '.' for the current directory; created "
+        "if missing. Pass 'quickstart' for the canned bot.",
     ),
     overwrite_guide: bool = typer.Option(
         False,
         "--overwrite-guide",
-        help=f"Overwrite existing guide files ({_AGENTS_FILE}, {_CLAUDE_FILE}, "
-        f"{_GETTING_STARTED_FILE}). By default existing files are kept.",
+        help=f"Overwrite an existing {_AGENTS_FILE}. By default an existing one is kept.",
     ),
     context_hub: bool = typer.Option(
         True,
         "--context-hub/--no-context-hub",
-        help="Register the Context Hub MCP server with your coding agents, and offer to "
-        "build its index. On by default.",
+        help="Register the Context Hub MCP server with your coding agents. On by default.",
     ),
     name: str | None = typer.Option(
         None,
@@ -649,7 +471,10 @@ def init_command(
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
     video: str | None = typer.Option(
-        None, "--video", help="Video avatar service", rich_help_panel=_PANEL_SCAFFOLD
+        None,
+        "--video",
+        help="Video avatar service (Daily, LiveKit or SmallWebRTC)",
+        rich_help_panel=_PANEL_SCAFFOLD,
     ),
     client_framework: str | None = typer.Option(
         None,
@@ -669,10 +494,10 @@ def init_command(
         help="Daily PSTN mode: 'dial-in' or 'dial-out'",
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
-    twilio_daily_sip_mode: str | None = typer.Option(
+    sip_mode: str | None = typer.Option(
         None,
-        "--twilio-daily-sip-mode",
-        help="Twilio+Daily SIP mode: 'dial-in' or 'dial-out'",
+        "--sip-mode",
+        help="SIP mode: 'dial-in' or 'dial-out'",
         rich_help_panel=_PANEL_SCAFFOLD,
     ),
     config: Path | None = typer.Option(
@@ -697,13 +522,13 @@ def init_command(
     video_input: bool = typer.Option(
         False,
         "--video-input/--no-video-input",
-        help="Enable video input",
+        help="Enable video input (Daily, LiveKit or SmallWebRTC)",
         rich_help_panel=_PANEL_FEATURES,
     ),
     video_output: bool = typer.Option(
         False,
         "--video-output/--no-video-output",
-        help="Enable video output",
+        help="Enable video output (Daily, LiveKit or SmallWebRTC)",
         rich_help_panel=_PANEL_FEATURES,
     ),
     deploy_to_cloud: bool = typer.Option(
@@ -718,6 +543,14 @@ def init_command(
         help="Enable Krisp noise cancellation",
         rich_help_panel=_PANEL_FEATURES,
     ),
+    min_agents: int = typer.Option(
+        0,
+        "--min-agents",
+        help="Pipecat Cloud agents to keep warm for instant session starts. Warm agents are "
+        "billed while idle; with 0, a session after a quiet spell waits for a cold start. "
+        "Requires --deploy-to-cloud.",
+        rich_help_panel=_PANEL_FEATURES,
+    ),
     observability: bool = typer.Option(
         False,
         "--observability/--no-observability",
@@ -725,10 +558,10 @@ def init_command(
         rich_help_panel=_PANEL_FEATURES,
     ),
     enable_eval: bool = typer.Option(
-        False,
+        True,
         "--eval/--no-eval",
-        help="Add an 'eval' transport so `pipecat eval` can drive the bot for "
-        "behavioral evals. Off by default.",
+        help="Add starter eval scenarios and the `pipecat eval` tooling (dev group) "
+        "for behavioral evals. On by default; --no-eval leaves them out.",
         rich_help_panel=_PANEL_FEATURES,
     ),
     dry_run: bool = typer.Option(
@@ -742,24 +575,23 @@ def init_command(
         is_eager=True,
     ),
 ):
-    r"""Initialize a new Pipecat project — and optionally scaffold it.
+    r"""Scaffold a new Pipecat bot and set it up for coding agents.
 
-    Writes the coding-agent guide (AGENTS.md, CLAUDE.md). Pass scaffold options (or
-    ``--config``) to also build a runnable bot in place; with none, ``init`` asks how you
-    want to build.
+    Asks how to build the bot (transport, services, features), scaffolds it in place, writes
+    the coding-agent guide (AGENTS.md), and registers the Context Hub. Pass scaffold options
+    (or ``--config``) to skip the questions; without a terminal, they're required.
 
     Examples::
 
-        pipecat init                # prompt for a directory, then choose how to build
-        pipecat init my-bot         # set up ./my-bot
+        pipecat init                # prompt for a directory, then ask how to build
+        pipecat init my-bot         # scaffold into ./my-bot
+        pipecat init .              # scaffold into the current directory
         pipecat init quickstart     # canned quickstart bot in ./pipecat-quickstart
-        pipecat init .              # set up the current directory
         pipecat init . --bot-type web -t daily -m cascade --stt deepgram_stt --llm openai_llm --tts cartesia_tts
         pipecat init my-bot --config project-config.json   # scaffold from a config file
-        pipecat init my-bot --overwrite-guide              # refresh existing guide files
+        pipecat init my-bot --overwrite-guide              # refresh an existing AGENTS.md
         pipecat init --list-options # print valid service/transport values as JSON
     """
-    # `pipecat init quickstart`: scaffold the canned bot in-place, with the coding-agent guide.
     if target == "quickstart":
         # quickstart is a fixed preset — scaffold flags don't apply. Say so instead of
         # silently ignoring them.
@@ -788,6 +620,7 @@ def init_command(
             ctx,
             target=target,
             overwrite_guide=overwrite_guide,
+            context_hub=context_hub,
             dry_run=dry_run,
             config=config,
             name=name,
@@ -802,77 +635,84 @@ def init_command(
             client_framework=client_framework,
             client_server=client_server,
             daily_pstn_mode=daily_pstn_mode,
-            twilio_daily_sip_mode=twilio_daily_sip_mode,
+            sip_mode=sip_mode,
             recording=recording,
             transcription=transcription,
             video_input=video_input,
             video_output=video_output,
             deploy_to_cloud=deploy_to_cloud,
             enable_krisp=enable_krisp,
+            min_agents=min_agents,
             observability=observability,
             enable_eval=enable_eval,
         )
 
-    # No scaffold options: write the guide and route to a build method.
-    # No argument: prompt for the directory. `target` is just a path — `.` sets up the
-    # current directory, any other value names a folder (created below if it doesn't exist).
-    if target is None:
-        target = typer.prompt("Project directory", default="pipecat-bot").strip()
+    # No scaffold options. `target` is just a path: `.` is the current directory, any other
+    # value names a folder (created by the scaffold if it doesn't exist).
+    interactive = _is_interactive()
+    welcomed = False
+    if target is None and interactive:
+        from pipecat.cli.prompts.questions import ask_project_directory, print_welcome
 
-    # Validate before any write so a failure never leaves a half-initialized directory.
+        print_welcome()
+        target = _run_scaffold(lambda: ask_project_directory("pipecat-bot"))
+        welcomed = True
+
     target_dir = Path(target or ".")
     if target_dir.exists() and not target_dir.is_dir():
         console.print(f"[red]Error:[/red] {target_dir} exists and is not a directory.")
         raise typer.Exit(1)
 
-    statuses = _write_agent_guide(target_dir, overwrite_guide)
-    # A re-run on a guide from an older Pipecat: interactively offer to refresh it now
-    # (the expected payoff of re-running), otherwise fall back to the printed nudge.
-    if not overwrite_guide and "kept-stale" in statuses and _is_interactive():
-        overwrite_guide = _offer_refresh(target_dir)
-    else:
-        _print_refresh_summary(statuses)
-    _route_build_method(target_dir, overwrite_guide, context_hub)
+    if (target_dir / "server").exists():
+        if not (target_dir / "server" / "bot.py").exists():
+            console.print(
+                f"[red]Error:[/red] {target_dir / 'server'} exists but has no bot.py, so the "
+                "scaffold looks incomplete. Remove the directory and run `pipecat init` again."
+            )
+            raise typer.Exit(1)
+        return _refresh_scaffolded(target_dir, overwrite_guide, context_hub)
+
+    if not interactive:
+        console.print(
+            "[red]Error:[/red] `pipecat init` asks its questions in a terminal. To scaffold "
+            "without them, pass scaffold options, e.g.\n"
+            "    pipecat init . --transport <transport> --stt <stt> --llm <llm> --tts <tts>\n"
+            "See [bold]pipecat init --help[/bold], and [bold]pipecat init --list-options[/bold] "
+            "for the valid values."
+        )
+        raise typer.Exit(1)
+
+    _init_interactive(target_dir, overwrite_guide, context_hub, welcomed=welcomed)
 
 
 def _scaffold_non_interactive(
-    ctx: typer.Context, *, target, overwrite_guide, dry_run, config, **flags
+    ctx: typer.Context, *, target, overwrite_guide, context_hub, dry_run, config, **flags
 ):
-    """Write the agent guide and scaffold the project in-place from flags/a config file.
+    """Scaffold the project in place from flags or a config file, then set it up for agents.
 
-    The in-place sibling of the wizard path (:func:`_route_build_method`): same directory,
-    no ``GETTING_STARTED.md`` (the scaffold's README is the start-here). With no positional
-    target we scaffold into the current directory rather than prompting, so an automated run
-    (a coding agent that omits the ``.``) never hangs.
+    The flag-driven sibling of the wizard (:func:`_init_interactive`). With no positional
+    target it scaffolds into the current directory rather than prompting, so an automated
+    run (a coding agent that omits the ``.``) never hangs.
 
-    The scaffold config is resolved and validated *before* the guide is written, so an
-    invalid invocation (or ``--dry-run``) fails without leaving a half-initialized directory.
+    The scaffold config is resolved and validated before anything is written, so an invalid
+    invocation (or ``--dry-run``) leaves the directory untouched.
     """
     target_dir = Path(target or ".")
     if target_dir.exists() and not target_dir.is_dir():
         console.print(f"[red]Error:[/red] {target_dir} exists and is not a directory.")
         raise typer.Exit(1)
 
-    try:
-        # Validate first: this exits non-zero on a bad config, or zero on --dry-run, before
-        # anything is written. Only a fully valid, non-dry-run invocation reaches the writes.
-        project_config = resolve_scaffold_config(
+    # Exits non-zero on a bad config, or zero on --dry-run, before anything is written.
+    project_config = _run_scaffold(
+        lambda: resolve_scaffold_config(
             ctx,
             derived_name=target_dir.resolve().name or "pipecat-app",
             dry_run=dry_run,
             config=config,
             **flags,
         )
-        _write_agent_guide(target_dir, overwrite_guide)
-        generate_scaffold(project_config, dest=target_dir, in_place=True)
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Project creation cancelled.[/yellow]")
-        raise typer.Exit(1)
-    except typer.Exit:
-        raise
-    except FileExistsError as e:
-        console.print(f"\n[red]Error: {e}[/red]")
-        raise typer.Exit(1)
-    except Exception as e:
-        console.print(f"\n[red]Error creating project: {e}[/red]")
-        raise typer.Exit(1)
+    )
+    generator = _run_scaffold(
+        lambda: generate_scaffold(project_config, dest=target_dir, in_place=True)
+    )
+    _finish(target_dir, generator, overwrite_guide=overwrite_guide, context_hub=context_hub)
