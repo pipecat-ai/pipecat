@@ -254,6 +254,8 @@ class AzureSTTService(STTService):
         self._apply_post_processing_option()
 
         self._audio_stream = None
+        # Stream of the last canceled session that a reconnect should replace.
+        self._canceled_stream = None
         self._speech_recognizer = None
         self._reconnect_task: asyncio.Task | None = None
         self._connect_time = 0.0
@@ -393,8 +395,8 @@ class AzureSTTService(STTService):
     async def cleanup(self):
         """Release resources at pipeline teardown."""
         await super().cleanup()
-        await self._cancel_reconnect_task()
         await self._disconnect()
+        await self._cancel_reconnect_task()
 
     async def stop(self, frame: EndFrame):
         """Stop the speech recognition service.
@@ -403,8 +405,8 @@ class AzureSTTService(STTService):
             frame: Frame indicating the end of processing.
         """
         await super().stop(frame)
-        await self._cancel_reconnect_task()
         await self._disconnect()
+        await self._cancel_reconnect_task()
 
     async def cancel(self, frame: CancelFrame):
         """Cancel the speech recognition service.
@@ -413,8 +415,8 @@ class AzureSTTService(STTService):
             frame: Frame indicating cancellation.
         """
         await super().cancel(frame)
-        await self._cancel_reconnect_task()
         await self._disconnect()
+        await self._cancel_reconnect_task()
 
     async def _connect(self):
         """Initialize the Azure speech recognizer and begin continuous recognition."""
@@ -444,14 +446,14 @@ class AzureSTTService(STTService):
 
     async def _do_reconnect(self):
         """Replace a canceled session after a backoff."""
-        canceled_stream = self._audio_stream
         await asyncio.sleep(
             exponential_backoff_time(
                 self._quick_failures.count, min_wait=0.5, max_wait=10.0, multiplier=0.5
             )
         )
-        # A settings update may have replaced the session during the backoff.
-        if self._audio_stream is canceled_stream:
+        # During the backoff, a settings update may have opened a session that
+        # still works, or the service may have shut down.
+        if self._audio_stream and self._audio_stream is self._canceled_stream:
             await self._disconnect()
             await self._connect()
 
@@ -552,6 +554,11 @@ class AzureSTTService(STTService):
             )
             return
 
-        await self.push_error(error_msg=error_msg, category=category)
+        # Scheduled before reporting the error, because an error handler can take
+        # long enough for the service to shut down. A reconnect that is already
+        # waiting replaces this session too.
         if not category.is_permanent:
-            self._reconnect_task = self.create_task(self._reconnect(), name="reconnect")
+            self._canceled_stream = audio_stream
+            if not self._reconnecting:
+                self._reconnect_task = self.create_task(self._reconnect(), name="reconnect")
+        await self.push_error(error_msg=error_msg, category=category)
