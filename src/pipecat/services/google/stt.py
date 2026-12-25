@@ -674,6 +674,13 @@ class GoogleSTTService(STTService):
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
             default_settings.apply_update(settings)
+            # Google streams ``languages``, so a ``Language`` given without them replaces them.
+            language = default_settings.language
+            if language is not None and not is_given(getattr(settings, "languages", NOT_GIVEN)):
+                try:
+                    default_settings.languages = [Language(language)]
+                except ValueError:
+                    pass
 
         if is_given(default_settings.adaptation) and default_settings.adaptation is not None:
             default_settings.adaptation = _normalize_speech_adaptation(default_settings.adaptation)
