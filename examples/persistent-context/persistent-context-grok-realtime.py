@@ -15,7 +15,6 @@ Grok's Realtime Voice Agent API. It allows:
 This is useful for building voice agents that remember past conversations.
 """
 
-import asyncio
 import glob
 import json
 import os
@@ -24,10 +23,13 @@ from datetime import datetime
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.evals.transport import EvalTransportParams
-from pipecat.frames.frames import LLMRunFrame
+from pipecat.frames.frames import (
+    FunctionCallResultProperties,
+    LLMMessagesUpdateFrame,
+    LLMRunFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -37,10 +39,7 @@ from pipecat.runner.utils import create_transport
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.xai.realtime.events import SessionProperties, TurnDetection
 from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.livekit.transport import LiveKitParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
@@ -83,9 +82,11 @@ async def save_conversation(params: FunctionCallParams):
     )
     try:
         with open(filename, "w") as file:
-            messages = params.context.get_messages()
-            # Remove the last message (the save instruction)
-            messages.pop()
+            messages = list(params.context.get_messages())
+            # Leave out the user's request to save. It may not be in the context yet, in
+            # which case the last message is the bot's previous reply, which we keep.
+            if messages and messages[-1]["role"] == "user":
+                messages.pop()
             json.dump(messages, file, indent=2)
         await params.result_callback({"success": True})
     except Exception as e:
@@ -98,47 +99,30 @@ async def load_conversation(params: FunctionCallParams, filename: str):
     Args:
         filename: The filename of the conversation history to load.
     """
+    logger.debug(f"loading conversation from {filename}")
+    try:
+        with open(filename) as file:
+            messages = json.load(file)
+    except Exception as e:
+        await params.result_callback({"success": False, "error": str(e)})
+        return
 
-    async def _reset():
-        logger.debug(f"loading conversation from {filename}")
-        try:
-            with open(filename) as file:
-                params.context.set_messages(json.load(file))
-                await params.llm.reset_conversation()
-                # Manually create a response since we've reset the conversation
-                await params.llm._create_response()
-        except Exception as e:
-            await params.result_callback({"success": False, "error": str(e)})
+    async def replace_context():
+        await params.pipeline_worker.queue_frame(
+            LLMMessagesUpdateFrame(messages=messages, run_llm=True)
+        )
 
-    asyncio.create_task(_reset())
+    # This call belongs to the conversation being replaced, so let it finish first.
+    await params.result_callback(
+        {"success": True},
+        properties=FunctionCallResultProperties(run_llm=False, on_context_updated=replace_context),
+    )
 
 
 # Define the tools schema
 
 
 # Transport configuration - no local VAD needed since Grok has server-side VAD
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "livekit": lambda: LiveKitParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -196,7 +180,6 @@ Remember, your responses should be short - just one or two sentences usually."""
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
@@ -220,7 +203,7 @@ Remember, your responses should be short - just one or two sentences usually."""
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

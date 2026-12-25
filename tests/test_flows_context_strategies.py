@@ -16,7 +16,7 @@ focusing on:
 
 import unittest
 import warnings
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, Mock
 
 from pipecat.flows.manager import FlowManager
 from pipecat.flows.types import ContextStrategy, ContextStrategyConfig, NodeConfig
@@ -26,6 +26,8 @@ from pipecat.frames.frames import (
     LLMSetToolsFrame,
     LLMUpdateSettingsFrame,
 )
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.openai.llm import OpenAILLMService
@@ -53,18 +55,12 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
 
         self.mock_tts = AsyncMock()
 
-        # Create mock context aggregator with messages
-        self.mock_context = MagicMock()
-        self.mock_context.messages = [
+        # A context aggregator pair over a conversation so far
+        self.messages = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "Hi there"},
         ]
-        self.mock_context.get_messages.return_value = self.mock_context.messages
-
-        self.mock_context_aggregator = MagicMock()
-        self.mock_context_aggregator.user = MagicMock()
-        self.mock_context_aggregator.user.return_value = MagicMock()
-        self.mock_context_aggregator.user.return_value._context = self.mock_context
+        self.context_aggregator = LLMContextAggregatorPair(LLMContext(self.messages))
 
         # Sample node configuration
         self.sample_node: NodeConfig = {
@@ -93,7 +89,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=self.context_aggregator,
             context_strategy=ContextStrategyConfig(
                 strategy=ContextStrategy.RESET_WITH_SUMMARY,
                 summary_prompt="Summarize the conversation",
@@ -104,7 +100,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         # First node using RESET_WITH_SUMMARY should trigger the deprecation warning
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            await flow_manager._set_node("first", self.sample_node)
+            await flow_manager.set_node_from_config(self.sample_node)
 
             deprecation_warnings = [x for x in w if issubclass(x.category, DeprecationWarning)]
             self.assertTrue(len(deprecation_warnings) >= 1)
@@ -116,7 +112,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         self.mock_worker.queue_frames.reset_mock()
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            await flow_manager._set_node("second", self.sample_node)
+            await flow_manager.set_node_from_config(self.sample_node)
 
             deprecation_warnings = [x for x in w if issubclass(x.category, DeprecationWarning)]
             self.assertEqual(len(deprecation_warnings), 0)
@@ -126,13 +122,13 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=self.context_aggregator,
         )
         await flow_manager.initialize()
 
         # Under the default (APPEND) strategy the first node appends, keeping any
         # context already present.
-        await flow_manager._set_node("first", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
         first_call = self.mock_worker.queue_frames.call_args_list[0]
         first_frames = first_call[0][0]
         self.assertTrue(any(isinstance(f, LLMMessagesAppendFrame) for f in first_frames))
@@ -142,7 +138,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         self.mock_worker.queue_frames.reset_mock()
 
         # Subsequent node should use AppendFrame with default strategy
-        await flow_manager._set_node("second", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
         second_call = self.mock_worker.queue_frames.call_args_list[0]
         second_frames = second_call[0][0]
         self.assertTrue(any(isinstance(f, LLMMessagesAppendFrame) for f in second_frames))
@@ -152,20 +148,20 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=self.context_aggregator,
             context_strategy=ContextStrategyConfig(strategy=ContextStrategy.RESET),
         )
         await flow_manager.initialize()
 
         # First node should use UpdateFrame under the RESET strategy
-        await flow_manager._set_node("first", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
         first_call = self.mock_worker.queue_frames.call_args_list[0]
         first_frames = first_call[0][0]
         self.assertTrue(any(isinstance(f, LLMMessagesUpdateFrame) for f in first_frames))
         self.mock_worker.queue_frames.reset_mock()
 
         # Second node should use UpdateFrame with RESET strategy
-        await flow_manager._set_node("second", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
         second_call = self.mock_worker.queue_frames.call_args_list[0]
         second_frames = second_call[0][0]
         self.assertTrue(any(isinstance(f, LLMMessagesUpdateFrame) for f in second_frames))
@@ -180,13 +176,13 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
                 flow_manager = FlowManager(
                     worker=self.mock_worker,
                     llm=self.mock_llm,
-                    context_aggregator=self.mock_context_aggregator,
+                    context_aggregator=self.context_aggregator,
                     context_strategy=ContextStrategyConfig(strategy=strategy),
                 )
                 await flow_manager.initialize()
                 self.mock_worker.queue_frames.reset_mock()
 
-                await flow_manager._set_node("node", self.sample_node)
+                await flow_manager.set_node_from_config(self.sample_node)
                 frames = self.mock_worker.queue_frames.call_args_list[0][0][0]
                 checked = [f for f in frames if isinstance(f, (frame_type, LLMSetToolsFrame))]
                 self.assertEqual(len(checked), 2)
@@ -201,7 +197,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=self.context_aggregator,
             context_strategy=ContextStrategyConfig(
                 strategy=ContextStrategy.RESET_WITH_SUMMARY,
                 summary_prompt="Summarize the conversation",
@@ -210,10 +206,10 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         await flow_manager.initialize()
 
         # Set nodes and verify summary inclusion
-        await flow_manager._set_node("first", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
         self.mock_worker.queue_frames.reset_mock()
 
-        await flow_manager._set_node("second", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
 
         # Verify summary was included in context update
         second_call = self.mock_worker.queue_frames.call_args_list[0]
@@ -226,7 +222,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=self.context_aggregator,
             context_strategy=ContextStrategyConfig(
                 strategy=ContextStrategy.RESET_WITH_SUMMARY,
                 summary_prompt="Summarize the conversation",
@@ -238,10 +234,10 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         self.mock_llm.run_inference.side_effect = AsyncMock(side_effect=TimeoutError)
 
         # Set nodes and verify fallback to APPEND
-        await flow_manager._set_node("first", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
         self.mock_worker.queue_frames.reset_mock()
 
-        await flow_manager._set_node("second", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
 
         # Verify UpdateFrame was used (APPEND behavior)
         second_call = self.mock_worker.queue_frames.call_args_list[0]
@@ -252,39 +248,39 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         """Test summary formatting for different LLM providers."""
         summary = "Test summary"
 
-        # Test OpenAI format
-        flow_manager = FlowManager(
-            worker=self.mock_worker,
-            llm=OpenAILLMService(api_key="test-key"),
-            context_aggregator=self.mock_context_aggregator,
-        )
-        openai_message = flow_manager._adapter.format_summary_message(summary)
-        self.assertEqual(openai_message["role"], "developer")
+        for llm in [
+            OpenAILLMService(api_key="test-key"),
+            AnthropicLLMService(api_key="test-key"),
+            GoogleLLMService(api_key=" "),  # dummy key (GoogleLLMService rejects empty string)
+        ]:
+            with self.subTest(llm=type(llm).__name__):
+                llm.run_inference = AsyncMock(return_value=summary)
+                flow_manager = FlowManager(
+                    worker=self.mock_worker,
+                    llm=llm,
+                    context_aggregator=self.context_aggregator,
+                    context_strategy=ContextStrategyConfig(
+                        strategy=ContextStrategy.RESET_WITH_SUMMARY,
+                        summary_prompt="Summarize the conversation",
+                    ),
+                )
+                await flow_manager.initialize()
+                self.mock_worker.queue_frames.reset_mock()
 
-        # Test Anthropic format
-        flow_manager = FlowManager(
-            worker=self.mock_worker,
-            llm=AnthropicLLMService(api_key="test-key"),
-            context_aggregator=self.mock_context_aggregator,
-        )
-        anthropic_message = flow_manager._adapter.format_summary_message(summary)
-        self.assertEqual(anthropic_message["role"], "developer")
+                await flow_manager.set_node_from_config(self.sample_node)
 
-        # Test Gemini format
-        flow_manager = FlowManager(
-            worker=self.mock_worker,
-            llm=GoogleLLMService(api_key=" "),  # dummy key (GoogleLLMService rejects empty string)
-            context_aggregator=self.mock_context_aggregator,
-        )
-        gemini_message = flow_manager._adapter.format_summary_message(summary)
-        self.assertEqual(gemini_message["role"], "developer")
+                frames = self.mock_worker.queue_frames.call_args_list[0][0][0]
+                update_frame = next(f for f in frames if isinstance(f, LLMMessagesUpdateFrame))
+                summary_message = update_frame.messages[0]
+                self.assertEqual(summary_message["role"], "developer")
+                self.assertIn(summary, summary_message["content"])
 
     async def test_node_level_strategy_override(self):
         """Test that node-level strategy overrides global strategy."""
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=self.context_aggregator,
             context_strategy=ContextStrategyConfig(strategy=ContextStrategy.APPEND),
         )
         await flow_manager.initialize()
@@ -296,10 +292,10 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         }
 
         # Set nodes and verify strategy override
-        await flow_manager._set_node("first", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
         self.mock_worker.queue_frames.reset_mock()
 
-        await flow_manager._set_node("second", node_with_strategy)
+        await flow_manager.set_node_from_config(node_with_strategy)
 
         # Verify UpdateFrame was used (RESET behavior) despite global APPEND
         second_call = self.mock_worker.queue_frames.call_args_list[0]
@@ -315,7 +311,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=self.context_aggregator,
             context_strategy=ContextStrategyConfig(
                 strategy=ContextStrategy.RESET_WITH_SUMMARY, summary_prompt=summary_prompt
             ),
@@ -323,8 +319,8 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         await flow_manager.initialize()
 
         # Set nodes to trigger summary generation
-        await flow_manager._set_node("first", self.sample_node)
-        await flow_manager._set_node("second", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
 
         # Verify summary generation call
         run_inference_call = self.mock_llm.run_inference.call_args
@@ -337,10 +333,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         # Verify conversation history was included in context messages
         context = run_inference_args[0]
         self.assertTrue(
-            any(
-                str(self.mock_context.messages[0]["content"]) in str(m)
-                for m in context.get_messages()
-            )
+            any(str(self.messages[0]["content"]) in str(m) for m in context.get_messages())
         )
 
     async def test_context_structure_after_summary(self):
@@ -351,7 +344,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=self.context_aggregator,
             context_strategy=ContextStrategyConfig(
                 strategy=ContextStrategy.RESET_WITH_SUMMARY, summary_prompt="Summarize"
             ),
@@ -359,7 +352,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         await flow_manager.initialize()
 
         # Set nodes to trigger summary generation
-        await flow_manager._set_node("first", self.sample_node)
+        await flow_manager.set_node_from_config(self.sample_node)
         self.mock_worker.queue_frames.reset_mock()
 
         # Node with new task messages
@@ -367,7 +360,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
             "task_messages": [{"role": "developer", "content": "New task."}],
             "functions": [],
         }
-        await flow_manager._set_node("second", new_node)
+        await flow_manager.set_node_from_config(new_node)
 
         # Verify context structure
         update_call = self.mock_worker.queue_frames.call_args_list[0]
@@ -388,7 +381,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
         flow_manager = FlowManager(
             worker=self.mock_worker,
             llm=self.mock_llm,
-            context_aggregator=self.mock_context_aggregator,
+            context_aggregator=self.context_aggregator,
             context_strategy=ContextStrategyConfig(
                 strategy=ContextStrategy.RESET_WITH_SUMMARY,
                 summary_prompt="Summarize the conversation",
@@ -402,7 +395,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
             "task_messages": [{"role": "developer", "content": "First task."}],
             "functions": [],
         }
-        await flow_manager._set_node("first", first_node)
+        await flow_manager.set_node_from_config(first_node)
         self.mock_worker.queue_frames.reset_mock()
 
         # Set second node with role_message — triggers summary + settings update
@@ -411,7 +404,7 @@ class TestContextStrategies(unittest.IsolatedAsyncioTestCase):
             "task_messages": [{"role": "developer", "content": "Second task."}],
             "functions": [],
         }
-        await flow_manager._set_node("second", second_node)
+        await flow_manager.set_node_from_config(second_node)
 
         second_call = self.mock_worker.queue_frames.call_args_list[0]
         second_frames = second_call[0][0]

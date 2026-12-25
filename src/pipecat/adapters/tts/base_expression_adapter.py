@@ -103,6 +103,19 @@ class BaseExpressionAdapter:
         """
         return ""
 
+    def format_reaction(self, words: str) -> str:
+        """Format another speaker's reaction at its place in the text.
+
+        Called only for a service whose capabilities declare ``reactions``.
+
+        Args:
+            words: What the other speaker says, such as ``oh no``.
+
+        Returns:
+            The text to send to the service.
+        """
+        return ""
+
     def format_pause(self, duration_ms: int) -> str:
         """Format a pause at its place in the text.
 

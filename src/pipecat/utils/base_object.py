@@ -37,12 +37,15 @@ class EventHandler:
         name (str): The name of the event handler.
         handlers (List[Any]): A list of functions to be called when this event is triggered.
         is_sync (bool): Indicates whether the functions are executed in a task.
+        skip_if_running (bool): Whether a call of the event is skipped while a
+            handler task from an earlier call is still running.
 
     """
 
     name: str
     handlers: list[Any]
     is_sync: bool
+    skip_if_running: bool = False
 
 
 class BaseObject(ABC):
@@ -223,16 +226,22 @@ class BaseObject(ABC):
             except ValueError:
                 pass
 
-    def _register_event_handler(self, event_name: str, sync: bool = False):
+    def _register_event_handler(
+        self, event_name: str, sync: bool = False, skip_if_running: bool = False
+    ):
         """Register an event handler type.
 
         Args:
             event_name: The name of the event type to register.
             sync: Whether this event handler will be executed in a task.
+            skip_if_running: Whether to skip a call of the event while a
+                handler task from an earlier call is still running, instead
+                of running the handlers again alongside it. Only applies when
+                ``sync`` is ``False``.
         """
         if event_name not in self._event_handlers:
             self._event_handlers[event_name] = EventHandler(
-                name=event_name, handlers=[], is_sync=sync
+                name=event_name, handlers=[], is_sync=sync, skip_if_running=skip_if_running
             )
         else:
             logger.warning(f"{self}: event handler {event_name} already registered")
@@ -249,6 +258,9 @@ class BaseObject(ABC):
             return
 
         event_handler = self._event_handlers[event_name]
+        if event_handler.skip_if_running and self._is_event_running(event_name):
+            logger.debug(f"{self}: skipping {event_name}, a previous call is still running")
+            return
 
         # Iterate over a copy, so that a handler that adds or removes handlers
         # for this event doesn't change which handlers this call runs.
@@ -300,6 +312,17 @@ class BaseObject(ABC):
         tuple_to_remove = next((t for t in self._event_tasks if t[1] == task), None)
         if tuple_to_remove:
             self._event_tasks.discard(tuple_to_remove)
+
+    def _is_event_running(self, event_name: str) -> bool:
+        """Check whether a handler task for the given event is still running.
+
+        Args:
+            event_name: The name of the event to check.
+
+        Returns:
+            True if a handler task for the event hasn't finished yet.
+        """
+        return any(name == event_name and not task.done() for name, task in self._event_tasks)
 
     def __str__(self):
         """Return the string representation of this object.

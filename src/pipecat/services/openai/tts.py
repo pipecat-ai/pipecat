@@ -166,7 +166,8 @@ class OpenAITTSService(TTSService):
                     Use ``settings=OpenAITTSService.Settings(model=...)`` instead.
                     Will be removed in 2.0.0.
 
-            sample_rate: Output audio sample rate in Hz. If None, uses OpenAI's default 24kHz.
+            sample_rate: Output audio sample rate in Hz. OpenAI's 24 kHz audio is
+                resampled to it. If None, uses the pipeline's output rate.
             instructions: Optional instructions to guide voice synthesis behavior.
 
                 .. deprecated:: 0.0.105
@@ -189,12 +190,6 @@ class OpenAITTSService(TTSService):
                 parameters, ``settings`` values take precedence.
             **kwargs: Additional keyword arguments passed to TTSService.
         """
-        if sample_rate and sample_rate != OPENAI_SAMPLE_RATE:
-            logger.warning(
-                f"OpenAI TTS only supports {OPENAI_SAMPLE_RATE}Hz sample rate. "
-                f"Current rate of {sample_rate}Hz may cause issues."
-            )
-
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
             model="gpt-4o-mini-tts",
@@ -248,19 +243,6 @@ class OpenAITTSService(TTSService):
             True, as OpenAI TTS service supports metrics generation.
         """
         return True
-
-    async def start(self, frame: StartFrame):
-        """Start the OpenAI TTS service.
-
-        Args:
-            frame: The start frame containing initialization parameters.
-        """
-        await super().start(frame)
-        if self.sample_rate != OPENAI_SAMPLE_RATE:
-            logger.warning(
-                f"OpenAI TTS requires {OPENAI_SAMPLE_RATE}Hz sample rate. "
-                f"Current rate of {self.sample_rate}Hz may cause issues."
-            )
 
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
@@ -318,7 +300,11 @@ class OpenAITTSService(TTSService):
                 async for chunk in r.iter_bytes(CHUNK_SIZE):
                     if len(chunk) > 0:
                         await self.stop_ttfb_metrics()
-                        frame = TTSAudioRawFrame(chunk, self.sample_rate, 1, context_id=context_id)
+                        # The audio is always 24 kHz, and the base class
+                        # resamples it to the pipeline's rate.
+                        frame = TTSAudioRawFrame(
+                            chunk, OPENAI_SAMPLE_RATE, 1, context_id=context_id
+                        )
                         yield frame
         except BadRequestError as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
@@ -482,8 +468,8 @@ class OpenAIRealtimeTTSService(WebsocketTTSService):
         """Connect to the Realtime API and start receiving."""
         await super()._connect()
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Disconnect and clean up background tasks."""
@@ -755,8 +741,6 @@ class OpenAIRealtimeTTSService(WebsocketTTSService):
             None, as audio is delivered by the receive task.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
             await self._send_response_create(text, context_id)
             await self.start_tts_usage_metrics(text)
             yield None

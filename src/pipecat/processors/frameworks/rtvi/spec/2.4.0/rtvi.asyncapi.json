@@ -717,7 +717,8 @@
               }
             }
           }
-        ]
+        ],
+        "description": "The bot accepts it only for a call to a function it registered as a client function, while that call is running; it ignores any other result."
       },
       "raw_audio": {
         "name": "raw-audio",
@@ -2383,7 +2384,7 @@
             }
           }
         ],
-        "description": "How much it carries depends on the server's report level for the function: `none` sends only the call's id, `name` adds the function's name, `arguments` its arguments, and `full` its result. At `disabled`, the server sends no messages about the call. A client that runs the function itself answers with llm-function-call-result."
+        "description": "How much it carries depends on the server's report level for the function: `none` sends only the call's id, `name` adds the function's name, `arguments` its arguments, and `full` its result. At `disabled`, the server sends no messages about the call. A call to a function the client runs always carries its name and arguments, whatever those settings say, and the client answers it with llm-function-call-result."
       },
       "llm_function_call_stopped": {
         "name": "llm-function-call-stopped",
