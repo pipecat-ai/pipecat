@@ -362,6 +362,7 @@ class PatternPairAggregator(SimpleTextAggregator):
                 # boundaries when a pattern begins (e.g., "Here is code <code>..." yields "Here is code")
                 result = self._text[: pattern_start[0]]
                 self._text = self._text[pattern_start[0] :]
+                self._last_processed_position = len(self._text)
                 agg_type = (
                     TextType.TOKEN
                     if self._aggregation_type == TextType.TOKEN
