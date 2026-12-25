@@ -27,14 +27,7 @@ from typing import Literal
 
 from loguru import logger
 
-from pipecat.frames.frames import (
-    Frame,
-    InputAudioRawFrame,
-    InterimTranscriptionFrame,
-    TranscriptionFrame,
-    UserSpeakingFrame,
-    VADUserStartedSpeakingFrame,
-)
+from pipecat.frames.frames import Frame, InterimTranscriptionFrame, TranscriptionFrame
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 #: Phrases of common English hold announcements. Each one alone marks a
@@ -50,16 +43,12 @@ DEFAULT_HOLD_PATTERNS: tuple[str, ...] = (
 )
 
 #: How far back, in seconds, the final transcripts before the first
-#: announcement line can be pieces of it. The STT service splits an
-#: announcement into pieces, and the first piece ("The person you are") often
-#: reaches the conversation before a later piece matches a pattern.
+#: announcement line can be pieces of it, and at most how many of them. The STT
+#: service splits an announcement into pieces, and the first pieces ("The
+#: person", "you are") often reach the conversation before a later piece
+#: matches a pattern.
 _LOOKBACK_SECS = 8.0
-
-#: Frames dropped while the announcement plays: its audio, and voice activity
-#: from a VAD upstream. Either would start a user turn in the user aggregator.
-#: ``VADUserStoppedSpeakingFrame`` still passes, so speech that started before
-#: the hold can end.
-_ANNOUNCEMENT_AUDIO = (InputAudioRawFrame, VADUserStartedSpeakingFrame, UserSpeakingFrame)
+_LOOKBACK_PIECES = 4
 
 HoldEndReason = Literal["user_spoke", "announcement_stopped"]
 
@@ -93,10 +82,7 @@ class HoldDetector(FrameProcessor):
     if the pipeline has one, and before the user aggregator. It:
 
     - drops every transcript that matches one of ``patterns``, so the
-      announcement never starts a user turn or reaches the LLM;
-    - while the announcement plays, also drops its audio, so the user
-      aggregator's VAD doesn't start a user turn or interrupt the bot. User
-      audio before and after the hold passes untouched;
+      announcement never reaches the LLM;
     - while on hold, drops interim transcripts and final ones made only of
       words the announcement used, so only new words count as the user being
       back;
@@ -126,6 +112,21 @@ class HoldDetector(FrameProcessor):
 
         pipeline = Pipeline([transport.input(), stt, hold, user_aggregator, ...])
 
+    The detector works on transcripts and leaves audio untouched, so VAD keeps
+    running: a segmented STT service keeps its speech boundaries, and a user
+    back from the hold reaches every user turn strategy. The announcement's
+    audio can still start a VAD-based user turn, which interrupts the bot. To
+    start turns only on real speech, have them need a transcript: start them
+    with ``MinWordsUserTurnStartStrategy`` or
+    ``TranscriptionUserTurnStartStrategy``, or keep the default strategies and
+    have them all agree::
+
+        user_params = LLMUserAggregatorParams(
+            user_turn_strategies_params=UserTurnStrategiesParams(
+                start_mode=StrategyMode.ALL
+            ),
+        )
+
     Announcements in other languages need their own patterns, for example::
 
         HoldDetector(patterns=[*DEFAULT_HOLD_PATTERNS, r"hold पर रखा है", r"line पर बने रहें"])
@@ -138,8 +139,8 @@ class HoldDetector(FrameProcessor):
       ``"announcement_stopped"`` (no announcement for ``hold_ended_secs``,
       nobody has spoken yet).
     - on_hold_timeout: The call has been on hold for ``max_hold_secs``. The
-      announcement and its audio are still dropped while it plays, with no
-      further events, and a later announcement never starts another hold.
+      announcement is still dropped while it plays, with no further events,
+      and a later announcement never starts another hold.
     """
 
     def __init__(
@@ -201,7 +202,7 @@ class HoldDetector(FrameProcessor):
         await self._cancel(self._take_timers())
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
-        """Drop the announcement's transcripts and audio, and track the hold.
+        """Drop the announcement's transcripts and track the hold.
 
         Args:
             frame: The frame to process.
@@ -209,11 +210,10 @@ class HoldDetector(FrameProcessor):
         """
         await super().process_frame(frame, direction)
 
-        if direction == FrameDirection.DOWNSTREAM:
-            if isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame)):
-                if await self._drop_transcription(frame):
-                    return
-            elif self._playing and isinstance(frame, _ANNOUNCEMENT_AUDIO):
+        if direction == FrameDirection.DOWNSTREAM and isinstance(
+            frame, (TranscriptionFrame, InterimTranscriptionFrame)
+        ):
+            if await self._drop_transcription(frame):
                 return
 
         await self.push_frame(frame, direction)
@@ -277,27 +277,40 @@ class HoldDetector(FrameProcessor):
     def _take_split_pieces(self, text: str, now: float):
         """Count as announcement the final transcripts just before its first line.
 
-        Only pieces a pattern joins to the line count: "The person you are"
-        before "speaking with has put your call on hold." does, since "the
-        person you are speaking with" spans the two. Anything else the user
-        said before the hold doesn't.
+        Only the pieces a pattern match joins to the line count: "The person"
+        and "you are" before "speaking with has put your call on hold." do,
+        since "the person you are speaking with" spans them. Anything else the
+        user said before the hold doesn't.
         """
-        tail = text
-        for heard_at, piece in reversed(self._recent):
-            if now - heard_at > _LOOKBACK_SECS:
-                break
-            head = _strip_end_punctuation(piece)
-            joined = f"{head} {tail}"
-            boundary = len(head)
-            spans = any(
-                m.start() < boundary and m.end() > boundary + 1
+        pieces = [p for heard_at, p in self._recent if now - heard_at <= _LOOKBACK_SECS]
+        pieces = pieces[-_LOOKBACK_PIECES:]
+        if not pieces:
+            return
+        # Where each piece starts in the joined text; the line starts last.
+        parts = [_strip_end_punctuation(p) for p in pieces] + [text]
+        starts = []
+        offset = 0
+        for part in parts:
+            starts.append(offset)
+            offset += len(part) + 1
+        joined = " ".join(parts)
+        boundary = starts[-1]
+        # The earliest start of a match that runs from the pieces into the line.
+        first = min(
+            (
+                m.start()
                 for p in self._patterns
                 for m in p.finditer(joined)
-            )
-            if not spans:
-                break
-            self._announcement_words |= _words(piece)
-            tail = joined
+                if m.start() < boundary - 1 and m.end() > boundary
+            ),
+            default=None,
+        )
+        if first is None:
+            return
+        for piece, next_start in zip(pieces, starts[1:]):
+            # The piece ends just before the next part starts.
+            if next_start - 1 > first:
+                self._announcement_words |= _words(piece)
 
     async def _announcement_over(self, reason: HoldEndReason):
         """The announcement stopped or the user spoke: end the hold, if any."""

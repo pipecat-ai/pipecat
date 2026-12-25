@@ -24,6 +24,12 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.turns.user_start import VADUserTurnStartStrategy
+from pipecat.turns.user_turn_strategies import (
+    StrategyMode,
+    UserTurnStrategies,
+    UserTurnStrategiesParams,
+)
 
 ANNOUNCEMENT = "The person you are speaking with has put your call on hold."
 STAY = "Please stay on the line."
@@ -201,7 +207,7 @@ class TestHoldDetector(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(passed, ["हाँ जी, मैं वापस आ गया।"])
         self.assertEqual(events, ["started", ("ended", "user_spoke")])
 
-    async def test_announcement_audio_is_dropped_while_on_hold(self):
+    async def test_audio_and_voice_activity_pass_during_the_hold(self):
         detector, events = _detector()
         before = InputAudioRawFrame(audio=bytes(640), sample_rate=SAMPLE_RATE, num_channels=1)
         during = InputAudioRawFrame(audio=bytes(640), sample_rate=SAMPLE_RATE, num_channels=1)
@@ -219,22 +225,23 @@ class TestHoldDetector(unittest.IsolatedAsyncioTestCase):
         for frame in frames:
             paced += [frame, SleepFrame(SETTLE)]
         down, _ = await run_test(detector, frames_to_send=paced, start_timeout=5.0)
+        # VAD keeps running for whatever needs it, such as a segmented STT service.
         audio = [f for f in down if isinstance(f, InputAudioRawFrame)]
-        self.assertEqual([f.id for f in audio], [before.id, after.id])
-        self.assertFalse(any(isinstance(f, VADUserStartedSpeakingFrame) for f in down))
-        # A stop still passes, so speech that started before the hold can end.
+        self.assertEqual([f.id for f in audio], [before.id, during.id, after.id])
+        self.assertTrue(any(isinstance(f, VADUserStartedSpeakingFrame) for f in down))
         self.assertTrue(any(isinstance(f, VADUserStoppedSpeakingFrame) for f in down))
         self.assertEqual(events, ["started", ("ended", "user_spoke")])
 
-    async def _user_turns(self, frames: list) -> int:
-        """User turns the aggregator's VAD starts behind a hold detector."""
-        detector, _ = _detector()
+    async def _behind_aggregator(self, frames: list, **params) -> tuple[int, list, list]:
+        """User turns started, hold events, and upstream frames, with a user aggregator."""
+        detector, events = _detector()
         aggregator = LLMUserAggregator(
             LLMContext(),
             params=LLMUserAggregatorParams(
                 vad_analyzer=_EnergyVAD(
                     params=VADParams(confidence=0.7, start_secs=0.1, stop_secs=0.2, min_volume=0.0)
-                )
+                ),
+                **params,
             ),
         )
         turns = 0
@@ -244,19 +251,67 @@ class TestHoldDetector(unittest.IsolatedAsyncioTestCase):
             nonlocal turns
             turns += 1
 
-        await run_test(Pipeline([detector, aggregator]), frames_to_send=frames, start_timeout=5.0)
-        return turns
+        _, up = await run_test(
+            Pipeline([detector, aggregator]), frames_to_send=frames, start_timeout=5.0
+        )
+        return turns, events, up
 
-    async def test_announcement_audio_does_not_start_user_turns(self):
-        announcement = [_said(ANNOUNCEMENT), SleepFrame(SETTLE)]
-        turns = await self._user_turns(
-            announcement + _audio(0.6, loud=True) + _audio(0.4, loud=False)
+    async def test_announcement_starts_no_turn_when_turns_need_a_transcript(self):
+        # The default strategies with start_mode ALL: a turn needs both voice
+        # activity and a transcript, and the announcement's transcripts are dropped.
+        turns, events, up = await self._behind_aggregator(
+            [_said(ANNOUNCEMENT), SleepFrame(SETTLE)]
+            + _audio(0.6, loud=True)
+            + _audio(0.4, loud=False),
+            user_turn_strategies_params=UserTurnStrategiesParams(start_mode=StrategyMode.ALL),
         )
         self.assertEqual(turns, 0)
+        self.assertEqual(events, ["started"])
+        # VAD kept running, so a segmented STT service upstream gets its boundaries.
+        self.assertTrue(any(isinstance(f, VADUserStartedSpeakingFrame) for f in up))
 
-    async def test_without_a_hold_the_same_audio_starts_a_user_turn(self):
-        turns = await self._user_turns(_audio(0.6, loud=True) + _audio(0.4, loud=False))
+    async def test_a_returning_user_starts_a_turn_when_turns_need_a_transcript(self):
+        turns, events, _ = await self._behind_aggregator(
+            [_said(ANNOUNCEMENT), SleepFrame(SETTLE)]
+            + _audio(0.6, loud=True)
+            + [_said("Hi, I'm back.")]
+            + _audio(0.4, loud=False),
+            user_turn_strategies_params=UserTurnStrategiesParams(start_mode=StrategyMode.ALL),
+        )
         self.assertGreaterEqual(turns, 1)
+        self.assertEqual(events, ["started", ("ended", "user_spoke")])
+
+    async def test_a_returning_user_starts_a_turn_with_vad_only_turn_starts(self):
+        turns, events, _ = await self._behind_aggregator(
+            [_said(ANNOUNCEMENT), SleepFrame(SETTLE)]
+            + _audio(0.6, loud=True)
+            + [_said("Hi, I'm back.")]
+            + _audio(0.4, loud=False),
+            user_turn_strategies=UserTurnStrategies(start=[VADUserTurnStartStrategy()]),
+        )
+        self.assertGreaterEqual(turns, 1)
+        self.assertEqual(events, ["started", ("ended", "user_spoke")])
+
+    async def test_a_three_piece_split_announcement_does_not_end_the_hold(self):
+        detector, events = _detector()
+        passed = await _run(
+            detector,
+            [
+                _said("Yes."),
+                _said("The person"),
+                _said("you are"),
+                _said("speaking with has put your call on hold."),
+                _said(STAY),
+                _said("The person"),
+                _said("you are"),
+                _said("speaking with has put your call on hold."),
+                _said("Yes."),
+            ],
+        )
+        # The first pieces pass once; on repeats they count as the announcement,
+        # while "Yes." said before the hold stays the user's.
+        self.assertEqual(passed, ["Yes.", "The person", "you are", "Yes."])
+        self.assertEqual(events, ["started", ("ended", "user_spoke")])
 
     async def test_what_the_user_said_before_the_hold_is_not_announcement(self):
         detector, events = _detector()
