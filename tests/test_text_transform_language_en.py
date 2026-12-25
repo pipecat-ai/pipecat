@@ -30,7 +30,10 @@ CASES = {
             "It's 1,234.5 km",
             "It's one thousand, two hundred and thirty-four point five km",
         ),
-        (Language.EN_IN, "About 1,00,000 people", "About one hundred thousand people"),
+        # Lakh/crore grouping reads in lakh and crore, whatever the region.
+        (Language.EN_IN, "About 1,00,000 people", "About one lakh people"),
+        (Language.EN, "About 1,00,000 people", "About one lakh people"),
+        (Language.EN_IN, "About 100,000 people", "About one hundred thousand people"),
         (Language.EN, "Version 1.2.3", "Version 1.2.3"),
         (Language.EN, "Update to version 2.10", "Update to version 2.10"),
         (Language.EN, "I have 5 100 things", "I have 5 100 things"),
@@ -231,3 +234,11 @@ async def test_everyday_sentence(written, by_default, in_full):
 
 def test_every_category_english_writes_has_cases():
     assert English.categories <= categories_with_cases(CASES)
+
+
+def test_lakh_grouping_keeps_a_subclass_cardinal():
+    class Digits(English):
+        def cardinal(self, n: int) -> str:
+            return f"<{n}>"
+
+    assert Digits(Language.EN).for_grouping("1,00,000").cardinal(100000) == "<100000>"

@@ -256,6 +256,7 @@ def _say_amount(
     currency = spoken.currency_names[which]
     # An amount without a leading zero ("$.99") has no whole part.
     whole = int(ungroup(whole_str, spoken.group) or "0")
+    spoken = spoken.for_grouping(whole_str)
     if not scale:
         said = spoken.say_amount(whole, frac_str or "", currency)
     else:
