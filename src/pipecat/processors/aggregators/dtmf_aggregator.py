@@ -61,6 +61,7 @@ class DTMFAggregator(FrameProcessor):
         self._prefix = prefix
 
         self._digit_event = asyncio.Event()
+        self._flush_lock = asyncio.Lock()
         self._aggregation_task: asyncio.Task | None = None
 
     async def cleanup(self) -> None:
@@ -81,9 +82,13 @@ class DTMFAggregator(FrameProcessor):
             await self.push_frame(frame, direction)
             self._create_aggregation_task()
         elif isinstance(frame, (EndFrame, CancelFrame)):
-            if self._aggregation:
-                await self._flush_aggregation()
-            await self._stop_aggregation_task()
+            if isinstance(frame, CancelFrame):
+                await self._stop_aggregation_task()
+            await self._flush_aggregation()
+            if isinstance(frame, EndFrame):
+                # Let a timeout transcription already in flight precede a graceful end.
+                async with self._flush_lock:
+                    await self._stop_aggregation_task()
             await self.push_frame(frame, direction)
         elif isinstance(frame, InputDTMFFrame):
             # Push the DTMF frame downstream first
@@ -138,13 +143,14 @@ class DTMFAggregator(FrameProcessor):
         if not self._aggregation:
             return
 
+        # Detach the sequence before delivery can suspend and new digits arrive.
         sequence = self._aggregation
+        self._aggregation = ""
         transcription_text = f"{self._prefix}{sequence}"
 
         # A DTMF flush is always a complete entry, so mark it finalized.
         transcription_frame = TranscriptionFrame(
             text=transcription_text, user_id="", timestamp=time_now_iso8601(), finalized=True
         )
-        await self.push_frame(transcription_frame)
-
-        self._aggregation = ""
+        async with self._flush_lock:
+            await self.push_frame(transcription_frame)
