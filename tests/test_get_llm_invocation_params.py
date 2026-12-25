@@ -4216,6 +4216,30 @@ class TestInitialSystemMessage(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_realtime_system_message_text_parts_are_joined(self):
+        """A realtime session's instruction holds every text part of the system message."""
+        parts = [
+            {"type": "text", "text": "You are helpful."},
+            {"type": "text", "text": "Answer in one sentence."},
+        ]
+        cases = [(parts, "You are helpful. Answer in one sentence."), ([], None)]
+        for cls in (
+            OpenAIRealtimeLLMAdapter,
+            AzureVoiceLiveLLMAdapter,
+            GrokRealtimeLLMAdapter,
+            InworldRealtimeLLMAdapter,
+            AWSNovaSonicLLMAdapter,
+        ):
+            for content, expected in cases:
+                with self.subTest(adapter=cls.__name__, parts=len(content)):
+                    messages = [
+                        {"role": "system", "content": content},
+                        {"role": "user", "content": "Hello"},
+                    ]
+                    params = await cls().get_llm_invocation_params(LLMContext(messages=messages))
+
+                    self.assertEqual(params["system_instruction"], expected)
+
 
 class TestTrailingUserMessageInjection(unittest.IsolatedAsyncioTestCase):
     """Model gating for the no-prefill trailing-user-message injection.
