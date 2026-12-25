@@ -56,11 +56,14 @@ class PerplexityAgentLLMSettings(OpenAIResponsesLLMSettings):
             whatever this is set to.
         max_steps: Maximum number of search and reasoning steps per response.
             ``None`` leaves Perplexity's default.
+        language_preference: ISO 639-1 code of the language to search and answer
+            in, such as ``"es"``. ``None`` leaves Perplexity's default.
     """
 
     preset: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     web_search: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     max_steps: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    language_preference: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 _MODEL_OR_PRESET_REQUIRED = "PerplexityAgentHttpLLMService needs a `model`, a `preset`, or both."
@@ -166,7 +169,11 @@ class PerplexityAgentHttpLLMService(OpenAIResponsesHttpLLMService):
             ValueError: If the settings leave neither a model nor a preset.
         """
         default_settings = self.Settings(
-            model="openai/gpt-5.6-luna", preset=None, web_search=True, max_steps=None
+            model="openai/gpt-5.6-luna",
+            preset=None,
+            web_search=True,
+            max_steps=None,
+            language_preference=None,
         )
 
         if settings is not None:
@@ -221,6 +228,9 @@ class PerplexityAgentHttpLLMService(OpenAIResponsesHttpLLMService):
         max_steps = assert_given(self._settings.max_steps)
         if max_steps is not None:
             perplexity_fields["max_steps"] = max_steps
+        language_preference = assert_given(self._settings.language_preference)
+        if language_preference is not None:
+            perplexity_fields["language_preference"] = language_preference
         if perplexity_fields:
             params["extra_body"] = {**params.get("extra_body", {}), **perplexity_fields}
 

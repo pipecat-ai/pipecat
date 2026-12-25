@@ -27,7 +27,7 @@ from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
-from pipecat.utils.types import NotGiven, is_given
+from pipecat.utils.types import assert_given
 
 
 def language_to_fal_language(language: Language) -> str:
@@ -144,18 +144,6 @@ def language_to_fal_language(language: Language) -> str:
     }
 
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
-
-
-def _to_frame_language(language: Language | str | NotGiven | None) -> Language | None:
-    """Convert a configured STT language setting to a Language enum when valid."""
-    if not is_given(language) or language is None:
-        return None
-    if isinstance(language, Language):
-        return language
-    try:
-        return Language(language)
-    except ValueError:
-        return None
 
 
 @dataclass
@@ -332,7 +320,8 @@ class FalSTTService(SegmentedSTTService):
             if not self._session:
                 self._session = aiohttp.ClientSession()
 
-            language = self._settings.language if is_given(self._settings.language) else None
+            # A settings update can land while the request is in flight.
+            language = assert_given(self._settings.language)
             data_uri = f"data:audio/x-wav;base64,{base64.b64encode(audio).decode()}"
             payload: dict = {"audio_url": data_uri}
             if language is not None:
@@ -371,7 +360,7 @@ class FalSTTService(SegmentedSTTService):
                         text,
                         self._user_id,
                         time_now_iso8601(),
-                        _to_frame_language(language),
+                        self._frame_language(language),
                         result=response,
                     )
 

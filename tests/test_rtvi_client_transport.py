@@ -150,6 +150,7 @@ class TestRTVIClientTransportHandshake(unittest.IsolatedAsyncioTestCase):
             _rtvi("bot-llm-text", {"capabilities": {"audio_in": True}}),
             json.dumps({"type": "bot-ready", "data": {"capabilities": {"video_in": True}}}),
             "not json",
+            b"\x08\xe1\xff",  # bytes that aren't UTF-8, such as a protobuf frame
             _bot_ready({"version": "2.0.0", "capabilities": {"audio_out": True}}),
             _bot_ready({"version": "2.0.0", "capabilities": {"video_out": True}}),
         ]

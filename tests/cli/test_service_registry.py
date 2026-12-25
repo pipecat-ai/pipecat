@@ -447,3 +447,37 @@ class TestGeneratedServiceCode:
         assert isinstance(call, ast.Call) and ast.unparse(call.func) in service.class_name, (
             f"`{var}` is not assigned a call to {service.class_name}"
         )
+
+    @pytest.mark.parametrize(
+        "service",
+        [
+            service
+            for service in ServiceRegistry.REALTIME_SERVICES
+            if "SessionProperties(" in ServiceLoader.get_service_config(service.value)
+        ],
+        ids=lambda service: service.value,
+    )
+    def test_session_properties_use_known_fields(self, service):
+        """The event models ignore unknown keywords, so a misplaced setting is lost silently."""
+        import ast
+
+        from pydantic import BaseModel
+
+        namespace = {}
+        for statement in ServiceLoader.get_service_import(service.value):
+            if ".events import" in statement:
+                exec(statement, namespace)
+
+        models = {
+            name: value
+            for name, value in namespace.items()
+            if isinstance(value, type) and issubclass(value, BaseModel)
+        }
+        assert "SessionProperties" in models
+
+        for node in ast.walk(ast.parse(ServiceLoader.get_service_config(service.value))):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) in models:
+                name = ast.unparse(node.func)
+                fields = models[name].model_fields
+                unknown = [kw.arg for kw in node.keywords if kw.arg not in fields]
+                assert not unknown, f"{name} has no field {unknown}"

@@ -11,8 +11,12 @@ import unittest
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.frames.frames import (
+    ClientFunctionCallResultFrame,
     Frame,
+    FunctionCallCancelFrame,
+    FunctionCallResultFrame,
     InterruptionFrame,
+    LLMCancelFunctionCallsFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -402,6 +406,91 @@ class TestLLMSwitcherRetryOnFailover(unittest.IsolatedAsyncioTestCase):
         frames = [TextFrame(text="hello"), LLMContextFrame(context=context), SleepFrame(sleep=0.2)]
         switcher, _, _ = await self._run(primary, backup, frames=frames)
         self.assertEqual(backup.contexts, [context])
+
+
+class _ClientCallingLLM(_MockLLMService):
+    """An LLM that answers each context with a call to the client function ``get_location``.
+
+    With ``fail``, it fails once the call is made, while the call still waits
+    for the client.
+    """
+
+    def __init__(self, name: str, fail: bool = False, **kwargs):
+        super().__init__(name=name, **kwargs)
+        self._fail = fail
+        self.register_client_function("get_location")
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await LLMService.process_frame(self, frame, direction)
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+            return
+        await self.push_frame(LLMFullResponseStartFrame())
+        await self.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name="get_location",
+                    tool_call_id="call_1",
+                    arguments={},
+                    context=frame.context,
+                )
+            ]
+        )
+        await self.push_frame(LLMFullResponseEndFrame())
+        if self._fail:
+            await self.push_error("connection lost", force_treat_as_permanent=True)
+
+
+class TestLLMSwitcherClientFunctions(unittest.IsolatedAsyncioTestCase):
+    async def _answer(self, primary: LLMService, backup: LLMService):
+        switcher = LLMSwitcher(
+            llms=[primary, backup], strategy_type=ServiceSwitcherStrategyFailover
+        )
+        context = LLMContext(messages=[{"role": "user", "content": "Where am I?"}])
+        down, _ = await run_test(
+            switcher,
+            frames_to_send=[
+                LLMContextFrame(context=context),
+                SleepFrame(sleep=0.1),
+                ClientFunctionCallResultFrame(tool_call_id="call_1", result={"city": "Lisbon"}),
+                SleepFrame(sleep=0.1),
+            ],
+        )
+        results = [f.result for f in down if isinstance(f, FunctionCallResultFrame)]
+        return switcher, results
+
+    async def test_the_active_llm_settles_its_call_with_the_clients_answer(self):
+        primary, backup = _ClientCallingLLM("primary"), _ClientCallingLLM("backup")
+        switcher, results = await self._answer(primary, backup)
+        self.assertIs(switcher.active_llm, primary)
+        self.assertEqual(results, [{"city": "Lisbon"}])
+
+    async def test_the_clients_answer_reaches_the_llm_that_failed_over_while_waiting(self):
+        primary = _ClientCallingLLM("primary", fail=True)
+        backup = _ClientCallingLLM("backup")
+        switcher, results = await self._answer(primary, backup)
+        self.assertIs(switcher.active_llm, backup)
+        self.assertEqual(results, [{"city": "Lisbon"}])
+
+    async def test_a_cancel_request_reaches_the_llm_that_failed_over(self):
+        primary = _ClientCallingLLM("primary", fail=True)
+        backup = _ClientCallingLLM("backup")
+        switcher = LLMSwitcher(
+            llms=[primary, backup], strategy_type=ServiceSwitcherStrategyFailover
+        )
+        context = LLMContext(messages=[{"role": "user", "content": "Where am I?"}])
+        down, _ = await run_test(
+            switcher,
+            frames_to_send=[
+                LLMContextFrame(context=context),
+                SleepFrame(sleep=0.1),
+                LLMCancelFunctionCallsFrame(tool_call_ids=["call_1"]),
+                SleepFrame(sleep=0.1),
+            ],
+        )
+        self.assertIs(switcher.active_llm, backup)
+        cancelled = [f.tool_call_id for f in down if isinstance(f, FunctionCallCancelFrame)]
+        self.assertEqual(cancelled, ["call_1"])
 
 
 if __name__ == "__main__":

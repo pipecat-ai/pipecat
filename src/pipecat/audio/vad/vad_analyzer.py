@@ -80,7 +80,7 @@ class VADAnalyzer(ABC):
         self._params = params or VADParams()
         self._num_channels = 1
 
-        self._vad_buffer = b""
+        self._vad_buffer = bytearray()
         self._volume_tracker = AudioVolumeTracker()
 
         # Volume exponential smoothing
@@ -193,15 +193,17 @@ class VADAnalyzer(ABC):
 
     def _run_analyzer(self, buffer: bytes) -> VADState:
         """Analyze audio buffer and return current VAD state."""
-        self._vad_buffer += buffer
+        self._vad_buffer.extend(buffer)
 
         num_required_bytes = self._vad_frames_num_bytes
         if len(self._vad_buffer) < num_required_bytes:
             return self._vad_state
 
         while len(self._vad_buffer) >= num_required_bytes:
-            audio_frames = self._vad_buffer[:num_required_bytes]
-            self._vad_buffer = self._vad_buffer[num_required_bytes:]
+            # Drain the prefix in place so a large input doesn't copy its entire
+            # remaining tail for every analysis window.
+            audio_frames = bytes(self._vad_buffer[:num_required_bytes])
+            del self._vad_buffer[:num_required_bytes]
 
             confidence = self.voice_confidence(audio_frames)
 

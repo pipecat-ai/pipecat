@@ -6,6 +6,7 @@
 
 """Tests for FalSTTService session lifecycle, language handling, and processing metrics."""
 
+import asyncio
 from collections.abc import Callable
 from unittest.mock import patch
 
@@ -16,6 +17,7 @@ from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
     MetricsFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -30,14 +32,23 @@ SAMPLE_RATE = 16000
 
 
 class FakeResponse:
-    """Stands in for an aiohttp response with configurable status, payload, and body."""
+    """Stands in for an aiohttp response with configurable status, payload, error, and delay."""
 
-    def __init__(self, status: int = 200, payload: dict | None = None, error_text: str = ""):
+    def __init__(
+        self,
+        status: int = 200,
+        payload: dict | None = None,
+        error_text: str = "",
+        delay: float = 0,
+    ):
         self.status = status
         self._payload = {"text": "hello there"} if payload is None else payload
         self._error_text = error_text
+        self._delay = delay
 
     async def json(self):
+        if self._delay:
+            await asyncio.sleep(self._delay)
         return self._payload
 
     async def text(self):
@@ -71,11 +82,12 @@ class FakeSession:
         response: FakeResponse | None = None,
         error: Exception | None = None,
         on_post: Callable[[], None] | None = None,
+        response_delay: float = 0,
     ):
         self.closed = False
         self.requests: list[str] = []
         self.payloads: list[dict] = []
-        self._response = response or FakeResponse()
+        self._response = response or FakeResponse(delay=response_delay)
         self._error = error
         self._on_post = on_post
 
@@ -316,3 +328,55 @@ async def test_request_exception_pushes_error_and_stops_processing_metrics():
     metrics = _processing_metrics(list(received_down))
     assert len(metrics) == 1
     assert metrics[0].value == pytest.approx(0.05)
+
+
+async def run_turn(service: FalSTTService, *during_request) -> TranscriptionFrame:
+    """Run one spoken turn through a pipeline and return its transcription."""
+    down, _ = await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(),
+            InputAudioRawFrame(audio=b"\x00\x00" * 1600, sample_rate=16000, num_channels=1),
+            SleepFrame(0.05),
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(0.05),
+            *during_request,
+            SleepFrame(0.3),
+        ],
+    )
+    [transcription] = [frame for frame in down if isinstance(frame, TranscriptionFrame)]
+    return transcription
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", [None, Language.FR])
+async def test_language_is_sent_and_set_on_the_transcription(language):
+    """An unset language is left out of the request and off the frame."""
+    session = FakeSession()
+    service = FalSTTService(
+        api_key="test-key",
+        aiohttp_session=session,  # type: ignore[arg-type]
+        settings=FalSTTService.Settings(language=language),
+    )
+
+    transcription = await run_turn(service)
+
+    assert session.payloads[0].get("language") == language
+    assert transcription.language == language
+
+
+@pytest.mark.asyncio
+async def test_transcription_language_is_the_one_in_its_request():
+    """A language switch mid-request doesn't relabel that request's transcript."""
+    session = FakeSession(response_delay=0.2)
+    service = FalSTTService(
+        api_key="test-key",
+        aiohttp_session=session,  # type: ignore[arg-type]
+        settings=FalSTTService.Settings(language=Language.FR),
+    )
+    update = STTUpdateSettingsFrame(delta=FalSTTService.Settings(language=Language.DE))
+
+    transcription = await run_turn(service, update)
+
+    assert session.payloads[0]["language"] == "fr"
+    assert transcription.language == Language.FR

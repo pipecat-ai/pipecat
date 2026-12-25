@@ -122,8 +122,11 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
         self.processor.add_event_handler("on_audio_data", on_audio_data)
         self.processor.add_event_handler("on_track_audio_data", on_track_audio_data)
 
-        frame = InputAudioRawFrame(audio=user_audio, sample_rate=16000, num_channels=1)
-        await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        # The second frame pads the other track up to where it starts, which
+        # fills the buffer. The frame itself is kept for the next one.
+        for _ in range(2):
+            frame = InputAudioRawFrame(audio=user_audio, sample_rate=16000, num_channels=1)
+            await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
 
         await asyncio.wait_for(audio_event.wait(), timeout=1)
         await asyncio.wait_for(track_event.wait(), timeout=1)
@@ -142,7 +145,7 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(merged_audio[2:4], b"\x00\x00")
         self.assertEqual(merged_audio[4:6], user_audio[2:4])
         self.assertEqual(merged_audio[6:8], b"\x00\x00")
-        self.assertFalse(self.processor.has_audio())
+        self.assertTrue(self.processor.has_audio())
 
     async def test_stereo_user_audio_is_downmixed_before_recording(self):
         """Stereo input is recorded as one mono sample per source frame."""
@@ -160,6 +163,7 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
         stereo_audio = struct.pack("<hhhh", 1000, 3000, -1000, 1000)
         frame = InputAudioRawFrame(audio=stereo_audio, sample_rate=16000, num_channels=2)
         await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        await self.processor.stop_recording()
         await asyncio.wait_for(track_event.wait(), timeout=1)
 
         self.assertEqual(captured["user"], struct.pack("<hh", 2000, 0))
@@ -183,8 +187,11 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
         self.processor.add_event_handler("on_audio_data", on_audio_data)
         self.processor.add_event_handler("on_track_audio_data", on_track_audio_data)
 
-        frame = OutputAudioRawFrame(audio=bot_audio, sample_rate=16000, num_channels=1)
-        await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        # The second frame pads the other track up to where it starts, which
+        # fills the buffer. The frame itself is kept for the next one.
+        for _ in range(2):
+            frame = OutputAudioRawFrame(audio=bot_audio, sample_rate=16000, num_channels=1)
+            await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
 
         await asyncio.wait_for(audio_event.wait(), timeout=1)
         await asyncio.wait_for(track_event.wait(), timeout=1)
@@ -203,7 +210,7 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(merged_audio[2:4], bot_audio[0:2])
         self.assertEqual(merged_audio[4:6], b"\x00\x00")
         self.assertEqual(merged_audio[6:8], bot_audio[2:4])
-        self.assertFalse(self.processor.has_audio())
+        self.assertTrue(self.processor.has_audio())
 
     async def test_stereo_bot_audio_is_downmixed_before_recording(self):
         """Stereo bot audio occupies one sample per frame on the right track."""
@@ -217,6 +224,7 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
         stereo_audio = struct.pack("<hhhh", 1000, 3000, -4000, 1000)
         frame = OutputAudioRawFrame(audio=stereo_audio, sample_rate=16000, num_channels=2)
         await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        await self.processor.stop_recording()
 
         self.assertEqual(
             await asyncio.wait_for(recorded, timeout=1),
@@ -553,26 +561,22 @@ class TestMuteGapSilenceInsertion(_GapTestCase):
         self.assertEqual(bot_track.index(self.BOT_AUDIO), new_audio_position)
         await p.cleanup()
 
-    async def test_buffer_flush_resets_timestamp_to_flush_time(self):
-        """After a buffer flush, the gap is measured from the flush time.
-
-        This ensures that when the next user frame arrives after a flush the gap
-        is measured from the flush point, not from a stale earlier timestamp.
-        """
+    async def test_gap_after_buffer_flush_is_measured_from_last_audio(self):
+        """The audio left over from a flush is followed by the gap after it."""
         audio = self.USER_AUDIO
         # Large enough that only the 5 s gap reaches it.
         p = await _make_processor(buffer_size=100_000)
 
         with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
             await self._send_at(mock_time, 0.0, self._send_user_frame, p)
-            # The 5 s gap fills the buffer, which is flushed at t=5.
+            # The 5 s gap fills the buffer, which is flushed up to this frame.
             await self._send_at(mock_time, 5.0, self._send_user_frame, p)
             await self._send_at(mock_time, 6.0, self._send_user_frame, p)
             user_track, _ = await _capture_track_audio(p)
 
         expected_silence = self._silence_for_gap(1.0, len(audio))
 
-        self.assertEqual(user_track, b"\x00" * expected_silence + audio)
+        self.assertEqual(user_track, audio + b"\x00" * expected_silence + audio)
         await p.cleanup()
 
 
@@ -715,23 +719,131 @@ class TestBotSilenceGapInsertion(_GapTestCase):
         self.assertEqual(user_track.index(self.USER_AUDIO), new_audio_position)
         await p.cleanup()
 
-    async def test_buffer_flush_resets_bot_timestamp_to_flush_time(self):
-        """After a buffer flush, the bot gap is measured from the flush time."""
+    async def test_bot_gap_after_buffer_flush_is_measured_from_last_audio(self):
+        """The bot audio left over from a flush is followed by the gap after it."""
         audio = self.BOT_AUDIO
         # Large enough that only the 5 s gap reaches it.
         p = await _make_processor(buffer_size=100_000)
 
         with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
             await self._send_at(mock_time, 0.0, self._send_bot_frame, p)
-            # The 5 s gap fills the buffer, which is flushed at t=5.
+            # The 5 s gap fills the buffer, which is flushed up to this frame.
             await self._send_at(mock_time, 5.0, self._send_bot_frame, p)
             await self._send_at(mock_time, 6.0, self._send_bot_frame, p)
             _, bot_track = await _capture_track_audio(p)
 
         expected_silence = self._silence_for_gap(1.0, len(audio))
 
-        self.assertEqual(bot_track, b"\x00" * expected_silence + audio)
+        self.assertEqual(bot_track, audio + b"\x00" * expected_silence + audio)
         await p.cleanup()
+
+
+class TestBufferSize(_GapTestCase):
+    """Tests that a recording emitted every ``buffer_size`` bytes has no added silence."""
+
+    async def _record(
+        self, buffer_size: int, user_chunks: int, bot_chunks: int, bot_stops_at: int | None = None
+    ):
+        """Record a mic sending 20 ms frames and a bot sending 40 ms frames.
+
+        ``bot_stops_at`` is the user chunk at which the bot is reported to have
+        stopped speaking.
+        """
+        p = await _make_processor(buffer_size=buffer_size)
+        emitted: list[tuple[bytes, bytes]] = []
+
+        async def on_track_audio_data(_, user, bot, sample_rate, num_channels):
+            emitted.append((user, bot))
+
+        p.add_event_handler("on_track_audio_data", on_track_audio_data)
+
+        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
+            mock_time.monotonic.return_value = 0.0
+            await p.process_frame(BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            for i in range(max(user_chunks, 2 * bot_chunks)):
+                at = i * 0.02
+                if i == bot_stops_at:
+                    await p.process_frame(BotStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+                if i % 2 == 0 and i // 2 < bot_chunks:
+                    await self._send_at(mock_time, at, self._send_bot_frame, p, self._audio(i, 40))
+                if i < user_chunks:
+                    await self._send_at(mock_time, at, self._send_user_frame, p, self._audio(i, 20))
+            await p.stop_recording()
+        await p.cleanup()
+        return emitted
+
+    def _audio(self, index: int, ms: int) -> bytes:
+        """Audio without any zero sample, different for every 20 ms of the recording."""
+        return b"".join(struct.pack("<h", index + n + 1) * 320 for n in range(ms // 20))
+
+    async def test_audio_is_the_same_as_without_a_buffer_size(self):
+        whole = await self._record(0, user_chunks=100, bot_chunks=50)
+        self.assertEqual(len(whole), 1)
+        self.assertNotIn(b"\x00\x00" * 320, whole[0][0] + whole[0][1])
+
+        # 100 ms and 330 ms aren't a whole number of the bot's frames.
+        for ms in (100, 330, 500):
+            with self.subTest(ms=ms):
+                emitted = await self._record(ms * 32, user_chunks=100, bot_chunks=50)
+
+                self.assertGreater(len(emitted), 3)
+                self.assertEqual(b"".join(user for user, _ in emitted), whole[0][0])
+                self.assertEqual(b"".join(bot for _, bot in emitted), whole[0][1])
+                for user, bot in emitted[:-1]:
+                    self.assertGreaterEqual(len(user), ms * 32)
+                    self.assertEqual(len(user), len(bot))
+
+    async def test_a_quiet_speaker_does_not_hold_back_the_other(self):
+        """The track of a speaker who stopped is filled with silence."""
+        emitted = await self._record(500 * 32, user_chunks=100, bot_chunks=10, bot_stops_at=20)
+
+        self.assertEqual(len(emitted), 4)
+        for user, bot in emitted[:-1]:
+            self.assertLessEqual(len(user), 520 * 32)
+            self.assertEqual(len(user), len(bot))
+        bot = b"".join(bot for _, bot in emitted)
+        spoken = b"".join(self._audio(i, 40) for i in range(0, 20, 2))
+        self.assertEqual(bot, spoken + bytes(len(bot) - len(spoken)))
+
+    async def test_audio_is_kept_while_a_stalled_speaker_has_not_stopped(self):
+        """Audio waits for a speaker whose audio ended before they're reported to stop."""
+        args = {"user_chunks": 100, "bot_chunks": 10, "bot_stops_at": 60}
+        whole = await self._record(0, **args)
+        emitted = await self._record(500 * 32, **args)
+
+        # Nothing is emitted until the bot is reported to stop, 1.2 s in.
+        self.assertGreaterEqual(len(emitted[0][0]), 1200 * 32)
+        self.assertEqual(b"".join(user for user, _ in emitted), whole[0][0])
+        self.assertEqual(b"".join(bot for _, bot in emitted), whole[0][1])
+
+    async def test_a_mute_that_starts_at_a_full_buffer_is_recorded(self):
+        """The silence of a mute isn't lost when the buffer fills up as it starts."""
+
+        async def record(buffer_size: int) -> bytes:
+            p = await _make_processor(buffer_size=buffer_size)
+            emitted: list[bytes] = []
+
+            async def on_track_audio_data(_, user, bot, sample_rate, num_channels):
+                emitted.append(user)
+
+            p.add_event_handler("on_track_audio_data", on_track_audio_data)
+            with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
+                # One second of audio, a two second mute, then another second.
+                for i in [*range(50), *range(150, 200)]:
+                    await self._send_at(
+                        mock_time, i * 0.02, self._send_user_frame, p, self._audio(i, 20)
+                    )
+                    if i == 49:
+                        mock_time.monotonic.return_value = 2.9
+                        await p.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+                await p.stop_recording()
+            await p.cleanup()
+            return b"".join(emitted)
+
+        recorded = await record(1000 * 32)
+
+        self.assertEqual(recorded, await record(0))
+        self.assertAlmostEqual(len(recorded), 4000 * 32, delta=20 * 32)
 
 
 class TestResamplingAcrossPauses(unittest.IsolatedAsyncioTestCase):

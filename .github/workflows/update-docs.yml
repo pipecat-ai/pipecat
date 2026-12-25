@@ -80,6 +80,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: pipecat-ai/docs
+          # Docs for unreleased changes wait here until this repo releases.
+          ref: next/pipecat
           token: ${{ steps.app-token.outputs.token }}
           path: _docs
 
@@ -121,7 +123,7 @@ jobs:
           fi
 
       - name: Update documentation
-        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         env:
           DOCS_TOKEN: ${{ steps.app-token.outputs.token }}
         with:
@@ -164,7 +166,7 @@ jobs:
               cd _docs && git fetch origin docs/pr-${{ steps.pr.outputs.number }} 2>/dev/null
               ```
               - If it exists: check it out (supports workflow re-runs)
-              - If not: create it from main
+              - If not: create it from the checked-out `next/pipecat` branch
 
             ### Git config
             Before committing in `_docs`, set:
@@ -292,7 +294,7 @@ jobs:
         id: review
         if: steps.draft.outputs.changed == 'true'
         continue-on-error: true
-        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -426,6 +428,7 @@ jobs:
           else
             gh pr create \
               --repo pipecat-ai/docs \
+              --base next/pipecat \
               --head "$BRANCH" \
               --label auto-docs \
               --label pipecat \

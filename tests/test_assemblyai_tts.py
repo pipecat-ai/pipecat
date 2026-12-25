@@ -322,6 +322,7 @@ def _server(
     configuration: dict | None = None,
     expires_in: float = 3600,
     split_words=str.split,
+    drop_after_flush: int = 0,
 ):
     """Build a fake server following the documented Streaming TTS protocol.
 
@@ -334,7 +335,8 @@ def _server(
     every session with it in place of Begin. ``configuration`` adds keys to
     Begin's configuration, and ``expires_in`` sets the first session's
     expires_at; later sessions last an hour. ``split_words`` splits a request's
-    text into the units WordBoundaries lists.
+    text into the units WordBoundaries lists. The first ``drop_after_flush``
+    sessions are dropped once they have answered a Flush.
     """
 
     async def handler(ws):
@@ -422,6 +424,9 @@ def _server(
                     session_ms += duration
                     flush_id += 1
                     buffer = ""
+                    if captured["connections"] <= drop_after_flush:
+                        await ws.close(1011, "dropped")
+                        return
                 elif msg["type"] == "Cancel":
                     await ws.send(json.dumps({"type": "Cancelled", "audio_duration_seconds": 0.08}))
                     flush_id += 1
@@ -812,6 +817,39 @@ async def test_reconnect_waits_for_retry_after_seconds():
     assert len(captured["connect_times"]) == 2
     first, second = captured["connect_times"]
     assert second - first >= 0.4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reconnect_on_error, drops",
+    # Three sessions in a row that drop right away make the receive loop give up.
+    [(False, 1), (True, 3)],
+)
+async def test_text_is_spoken_after_the_receive_loop_ended(reconnect_on_error, drops):
+    """A session opened after the receive loop ended counts its flushes from 0."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, drop_after_flush=drops), "127.0.0.1", 0) as server:
+        service = _service(server, reconnect_on_error=reconnect_on_error)
+        async with ServiceRun(service).running() as run:
+
+            def audio_count():
+                return len(run.downstream.of_type(TTSAudioRawFrame))
+
+            for drop in range(1, drops + 1):
+                await run.worker.queue_frame(TTSSpeakFrame(text="Dropped after this."))
+                await wait_until(lambda drop=drop: audio_count() >= 2 * drop, "the audio")
+                if drop < drops:
+                    await wait_until(
+                        lambda drop=drop: captured["connections"] > drop, "a reconnect"
+                    )
+                await run.worker.queue_frame(BotStoppedSpeakingFrame())
+            await run.wait_errors(1)
+            await service.set_usable(True)
+
+            await run.worker.queue_frame(TTSSpeakFrame(text="Spoken again."))
+            await wait_until(lambda: audio_count() == 2 * drops + 2, "the last audio")
+
+    assert captured["connections"] == drops + 1
 
 
 @pytest.mark.asyncio
