@@ -21,6 +21,7 @@ from pipecat.expressive.formatter import (
     Segment,
     Sound,
     Text,
+    split_segments,
     strip_expression_tags,
 )
 from pipecat.utils.text.base_text_aggregator import TextType
@@ -545,3 +546,39 @@ def test_a_reaction_with_no_words_is_left_out():
     assert ExpressionFormatter.shown_text(expression.parse("Hi [[react:]] there."), "sentence") == (
         "Hi there."
     )
+
+
+def split(text: str, offsets: list[int], **kwargs) -> list[tuple[str, list]]:
+    parts = split_segments(text, formatter().parse(text), offsets, **kwargs)
+    return [(part, [shape(s) for s in segments]) for part, segments in parts]
+
+
+def test_split_segments_keeps_a_spans_delivery_on_both_sides():
+    assert split("<<slow: Hello world>> now.", [14]) == [
+        ("<<slow: Hello ", [words("Hello ", ("slow",))]),
+        ("world>> now.", [words("world", ("slow",)), words(" now.", ())]),
+    ]
+
+
+def test_split_segments_moves_an_offset_out_of_a_tag_without_words():
+    # A delivery tag, or a sound, goes whole to the part after.
+    assert split("Hi. <<calm>> Bye.", [7], strip=True) == [
+        ("Hi.", [words("Hi.", ())]),
+        ("<<calm>> Bye.", [words(" Bye.", ("calm",))]),
+    ]
+    assert split("Hi [[laugh]] there", [6]) == [
+        ("Hi ", [words("Hi ", ())]),
+        ("[[laugh]] there", [("sound", "laugh"), words(" there", ())]),
+    ]
+    # A span's closing goes to the part before, with its words.
+    assert split("<<slow: Hi>> there", [11]) == [
+        ("<<slow: Hi>>", [words("Hi", ("slow",))]),
+        (" there", [words(" there", ())]),
+    ]
+
+
+def test_split_segments_gives_each_part_offsets_into_its_own_text():
+    text = "Say ^^Hello world^^ now."
+    for part, segments in split_segments(text, formatter().parse(text), [11]):
+        for segment in segments:
+            assert part[segment.start : segment.end].replace("^^", "") == segment.text

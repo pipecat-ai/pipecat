@@ -718,6 +718,84 @@ def strip_expression_tags(text: str) -> str:
     return ExpressionFormatter.shown_text(parser.parse(text, whole=True), TextType.SENTENCE)
 
 
+def split_segments(
+    text: str, segments: list[Segment], offsets: list[int], *, strip: bool = False
+) -> list[tuple[str, list[Segment]]]:
+    """Split a parsed unit at offsets into it, keeping what each part's words perform.
+
+    A unit is parsed whole, so a tag split between two parts of it is still
+    read, and then split into one part before each offset and one after the
+    last: its text as the LLM wrote it, and its segments, their offsets into
+    that text. Words keep the delivery they were parsed in::
+
+        text = "<<slow: Hello world>>"
+        split_segments(text, formatter.parse(text), [14])
+        # [("<<slow: Hello ", [Text("Hello ", ("slow",), 8, 14, ("slow",))]),
+        #  ("world>>", [Text("world", ("slow",), 0, 5, ("slow",))])]
+
+    An offset that falls inside a tag but outside its words moves out of it, so
+    each part keeps its tags whole where it can: to the tag's start when no
+    words of the tag come before it, so a delivery tag, sound, pause or
+    reaction, or a span's opening, goes to the part after; otherwise to the
+    tag's next words, or its end.
+
+    Args:
+        text: The unit, as parsed.
+        segments: Its segments.
+        offsets: Where to split it, in increasing order.
+        strip: Whether each part is trimmed at both ends, as a sentence's
+            unit is.
+
+    Returns:
+        Each part's text and segments, in order: one more part than offsets,
+        some of them possibly empty.
+    """
+    words = [s for s in segments if isinstance(s, Text)]
+    tags = [(m.start(), m.end()) for m in _TAG.finditer(text)]
+    bounds = list(offsets)
+    for i, bound in enumerate(bounds):
+        if any(s.start < bound < s.end for s in words):
+            continue
+        for tag_start, tag_end in tags:
+            if not tag_start < bound < tag_end:
+                continue
+            if any(tag_start <= s.start < bound for s in words):
+                bounds[i] = min([s.start for s in words if bound <= s.start < tag_end] + [tag_end])
+            else:
+                bounds[i] = tag_start
+    for i in range(1, len(bounds)):
+        bounds[i] = max(bounds[i], bounds[i - 1])
+    ranges = list(zip([0, *bounds], [*bounds, len(text)]))
+    if strip:
+        ranges = [
+            (start + len(part) - len(part.lstrip()), start + len(part.rstrip()))
+            if part.strip()
+            else (start, start)
+            for start, end in ranges
+            for part in [text[start:end]]
+        ]
+    parts: list[list[Segment]] = [[] for _ in ranges]
+    for segment in segments:
+        for index, (start, end) in enumerate(ranges):
+            if isinstance(segment, Text):
+                # The words within the part, as the unit holds them, less an
+                # emphasis that never closed.
+                piece_start, piece_end = max(segment.start, start), min(segment.end, end)
+                piece = text[piece_start:piece_end].replace(_UNCLOSED_EMPHASIS, "")
+                if piece_start < piece_end and piece:
+                    parts[index].append(
+                        replace(
+                            segment, text=piece, start=piece_start - start, end=piece_end - start
+                        )
+                    )
+            elif start <= segment.start < end:
+                parts[index].append(
+                    replace(segment, start=segment.start - start, end=segment.end - start)
+                )
+                break
+    return [(text[start:end], part) for (start, end), part in zip(ranges, parts)]
+
+
 def _delivery_name(text: str) -> str:
     """The delivery a tag names, its words single-spaced."""
     return " ".join(text.split())
