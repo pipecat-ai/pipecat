@@ -534,6 +534,9 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         # refuses the reply.
         self._response_requested = False
         self._response_id: str | None = None
+        # The transcript so far of each user turn, by item ID: a delta holds
+        # only the new words.
+        self._interim_transcripts: dict[str | None, str] = {}
         # Whether the server has heard speech since the last push-to-talk
         # commit: a turn to commit.
         self._user_turn_open = False
@@ -1553,6 +1556,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         """Forget what only the session that ended knew."""
         self._context_sync.session_ended()
         self._session_handshake = None
+        self._interim_transcripts.clear()
         self._user_turn_open = False
         self._reply_on_transcript = False
         self._response_active = False
@@ -1651,11 +1655,14 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         elif isinstance(event, events.InputAudioTranscriptionDeltaEvent):
             if event.delta:
                 self._remember_fragment("user", event.delta)
+                text = self._interim_transcripts.get(event.item_id, "") + event.delta
+                self._interim_transcripts[event.item_id] = text
                 await self.push_frame(
-                    InterimTranscriptionFrame(event.delta, "", time_now_iso8601(), result=event),
+                    InterimTranscriptionFrame(text, "", time_now_iso8601(), result=event),
                     FrameDirection.UPSTREAM,
                 )
         elif isinstance(event, events.InputAudioTranscriptionCompletedEvent):
+            self._interim_transcripts.pop(event.item_id, None)
             # The server pads the transcript with spaces.
             transcript = event.transcript.strip()
             if transcript:
@@ -1667,6 +1674,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
                 self._reply_on_transcript = False
                 await self._create_response()
         elif isinstance(event, events.InputAudioTranscriptionFailedEvent):
+            self._interim_transcripts.pop(event.item_id, None)
             # A reply would answer a turn the server didn't hear.
             self._reply_on_transcript = False
             logger.warning(
