@@ -23,6 +23,7 @@ from websockets.exceptions import ConnectionClosedError, InvalidStatus
 from websockets.frames import Close
 from websockets.http11 import Response
 
+from pipecat import version as pipecat_version
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -417,7 +418,10 @@ async def test_connects_with_the_api_key_and_the_default_settings():
 
     connection = server.connections[0]
     assert connection.uri == "wss://api.fish.audio/v1/realtime?model=realtime-1-mini"
-    assert connection.headers == {"Authorization": "Bearer test-key"}
+    assert connection.headers == {
+        "Authorization": "Bearer test-key",
+        "User-Agent": f"pipecat/{pipecat_version()}",
+    }
     session = _session(server)
     assert session["fish"] == {"language": "auto", "thinking": True, "clock": "wall"}
     assert session["audio"] == {"input": {"transcription": {}}}

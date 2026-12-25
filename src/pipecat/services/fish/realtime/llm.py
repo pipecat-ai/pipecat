@@ -38,6 +38,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.fish._user_agent import USER_AGENT
 from pipecat.services.openai.realtime import events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.realtime_context_sync import RealtimeContextSync
@@ -375,6 +376,10 @@ class FishAudioRealtimeLLMService(OpenAIRealtimeLLMService):
     #
     # connection
     #
+
+    async def _auth_headers(self) -> dict[str, str]:
+        """Return the headers that authenticate the connection and name Pipecat."""
+        return {**await super()._auth_headers(), "User-Agent": USER_AGENT}
 
     async def _connect(self):
         await super()._connect()
