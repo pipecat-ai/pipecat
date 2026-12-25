@@ -8,18 +8,20 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 from loguru import logger
 
 from pipecat.frames.frames import (
+    LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.anthropic.llm import AnthropicLLMService
+from pipecat.tests.utils import run_test
+from tests.anthropic_llm_helpers import FakeAnthropicClient
 
 
 def _usage():
@@ -65,26 +67,13 @@ async def _stream(*events):
         The pushed frames and any warnings logged while streaming.
     """
     service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-sonnet-5-5")
+        api_key="test-key",
+        settings=AnthropicLLMService.Settings(model="claude-sonnet-5-5"),
+        client=FakeAnthropicClient(events=events),
     )
-    frames = []
 
-    async def capture_frame(frame, direction=None):
-        frames.append(frame)
-
-    async def fake_stream(api_call, params):
-        async def generator():
-            for event in events:
-                yield event
-
-        return generator()
-
-    with (
-        patch.object(service, "push_frame", capture_frame),
-        patch.object(service, "_create_message_stream", fake_stream),
-        _captured_warnings() as warnings,
-    ):
-        await service._process_context(LLMContext())
+    with _captured_warnings() as warnings:
+        frames, _ = await run_test(service, frames_to_send=[LLMContextFrame(LLMContext())])
 
     return frames, warnings
 
@@ -106,8 +95,11 @@ async def test_refusal_logs_the_reason_and_category():
 
     assert len(warnings) == 1
     assert "refusal (reasoning_extraction)" in warnings[0]
-    assert isinstance(frames[0], LLMFullResponseStartFrame)
-    assert isinstance(frames[-1], LLMFullResponseEndFrame)
+    response = (LLMFullResponseStartFrame, LLMTextFrame, LLMFullResponseEndFrame)
+    assert [type(f) for f in frames if isinstance(f, response)] == [
+        LLMFullResponseStartFrame,
+        LLMFullResponseEndFrame,
+    ]
 
 
 @pytest.mark.asyncio
@@ -146,20 +138,16 @@ async def _run_inference(text, stop_reason, category=None):
     Returns:
         The returned text and any warnings logged during the call.
     """
-    service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-sonnet-5-5")
-    )
     details = SimpleNamespace(type="refusal", category=category) if category else None
     content = [SimpleNamespace(type="text", text=text)] if text is not None else []
     message = SimpleNamespace(content=content, stop_reason=stop_reason, stop_details=details)
+    service = AnthropicLLMService(
+        api_key="test-key",
+        settings=AnthropicLLMService.Settings(model="claude-sonnet-5-5"),
+        client=FakeAnthropicClient(message=message),
+    )
 
-    async def create(**params):
-        return message
-
-    with (
-        patch.object(service._client.beta.messages, "create", create),
-        _captured_warnings() as warnings,
-    ):
+    with _captured_warnings() as warnings:
         result = await service.run_inference(LLMContext())
 
     return result, warnings

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 
 import pytest
+from websockets.asyncio.client import connect as websocket_connect
 from websockets.asyncio.server import serve
 
 from pipecat.frames.frames import InputAudioRawFrame, TranscriptionFrame
@@ -83,22 +84,23 @@ class _FakeProvider:
                 await websocket.send(self._transcript(f"c{conn.id}"))
 
 
-def _make_service(name: str, port: int):
+def _make_service(name: str, port: int, monkeypatch):
     if name == "cartesia":
         return CartesiaSTTService(api_key="test-key", base_url=f"ws://127.0.0.1:{port}")
     if name == "smallest":
         return SmallestSTTService(api_key="test-key", base_url=f"ws://127.0.0.1:{port}")
-    service = ElevenLabsRealtimeSTTService(api_key="test-key", base_url=f"127.0.0.1:{port}")
-    websocket_connect = service._websocket_connect
 
+    # ElevenLabs always connects over TLS; the fake provider speaks plain websockets.
     async def plain_websocket_connect(uri, **kwargs):
         return await websocket_connect(uri.replace("wss://", "ws://", 1), **kwargs)
 
-    service._websocket_connect = plain_websocket_connect
-    return service
+    monkeypatch.setattr(
+        "pipecat.services.websocket_service.websocket_connect", plain_websocket_connect
+    )
+    return ElevenLabsRealtimeSTTService(api_key="test-key", base_url=f"127.0.0.1:{port}")
 
 
-async def _run(provider: _FakeProvider, seconds: float) -> list[str]:
+async def _run(provider: _FakeProvider, seconds: float, monkeypatch) -> list[str]:
     async with serve(
         provider.handle, "127.0.0.1", 0, process_request=provider.process_request
     ) as server:
@@ -109,16 +111,18 @@ async def _run(provider: _FakeProvider, seconds: float) -> list[str]:
                 InputAudioRawFrame(audio=b"\x00\x00" * 320, sample_rate=16000, num_channels=1)
             )
             frames.append(SleepFrame(sleep=FRAME_SECONDS))
-        down, _ = await run_test(_make_service(provider.service, port), frames_to_send=frames)
+        down, _ = await run_test(
+            _make_service(provider.service, port, monkeypatch), frames_to_send=frames
+        )
     return [f.text for f in down if isinstance(f, TranscriptionFrame)]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("service", SERVICES)
-async def test_a_dropped_connection_is_replaced_by_one_new_connection(service):
+async def test_a_dropped_connection_is_replaced_by_one_new_connection(service, monkeypatch):
     provider = _FakeProvider(service, drop_first_after=15)
 
-    transcripts = await _run(provider, seconds=1.5)
+    transcripts = await _run(provider, seconds=1.5, monkeypatch=monkeypatch)
 
     assert len(provider.connections) == 2
     second = provider.connections[1]
@@ -129,10 +133,10 @@ async def test_a_dropped_connection_is_replaced_by_one_new_connection(service):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("service", SERVICES)
-async def test_a_failed_first_connect_is_retried(service):
+async def test_a_failed_first_connect_is_retried(service, monkeypatch):
     provider = _FakeProvider(service, reject_first_handshake=True)
 
-    transcripts = await _run(provider, seconds=1.0)
+    transcripts = await _run(provider, seconds=1.0, monkeypatch=monkeypatch)
 
     assert provider.handshakes == 2
     assert len(provider.connections) == 1

@@ -4,11 +4,13 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
+import base64
 import json
-import unittest
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from websockets.protocol import State
 
 from pipecat.adapters.tts.services.cartesia_adapter import (
     CartesiaExpressionAdapter,
@@ -17,28 +19,165 @@ from pipecat.expressive.expression import DeliveryScope
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     AggregatedTextProgressFrame,
-    TextType,
+    Frame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    TTSSpeakFrame,
     TTSTextFrame,
+    TTSUpdateSettingsFrame,
 )
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.cartesia.tts import (
     CartesiaHttpTTSService,
     CartesiaTTSService,
     GenerationConfig,
-    _generation_config,
     language_to_cartesia_language,
 )
-from pipecat.services.settings import TTSSettings
+from pipecat.services.tts_service import TextAggregationMode
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
-from pipecat.utils.context.aggregated_frame_sequencer import AggregatedFrameSequencer
-from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
-from pipecat.utils.context.word_timestamp_tracker import WordTimestamp
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 
+# 20 ms of 24 kHz silence, sent for every transcript.
+AUDIO = b"\x00\x00" * 480
 
-def _service(language: str) -> CartesiaTTSService:
-    service = CartesiaTTSService.__new__(CartesiaTTSService)
-    service._settings = TTSSettings(language=language)
-    return service
+
+def _timestamps(
+    words: list[str], starts: list[float] | None = None, ends: list[float] | None = None
+) -> dict:
+    """A ``word_timestamps`` payload; every word starts at 0 unless given."""
+    stamps: dict = {"words": words, "start": starts or [0.0] * len(words)}
+    if ends is not None:
+        stamps["end"] = ends
+    return stamps
+
+
+class FakeCartesiaWebsocket:
+    """A Cartesia connection that answers like the server.
+
+    Each transcript gets a chunk of audio. The n-th context flush (an empty
+    transcript with ``continue`` off) gets the n-th list of timestamp payloads
+    in ``flushes``, then ``done``.
+    """
+
+    def __init__(self, requests: list[dict], flushes: list[list[dict]]):
+        self.state = State.OPEN
+        self._requests = requests
+        self._flushes = flushes
+        self._incoming: asyncio.Queue[str] = asyncio.Queue()
+
+    def _feed(self, message: dict):
+        self._incoming.put_nowait(json.dumps(message))
+
+    async def send(self, data: str):
+        message = json.loads(data)
+        self._requests.append(message)
+        context_id = message["context_id"]
+        if message.get("transcript"):
+            audio = base64.b64encode(AUDIO).decode()
+            self._feed({"type": "chunk", "context_id": context_id, "data": audio})
+        elif message.get("continue") is False:
+            for stamps in self._flushes.pop(0) if self._flushes else []:
+                self._feed(
+                    {"type": "timestamps", "context_id": context_id, "word_timestamps": stamps}
+                )
+            self._feed({"type": "done", "context_id": context_id})
+
+    async def close(self):
+        self.state = State.CLOSED
+
+    async def __aiter__(self):
+        while True:
+            yield await self._incoming.get()
+
+
+class FakeCartesia:
+    """Stands in for Cartesia's websocket API and records the requests."""
+
+    def __init__(self, monkeypatch, flushes: list[list[dict]] | None = None):
+        self.requests: list[dict] = []
+        self._flushes = list(flushes or [])
+        monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", self.connect)
+
+    async def connect(self, uri: str, **kwargs):
+        return FakeCartesiaWebsocket(self.requests, self._flushes)
+
+    @property
+    def transcripts(self) -> list[dict]:
+        return [r for r in self.requests if r.get("transcript")]
+
+    @property
+    def flushed_context_ids(self) -> list[str]:
+        return [r["context_id"] for r in self.requests if r.get("continue") is False]
+
+
+async def _run(service, frames: list[Frame], **kwargs):
+    return await asyncio.wait_for(run_test(service, frames_to_send=frames, **kwargs), timeout=10)
+
+
+async def _spoken_words(
+    monkeypatch, language: str, frames: list[Frame], flushes: list[list[dict]]
+) -> list[TTSTextFrame]:
+    """Speak ``frames`` through a server answering with ``flushes``; return the words."""
+    FakeCartesia(monkeypatch, flushes)
+    service = CartesiaTTSService(
+        api_key="test",
+        sample_rate=24000,
+        settings=CartesiaTTSService.Settings(voice="voice", language=language),
+    )
+    down, _ = await _run(service, [*frames, SleepFrame(sleep=0.2)])
+    return [f for f in down if isinstance(f, TTSTextFrame)]
+
+
+def _texts(words: list[TTSTextFrame]) -> list[str]:
+    return [f.text for f in words]
+
+
+def _start_offsets(words: list[TTSTextFrame]) -> list[float]:
+    """Each word's start, in seconds after the first word's."""
+    pts = [f.pts or 0 for f in words]
+    return [(p - pts[0]) / 1e9 for p in pts]
+
+
+def _context_text(words: list[TTSTextFrame]) -> str:
+    return concatenate_aggregated_text(
+        [
+            TextPartForConcatenation(
+                f.raw_text or f.text, includes_inter_part_spaces=f.includes_inter_frame_spaces
+            )
+            for f in words
+            if f.append_to_context
+        ]
+    )
+
+
+def _reply(*texts: str) -> list[Frame]:
+    return [
+        LLMFullResponseStartFrame(),
+        *(LLMTextFrame(t) for t in texts),
+        LLMFullResponseEndFrame(),
+    ]
+
+
+async def _request_payload(
+    monkeypatch, service_cls, settings, frames: list[Frame] | None = None
+) -> dict:
+    """The request a service sends for "Hello" after ``frames``."""
+    server = FakeCartesia(monkeypatch)
+    session = MagicMock()
+    response = MagicMock(status=200, read=AsyncMock(return_value=b"\x00\x00"))
+    session.post.return_value.__aenter__.return_value = response
+    if service_cls is CartesiaTTSService:
+        service = CartesiaTTSService(api_key="test", sample_rate=24000, settings=settings)
+    else:
+        service = CartesiaHttpTTSService(
+            api_key="test", sample_rate=24000, aiohttp_session=session, settings=settings
+        )
+    await _run(service, [*(frames or []), TTSSpeakFrame("Hello"), SleepFrame(sleep=0.1)])
+    if service_cls is CartesiaTTSService:
+        return server.transcripts[0]
+    return session.post.call_args.kwargs["json"]
 
 
 @pytest.mark.parametrize(
@@ -69,23 +208,17 @@ def test_language_to_cartesia_language_keeps_supported_locales(language, expecte
     [(Language.ES_MX, "es-MX"), ("en-GB", "en-GB"), (Language.DE_CH, "de"), (None, None)],
 )
 @pytest.mark.parametrize("update", [False, True])
-async def test_requests_send_the_mapped_language(service_cls, model, language, expected, update):
-    service = service_cls(
-        api_key="test",
-        settings=service_cls.Settings(
-            model=model, voice="voice", language="en" if update else language
-        ),
+async def test_requests_send_the_mapped_language(
+    monkeypatch, service_cls, model, language, expected, update
+):
+    settings = service_cls.Settings(
+        model=model, voice="voice", language="en" if update else language
     )
-    if update:
-        await service._update_settings(service.Settings(language=language))
-    if service_cls is CartesiaTTSService:
-        payload = json.loads(service._build_msg(text="Hello", context_id="ctx"))
-    else:
-        response = MagicMock(status=200, read=AsyncMock(return_value=b"\x00\x00"))
-        service._session = MagicMock()
-        service._session.post.return_value.__aenter__.return_value = response
-        _ = [frame async for frame in service.run_tts("Hello", "ctx")]
-        payload = service._session.post.call_args.kwargs["json"]
+    frames = (
+        [TTSUpdateSettingsFrame(delta=service_cls.Settings(language=language))] if update else []
+    )
+
+    payload = await _request_payload(monkeypatch, service_cls, settings, frames)
 
     assert payload.get("language") == expected
     assert "locale" not in payload
@@ -94,41 +227,34 @@ async def test_requests_send_the_mapped_language(service_cls, model, language, e
 @pytest.mark.asyncio
 @pytest.mark.parametrize("service_cls", [CartesiaTTSService, CartesiaHttpTTSService])
 @pytest.mark.parametrize("accent, expected", [("british", "british"), (None, None)])
-async def test_requests_send_the_accent_only_when_set(service_cls, accent, expected):
-    service = service_cls(
-        api_key="test",
-        settings=service_cls.Settings(voice="voice", accent=accent),
-    )
-    if service_cls is CartesiaTTSService:
-        payload = json.loads(service._build_msg(text="Hello", context_id="ctx"))
-    else:
-        response = MagicMock(status=200, read=AsyncMock(return_value=b"\x00\x00"))
-        service._session = MagicMock()
-        service._session.post.return_value.__aenter__.return_value = response
-        _ = [frame async for frame in service.run_tts("Hello", "ctx")]
-        payload = service._session.post.call_args.kwargs["json"]
+async def test_requests_send_the_accent_only_when_set(monkeypatch, service_cls, accent, expected):
+    settings = service_cls.Settings(voice="voice", accent=accent)
 
-    assert payload.get("accent") == expected
+    payload = await _request_payload(monkeypatch, service_cls, settings)
+
+    assert payload.get("accent", "unset") == (expected or "unset")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("service_cls", [CartesiaTTSService, CartesiaHttpTTSService])
 @pytest.mark.parametrize("normalization, expected", [("off", "off"), (None, None)])
-async def test_requests_send_the_normalization_only_when_set(service_cls, normalization, expected):
-    service = service_cls(
-        api_key="test",
-        settings=service_cls.Settings(voice="voice", normalization=normalization),
-    )
-    if service_cls is CartesiaTTSService:
-        payload = json.loads(service._build_msg(text="Hello", context_id="ctx"))
-    else:
-        response = MagicMock(status=200, read=AsyncMock(return_value=b"\x00\x00"))
-        service._session = MagicMock()
-        service._session.post.return_value.__aenter__.return_value = response
-        _ = [frame async for frame in service.run_tts("Hello", "ctx")]
-        payload = service._session.post.call_args.kwargs["json"]
+async def test_requests_send_the_normalization_only_when_set(
+    monkeypatch, service_cls, normalization, expected
+):
+    settings = service_cls.Settings(voice="voice", normalization=normalization)
 
-    assert payload.get("normalization") == expected
+    payload = await _request_payload(monkeypatch, service_cls, settings)
+
+    assert payload.get("normalization", "unset") == (expected or "unset")
+
+
+def _token_service(**settings) -> CartesiaTTSService:
+    return CartesiaTTSService(
+        api_key="test",
+        sample_rate=24000,
+        text_aggregation_mode=TextAggregationMode.TOKEN,
+        settings=CartesiaTTSService.Settings(model="sonic-3.6", voice="voice", **settings),
+    )
 
 
 @pytest.mark.asyncio
@@ -141,172 +267,259 @@ async def test_requests_send_the_normalization_only_when_set(service_cls, normal
         ("en-US", {"language": "en-US"}, "en-US", False),
     ],
 )
-async def test_locale_update_rotates_context(language, delta, expected, rotated):
-    service = CartesiaTTSService(
-        api_key="test",
-        settings=CartesiaTTSService.Settings(model="sonic-3.6", voice="voice", language=language),
+async def test_locale_update_rotates_context(monkeypatch, language, delta, expected, rotated):
+    server = FakeCartesia(monkeypatch)
+
+    await _run(
+        _token_service(language=language),
+        [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello"),
+            TTSUpdateSettingsFrame(delta=CartesiaTTSService.Settings(**delta)),
+            LLMTextFrame(" there"),
+            LLMFullResponseEndFrame(),
+            SleepFrame(sleep=0.1),
+        ],
     )
-    service._turn_context_id = "old"
-    service.flush_audio = AsyncMock()
-    service.audio_context_available = lambda context_id: True
 
-    await service._update_settings(service.Settings(**delta))
-
-    assert (service._turn_context_id != "old") is rotated
-    if rotated:
-        service.flush_audio.assert_awaited_once_with(context_id="old")
-    else:
-        service.flush_audio.assert_not_awaited()
-    payload = json.loads(service._build_msg(text="Hello", context_id=service._turn_context_id))
-    assert payload["language"] == expected
+    before, after = server.transcripts
+    assert (after["context_id"] != before["context_id"]) is rotated
+    # The old context is flushed when the change rotates it, otherwise at the end.
+    assert server.flushed_context_ids[0] == before["context_id"]
+    assert len(server.flushed_context_ids) == (2 if rotated else 1)
+    assert after["language"] == expected
 
 
-def _process_word_timestamps(
-    words: list[str], starts: list[float], language: str
-) -> list[tuple[str, float]]:
-    return _service(language)._normalize_word_timestamps(words, starts)
+@pytest.mark.asyncio
+async def test_voice_change_finalizes_and_rescues_prefix(monkeypatch):
+    """A mid-reply voice/model/language change re-mints the turn context. The old
+    context's still-pending sentence must be finalized first, or the already-heard
+    prefix's word-timestamps land on no slot and drop out of the transcript.
+    """
+    # The word timestamp for the prefix arrives on the old context once it's flushed.
+    server = FakeCartesia(monkeypatch, flushes=[[_timestamps(["Hi"])]])
+
+    down, _ = await _run(
+        _token_service(language=Language.EN),
+        [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hi"),
+            LLMTextFrame(" there"),
+            TTSUpdateSettingsFrame(delta=CartesiaTTSService.Settings(voice="voiceB")),
+            SleepFrame(sleep=0.2),
+            LLMFullResponseEndFrame(),
+        ],
+    )
+
+    old_context_id = server.transcripts[0]["context_id"]
+    assert server.flushed_context_ids[0] == old_context_id
+    assert any(type(f) is AggregatedTextFrame and f.text == "Hi there" for f in down)
+    words = [f for f in down if isinstance(f, TTSTextFrame)]
+    assert [(f.text, f.context_id) for f in words][:1] == [("Hi", old_context_id)]
+    progress = [f for f in down if isinstance(f, AggregatedTextProgressFrame)]
+    assert [f.accumulated_text for f in progress][:1] == ["Hi"]
 
 
-def test_word_timestamps_keep_their_ends():
-    """Word ends Cartesia reports go along with their words, tags stripped."""
-    service = _service("en")
-    assert service._normalize_word_timestamps(
-        ["Hello", '<break time="1s"/>', "world"], [0.0, 0.4, 1.4], [0.4, 1.4, 1.8]
-    ) == [("Hello", 0.0, 0.4), ("world", 1.4, 1.8)]
-    assert service._normalize_word_timestamps(["Hello"], [0.0]) == [("Hello", 0.0)]
+@pytest.mark.asyncio
+async def test_non_remint_change_does_not_finalize(monkeypatch):
+    # A change that does not re-mint the context (e.g. pronunciation_dict_id)
+    # must NOT finalize, which would prematurely promote and mis-segment the
+    # ongoing reply.
+    server = FakeCartesia(monkeypatch)
+
+    down, _ = await _run(
+        _token_service(language=Language.EN),
+        [
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hi"),
+            LLMTextFrame(" there"),
+            TTSUpdateSettingsFrame(
+                delta=CartesiaTTSService.Settings(pronunciation_dict_id="dict-1")
+            ),
+            LLMTextFrame(" friend."),
+            LLMFullResponseEndFrame(),
+            SleepFrame(sleep=0.1),
+        ],
+    )
+
+    context_ids = {r["context_id"] for r in server.transcripts}
+    assert len(context_ids) == 1
+    assert server.flushed_context_ids == list(context_ids)
+    assert server.transcripts[-1]["pronunciation_dict_id"] == "dict-1"
+    sentences = [f.text for f in down if type(f) is AggregatedTextFrame]
+    assert sentences == ["Hi there friend."]
 
 
-def _concatenate_processed_timestamps(
-    timestamp_groups: list[tuple[list[str], list[float]]], language: str
-) -> str:
-    service = _service(language)
-    text_parts = []
-    for words, starts in timestamp_groups:
-        processed_timestamps = service._normalize_word_timestamps(words, starts)
-        includes_inter_frame_spaces = service._word_timestamps_include_inter_frame_spaces()
-        text_parts.extend(
-            TextPartForConcatenation(
-                word,
-                includes_inter_part_spaces=includes_inter_frame_spaces,
-            )
-            for word, _timestamp in processed_timestamps
-        )
-    return concatenate_aggregated_text(text_parts)
-
-
-def test_cartesia_chinese_word_timestamps_keep_one_entry_per_character():
-    assert _process_word_timestamps(
-        words=["你", "好", "。"],
-        starts=[0.0, 0.1, 0.2],
-        language="zh",
-    ) == [("你", 0.0), ("好", 0.1), ("。", 0.2)]
-
-
-def test_cartesia_japanese_word_timestamps_keep_one_entry_per_character():
-    assert _process_word_timestamps(
-        words=["こ", "ん", "に", "ち", "は", "。"],
-        starts=[0.0, 0.1, 0.2, 0.3, 0.4, 0.5],
-        language="ja",
-    ) == [
-        ("こ", 0.0),
-        ("ん", 0.1),
-        ("に", 0.2),
-        ("ち", 0.3),
-        ("は", 0.4),
-        ("。", 0.5),
-    ]
-
-
-def test_cartesia_korean_word_timestamps_preserve_words_and_timestamps():
-    assert _process_word_timestamps(
-        words=["안녕하세요", "반갑습니다"],
-        starts=[0.0, 0.2],
-        language="ko",
-    ) == [("안녕하세요", 0.0), ("반갑습니다", 0.2)]
-
-
-def test_cartesia_korean_word_timestamps_do_not_join_latin_and_hangul():
-    assert _process_word_timestamps(
-        words=["AI", "어시스턴트입니다."],
-        starts=[3.7026982, 4.1999383],
-        language="ko",
-    ) == [("AI", 3.7026982), ("어시스턴트입니다.", 4.1999383)]
-
-
-def test_cartesia_japanese_timestamp_groups_reassemble_without_spaces():
-    assert (
-        _concatenate_processed_timestamps(
+@pytest.mark.asyncio
+async def test_word_timestamps_keep_their_ends(monkeypatch):
+    """Word ends Cartesia reports go along with their words, tags stripped, so the
+    next context's words start where these end."""
+    words = await _spoken_words(
+        monkeypatch,
+        "en",
+        [TTSSpeakFrame("Hello world"), TTSSpeakFrame("Bye")],
+        [
             [
-                (["こ", "ん", "に", "ち", "は", "、", "私"], [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]),
-                (["は", "あ", "な", "た", "の"], [1.0, 1.1, 1.2, 1.3, 1.4]),
+                _timestamps(
+                    ["Hello", '<break time="1s"/>', "world"], [0.0, 0.4, 1.4], [0.4, 1.4, 1.8]
+                )
             ],
-            language="ja",
-        )
-        == "こんにちは、私はあなたの"
+            [_timestamps(["Bye"], [0.0], [0.3])],
+        ],
     )
 
+    assert _texts(words) == ["Hello", "world", "Bye"]
+    assert _start_offsets(words) == pytest.approx([0.0, 1.4, 1.8])
 
-def test_cartesia_chinese_timestamp_groups_reassemble_without_spaces():
-    assert (
-        _concatenate_processed_timestamps(
+
+@pytest.mark.asyncio
+async def test_cartesia_chinese_word_timestamps_keep_one_entry_per_character(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "zh",
+        [TTSSpeakFrame("你好。")],
+        [[_timestamps(["你", "好", "。"], [0.0, 0.1, 0.2])]],
+    )
+
+    # The final mark goes with the character before it.
+    assert _texts(words) == ["你", "好。"]
+    assert _start_offsets(words) == pytest.approx([0.0, 0.1])
+
+
+@pytest.mark.asyncio
+async def test_cartesia_japanese_word_timestamps_keep_one_entry_per_character(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "ja",
+        [TTSSpeakFrame("こんにちは。")],
+        [[_timestamps(["こ", "ん", "に", "ち", "は", "。"], [0.0, 0.1, 0.2, 0.3, 0.4, 0.5])]],
+    )
+
+    assert _texts(words) == ["こ", "ん", "に", "ち", "は。"]
+    assert _start_offsets(words) == pytest.approx([0.0, 0.1, 0.2, 0.3, 0.4])
+
+
+@pytest.mark.asyncio
+async def test_cartesia_korean_word_timestamps_preserve_words_and_timestamps(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "ko",
+        [TTSSpeakFrame("안녕하세요 반갑습니다")],
+        [[_timestamps(["안녕하세요", "반갑습니다"], [0.0, 0.2])]],
+    )
+
+    assert _texts(words) == ["안녕하세요", "반갑습니다"]
+    assert _start_offsets(words) == pytest.approx([0.0, 0.2])
+
+
+@pytest.mark.asyncio
+async def test_cartesia_korean_word_timestamps_do_not_join_latin_and_hangul(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "ko",
+        [TTSSpeakFrame("AI 어시스턴트입니다.")],
+        [[_timestamps(["AI", "어시스턴트입니다."], [3.7026982, 4.1999383])]],
+    )
+
+    assert _texts(words) == ["AI", "어시스턴트입니다."]
+    assert _start_offsets(words) == pytest.approx([0.0, 4.1999383 - 3.7026982])
+
+
+@pytest.mark.asyncio
+async def test_cartesia_japanese_timestamp_groups_reassemble_without_spaces(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "ja",
+        [TTSSpeakFrame("こんにちは、私はあなたの")],
+        [
             [
-                (["你", "好", "，", "我", "是"], [0.1, 0.2, 0.3, 0.4, 0.5]),
-                (["你", "的", "智", "能"], [1.0, 1.1, 1.2, 1.3]),
-            ],
-            language="zh",
-        )
-        == "你好，我是你的智能"
+                _timestamps(["こ", "ん", "に", "ち", "は", "、", "私"]),
+                _timestamps(["は", "あ", "な", "た", "の"]),
+            ]
+        ],
     )
 
+    assert _context_text(words) == "こんにちは、私はあなたの"
 
-def test_cartesia_korean_timestamp_groups_reassemble_with_spaces():
-    assert (
-        _concatenate_processed_timestamps(
+
+@pytest.mark.asyncio
+async def test_cartesia_chinese_timestamp_groups_reassemble_without_spaces(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "zh",
+        [TTSSpeakFrame("你好，我是你的智能")],
+        [[_timestamps(["你", "好", "，", "我", "是"]), _timestamps(["你", "的", "智", "能"])]],
+    )
+
+    assert _context_text(words) == "你好，我是你的智能"
+
+
+@pytest.mark.asyncio
+async def test_cartesia_korean_timestamp_groups_reassemble_with_spaces(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "ko",
+        [TTSSpeakFrame("저는 여러분의 AI 어시스턴트입니다.")],
+        [
             [
-                (["저는"], [1.6]),
-                (["여러분의"], [1.8]),
-                (["AI", "어시스턴트입니다."], [3.7, 4.2]),
-            ],
-            language="ko",
-        )
-        == "저는 여러분의 AI 어시스턴트입니다."
+                _timestamps(["저는"]),
+                _timestamps(["여러분의"]),
+                _timestamps(["AI", "어시스턴트입니다."]),
+            ]
+        ],
     )
 
-
-def test_cartesia_spell_tag_keeps_its_word_attached_to_following_punctuation():
-    assert _process_word_timestamps(
-        words=["<spell>1234</spell>."],
-        starts=[0.0],
-        language="en",
-    ) == [("1234.", 0.0)]
+    assert _context_text(words) == "저는 여러분의 AI 어시스턴트입니다."
 
 
-def test_cartesia_tag_between_two_words_keeps_them_separated():
-    assert _process_word_timestamps(
-        words=["to<spell>1234</spell>"],
-        starts=[0.0],
-        language="en",
-    ) == [("to 1234", 0.0)]
-
-
-def test_cartesia_tag_only_token_is_dropped():
-    assert (
-        _process_word_timestamps(
-            words=['<break time="80ms"/>'],
-            starts=[0.0],
-            language="en",
-        )
-        == []
+@pytest.mark.asyncio
+async def test_cartesia_spell_tag_keeps_its_word_attached_to_following_punctuation(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "en",
+        [TTSSpeakFrame("Call <spell>1234</spell>.")],
+        [[_timestamps(["Call", "<spell>1234</spell>."])]],
     )
 
+    assert _texts(words) == ["Call", "1234."]
 
-def test_cartesia_laughter_token_is_kept():
+
+@pytest.mark.asyncio
+async def test_cartesia_tag_between_two_words_keeps_them_separated(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "en",
+        [TTSSpeakFrame("Dial to <spell>1234</spell>")],
+        [[_timestamps(["Dial", "to<spell>1234</spell>"])]],
+    )
+
+    assert _texts(words) == ["Dial", "to 1234"]
+
+
+@pytest.mark.asyncio
+async def test_cartesia_tag_only_token_is_dropped(monkeypatch):
+    words = await _spoken_words(
+        monkeypatch,
+        "en",
+        [TTSSpeakFrame("Hi there")],
+        [[_timestamps(["Hi", "there", '<break time="80ms"/>'], [0.0, 0.2, 0.3])]],
+    )
+
+    assert _texts(words) == ["Hi", "there"]
+
+
+@pytest.mark.asyncio
+async def test_cartesia_laughter_token_is_kept(monkeypatch):
     """It marks when the laughter sound is performed."""
-    assert _process_word_timestamps(
-        words=["ancient.", "[laughter]", "Let"],
-        starts=[0.0, 0.5, 1.0],
-        language="en",
-    ) == [("ancient.", 0.0), ("[laughter]", 0.5), ("Let", 1.0)]
+    words = await _spoken_words(
+        monkeypatch,
+        "en",
+        [TTSSpeakFrame("ancient. [laughter] Let")],
+        [[_timestamps(["ancient.", "[laughter]", "Let"], [0.0, 0.5, 1.0])]],
+    )
+
+    assert _texts(words) == ["ancient.", "[laughter]", "Let"]
+    assert _start_offsets(words) == pytest.approx([0.0, 0.5, 1.0])
 
 
 class TestCartesiaExpressionAdapter:
@@ -350,277 +563,172 @@ class TestCartesiaExpressionAdapter:
         assert adapter.format_pause(600) == ' <break time="600ms"/> '
 
 
-def test_a_request_in_a_speed_delivery_states_its_speed():
-    assert _generation_config(None, {"speed": 0.7}) == {"speed": 0.7}
-    assert _generation_config(GenerationConfig(volume=1.2), {"speed": 1.3}) == {
-        "volume": 1.2,
-        "speed": 1.3,
-    }
-    # Without a speed delivery, the configured speed is kept.
-    assert _generation_config(GenerationConfig(speed=0.9), {}) == {"speed": 0.9}
-    assert _generation_config(None, {}) is None
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "generation_config, text, expected",
+    [
+        (None, "<<slow>> Hello.", {"speed": 0.7}),
+        (GenerationConfig(volume=1.2), "<<fast>> Hello.", {"volume": 1.2, "speed": 1.3}),
+        # Without a speed delivery, the configured speed is kept.
+        (GenerationConfig(speed=0.9), "Hello.", {"speed": 0.9}),
+        (None, "Hello.", None),
+    ],
+)
+async def test_a_request_in_a_speed_delivery_states_its_speed(
+    monkeypatch, generation_config, text, expected
+):
+    server = FakeCartesia(monkeypatch)
+    service = CartesiaTTSService(
+        api_key="test",
+        sample_rate=24000,
+        settings=CartesiaTTSService.Settings(voice="voice", generation_config=generation_config),
+    )
+
+    await _run(
+        service,
+        [*_reply(text), SleepFrame(sleep=0.1)],
+        pipeline_params=PipelineParams(enable_expressive_conversation=True),
+    )
+
+    [request] = server.transcripts
+    assert request.get("generation_config") == expected
 
 
-def test_cartesia_spell_token_matches_the_text_sent_for_synthesis():
+@pytest.mark.asyncio
+async def test_cartesia_spell_token_matches_the_text_sent_for_synthesis(monkeypatch):
     """Every normalized token has to be recognised by the word tracker.
 
     A token the tracker cannot place force-completes the slot, which emits all the
-    text left unspoken — synthesis tags included — as one TTSTextFrame, ending the
+    text left unspoken, synthesis tags included, as one TTSTextFrame, ending the
     turn's word-level tracking.
     """
     text = "Hello, I love to <spell>1234</spell>."
-    tracker = WordCompletionTracker(text, llm_text=text, user_facing_text=text)
 
-    for word, _ in _process_word_timestamps(
-        words=["Hello,", "I", "love", "to", "<spell>1234</spell>."],
-        starts=[0.0, 0.1, 0.2, 0.3, 0.4],
-        language="en",
-    ):
-        assert tracker.word_belongs_here(word), f"{word!r} was not recognised"
-        tracker.add_word_and_check_complete(word)
+    words = await _spoken_words(
+        monkeypatch,
+        "en",
+        [TTSSpeakFrame(text)],
+        [[_timestamps(["Hello,", "I", "love", "to", "<spell>1234</spell>."])]],
+    )
 
-    assert tracker.is_complete
-    assert tracker.get_accumulated_user_facing_text() == text
+    assert _texts(words) == ["Hello,", "I", "love", "to", "1234."]
 
 
-class TestCartesiaUpdateSettingsFinalizesOldContext(unittest.IsolatedAsyncioTestCase):
-    """A mid-reply voice/model/language change re-mints the turn context. The old
-    context's still-pending sentence must be finalized first, or the already-heard
-    prefix's word-timestamps land on no slot and drop out of the transcript.
-    """
-
-    async def _service_with_pending_prefix(self, old_ctx: str):
-        service = CartesiaTTSService.__new__(CartesiaTTSService)
-        service._name = "CartesiaTTSService#0"
-        service._settings = CartesiaTTSService.Settings(
-            model="sonic-3.5",
-            voice="voiceA",
-            language=Language.EN,
-            generation_config=None,
-            pronunciation_dict_id=None,
-        )
-        # Applying a settings delta reports the service usable again.
-        service._is_usable = True
-        service._expression_formatter = None
-        # Real streaming sequencer with a mid-sentence prefix pending on the turn ctx.
-        seq = AggregatedFrameSequencer(name=service._name, streaming=True)
-        service._aggregated_frame_sequencer = seq
-        service._turn_context_id = old_ctx
-        for token in ("Hi", " there"):
-            frame = AggregatedTextFrame(token, TextType.SENTENCE, raw_text=token)
-            await seq.register_spoken(frame, old_ctx, token, append_to_context=True)
-        assert seq._slots == []  # nothing promoted — sentence has no boundary yet
-
-        # Stub I/O so _update_settings exercises the finalize/flush/re-mint logic
-        # without a websocket. Capture frames the finalize pushes.
-        pushed: list = []
-
-        async def fake_push(frames, context_id):
-            pushed.extend(frames)
-
-        async def fake_flush(context_id=None):
-            service._flushed = context_id
-
-        service._flushed = None
-        service._push_sequencer_frames = fake_push
-        service.flush_audio = fake_flush
-        service.audio_context_available = lambda context_id: True
-        service.create_context_id = lambda: "ctx-new"
-        return service, seq, pushed
-
-    async def test_voice_change_finalizes_and_rescues_prefix(self):
-        old_ctx = "ctx-old"
-        service, seq, pushed = await self._service_with_pending_prefix(old_ctx)
-
-        await service._update_settings(CartesiaTTSService.Settings(voice="voiceB"))
-
-        # The old context's pending sentence was force-promoted into a real slot.
-        self.assertEqual([s.frame.text for s in seq._slots], ["Hi there"])
-        self.assertEqual(seq._slots[0].context_id, old_ctx)
-        # The finalize pushed the promoted sentence anchor downstream.
-        self.assertTrue(
-            any(isinstance(f, AggregatedTextFrame) and f.text == "Hi there" for f in pushed)
-        )
-        # The context was flushed and the turn context re-minted afterwards.
-        self.assertEqual(service._flushed, old_ctx)
-        self.assertEqual(service._turn_context_id, "ctx-new")
-
-        # A word-timestamp for the flushed prefix (arriving on the OLD context during
-        # playout) still finds the promoted slot and emits a progress frame.
-        result = seq.process_word("Hi", pts=10, context_id=old_ctx)
-        self.assertTrue(any(isinstance(f, TTSTextFrame) and f.text == "Hi" for f in result))
-        progress = [f for f in result if isinstance(f, AggregatedTextProgressFrame)]
-        self.assertEqual(len(progress), 1)
-        self.assertEqual(progress[0].accumulated_text, "Hi")
-
-    async def test_non_remint_change_does_not_finalize(self):
-        # A change that does not re-mint the context (e.g. pronunciation_dict_id)
-        # must NOT finalize — that would prematurely promote and mis-segment the
-        # ongoing reply.
-        old_ctx = "ctx-old"
-        service, seq, pushed = await self._service_with_pending_prefix(old_ctx)
-
-        await service._update_settings(CartesiaTTSService.Settings(pronunciation_dict_id="dict-1"))
-
-        self.assertEqual(seq._slots, [])  # still pending, not promoted
-        self.assertEqual(pushed, [])
-        self.assertIsNone(service._flushed)
-        self.assertEqual(service._turn_context_id, old_ctx)
-
-
-class TestCartesiaCJKPunctuationTokens(unittest.IsolatedAsyncioTestCase):
+@pytest.mark.asyncio
+async def test_cjk_marks_attach_to_the_preceding_character(monkeypatch):
     """Cartesia reports a Japanese sentence's final mark as its own token. Each mark
     must reach the conversation context exactly once, whether it arrives with the
     character before it or opens the next timestamps message.
     """
+    words = await _spoken_words(
+        monkeypatch,
+        "ja",
+        [TTSSpeakFrame("です。歯科")],
+        [[_timestamps(["で", "す", "。"]), _timestamps(["歯", "科"])]],
+    )
 
-    async def _queued_words(self, batches: list[list[str]]) -> list[WordTimestamp]:
-        service = _service("ja")
-        queued: list[WordTimestamp] = []
+    assert _texts(words) == ["で", "す。", "歯", "科"]
+    assert all(f.includes_inter_frame_spaces for f in words)
 
-        async def messages():
-            for words in batches:
-                yield json.dumps(
-                    {
-                        "type": "timestamps",
-                        "context_id": "ctx1",
-                        "word_timestamps": {"words": words, "start": [0.0] * len(words)},
-                    }
-                )
 
-        async def append(context_id, frame):
-            queued.append(frame)
+@pytest.mark.asyncio
+async def test_cjk_context_matches_llm_text(monkeypatch):
+    sentences = ["です。", "歯科ですか？"]
 
-        service._websocket = messages()
-        service.audio_context_available = lambda context_id: True
-        service.append_to_audio_context = append
-        await service._process_messages()
-        return queued
-
-    async def test_marks_attach_to_the_preceding_character(self):
-        queued = await self._queued_words([["で", "す", "。"], ["歯", "科"]])
-        self.assertEqual([w.word for w in queued], ["で", "す。", "歯", "科"])
-        self.assertTrue(all(w.includes_inter_frame_spaces for w in queued))
-
-    async def test_context_matches_llm_text(self):
-        sentences = ["です。", "歯科ですか？"]
-        queued = await self._queued_words(
-            [["で", "す", "。"], ["歯", "科"], ["で", "す"], ["か"], ["？"]]
-        )
-
-        seq = AggregatedFrameSequencer()
-        for sentence in sentences:
-            frame = AggregatedTextFrame(sentence, TextType.SENTENCE, raw_text=sentence)
-            await seq.register_spoken(
-                frame, "ctx1", sentence, append_to_context=True, includes_inter_frame_spaces=True
-            )
-        frames = []
-        for i, w in enumerate(queued):
-            frames.extend(
-                seq.process_word(w.word, (i + 1) * 10, w.context_id, w.includes_inter_frame_spaces)
-            )
-
-        context_text = concatenate_aggregated_text(
+    words = await _spoken_words(
+        monkeypatch,
+        "ja",
+        _reply(*sentences),
+        [
             [
-                TextPartForConcatenation(
-                    f.raw_text or f.text, includes_inter_part_spaces=f.includes_inter_frame_spaces
-                )
-                for f in frames
-                if isinstance(f, TTSTextFrame) and f.append_to_context
+                _timestamps(["で", "す", "。"]),
+                _timestamps(["歯", "科"]),
+                _timestamps(["で", "す"]),
+                _timestamps(["か"]),
+                _timestamps(["？"]),
             ]
-        )
-        self.assertEqual(context_text, "".join(sentences))
+        ],
+    )
+
+    assert _context_text(words) == "".join(sentences)
 
 
-class TestCartesiaThaiTimestamps(unittest.IsolatedAsyncioTestCase):
+@pytest.mark.asyncio
+async def test_thai_marks_attach_to_the_preceding_character(monkeypatch):
     """Cartesia reports Thai one character at a time, one message per word.
 
     Each vowel or tone mark and each punctuation mark is a token of its own, and
     the spaces between phrases are never reported. The batches below are
     Cartesia's output for these sentences.
     """
+    words = await _spoken_words(
+        monkeypatch,
+        "th-TH",
+        [TTSSpeakFrame("สวัสดีค่ะ!")],
+        [[_timestamps(["ส", "ว", "ั", "ส", "ด", "ี"]), _timestamps(["ค", "่", "ะ", "!"])]],
+    )
 
-    async def _queued_words(self, batches: list[list[str]]) -> list[WordTimestamp]:
-        service = _service("th-TH")
-        queued: list[WordTimestamp] = []
+    assert _texts(words) == ["ส", "วั", "ส", "ดี", "ค่", "ะ!"]
+    assert all(f.includes_inter_frame_spaces for f in words)
 
-        async def messages():
-            for words in batches:
-                yield json.dumps(
-                    {
-                        "type": "timestamps",
-                        "context_id": "ctx1",
-                        "word_timestamps": {"words": words, "start": [0.0] * len(words)},
-                    }
-                )
 
-        async def append(context_id, frame):
-            queued.append(frame)
+@pytest.mark.asyncio
+async def test_thai_spaces_between_phrases_reach_the_transcript(monkeypatch):
+    sentence = "สวัสดีค่ะ คุณต้องการความช่วยเหลืออะไรคะ"
 
-        service._websocket = messages()
-        service.audio_context_available = lambda context_id: True
-        service.append_to_audio_context = append
-        await service._process_messages()
-        return queued
-
-    async def _spoken(self, sentence: str, batches: list[list[str]]) -> list[TTSTextFrame]:
-        queued = await self._queued_words(batches)
-        seq = AggregatedFrameSequencer()
-        frame = AggregatedTextFrame(sentence, TextType.SENTENCE, raw_text=sentence)
-        await seq.register_spoken(frame, "ctx1", sentence, append_to_context=True)
-        frames = []
-        for i, w in enumerate(queued):
-            frames.extend(
-                seq.process_word(w.word, (i + 1) * 10, w.context_id, w.includes_inter_frame_spaces)
-            )
-        return [f for f in frames if isinstance(f, TTSTextFrame)]
-
-    def _context_text(self, frames: list[TTSTextFrame]) -> str:
-        return concatenate_aggregated_text(
+    words = await _spoken_words(
+        monkeypatch,
+        "th-TH",
+        [TTSSpeakFrame(sentence)],
+        [
             [
-                TextPartForConcatenation(
-                    f.raw_text or f.text, includes_inter_part_spaces=f.includes_inter_frame_spaces
-                )
-                for f in frames
-                if f.append_to_context
+                _timestamps(["ส", "ว", "ั", "ส", "ด", "ี"]),
+                _timestamps(["ค", "่", "ะ"]),
+                _timestamps(["ค", "ุ", "ณ"]),
+                _timestamps(["ต", "้", "อ", "ง", "ก", "า", "ร"]),
+                _timestamps(["ค", "ว", "า", "ม", "ช", "่", "ว", "ย", "เ", "ห", "ล", "ื", "อ"]),
+                _timestamps(["อ", "ะ", "ไ", "ร"]),
+                _timestamps(["ค", "ะ"]),
             ]
-        )
+        ],
+    )
 
-    async def test_marks_attach_to_the_preceding_character(self):
-        queued = await self._queued_words([["ส", "ว", "ั", "ส", "ด", "ี"], ["ค", "่", "ะ", "!"]])
-        self.assertEqual([w.word for w in queued], ["ส", "วั", "ส", "ดี", "ค่", "ะ!"])
-        self.assertTrue(all(w.includes_inter_frame_spaces for w in queued))
+    assert _context_text(words) == sentence
+    assert "".join(f.text for f in words) == sentence
 
-    async def test_spaces_between_phrases_reach_the_transcript(self):
-        sentence = "สวัสดีค่ะ คุณต้องการความช่วยเหลืออะไรคะ"
-        frames = await self._spoken(
-            sentence,
+
+@pytest.mark.asyncio
+async def test_thai_numbers_and_latin_letters_keep_their_spaces(monkeypatch):
+    sentence = "ราคา 500 บาท VAT"
+
+    words = await _spoken_words(
+        monkeypatch,
+        "th-TH",
+        [TTSSpeakFrame(sentence)],
+        [
             [
-                ["ส", "ว", "ั", "ส", "ด", "ี"],
-                ["ค", "่", "ะ"],
-                ["ค", "ุ", "ณ"],
-                ["ต", "้", "อ", "ง", "ก", "า", "ร"],
-                ["ค", "ว", "า", "ม", "ช", "่", "ว", "ย", "เ", "ห", "ล", "ื", "อ"],
-                ["อ", "ะ", "ไ", "ร"],
-                ["ค", "ะ"],
-            ],
-        )
-        self.assertEqual(self._context_text(frames), sentence)
-        self.assertEqual("".join(f.text for f in frames), sentence)
+                _timestamps(["ร", "า", "ค", "า"]),
+                _timestamps(["500"]),
+                _timestamps(["บ", "า", "ท"]),
+                _timestamps(["V", "A", "T"]),
+            ]
+        ],
+    )
 
-    async def test_numbers_and_latin_letters_keep_their_spaces(self):
-        sentence = "ราคา 500 บาท VAT"
-        frames = await self._spoken(
-            sentence, [["ร", "า", "ค", "า"], ["500"], ["บ", "า", "ท"], ["V", "A", "T"]]
-        )
-        self.assertEqual(self._context_text(frames), sentence)
-        self.assertEqual("".join(f.text for f in frames), sentence)
+    assert _context_text(words) == sentence
+    assert "".join(f.text for f in words) == sentence
 
 
-def test_spell_tag_aggregator_keeps_the_settings_language():
+@pytest.mark.asyncio
+async def test_spell_tag_aggregator_keeps_the_settings_language(monkeypatch):
+    # French doesn't end a sentence at the abbreviation "env.", English does.
+    server = FakeCartesia(monkeypatch)
     service = CartesiaTTSService(
         api_key="test-api-key",
+        sample_rate=24000,
         settings=CartesiaTTSService.Settings(voice="voice", language=Language.FR),
     )
 
-    assert service._text_aggregator.language == "fr"
+    await _run(service, [*_reply("C'est env. 5 km. "), SleepFrame(sleep=0.1)])
+
+    assert [r["transcript"].strip() for r in server.transcripts] == ["C'est env. 5 km."]

@@ -29,7 +29,7 @@ from typing import Literal
 
 DEFAULT_SYSTEM_INSTRUCTION = "You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Respond to what the user said in a creative, helpful, and brief way."
 
-from ._configs import SERVICE_CONFIGS
+from ._configs import SERVICE_CONFIGS, SETTING_DEFAULTS
 from ._imports import BASE_IMPORTS, FEATURE_IMPORTS, IMPORTS
 
 # Type aliases for service categorization
@@ -57,10 +57,11 @@ class ServiceDefinition:
         manual_config: If True, config must be manually written (not auto-generated)
         recommended: If True, this service is marked as recommended in prompts
         additional_imports: List of full import statements that can't be auto-discovered
-        param_defaults: Default values for settings params. When set, the config generator
-            produces os.getenv("ENV_VAR", "default") instead of os.getenv("ENV_VAR").
-            Use this for params where the quickstart should work without the user
-            setting the env var (e.g., model or voice defaults).
+        param_defaults: Model or voice defaults the config generator can't read from the
+            service's source, e.g. a voice picked by model or a service with no
+            default voice. The generator reads every other model and voice default
+            from the source, and a generated bot falls back to it with
+            os.getenv("ENV_VAR") or "default".
         client_package: npm package a generated web client installs to connect over
             this transport (e.g., "@pipecat-ai/daily-transport"), with its version
             range in ``client_package_version``. Only web transports have one.
@@ -108,6 +109,10 @@ EXCLUDED_SERVICES: dict[str, str] = {
         "Hears the user but replies with text, so it needs a TTS service and no STT; "
         "neither the cascade nor the realtime bot template fits that."
     ),
+    "GradiumMultiSpeakerTTSService": (
+        "Voices several characters from one LLM response, which needs a prompt "
+        "written for them; the bot templates write a single-voice assistant."
+    ),
 }
 
 
@@ -122,9 +127,10 @@ FEATURE_DEFINITIONS: dict[str, list[str]] = {
         "aiofiles",
     ],
     "transcription": ["AssistantTurnStoppedMessage", "UserTurnStoppedMessage"],
-    "vad": ["SileroVADAnalyzer"],
-    "pipeline": ["Pipeline", "WorkerRunner", "PipelineParams", "PipelineWorker"],
-    "context": ["LLMContext", "LLMContextAggregatorPair", "LLMUserAggregatorParams"],
+    "pipeline": ["Pipeline", "WorkerRunner", "PipelineWorker"],
+    # Only the cascade telephony pipeline sets non-default pipeline parameters.
+    "pipeline_params": ["PipelineParams"],
+    "context": ["LLMContext", "LLMContextAggregatorPair"],
     "runner": [
         "load_dotenv",
         "RunnerArguments",
@@ -137,9 +143,6 @@ FEATURE_DEFINITIONS: dict[str, list[str]] = {
     # Imported on the standard (non-PSTN/SIP) transport path: the collapsed bot()
     # calls create_transport. Dial-out and SIP construct their transports by hand.
     "create_transport": ["create_transport"],
-    # The "eval" transport entry (pc create --eval) needs EvalTransportParams so
-    # `pipecat eval` can drive the generated bot for behavioral evals.
-    "eval": ["EvalTransportParams"],
     # Video input on a Daily or SmallWebRTC transport captures its sources from
     # video_in_sources.
     "video_in_sources": ["VideoInSourceParams"],
@@ -161,6 +164,7 @@ class ServiceRegistry:
 
     # Service configs from separate module for better maintainability
     SERVICE_CONFIGS = SERVICE_CONFIGS
+    SETTING_DEFAULTS = SETTING_DEFAULTS
 
     # Auto-generated imports from separate module (DO NOT EDIT - regenerate with update_imports.py)
     IMPORTS = IMPORTS
@@ -176,36 +180,37 @@ class ServiceRegistry:
             value="daily",
             label="Daily (WebRTC)",
             package="pipecat-ai[daily]",
-            # Bots build transports via create_transport(); only the params are needed.
-            class_name=["DailyParams"],
+            # Bots build transports with create_transport(), which needs no transport
+            # imports; only the hand-built Daily flows import Daily classes.
             client_package="@pipecat-ai/daily-transport",
-            client_package_version="^1.6.9",
+            client_package_version="^1.9.0",
         ),
         ServiceDefinition(
             value="livekit",
             label="LiveKit (WebRTC)",
             package="pipecat-ai[livekit]",
-            class_name=["LiveKitParams"],
             client_package="@pipecat-ai/livekit-transport",
-            client_package_version="^1.0.0",
+            client_package_version="^1.2.1",
         ),
         ServiceDefinition(
             value="smallwebrtc",
             label="SmallWebRTC",
             package="pipecat-ai[webrtc]",
-            class_name=["TransportParams"],
             client_package="@pipecat-ai/small-webrtc-transport",
-            client_package_version="^1.10.8",
+            client_package_version="^1.12.1",
         ),
         ServiceDefinition(
             value="websocket",
             label="WebSocket",
             package="pipecat-ai[websocket]",
-            class_name=["FastAPIWebsocketParams", "ProtobufFrameSerializer"],
             client_package="@pipecat-ai/websocket-transport",
-            client_package_version="^1.7.2",
+            client_package_version="^1.9.1",
         ),
     ]
+
+    # Web transports that carry video. Video input, video output and avatar
+    # services are offered only when one of these is the main transport.
+    VIDEO_TRANSPORTS: frozenset[str] = frozenset({"daily", "livekit", "smallwebrtc"})
 
     # Telephony Transports
     TELEPHONY_TRANSPORTS: list[ServiceDefinition] = [
@@ -213,30 +218,24 @@ class ServiceRegistry:
             value="twilio",
             label="Twilio",
             package="pipecat-ai[websocket]",
-            # create_transport sets the serializer; only params are needed. aiohttp and
-            # BaseModel are kept for the get_call_info() / CallInfo personalization helper.
-            class_name=["FastAPIWebsocketParams"],
+            # aiohttp and BaseModel are for the get_call_info() / CallInfo
+            # personalization helper.
             additional_imports=["import aiohttp", "from pydantic import BaseModel"],
         ),
         ServiceDefinition(
-            value="twilio_daily_sip_dialin",
-            label="Twilio + Daily SIP (Dial-in)",
-            package="pipecat-ai[daily]",
-            class_name=["DailyParams", "DailyTransport"],
-            additional_imports=[
-                "from server_utils import AgentRequest",
-                "from twilio.rest import Client",
-            ],
+            value="telnyx",
+            label="Telnyx",
+            package="pipecat-ai[websocket]",
         ),
         ServiceDefinition(
-            value="twilio_daily_sip_dialout",
-            label="Twilio + Daily SIP (Dial-out)",
-            package="pipecat-ai[daily]",
-            class_name=["DailyParams", "DailyTransport"],
-            additional_imports=[
-                "from server_utils import AgentRequest, DialoutSettings",
-                "from typing import Any",
-            ],
+            value="plivo",
+            label="Plivo",
+            package="pipecat-ai[websocket]",
+        ),
+        ServiceDefinition(
+            value="exotel",
+            label="Exotel",
+            package="pipecat-ai[websocket]",
         ),
         ServiceDefinition(
             value="daily_pstn_dialin",
@@ -246,7 +245,6 @@ class ServiceRegistry:
             # DailyRunnerArguments and create_transport applies the dial-in settings
             # from the request body. DailyDialinRequest is used by the optional dial-in
             # personalization block.
-            class_name=["DailyParams"],
             additional_imports=["from pipecat.runner.types import DailyDialinRequest"],
         ),
         ServiceDefinition(
@@ -260,22 +258,14 @@ class ServiceRegistry:
             ],
         ),
         ServiceDefinition(
-            value="telnyx",
-            label="Telnyx",
-            package="pipecat-ai[websocket]",
-            class_name=["FastAPIWebsocketParams"],
+            value="sip_dialin",
+            label="SIP (Dial-in)",
+            package="pipecat-ai[sip]",
         ),
         ServiceDefinition(
-            value="plivo",
-            label="Plivo",
-            package="pipecat-ai[websocket]",
-            class_name=["FastAPIWebsocketParams"],
-        ),
-        ServiceDefinition(
-            value="exotel",
-            label="Exotel",
-            package="pipecat-ai[websocket]",
-            class_name=["FastAPIWebsocketParams"],
+            value="sip_dialout",
+            label="SIP (Dial-out)",
+            package="pipecat-ai[sip]",
         ),
     ]
 
@@ -398,7 +388,7 @@ class ServiceRegistry:
             package="pipecat-ai[gladia]",
             class_name=["GladiaSTTService"],
             env_prefix="GLADIA",
-            include_params=["api_key", "region"],
+            include_params=["api_key", "url"],
         ),
         ServiceDefinition(
             value="google_stt",
@@ -422,6 +412,14 @@ class ServiceRegistry:
             package="pipecat-ai[groq]",
             class_name=["GroqSTTService"],
             env_prefix="GROQ",
+            include_params=["api_key"],
+        ),
+        ServiceDefinition(
+            value="inworld_stt",
+            label="Inworld",
+            package="pipecat-ai[inworld]",
+            class_name=["InworldSTTService"],
+            env_prefix="INWORLD",
             include_params=["api_key"],
         ),
         ServiceDefinition(
@@ -489,6 +487,14 @@ class ServiceRegistry:
             include_params=["api_key"],
         ),
         ServiceDefinition(
+            value="plivo_stt",
+            label="Plivo",
+            package="pipecat-ai[plivo]",
+            class_name=["PlivoSTTService"],
+            env_prefix="PLIVO",
+            include_params=["auth_id", "auth_token"],
+        ),
+        ServiceDefinition(
             value="sarvam_realtime_stt",
             label="Sarvam Realtime",
             package="pipecat-ai[sarvam]",
@@ -535,7 +541,6 @@ class ServiceRegistry:
             class_name=["MoonshineSTTService"],
             env_prefix="MOONSHINE",
             settings_params=["model"],
-            param_defaults={"model": "small-streaming"},
         ),
         ServiceDefinition(
             value="whisper_stt",
@@ -544,7 +549,6 @@ class ServiceRegistry:
             class_name=["WhisperSTTService"],
             env_prefix="WHISPER",
             settings_params=["model"],
-            param_defaults={"model": "Systran/faster-distil-whisper-medium.en"},
         ),
         ServiceDefinition(
             value="xai_stt",
@@ -618,6 +622,15 @@ class ServiceRegistry:
             package="pipecat-ai[crusoe]",
             class_name=["CrusoeLLMService"],
             env_prefix="CRUSOE",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+        ),
+        ServiceDefinition(
+            value="deepgram_llm",
+            label="Deepgram",
+            package="pipecat-ai[deepgram]",
+            class_name=["DeepgramLLMService"],
+            env_prefix="DEEPGRAM",
             include_params=["api_key"],
             settings_params=["model", "system_instruction"],
         ),
@@ -703,6 +716,16 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
+            value="modal_llm",
+            label="Modal",
+            package="pipecat-ai[modal]",
+            class_name=["ModalLLMService"],
+            env_prefix="MODAL",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+            manual_config=True,
+        ),
+        ServiceDefinition(
             value="nebius_llm",
             label="Nebius",
             package="pipecat-ai[nebius]",
@@ -745,7 +768,6 @@ class ServiceRegistry:
             env_prefix="OPENAI",
             include_params=["api_key"],
             settings_params=["model", "system_instruction"],
-            param_defaults={"model": "gpt-4.1"},
         ),
         ServiceDefinition(
             value="openai_responses_llm",
@@ -755,7 +777,6 @@ class ServiceRegistry:
             env_prefix="OPENAI",
             include_params=["api_key"],
             settings_params=["model", "system_instruction"],
-            param_defaults={"model": "gpt-4.1"},
         ),
         ServiceDefinition(
             value="openrouter_llm",
@@ -774,7 +795,6 @@ class ServiceRegistry:
             env_prefix="PERPLEXITY",
             include_params=["api_key"],
             settings_params=["model", "system_instruction"],
-            param_defaults={"model": "openai/gpt-5.6-luna"},
         ),
         ServiceDefinition(
             value="qwen_llm",
@@ -833,7 +853,7 @@ class ServiceRegistry:
             env_prefix="ASSEMBLYAI",
             include_params=["api_key"],
             settings_params=["voice"],
-            param_defaults={"voice": "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"},
+            param_defaults={"voice": "aai-montgomery"},
         ),
         ServiceDefinition(
             value="asyncai_tts",
@@ -879,7 +899,6 @@ class ServiceRegistry:
             env_prefix="BLAND",
             include_params=["api_key"],
             settings_params=["voice"],
-            param_defaults={"voice": "29158307-9893-4149-8a75-bc9ce313d64e"},
         ),
         ServiceDefinition(
             value="cartesia_tts",
@@ -998,7 +1017,6 @@ class ServiceRegistry:
             env_prefix="HEYGEN",
             include_params=["api_key"],
             settings_params=["voice"],
-            param_defaults={"voice": "83548de556df48ba8c09c42a57c51d85"},
         ),
         ServiceDefinition(
             value="inworld_tts",
@@ -1066,7 +1084,7 @@ class ServiceRegistry:
             value="openai_tts",
             label="OpenAI TTS",
             package="pipecat-ai[openai]",
-            class_name=["OpenAITTSService"],
+            class_name=["OpenAIRealtimeTTSService"],
             env_prefix="OPENAI",
             include_params=["api_key"],
             settings_params=["voice"],
@@ -1087,7 +1105,6 @@ class ServiceRegistry:
             env_prefix="PLIVO",
             include_params=["auth_id", "auth_token"],
             settings_params=["voice"],
-            param_defaults={"voice": "lC7qzMoRE7SSjaNCVeff"},
         ),
         ServiceDefinition(
             value="pockettts_tts",
@@ -1096,7 +1113,6 @@ class ServiceRegistry:
             class_name=["PocketTTSService"],
             env_prefix="POCKET_TTS",
             settings_params=["voice"],
-            param_defaults={"voice": "alba"},
         ),
         ServiceDefinition(
             value="resemble_tts",
@@ -1143,6 +1159,8 @@ class ServiceRegistry:
             env_prefix="SMALLEST",
             include_params=["api_key"],
             settings_params=["voice"],
+            # The service picks its default voice by model.
+            param_defaults={"voice": "meher"},
         ),
         ServiceDefinition(
             value="soniox_tts",
@@ -1220,7 +1238,7 @@ class ServiceRegistry:
             include_params=[],
             manual_config=True,
             additional_imports=[
-                "from pipecat.services.openai.realtime.events import SessionProperties, InputAudioTranscription"
+                "from pipecat.services.openai.realtime.events import SessionProperties, AudioConfiguration, AudioInput, InputAudioTranscription"
             ],
         ),
         ServiceDefinition(
@@ -1263,6 +1281,15 @@ class ServiceRegistry:
             manual_config=True,
         ),
         ServiceDefinition(
+            value="meta_realtime",
+            label="Meta Muse Realtime Voice",
+            package="pipecat-ai[meta]",
+            class_name=["MetaRealtimeLLMService"],
+            env_prefix="META",
+            include_params=["api_key"],
+            manual_config=True,
+        ),
+        ServiceDefinition(
             value="xai_realtime",
             label="Grok Realtime",
             package="pipecat-ai[xai]",
@@ -1270,6 +1297,8 @@ class ServiceRegistry:
             env_prefix="XAI",
             include_params=[],
             manual_config=True,
+            # The default voice lives on SessionProperties, which several services define.
+            param_defaults={"voice": "eve"},
         ),
         ServiceDefinition(
             value="openai_realtime",
@@ -1303,6 +1332,15 @@ class ServiceRegistry:
             package="pipecat-ai[rime]",
             class_name=["RimeRealtimeLLMService"],
             env_prefix="RIME",
+            include_params=[],
+            manual_config=True,
+        ),
+        ServiceDefinition(
+            value="soniox_omnio_realtime",
+            label="Soniox Omnio",
+            package="pipecat-ai[soniox]",
+            class_name=["SonioxOmnioLLMService"],
+            env_prefix="SONIOX",
             include_params=[],
             manual_config=True,
         ),
@@ -1391,9 +1429,22 @@ MANUAL_SERVICE_CONFIGS = {
         "    ),\n"
         ")"
     ),
+    "modal_llm": (
+        "ModalLLMService(\n"
+        '    api_key=os.getenv("MODAL_PROXY_TOKEN"),\n'
+        "    settings=ModalLLMService.Settings(\n"
+        '        model=os.getenv("MODAL_MODEL"),\n'
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
     "azure_realtime": (
         "session_properties = SessionProperties(\n"
-        '    input_audio_transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "    audio=AudioConfiguration(\n"
+        "        input=AudioInput(\n"
+        '            transcription=InputAudioTranscription(model="whisper-1"),\n'
+        "        )\n"
+        "    ),\n"
         ")\n"
         "\n"
         "llm = AzureRealtimeLLMService(\n"
@@ -1451,6 +1502,14 @@ MANUAL_SERVICE_CONFIGS = {
         "    ),\n"
         ")"
     ),
+    "meta_realtime": (
+        "llm = MetaRealtimeLLMService(\n"
+        '    api_key=os.getenv("META_API_KEY"),\n'
+        "    settings=MetaRealtimeLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
     "openai_live_realtime": (
         "llm = OpenAILiveLLMService(\n"
         '    api_key=os.getenv("OPENAI_API_KEY"),\n'
@@ -1463,6 +1522,14 @@ MANUAL_SERVICE_CONFIGS = {
         "# The Rime SDK reads RIME_API_KEY from the environment.\n"
         "llm = RimeRealtimeLLMService(\n"
         "    settings=RimeRealtimeLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "soniox_omnio_realtime": (
+        "llm = SonioxOmnioLLMService(\n"
+        '    api_key=os.getenv("SONIOX_API_KEY"),\n'
+        "    settings=SonioxOmnioLLMService.Settings(\n"
         f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
         "    ),\n"
         ")"
@@ -1495,7 +1562,6 @@ MANUAL_SERVICE_CONFIGS = {
         '            voice=os.getenv("GOOGLE_VOICE_ID"),\n'
         f'            system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
         "        ),\n"
-        "    ),\n"
         ")"
     ),
     "xai_realtime": (

@@ -1,0 +1,1 @@
+- Deepgram Flux language hints now cover all 55 languages `flux-general-multi-v1.5` supports, and `TranscriptionFrame.language` recognizes each of them when Flux detects it. `Language.ZH_CN`, `Language.ZH_HK` and `Language.NL_BE` are sent as `zh-CN`, `zh-HK` and `nl-BE`, and `Language.ZH` as `zh-CN`, instead of the bare `zh` and `nl` codes.

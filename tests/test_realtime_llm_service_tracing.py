@@ -6,13 +6,17 @@
 
 """Service-level tests for ``traced_realtime_llm``.
 
-The real services' handlers are driven with fake server messages, after
-``setup()`` with a ``TaskManager``, and the exported ``llm_response`` spans
-are checked. The services have no pipeline neighbours, so the frames they push
-go nowhere; the tracing wrapper still sees them.
+The real services connect to a fake of their provider's connection at
+``setup()``, are fed server messages through it, and the exported
+``llm_response`` spans are checked. The services have no pipeline neighbours,
+so the frames they push go nowhere; the tracing wrapper still sees them.
 """
 
+import asyncio
+import json
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -26,14 +30,19 @@ try:
 except ImportError:  # pragma: no cover
     HAS_OPENTELEMETRY = False
 
-from google.genai.types import MediaModality
+from google.genai.types import (
+    Blob,
+    Content,
+    LiveServerContent,
+    LiveServerMessage,
+    MediaModality,
+    Part,
+)
 
 from pipecat.clocks.system_clock import SystemClock
-from pipecat.frames.frames import LLMFullResponseStartFrame, TTSStartedFrame
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.azure.realtime.llm import AzureRealtimeLLMService
 from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
-from pipecat.services.openai.realtime import events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.tracing.tracing_context import TracingContext
@@ -68,6 +77,29 @@ def exporter():
 
 def _reply_spans(exporter):
     return [s for s in exporter.get_finished_spans() if s.name == "llm_response"]
+
+
+class FakeServer:
+    """Hands a service the messages a test feeds, one at a time."""
+
+    def __init__(self):
+        self._messages: asyncio.Queue = asyncio.Queue()
+        self._idle = asyncio.Event()
+
+    async def feed(self, message):
+        """Hand the service a message and wait until it has handled it."""
+        self._idle.clear()
+        self._messages.put_nowait(message)
+        await self.wait_idle()
+
+    async def wait_idle(self):
+        """Wait until the service is waiting for a message."""
+        await asyncio.wait_for(self._idle.wait(), timeout=5)
+
+    async def next_message(self):
+        if self._messages.empty():
+            self._idle.set()
+        return await self._messages.get()
 
 
 async def _setup(service):
@@ -122,22 +154,49 @@ class _FakeServerMessage:
         self.session_resumption_update = None
 
 
+class FakeLiveSession(FakeServer):
+    """Stands in for a Gemini Live session."""
+
+    def receive(self):
+        return self._receive()
+
+    async def _receive(self):
+        while True:
+            yield await self.next_message()
+
+    async def close(self):
+        pass
+
+
 async def _gemini_mid_reply(model="models/gemini-3.8-live"):
-    service = GeminiLiveLLMService(
-        api_key="test-key", settings=GeminiLiveLLMService.Settings(model=model)
-    )
+    """A service whose session has started a spoken reply."""
+    session = FakeLiveSession()
+
+    @asynccontextmanager
+    async def connect(*, model, config):
+        yield session
+
+    client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=connect)))
+    with patch("pipecat.services.google.gemini_live.llm.Client", return_value=client):
+        service = GeminiLiveLLMService(
+            api_key="test-key", settings=GeminiLiveLLMService.Settings(model=model)
+        )
     await _setup(service)
-    await service._set_bot_is_responding(True)
-    await service.push_frame(TTSStartedFrame())
-    await service.push_frame(LLMFullResponseStartFrame())
-    return service
+    await session.wait_idle()
+    audio = Blob(data=b"\x00\x00" * 240, mime_type="audio/pcm;rate=24000")
+    await session.feed(
+        LiveServerMessage(
+            server_content=LiveServerContent(model_turn=Content(parts=[Part(inline_data=audio)]))
+        )
+    )
+    return service, session
 
 
 @pytest.mark.asyncio
 async def test_gemini_turn_complete_produces_one_span_with_usage(exporter):
-    service = await _gemini_mid_reply()
+    service, session = await _gemini_mid_reply()
 
-    await service._handle_server_message(
+    await session.feed(
         _FakeServerMessage(
             _FakeServerContent(turn_complete=True),
             usage_metadata=_usage_metadata(prompt=300, response=40, audio_prompt=250),
@@ -162,9 +221,9 @@ async def test_gemini_held_thinking_turn_sums_usage_of_every_chunk(exporter):
     This needs usage to be reported before the turn_complete frames: the
     second report lands on the reply only while it is still open.
     """
-    service = await _gemini_mid_reply(model="models/gemini-3.8-live-extended-thinking")
+    service, session = await _gemini_mid_reply(model="models/gemini-3.8-live-extended-thinking")
 
-    await service._handle_server_message(
+    await session.feed(
         _FakeServerMessage(
             _FakeServerContent(turn_complete=True, interaction_status="IN_PROGRESS"),
             usage_metadata=_usage_metadata(prompt=3228, response=61, thoughts=104),
@@ -172,7 +231,7 @@ async def test_gemini_held_thinking_turn_sums_usage_of_every_chunk(exporter):
     )
     assert _reply_spans(exporter) == []
 
-    await service._handle_server_message(
+    await session.feed(
         _FakeServerMessage(
             _FakeServerContent(turn_complete=True, interaction_status="IDLE"),
             usage_metadata=_usage_metadata(prompt=3368, response=20, thoughts=10),
@@ -191,21 +250,19 @@ async def test_gemini_held_thinking_turn_sums_usage_of_every_chunk(exporter):
 # ---------------------------------------------------------------------------
 
 
-def _response_done_evt(usage: dict) -> events.ResponseDone:
-    return events.ResponseDone.model_validate(
-        {
-            "event_id": "ev_1",
-            "type": "response.done",
-            "response": {
-                "id": "resp_1",
-                "object": "realtime.response",
-                "status": "completed",
-                "status_details": None,
-                "output": [],
-                "usage": usage,
-            },
-        }
-    )
+def _response_done_evt(usage: dict) -> dict:
+    return {
+        "event_id": "ev_1",
+        "type": "response.done",
+        "response": {
+            "id": "resp_1",
+            "object": "realtime.response",
+            "status": "completed",
+            "status_details": None,
+            "output": [],
+            "usage": usage,
+        },
+    }
 
 
 _USAGE = {
@@ -222,23 +279,55 @@ _USAGE = {
 }
 
 
+class FakeRealtimeSocket(FakeServer):
+    """Stands in for the OpenAI realtime WebSocket."""
+
+    async def feed(self, message: dict):
+        await super().feed(json.dumps(message))
+
+    async def send(self, message: str):
+        pass
+
+    async def close(self):
+        self._messages.put_nowait(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        message = await self.next_message()
+        if message is None:
+            raise StopAsyncIteration
+        return message
+
+
 async def _openai_mid_reply(service):
-    await _setup(service)
-    service._current_assistant_response = SimpleNamespace(id="item_1")
-    service._current_audio_response = None
-    await service.push_frame(LLMFullResponseStartFrame())
-    return service
+    """Connect the service to a fake socket, which starts an assistant reply."""
+    socket = FakeRealtimeSocket()
+    with patch(
+        "pipecat.services.openai.realtime.llm.websocket_connect",
+        AsyncMock(return_value=socket),
+    ):
+        await _setup(service)
+    await socket.feed(
+        {
+            "type": "conversation.item.added",
+            "event_id": "ev_item",
+            "item": {"id": "item_1", "type": "message", "role": "assistant", "content": []},
+        }
+    )
+    return socket
 
 
 @pytest.mark.asyncio
 async def test_openai_response_done_produces_one_span_with_audio_breakdown(exporter):
-    service = await _openai_mid_reply(
+    socket = await _openai_mid_reply(
         OpenAIRealtimeLLMService(
             api_key="test-key", settings=OpenAIRealtimeLLMService.Settings(model="gpt-realtime")
         )
     )
 
-    await service._handle_evt_response_done(_response_done_evt(_USAGE))
+    await socket.feed(_response_done_evt(_USAGE))
 
     (span,) = _reply_spans(exporter)
     attrs = span.attributes
@@ -254,7 +343,7 @@ async def test_openai_response_done_produces_one_span_with_audio_breakdown(expor
 
 @pytest.mark.asyncio
 async def test_azure_realtime_reports_its_provider_name(exporter):
-    service = await _openai_mid_reply(
+    socket = await _openai_mid_reply(
         AzureRealtimeLLMService(
             api_key="test-key",
             base_url="wss://example.openai.azure.com/openai/realtime",
@@ -262,7 +351,7 @@ async def test_azure_realtime_reports_its_provider_name(exporter):
         )
     )
 
-    await service._handle_evt_response_done(_response_done_evt(_USAGE))
+    await socket.feed(_response_done_evt(_USAGE))
 
     (span,) = _reply_spans(exporter)
     assert span.attributes["gen_ai.provider.name"] == "azure.ai.openai"

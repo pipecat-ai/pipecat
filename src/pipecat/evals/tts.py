@@ -176,6 +176,9 @@ class CachingTTSService(TTSService):
         await self._inner.cleanup()
         await super().cleanup()
 
+    async def _prepare_to_speak(self):
+        await self._inner._prepare_to_speak()
+
     async def synthesize(self, text: str) -> bytes:
         """Return the audio for ``text``, from cache or by driving the inner service.
 
@@ -187,6 +190,7 @@ class CachingTTSService(TTSService):
         """
         audio = bytearray()
         sample_rate = self.sample_rate
+        await self._prepare_to_speak()
         async for frame in self.run_tts(text, self.create_context_id()):
             if isinstance(frame, TTSAudioRawFrame):
                 audio.extend(frame.audio)

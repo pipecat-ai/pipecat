@@ -9,6 +9,7 @@
 import asyncio
 import gc
 import unittest
+import weakref
 
 from pipecat.frames.frames import TextFrame
 from pipecat.observers.base_observer import BaseObserver, FramePushed
@@ -17,7 +18,17 @@ from pipecat.pipeline.worker_observer import WorkerObserver
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.tests.utils import SleepFrame, run_test
-from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.utils.asyncio.task_manager import BaseTaskManager, TaskManager
+
+
+async def wait_until(predicate, timeout=1.0):
+    """Wait until ``predicate`` holds, checking every 10 ms."""
+
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout)
 
 
 class RecordingObserver(BaseObserver):
@@ -85,7 +96,7 @@ class TestWorkerObserverMemory(unittest.IsolatedAsyncioTestCase):
                 timestamp=0,
             )
         )
-        await asyncio.gather(*(proxy.queue.join() for proxy in worker_observer._proxies.values()))
+        await wait_until(lambda: observer.pushes)
         self.assertEqual(observer.pushes, [("source", True)])
 
     async def test_a_frame_is_forgotten_once_the_pipeline_lets_go_of_it(self):
@@ -105,21 +116,139 @@ class TestWorkerObserverMemory(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
+        pushed = []
         for _ in range(10):
-            await push(TextFrame("hello"))
-        self.assertEqual(len(worker_observer._frames_pushed), 10)
+            frame = TextFrame("hello")
+            pushed.append(weakref.ref(frame))
+            await push(frame)
+        del frame
 
         # The proxy holds on to the last push it handled, so end with a frame
         # the test keeps and wait for it to be handed over.
         kept = TextFrame("kept")
         await push(kept)
-        await asyncio.gather(*(proxy.queue.join() for proxy in worker_observer._proxies.values()))
+        await wait_until(lambda: len(observer.pushes) == 11)
         gc.collect()
 
-        self.assertEqual(list(worker_observer._frames_pushed.values()), [kept])
-        self.assertEqual(len(observer.pushes), 11)
+        self.assertEqual([ref() for ref in pushed], [None] * 10)
+        # A frame still alive is still known: pushing it again isn't its first push.
+        await push(kept)
+        await wait_until(lambda: len(observer.pushes) == 12)
+        self.assertEqual(observer.pushes[-1], ("source", False))
 
         await worker_observer.cleanup()
+
+
+class SetupRecordingObserver(BaseObserver):
+    """Records its setups, and whether it was set up when each text frame arrived."""
+
+    def __init__(self, *, hold_setup: bool = False, fail_setup: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self.fail_setup = fail_setup
+        self.setup_calls = 0
+        self.setup_started = asyncio.Event()
+        self.finish_setup = asyncio.Event()
+        if not hold_setup:
+            self.finish_setup.set()
+        self.is_set_up = False
+        self.set_up_when_pushed: list[bool] = []
+
+    async def setup(self, task_manager: BaseTaskManager):
+        await super().setup(task_manager)
+        self.setup_calls += 1
+        self.setup_started.set()
+        await self.finish_setup.wait()
+        if self.fail_setup:
+            raise RuntimeError("setup failed")
+        self.is_set_up = True
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, TextFrame):
+            self.set_up_when_pushed.append(self.is_set_up)
+
+
+class TestWorkerObserverRuntimeSetup(unittest.IsolatedAsyncioTestCase):
+    """An observer added after setup is set up on its own proxy task."""
+
+    async def asyncSetUp(self):
+        self.task_manager = TaskManager()
+        self.worker_observer = WorkerObserver()
+        await self.worker_observer.setup(self.task_manager)
+        self.addAsyncCleanup(self.worker_observer.cleanup)
+
+    async def _push_text(self):
+        source = IdentityFilter()
+        await self.worker_observer.on_push_frame(
+            FramePushed(
+                source=source,
+                destination=source,
+                frame=TextFrame("hello"),
+                direction=FrameDirection.DOWNSTREAM,
+                timestamp=0,
+            )
+        )
+
+    async def test_an_observer_is_set_up_before_its_events(self):
+        observer = SetupRecordingObserver(hold_setup=True)
+        self.worker_observer.add_observer(observer)
+        await self._push_text()
+        await asyncio.wait_for(observer.setup_started.wait(), timeout=1.0)
+        self.assertEqual(observer.set_up_when_pushed, [])
+
+        observer.finish_setup.set()
+        await wait_until(lambda: observer.set_up_when_pushed)
+        self.assertEqual(observer.set_up_when_pushed, [True])
+        self.assertIs(observer.task_manager, self.task_manager)
+
+    async def test_an_observer_that_fails_setup_keeps_receiving_frames(self):
+        observer = SetupRecordingObserver(fail_setup=True)
+        self.worker_observer.add_observer(observer)
+        await self._push_text()
+        await wait_until(lambda: observer.set_up_when_pushed)
+        self.assertEqual(observer.set_up_when_pushed, [False])
+
+    async def test_removing_an_observer_cancels_its_setup(self):
+        observer = SetupRecordingObserver(hold_setup=True)
+        self.worker_observer.add_observer(observer)
+        await asyncio.wait_for(observer.setup_started.wait(), timeout=1.0)
+        await self.worker_observer.remove_observer(observer)
+        self.assertFalse(observer.is_set_up)
+        self.assertFalse(self.task_manager.current_tasks())
+
+    async def test_an_observer_added_twice_is_set_up_once(self):
+        observer = SetupRecordingObserver()
+        self.worker_observer.add_observer(observer)
+        self.worker_observer.add_observer(observer)
+        await self._push_text()
+        await wait_until(lambda: observer.set_up_when_pushed)
+        self.assertEqual(observer.setup_calls, 1)
+        self.assertEqual(observer.set_up_when_pushed, [True])
+        self.assertEqual(len(self.task_manager.current_tasks()), 1)
+
+    async def test_an_observer_added_again_after_removal_is_set_up_again(self):
+        observer = SetupRecordingObserver()
+        self.worker_observer.add_observer(observer)
+        await wait_until(lambda: observer.is_set_up)
+        await self.worker_observer.remove_observer(observer)
+        self.worker_observer.add_observer(observer)
+        await self._push_text()
+        await wait_until(lambda: observer.set_up_when_pushed)
+        self.assertEqual(observer.setup_calls, 2)
+        self.assertEqual(observer.set_up_when_pushed, [True])
+
+    async def test_an_observer_listed_twice_is_set_up_once(self):
+        observer = SetupRecordingObserver()
+        observers = [observer, observer]
+        task_manager = TaskManager()
+        worker_observer = WorkerObserver(observers=observers)
+        await worker_observer.setup(task_manager)
+        self.addAsyncCleanup(worker_observer.cleanup)
+        worker_observer.add_observer(SetupRecordingObserver())
+
+        self.assertEqual(observer.setup_calls, 1)
+        self.assertEqual(len(task_manager.current_tasks()), 2)
+        # The list passed in is the caller's, so it is left as it was.
+        self.assertEqual(observers, [observer, observer])
 
 
 class CleanupRecordingObserver(BaseObserver):

@@ -6,7 +6,10 @@
 
 """Tests for the processor that tags an LLM's replies with Pipecat Tone."""
 
+import json
 import time
+from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -17,8 +20,7 @@ from pipecat.expressive.perception import PerceptionSignal
 from pipecat.expressive.policy import ExpressionGuidance, ExpressionPolicy
 from pipecat.expressive.processors.tone_tagger import PipecatToneTagger
 from pipecat.expressive.processors.tone_tagger import model as tagger_model
-from pipecat.expressive.processors.tone_tagger._input import Layout, Message, TurnContext, encode
-from pipecat.expressive.processors.tone_tagger._labels import LabelSpace, SentenceLabels, Span
+from pipecat.expressive.processors.tone_tagger import processor as tagger_processor
 from pipecat.expressive.processors.tone_tagger.model import PipecatToneTaggerModel
 from pipecat.frames.frames import (
     AggregatedTextFrame,
@@ -37,7 +39,7 @@ from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.frameworks.rtvi.frames import RTVISendTextFrame
 from pipecat.tests.utils import SleepFrame, run_test
-from pipecat.utils import models
+from tests.tone_tagger_helpers import FakeTaggerModel, SentenceLabels, Span, label_space
 
 EXPRESSIVE = PipelineParams(enable_expressive_conversation=True)
 
@@ -49,33 +51,17 @@ ELEVENLABS = TTSMetadataFrame(
 )
 
 
-class FakeTaggerModel:
-    """Labels each sentence from a script, keyed by the sentence."""
-
-    def __init__(
-        self,
-        labels: dict[str, SentenceLabels] | None = None,
-        breaths_per_reply: int | None = None,
-        error: Exception | None = None,
-        breath_kinds: dict[str, float] | None = None,
-    ):
-        self.labels = labels or {}
-        self.breaths_per_reply = breaths_per_reply
-        self.breath_kinds = breath_kinds or {}
-        self.calls: list[tuple[TurnContext, list[str], str]] = []
-        self._error = error
-
-    def tag(self, turn: TurnContext, earlier: list[str], sentence: str) -> SentenceLabels:
-        self.calls.append((turn, earlier, sentence))
-        if self._error:
-            raise self._error
-        return self.labels.get(sentence, SentenceLabels())
-
-
 @pytest.fixture(autouse=True)
 def _unshared_models(monkeypatch):
-    """Each test loads its own model."""
-    monkeypatch.setattr(models, "_models", {})
+    """Each test loads its own models, shared only within the test."""
+    loaded = {}
+
+    async def load_shared_model(key, load):
+        if key not in loaded:
+            loaded[key] = load()
+        return loaded[key]
+
+    monkeypatch.setattr(tagger_processor, "load_shared_model", load_shared_model)
 
 
 def _tagger(monkeypatch, model: FakeTaggerModel) -> PipecatToneTagger:
@@ -368,49 +354,152 @@ def test_a_models_breath_kinds_come_from_its_config():
     assert model.breath_kinds == {}
 
 
-def _decoded(before: list[float], breath: float, sentence: str = "Hi.") -> SentenceLabels:
-    """A sentence's labels from a model's six heads: the sound before's logits and the breath head's."""
-    model = object.__new__(PipecatToneTaggerModel)
-    model.config = {
+# tagger-rc1's layout.
+RC1_LAYOUT = {"earlier": 1, "max_tokens": 160, "previous_tags": True}
+
+
+@dataclass
+class Logits:
+    """What the model's heads give for one sentence, its spans and stresses none."""
+
+    delivery: list[float] = field(default_factory=lambda: [9.0, 0.0])
+    before: list[float] = field(default_factory=lambda: [9.0, 0.0, 0.0, 0.0, 0.0])
+    after: list[float] = field(default_factory=lambda: [9.0, 0.0, 0.0, 0.0, 0.0])
+    breath: float = -9.0
+
+
+class FakeTokenizer:
+    """Reads a text pair a character a token, and records each pair."""
+
+    def __init__(self):
+        self.pairs: list[tuple[str, str]] = []
+
+    def enable_truncation(self, max_length, strategy, direction):
+        pass
+
+    def encode(self, first: str, second: str):
+        self.pairs.append((first, second))
+        tokens = [(0, c, i) for i, c in enumerate(first)] + [
+            (1, c, i) for i, c in enumerate(second)
+        ]
+        return SimpleNamespace(
+            ids=[ord(c) for _, c, _ in tokens],
+            attention_mask=[1] * len(tokens),
+            sequence_ids=[seq for seq, _, _ in tokens],
+            special_tokens_mask=[0] * len(tokens),
+            offsets=[(i, i + 1) for _, _, i in tokens],
+        )
+
+
+class FakeSession:
+    """Answers each sentence with the logits a script gives for it, and records the sentence."""
+
+    def __init__(self, script: dict[str, Logits]):
+        self.script = script
+        self.sentences: list[str] = []
+
+    def run(self, output_names, feeds):
+        ids, sentence_mask = feeds["input_ids"][0], feeds["sentence_mask"][0]
+        sentence = "".join(chr(i) for i, inside in zip(ids, sentence_mask) if inside)
+        self.sentences.append(sentence)
+        logits = self.script.get(sentence, Logits())
+        outside = np.tile([9.0, 0.0, 0.0], (len(ids), 1))
+        heads = [logits.delivery, logits.before, logits.after, outside, outside, [logits.breath]]
+        return [np.array([head]) for head in heads]
+
+
+@dataclass
+class OnnxModel:
+    """A tagger model folder whose tokenizer and ONNX session are fakes."""
+
+    folder: str
+    tokenizer: FakeTokenizer
+    session: FakeSession
+
+
+def _onnx_model(monkeypatch, tmp_path, script: dict[str, Logits], layout=None) -> OnnxModel:
+    """A model folder that ``PipecatToneTaggerModel`` loads, answering from ``script``."""
+    config = {
+        "onnx": "tagger.onnx",
+        "layout": RC1_LAYOUT if layout is None else layout,
         "deliveries": ["none", "calm"],
         "sounds": ["none", "laugh", "chuckle", "sigh", "breath"],
         "sound_bias": {"breath": [[5, -1.0], [None, 0.0]]},
     }
-    space = LabelSpace({"calm": "calm"}, {"laugh": "laughs", "breath": "quick breath"}, False)
-    quiet = np.array([9.0, 0.0, 0.0, 0.0, 0.0])
-    tokens = np.array([[9.0, 0.0, 0.0]])
-    heads = [
-        np.array([9.0, 0.0]),
-        np.array(before),
-        quiet,
-        tokens,
-        tokens,
-        np.array([breath]),
-    ]
-    return model._decode(heads, [(0, 2)], sentence, space)
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    tokenizer = FakeTokenizer()
+    session = FakeSession(script)
+    monkeypatch.setattr(
+        tagger_model, "Tokenizer", SimpleNamespace(from_file=lambda path: tokenizer)
+    )
+    monkeypatch.setattr(
+        tagger_model,
+        "ort",
+        SimpleNamespace(
+            SessionOptions=SimpleNamespace,
+            InferenceSession=lambda path, options, providers: session,
+        ),
+    )
+    return OnnxModel(str(tmp_path), tokenizer, session)
 
 
-def test_a_breath_comes_from_its_own_head_shifted_for_the_sentences_length():
-    quiet = [9.0, 0.0, 0.0, 0.0, 0.0]
-
-    # Up to five words, the breath head's logit is shifted down by one.
-    assert _decoded(quiet, 0.5).sound_before is None
-    assert _decoded(quiet, 0.5, "Hi " * 6).sound_before == "breath"
-
-
-def test_the_sound_heads_never_choose_a_breath():
-    breath_class_wins = [0.0, 0.0, 0.0, 0.0, 9.0]
-
-    assert _decoded(breath_class_wins, -1.0, "Hi " * 6).sound_before is None
+# Calm, a laugh and a plain breath, so the heads' labels are written as themselves.
+LAUGH_OR_BREATHE = _expressive(
+    ExpressionPolicy(
+        guidance=[ExpressionGuidance.BREATHE], delivery=["calm"], sounds=["laugh", "breath"]
+    )
+)
+SIX_WORDS = "Hi Hi Hi Hi Hi Hi"
 
 
-def test_a_breath_goes_only_where_no_other_sound_starts_the_sentence():
-    laugh = [0.0, 9.0, 0.0, 0.0, 0.0]
+async def _decoded(monkeypatch, tmp_path, sentence: str, logits: Logits) -> list[str]:
+    """A sentence as the tagger writes it, from the logits a model's heads give for it."""
+    onnx = _onnx_model(monkeypatch, tmp_path, {sentence: logits})
+    down, _ = await run_test(
+        PipecatToneTagger(model_dir=onnx.folder),
+        frames_to_send=[ELEVENLABS, *_reply(sentence)],
+        pipeline_params=LAUGH_OR_BREATHE,
+    )
+    assert onnx.session.sentences == [sentence]
+    return [f.text for f in down if isinstance(f, AggregatedTextFrame)]
 
-    assert _decoded(laugh, 9.0, "Hi " * 6).sound_before == "laugh"
+
+QUIET = [9.0, 0.0, 0.0, 0.0, 0.0]
 
 
-def test_a_sentence_is_read_as_the_text_the_model_was_trained_on():
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sentence,tagged",
+    [
+        # Up to five words, the breath head's logit is shifted down by one.
+        ("Hi.", "Hi."),
+        (SIX_WORDS, f"[[breath]] {SIX_WORDS}"),
+    ],
+)
+async def test_a_breath_comes_from_its_own_head_shifted_for_the_sentences_length(
+    monkeypatch, tmp_path, sentence, tagged
+):
+    logits = Logits(before=QUIET, breath=0.5)
+
+    assert await _decoded(monkeypatch, tmp_path, sentence, logits) == [tagged]
+
+
+@pytest.mark.asyncio
+async def test_the_sound_heads_never_choose_a_breath(monkeypatch, tmp_path):
+    breath_class_wins = Logits(before=[0.0, 0.0, 0.0, 0.0, 9.0], breath=-1.0)
+
+    assert await _decoded(monkeypatch, tmp_path, SIX_WORDS, breath_class_wins) == [SIX_WORDS]
+
+
+@pytest.mark.asyncio
+async def test_a_breath_goes_only_where_no_other_sound_starts_the_sentence(monkeypatch, tmp_path):
+    laugh = Logits(before=[0.0, 9.0, 0.0, 0.0, 0.0], breath=9.0)
+
+    assert await _decoded(monkeypatch, tmp_path, SIX_WORDS, laugh) == [f"[[laugh]] {SIX_WORDS}"]
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_is_read_as_the_text_the_model_was_trained_on(monkeypatch, tmp_path):
     policy = ExpressionPolicy(
         guidance=[
             ExpressionGuidance.MATCH_STYLE,
@@ -419,23 +508,37 @@ def test_a_sentence_is_read_as_the_text_the_model_was_trained_on():
         ]
     )
     heard = [PerceptionSignal("tone", labels=[("frustrated", 0.62), ("neutral", 0.3)])]
-    space = LabelSpace.resolve(
-        ElevenLabsAudioTagExpressionAdapter().capabilities(), policy, "ElevenLabsTTSService#0"
+    # The previous reply is labeled calm, then a breath.
+    onnx = _onnx_model(
+        monkeypatch,
+        tmp_path,
+        {
+            "Thanks for calling.": Logits(delivery=[0.0, 9.0]),
+            "How can I help?": Logits(breath=9.0),
+        },
     )
-    turn = TurnContext(
-        [
-            Message("assistant", "Thanks for calling. How can I help?"),
-            Message("user", "I need my new booking code.", heard),
+    elevenlabs = TTSMetadataFrame(
+        service_name="ElevenLabsTTSService#0",
+        expression=ElevenLabsAudioTagExpressionAdapter().capabilities(),
+    )
+
+    await run_test(
+        PipecatToneTagger(model_dir=onnx.folder),
+        frames_to_send=[
+            elevenlabs,
+            *_reply("Thanks for calling. How can I help?"),
+            LLMContextAssistantTurnFrame(
+                text="Thanks for calling. How can I help?", timestamp="t0"
+            ),
+            LLMContextUserTurnFrame(
+                text="I need my new booking code.", timestamp="t1", perception=heard
+            ),
+            *_reply("Sure, one moment. ", "Your new code is AB12CD."),
         ],
-        space,
-        policy,
-        [SentenceLabels(delivery="calm"), SentenceLabels(sound_before="breath")],
+        pipeline_params=_expressive(policy),
     )
-    # tagger-rc1's layout.
-    layout = Layout(earlier=1, max_tokens=160, previous_tags=True)
 
-    call, sentence, start = encode(turn, ["Sure, one moment."], "Your new code is AB12CD.", layout)
-
+    call, sentence = onnx.tokenizer.pairs[-1]
     # What training wrote for this turn.
     assert call == "caller (tone frustrated likely, neutral guess): I need my new booking code."
     assert sentence == (
@@ -445,26 +548,44 @@ def test_a_sentence_is_read_as_the_text_the_model_was_trained_on():
         "guess | last reply calm breath | state new detail | reply so far: Sure, one moment. | "
         "sentence: Your new code is AB12CD."
     )
-    assert start == 354
+    # The model reads the sentence's own tokens, from where it starts.
+    assert len(sentence) - len("Your new code is AB12CD.") == 354
+    assert onnx.session.sentences[-1] == "Your new code is AB12CD."
 
 
-def test_a_service_the_model_wasnt_trained_with_is_read_as_other():
+@pytest.mark.asyncio
+async def test_a_service_the_model_wasnt_trained_with_is_read_as_other():
     capabilities = ElevenLabsAudioTagExpressionAdapter().capabilities()
 
-    assert LabelSpace.resolve(capabilities, ExpressionPolicy(), "ElevenLabsTTSService#0").tts == (
-        "elevenlabs"
+    elevenlabs = await label_space(
+        capabilities, ExpressionPolicy(), service_name="ElevenLabsTTSService#0"
     )
-    assert LabelSpace.resolve(capabilities, ExpressionPolicy(), "MyTTSService#0").tts == "other"
+    other = await label_space(capabilities, ExpressionPolicy(), service_name="MyTTSService#0")
+
+    assert elevenlabs.tts == "elevenlabs"
+    assert other.tts == "other"
 
 
-def test_a_layout_that_reads_no_turns_reads_none_of_the_call():
-    turn = TurnContext(
-        [Message("user", "My order is late.")], LabelSpace({}, {}, False), ExpressionPolicy(), None
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "context_turns,call", [(0, ""), (1, "caller (no reading): My order is late.")]
+)
+async def test_a_layout_that_reads_no_turns_reads_none_of_the_call(
+    monkeypatch, tmp_path, context_turns, call
+):
+    onnx = _onnx_model(monkeypatch, tmp_path, {}, layout={"context_turns": context_turns})
+
+    await run_test(
+        PipecatToneTagger(model_dir=onnx.folder),
+        frames_to_send=[
+            CARTESIA,
+            LLMContextUserTurnFrame(text="My order is late.", timestamp="t1"),
+            *_reply("Sorry."),
+        ],
+        pipeline_params=EXPRESSIVE,
     )
 
-    call, _, _ = encode(turn, [], "Sorry.", Layout(context_turns=0))
-
-    assert call == ""
+    assert [first for first, _ in onnx.tokenizer.pairs] == [call]
 
 
 @pytest.mark.asyncio
@@ -707,7 +828,6 @@ async def test_a_vocabulary_names_a_label_first_where_the_service_performs_it(mo
     vocabulary = {"warm": ["cheerful"], "laugh": ["giggles"]}
 
     for tts in (ELEVENLABS, CARTESIA):
-        monkeypatch.setattr(models, "_models", {})
         await run_test(
             PipecatToneTagger(vocabulary=vocabulary),
             frames_to_send=[tts, *_reply("Hi.")],

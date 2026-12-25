@@ -23,9 +23,9 @@ import numpy as np
 from aic_sdk import (
     AnalysisResult,
     Analyzer,
+    AudioConfig,
     Collector,
     Model,
-    ProcessorConfig,
     analyzer_pair,
     # Exported at runtime but absent from aic-sdk's type stub.
     set_sdk_id,  # type: ignore[attr-defined]
@@ -322,7 +322,7 @@ class AICTytoObserver(BaseObserver):
         # first frame sets the collector configuration.
         if self._frames_per_block == 0:
             self._frames_per_block = self._model.get_optimal_block_size(frame.sample_rate)
-            self._collector.initialize(ProcessorConfig(frame.sample_rate, self._frames_per_block))
+            self._collector.initialize(AudioConfig(frame.sample_rate, self._frames_per_block))
 
         self._audio_buffer.extend(frame.audio)
         block_bytes = self._frames_per_block * 2
@@ -341,7 +341,8 @@ class AICTytoObserver(BaseObserver):
 
     # Used with AICFilter. The filter calls this tap with each block before
     # enhancement. Buffers and counts the block. The filter does not call the
-    # tap when it fails to initialize, so the observer then analyzes nothing.
+    # tap when it fails to initialize or after it fails while processing, so
+    # the observer then analyzes nothing more.
     def _on_filter_block(self, block: np.ndarray, sample_rate: int):
         # None after cleanup.
         if self._collector is None:
@@ -349,7 +350,7 @@ class AICTytoObserver(BaseObserver):
 
         if self._frames_per_block == 0:
             self._frames_per_block = len(block)
-            self._collector.initialize(ProcessorConfig(sample_rate, self._frames_per_block))
+            self._collector.initialize(AudioConfig(sample_rate, self._frames_per_block))
 
         self._collector.buffer(block)
         self._audio_secs += len(block) / sample_rate

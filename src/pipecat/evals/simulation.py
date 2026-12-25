@@ -98,13 +98,22 @@ Fields:
     nothing, the check for a caller who should be turned down. A call the bot
     cancelled did not happen.
 
+``client_functions``
+    the functions the harness runs for the bot, as its client would, each
+    answered with its ``result:`` after an optional ``delay_ms:``; the
+    scripted key of the same name (see :mod:`pipecat.evals.script`). The judge
+    sees the bot's call, not the answer, so a ``success`` that depends on it
+    names the answer's value.
+
 ``max_turns``, ``max_duration_s``, ``max_silence_s``
     backstops on the persona's turns (default 20), on the run's wall clock
     (default 300 s), and on a lull in which neither side does anything
     (default 30 s), so a bot that never greets, or stops answering, ends the
     run as ``silence`` instead of running out the clock. A run they end has
     not succeeded. A failure of the harness's own pipeline, the persona LLM
-    first among them, ends the run at once as an error.
+    first among them, ends the run at once as an error. Waiting on the
+    persona's LLM is not a lull: a reply it hasn't finished within 60 s ends
+    the run as an error too.
 
 ``runs``
     how many times the suite runs the simulation (default 1). Every run must
@@ -121,10 +130,12 @@ from pipecat.evals.scenario_config import (
     _CFG_EVAL,
     _CFG_LIMIT,
     _DEFAULT_JUDGE,
+    EvalClientFunction,
     _config_lines,
     _ConfigLine,
     _judge_segments,
     _llm_identity,
+    _parse_client_functions,
     _parse_judge_block,
     _parse_trigger_disconnect,
     _parse_user_block,
@@ -260,6 +271,9 @@ class EvalSimulationScenario:
             (``user.modality: audio``).
         user_speech: TTS config the persona's turns are synthesized with in
             audio modality, else None.
+        client_functions: The functions the harness runs for the bot, as its
+            client would, by name: each call to one is answered with its
+            :class:`~pipecat.evals.scenario_config.EvalClientFunction` result.
         max_turns: Cap on the persona's turns.
         max_duration_s: Cap on the run's wall clock, in seconds.
         max_silence_s: Cap on a lull with no event from either side, in seconds.
@@ -285,6 +299,7 @@ class EvalSimulationScenario:
     transcriber: dict | None = None
     user_audio: bool = False
     user_speech: dict | None = None
+    client_functions: dict[str, EvalClientFunction] = field(default_factory=dict)
     max_turns: int = DEFAULT_MAX_TURNS
     max_duration_s: float = DEFAULT_MAX_DURATION_S
     max_silence_s: float = DEFAULT_MAX_SILENCE_S
@@ -360,6 +375,7 @@ def _parse_simulation(data: dict, path: Path) -> EvalSimulationScenario:
         transcriber=transcriber,
         user_audio=user_audio,
         user_speech=user_speech,
+        client_functions=_parse_client_functions(data.get("client_functions"), path),
         max_turns=_positive_int(data, "max_turns", DEFAULT_MAX_TURNS, path),
         max_duration_s=_positive_number(data, "max_duration_s", DEFAULT_MAX_DURATION_S, path),
         max_silence_s=_positive_number(data, "max_silence_s", DEFAULT_MAX_SILENCE_S, path),

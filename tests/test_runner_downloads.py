@@ -4,42 +4,47 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+"""Tests for the development runner's ``/files/`` route, which serves the downloads folder."""
+
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
-from fastapi import HTTPException
-
-from pipecat.runner.run import _resolve_download_path
+from tests.test_runner_run import runner
 
 
 class TestRunnerDownloads(unittest.TestCase):
-    def test_resolve_download_path_allows_files_inside_folder(self):
+    def _get(self, downloads: Path, url: str):
+        """Serve ``downloads`` as the runner's downloads folder and request ``url``."""
+        with runner("--downloads-folder", str(downloads)) as r, r.client() as client:
+            return client.get(url)
+
+    def test_serves_files_inside_the_folder(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             downloads = Path(tmpdir) / "downloads"
             nested = downloads / "nested"
             nested.mkdir(parents=True)
-            file_path = nested / "recording.txt"
-            file_path.write_text("session transcript")
+            (nested / "recording.txt").write_text("session transcript")
 
-            resolved = _resolve_download_path(str(downloads), "nested/recording.txt")
+            response = self._get(downloads, "/files/nested/recording.txt")
 
-            self.assertEqual(resolved, file_path.resolve())
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.text, "session transcript")
 
-    def test_resolve_download_path_blocks_parent_traversal(self):
+    def test_blocks_parent_traversal(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             downloads = root / "downloads"
             downloads.mkdir()
             (root / "secret.txt").write_text("secret")
 
-            with self.assertRaises(HTTPException) as context:
-                _resolve_download_path(str(downloads), "../secret.txt")
+            # Encoded dots, so the client doesn't resolve the ".." before sending.
+            response = self._get(downloads, "/files/%2E%2E/secret.txt")
 
-            self.assertEqual(context.exception.status_code, 403)
+            self.assertEqual(response.status_code, 403)
 
-    def test_resolve_download_path_blocks_decoded_encoded_slashes(self):
+    def test_blocks_decoded_encoded_slashes(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             downloads = root / "media"
@@ -48,23 +53,21 @@ class TestRunnerDownloads(unittest.TestCase):
             outside.mkdir()
             (outside / "secret.txt").write_text("secret")
 
-            with self.assertRaises(HTTPException) as context:
-                _resolve_download_path(str(downloads), "../outside/secret.txt")
+            response = self._get(downloads, "/files/..%2Foutside%2Fsecret.txt")
 
-            self.assertEqual(context.exception.status_code, 403)
+            self.assertEqual(response.status_code, 403)
 
-    def test_resolve_download_path_blocks_absolute_paths(self):
+    def test_blocks_absolute_paths(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             downloads = Path(tmpdir) / "downloads"
             downloads.mkdir()
 
-            with self.assertRaises(HTTPException) as context:
-                _resolve_download_path(str(downloads), "/etc/passwd")
+            response = self._get(downloads, "/files/%2Fetc%2Fpasswd")
 
-            self.assertEqual(context.exception.status_code, 403)
+            self.assertEqual(response.status_code, 403)
 
     @unittest.skipUnless(hasattr(os, "symlink"), "os.symlink is not available")
-    def test_resolve_download_path_blocks_symlink_escape(self):
+    def test_blocks_symlink_escape(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             downloads = root / "downloads"
@@ -78,7 +81,6 @@ class TestRunnerDownloads(unittest.TestCase):
             except OSError as e:
                 self.skipTest(f"Unable to create symlink: {e}")
 
-            with self.assertRaises(HTTPException) as context:
-                _resolve_download_path(str(downloads), "linked/secret.txt")
+            response = self._get(downloads, "/files/linked/secret.txt")
 
-            self.assertEqual(context.exception.status_code, 403)
+            self.assertEqual(response.status_code, 403)
