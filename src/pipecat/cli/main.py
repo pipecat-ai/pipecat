@@ -16,6 +16,8 @@ in the optional CLI dependencies; the module-level ``app`` attribute (used by te
 and the console script) is resolved on first access via ``__getattr__``.
 """
 
+import codecs
+import io
 import sys
 from collections.abc import Sequence
 
@@ -241,8 +243,26 @@ def _warn_about_stale_hub_index():
         print(f"⚠ {warning}", file=sys.stderr)
 
 
+def _ensure_utf8_output():
+    """Switch stdout and stderr to UTF-8 if they use another encoding.
+
+    The CLI prints check marks, arrows and box drawing characters. On Windows,
+    a stream redirected to a file or pipe uses the ANSI code page (e.g. cp1252),
+    which can't encode them, so printing would raise ``UnicodeEncodeError``
+    part way through a command. Both streams are switched because they can be
+    redirected to the same file, which should use a single encoding. The dev
+    runner's ``main()`` in ``pipecat.runner.run`` does the same.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        if codecs.lookup(stream.encoding).name != "utf-8":
+            stream.reconfigure(encoding="utf-8", errors=stream.errors)
+
+
 def run():
     """Console-script entry point; degrades gracefully when the ``cli`` extra is absent."""
+    _ensure_utf8_output()
     try:
         app = _build_app()
     except ImportError:

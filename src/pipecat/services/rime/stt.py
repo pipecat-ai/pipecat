@@ -72,8 +72,11 @@ class RimeSTTSettings(STTSettings):
 
     Parameters:
         language: Spoken BCP-47 tag or Language value, passed to Rime unchanged.
-            Rime documents ``en`` and ``es``.
-        mode: Written formatting or verbatim recognition.
+            Rime documents ``ar``, ``cmn``, ``de``, ``en``, ``es``, ``fr``,
+            ``hi``, ``id``, ``it``, ``ja``, ``ko``, ``nl`` and ``pt``; a
+            regional or script variant resolves to its canonical tag.
+        mode: Written formatting or verbatim recognition. Rime offers verbatim
+            in every language but ``id``.
         context_terms: Recognition hints, kept in order. Each term must be
             nonempty, and the terms joined with ``", "`` must fit in 1,024
             UTF-8 bytes.
@@ -125,13 +128,6 @@ def _error_category(error: Exception) -> ErrorCategory:
     if isinstance(error, RimeAudioFormatError):
         return ErrorCategory.APPLICATION
     return ErrorCategory.UNKNOWN
-
-
-def _frame_language(language: str | None) -> Language | None:
-    try:
-        return Language(language)
-    except ValueError:
-        return None
 
 
 @dataclass
@@ -459,7 +455,7 @@ class RimeSTTService(STTService):
                                 text,
                                 self._user_id,
                                 time_now_iso8601(),
-                                _frame_language(cast(str, settings.language)),
+                                self._frame_language(cast(str, settings.language)),
                                 result=update,
                             )
                         )
@@ -487,7 +483,7 @@ class RimeSTTService(STTService):
             return
         if latest:
             self.confirm_finalize()
-        frame_language = _frame_language(language)
+        frame_language = self._frame_language(language)
         # Report usage before the transcription frame so tracing can attach it
         # to the STT span the frame closes.
         await self.emit_stt_usage_metrics()

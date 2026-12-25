@@ -410,10 +410,11 @@ class CartesiaSTTService(WebsocketSTTService):
 
             params = [
                 ("model", self._settings.model),
-                ("language", self._settings.language),
                 ("encoding", self._encoding),
                 ("sample_rate", str(self.sample_rate)),
             ]
+            if self._settings.language:
+                params.append(("language", self._settings.language))
             keyterms = _prepare_keyterms(self._settings.keyterm)
             if keyterms:
                 if str(self._settings.model).startswith(_KEYTERM_MODEL_PREFIXES):
