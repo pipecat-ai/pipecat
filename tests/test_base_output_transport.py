@@ -805,6 +805,66 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def _write_around_interruption(self, *, interruptible: bool, next_rate: int):
+        """Play a +8000 sound at 16 kHz, interrupt, play -8000 at another rate.
+
+        The sound is a plain `OutputAudioRawFrame`, which never marks the bot as
+        speaking. Returns the samples written after the interruption.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            sound = OutputAudioRawFrame(
+                audio=(8000).to_bytes(2, "little", signed=True) * 3200,
+                sample_rate=16000,
+                num_channels=1,
+            )
+            sound.interruptible = interruptible
+            await transport.process_frame(sound, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+            already_written = len(self._written(transport))
+
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            speech = TTSAudioRawFrame(
+                audio=(-8000).to_bytes(2, "little", signed=True) * (next_rate // 5),
+                sample_rate=next_rate,
+                num_channels=1,
+                context_id="ctx1",
+            )
+            await transport.process_frame(speech, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.2)
+            return np.frombuffer(self._written(transport)[already_written:], dtype=np.int16)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_interrupted_tail_does_not_play_at_a_rate_change(self):
+        """An interruption drops the tail of the audio it cut short.
+
+        Otherwise the tail would come out where the rate changes, ahead of the
+        audio that follows the interruption.
+        """
+        for next_rate in (24000, self.OUT_RATE):
+            with self.subTest(next_rate=next_rate):
+                samples = await self._write_around_interruption(
+                    interruptible=True, next_rate=next_rate
+                )
+                self.assertGreaterEqual(int((samples < -4000).sum()), self.OUT_RATE // 5)
+                self.assertEqual(int((samples > 2000).sum()), 0)
+
+    async def test_uninterruptible_tail_plays_after_an_interruption(self):
+        """An interruption keeps the tail of uninterruptible audio, which still plays first."""
+        for next_rate in (24000, self.OUT_RATE):
+            with self.subTest(next_rate=next_rate):
+                samples = await self._write_around_interruption(
+                    interruptible=False, next_rate=next_rate
+                )
+                positive = np.flatnonzero(samples > 2000)
+                negative = np.flatnonzero(samples < -2000)
+                self.assertGreater(len(positive), 0)
+                self.assertLess(positive[-1], negative[0])
+
     async def test_resampling_is_logged_once(self):
         """The resample log line shows up once, never for a match."""
         sink = io.StringIO()

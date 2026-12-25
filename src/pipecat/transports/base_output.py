@@ -471,9 +471,11 @@ class BaseOutputTransport(FrameProcessor):
 
             # Resamples incoming audio to the output sample rate, created when
             # audio first arrives at another rate, and again when that rate
-            # changes.
+            # changes. Its filter holds back the end of the audio it was last
+            # fed, which came from frames with this ``interruptible`` flag.
             self._resampler: BaseAudioResampler | None = None
             self._resampler_rate = 0
+            self._resampler_uninterruptible = False
 
             # The user can provide a single mixer, to be used by the default
             # destination, or a destination/mixer mapping.
@@ -621,8 +623,11 @@ class BaseOutputTransport(FrameProcessor):
             # the background audio (made worse by telephony serializers that
             # clear the playout buffer on interruptions).
             self._audio_queue.reset()
-            # The same goes for the audio still waiting to fill a chunk.
+            # The same goes for the audio still waiting to fill a chunk, and
+            # for the tail of interruptible audio still inside the resampler.
             self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
+            if self._resampler and not self._resampler_uninterruptible:
+                await self._resampler.reset()
 
             # Likewise, keep the clock task running but drain its interruptible
             # frames, and cancel it if it's waiting to push one.
@@ -823,6 +828,7 @@ class BaseOutputTransport(FrameProcessor):
                 )
                 self._resampler = create_stream_resampler()
                 self._resampler_rate = frame.sample_rate
+            self._resampler_uninterruptible = not frame.interruptible
             return await self._resampler.resample(frame.audio, frame.sample_rate, self._sample_rate)
 
         @property
