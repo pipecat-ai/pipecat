@@ -10,6 +10,7 @@ import asyncio
 from unittest.mock import patch
 
 import pytest
+from google.api_core.exceptions import ServiceUnavailable
 from google.cloud.speech_v2.types import cloud_speech
 
 import pipecat.services.google.stt as google_stt
@@ -24,7 +25,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.google.stt import GoogleSTTService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 
 
@@ -44,12 +45,15 @@ class FakeStream:
 
     It answers each audio chunk with the client's ``reply``, and once the
     request stream half-closes, with the client's ``on_close`` before ending.
+    An exception in a reply fails the call there. An ``on_close`` of ``None``
+    leaves the call open for good.
     """
 
     def __init__(self, client: "FakeSpeechClient", requests):
         self.client = client
         self.config: cloud_speech.RecognitionConfig | None = None
         self.chunks = 0
+        self.failed = False
         self.responses: asyncio.Queue = asyncio.Queue()
         self.reader = asyncio.ensure_future(self.read(requests))
 
@@ -66,7 +70,10 @@ class FakeStream:
                 self.chunks += 1
                 for item in self.client.reply(self):
                     self.responses.put_nowait(item)
-        for item in self.client.on_close(self):
+        closing = self.client.on_close(self)
+        if closing is None:
+            return
+        for item in closing:
             self.responses.put_nowait(item)
         self.responses.put_nowait(None)
 
@@ -81,6 +88,9 @@ class FakeStream:
             raise
         if item is None:
             raise StopAsyncIteration
+        if isinstance(item, Exception):
+            self.failed = True
+            raise item
         return item
 
 
@@ -162,6 +172,54 @@ async def test_google_results_past_the_streaming_limit_reach_the_pipeline():
     frames = transcriptions(downstream)
     assert [f.text for f in frames] == ["hel", "hello there"]
     assert frames[1].finalized is True
+
+
+@pytest.mark.asyncio
+async def test_google_audio_after_a_failed_stream_reaches_the_next_one():
+    """A stream that has failed takes no more audio, so none is lost."""
+
+    def reply(stream):
+        return [ServiceUnavailable("down")] if stream is client.streams[0] else []
+
+    client = FakeSpeechClient(reply=reply)
+
+    await run_test(
+        make_service(client),
+        frames_to_send=[
+            audio(),
+            WaitUntilFrame(condition=lambda: client.streams and client.streams[0].failed),
+            audio(),
+            audio(),
+            WaitUntilFrame(condition=lambda: len(client.streams) == 2 and client.streams[1].chunks),
+            SleepFrame(sleep=0.05),
+        ],
+    )
+
+    assert [stream.chunks for stream in client.streams] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_google_stream_that_never_closes_at_the_limit_is_replaced():
+    """The service stops waiting for a half-closed stream that Google leaves open."""
+    client = FakeSpeechClient(on_close=lambda stream: None)
+
+    with (
+        patch.object(GoogleSTTService, "STREAMING_LIMIT", 100),
+        patch.object(GoogleSTTService, "STREAM_CLOSE_TIMEOUT", 0.1),
+    ):
+        _, upstream = await run_test(
+            make_service(client),
+            frames_to_send=[
+                audio(),
+                SleepFrame(sleep=0.2),
+                audio(),
+                WaitUntilFrame(
+                    condition=lambda: len(client.streams) == 2 and client.streams[1].chunks
+                ),
+            ],
+        )
+
+    assert not any(isinstance(f, ErrorFrame) for f in upstream)
 
 
 def test_adaptation_accepts_native_message():

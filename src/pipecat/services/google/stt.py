@@ -507,6 +507,8 @@ class GoogleSTTService(STTService):
     Parameters:
         InputParams: Configuration parameters for the STT service.
         STREAMING_LIMIT: Google Cloud's streaming limit in milliseconds (4 minutes).
+        STREAM_CLOSE_TIMEOUT: Seconds to wait for Google to end a stream closed at
+            the streaming limit.
 
     Raises:
         ValueError: If neither credentials nor credentials_path is provided.
@@ -522,6 +524,7 @@ class GoogleSTTService(STTService):
     # https://cloud.google.com/speech-to-text/docs/transcribe-streaming-audio#endless-streaming
 
     STREAMING_LIMIT = 240000  # 4 minutes in milliseconds
+    STREAM_CLOSE_TIMEOUT = 5.0  # seconds
 
     @deprecated(
         "`GoogleSTTService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
@@ -1030,7 +1033,7 @@ class GoogleSTTService(STTService):
             ),
         )
 
-        self._request_queue = asyncio.Queue()
+        self._request_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._streaming_task = self.create_task(self._stream_audio())
 
         await self._call_event_handler("on_connected")
@@ -1044,8 +1047,22 @@ class GoogleSTTService(STTService):
 
         await self._call_event_handler("on_disconnected")
 
-    async def _request_generator(self):
-        """Generates requests for the streaming recognize method."""
+    def _replace_request_queue(self):
+        """Move unsent audio to a new queue and end the old queue's request generator."""
+        queue, self._request_queue = self._request_queue, asyncio.Queue()
+        while not queue.empty():
+            self._request_queue.put_nowait(queue.get_nowait())
+        queue.put_nowait(None)
+
+    async def _request_generator(
+        self, request_queue: asyncio.Queue[bytes | None], close_timeout: asyncio.Timeout
+    ):
+        """Generates requests for one streaming recognize call.
+
+        Args:
+            request_queue: The call's audio. ``None`` ends the requests.
+            close_timeout: Started when the requests end at the streaming limit.
+        """
         recognizer_path = f"projects/{self._project_id}/locations/{self._location}/recognizers/_"
         logger.trace(f"Using recognizer path: {recognizer_path}")
 
@@ -1057,9 +1074,12 @@ class GoogleSTTService(STTService):
             )
 
             while True:
-                audio_data = await self._request_queue.get()
+                audio_data = await request_queue.get()
 
-                self._request_queue.task_done()
+                request_queue.task_done()
+
+                if audio_data is None:
+                    break
 
                 # Check streaming limit
                 if (int(time.time() * 1000) - self._stream_start_time) > self.STREAMING_LIMIT:
@@ -1069,7 +1089,10 @@ class GoogleSTTService(STTService):
                     self._audio_input = []
                     self._restart_counter += 1
                     # Put the current audio chunk back in the queue
-                    await self._request_queue.put(audio_data)
+                    await request_queue.put(audio_data)
+                    close_timeout.reschedule(
+                        asyncio.get_running_loop().time() + self.STREAM_CLOSE_TIMEOUT
+                    )
                     break
 
                 self._audio_input.append(audio_data)
@@ -1089,13 +1112,24 @@ class GoogleSTTService(STTService):
                         await asyncio.sleep(0.01)
                         continue
 
-                    # Start bi-directional streaming
-                    streaming_recognize = await self._client.streaming_recognize(
-                        requests=self._request_generator()
-                    )
+                    close_timeout = asyncio.timeout(None)
+                    try:
+                        async with close_timeout:
+                            # Start bi-directional streaming
+                            streaming_recognize = await self._client.streaming_recognize(
+                                requests=self._request_generator(self._request_queue, close_timeout)
+                            )
 
-                    # Process responses
-                    await self._process_responses(streaming_recognize)
+                            # Process responses
+                            await self._process_responses(streaming_recognize)
+                    except TimeoutError:
+                        if not close_timeout.expired():
+                            raise
+                        logger.warning(
+                            f"{self} Google did not end the stream in time, replacing it"
+                        )
+                    finally:
+                        self._replace_request_queue()
 
                     # If we're here, check if we need to reconnect
                     if (int(time.time() * 1000) - self._stream_start_time) > self.STREAMING_LIMIT:
