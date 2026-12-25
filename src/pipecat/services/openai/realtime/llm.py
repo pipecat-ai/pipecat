@@ -368,6 +368,9 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
         self._current_assistant_response = None
         self._current_audio_response = None
+        # The transcript so far of each user item, by item ID: a delta holds
+        # only the new words.
+        self._interim_transcripts: dict[str, str] = {}
 
         self._resampler = create_stream_resampler()
 
@@ -885,6 +888,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
                 await self.cancel_task(self._receive_task, timeout=1.0)
                 self._receive_task = None
             self._context_sync.session_ended()
+            self._interim_transcripts.clear()
             # A new session is waiting on none of the old calls, and no response
             # is running in it.
             self._open_function_calls = set()
@@ -1008,6 +1012,8 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
                 await self._handle_evt_input_audio_transcription_delta(evt)
             elif evt.type == "conversation.item.input_audio_transcription.completed":
                 await self.handle_evt_input_audio_transcription_completed(evt)
+            elif evt.type == "conversation.item.input_audio_transcription.failed":
+                self._interim_transcripts.pop(evt.item_id, None)
             elif evt.type == "conversation.item.retrieved":
                 await self._handle_conversation_item_retrieved(evt)
             elif evt.type == "response.done":
@@ -1134,9 +1140,11 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # For now, no additional logic needed beyond the event handler call
 
     async def _handle_evt_input_audio_transcription_delta(self, evt):
+        text = self._interim_transcripts.get(evt.item_id, "") + evt.delta
+        self._interim_transcripts[evt.item_id] = text
         await self.push_frame(
             # no way to get a language code?
-            InterimTranscriptionFrame(evt.delta, "", time_now_iso8601(), result=evt),
+            InterimTranscriptionFrame(text, "", time_now_iso8601(), result=evt),
             direction=FrameDirection.UPSTREAM,
         )
 
@@ -1146,6 +1154,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         Args:
             evt: The transcription completed event.
         """
+        self._interim_transcripts.pop(evt.item_id, None)
         await self._call_event_handler("on_conversation_item_updated", evt.item_id, None)
 
         # no way to get a language code?

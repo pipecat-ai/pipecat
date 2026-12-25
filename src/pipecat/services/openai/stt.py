@@ -427,6 +427,9 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         self._receive_task = None
         self._session_ready = False
 
+        # The transcript so far of each item being transcribed, by item ID.
+        self._interim_transcripts: dict[str, str] = {}
+
         # Server-side VAD is disabled by default (turn_detection=False).
         # Set to None or a dict to enable server-side VAD.
         self._server_vad_enabled = turn_detection is not False
@@ -604,6 +607,7 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
                 return
 
             self._session_ready = False
+            self._interim_transcripts.clear()
             url = f"{self._base_url}?intent=transcription"
             self._websocket = await self._websocket_connect(
                 uri=url,
@@ -798,16 +802,20 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
 
         For ``gpt-realtime-whisper``, ``gpt-live-transcribe``, and
         ``gpt-transcribe``, deltas contain low-latency streaming
-        partial text.
+        partial text. A delta holds only the new words, so the frame
+        pushed carries the item's transcript so far.
 
         Args:
             evt: The delta event from the server.
         """
         delta = evt.get("delta", "")
         if delta:
+            item_id = evt.get("item_id", "")
+            text = self._interim_transcripts.get(item_id, "") + delta
+            self._interim_transcripts[item_id] = text
             await self.push_frame(
                 InterimTranscriptionFrame(
-                    delta,
+                    text,
                     self._user_id,
                     time_now_iso8601(),
                     result=evt,
@@ -823,6 +831,7 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         Args:
             evt: The completed event containing the full transcript.
         """
+        self._interim_transcripts.pop(evt.get("item_id", ""), None)
         transcript = evt.get("transcript", "")
         if transcript:
             # Report usage before the transcription frame so tracing can
@@ -887,6 +896,7 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         Args:
             evt: The failed event containing error details.
         """
+        self._interim_transcripts.pop(evt.get("item_id", ""), None)
         error = evt.get("error", {})
         error_msg = error.get("message", "Transcription failed")
         await self.push_error(error_msg=f"OpenAI Realtime STT error: {error_msg}")
