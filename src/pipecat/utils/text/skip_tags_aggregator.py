@@ -89,9 +89,11 @@ class SkipTagsAggregator(SimpleTextAggregator):
             # so a tag split across chunks isn't leaked as plain text; it's retained
             # in the buffer to be completed by the next chunk. The tag-scan index
             # resets to 0 so the retained partial tag is rescanned once complete.
+            # Only text after the last closed tag can hold one: the end of
+            # "^^word^^" also reads as a partial "^^" start tag.
             if not self._current_tag and self._text:
                 held_back = longest_trailing_partial_match(
-                    self._text, [start for start, _ in self._tags]
+                    self._text[self._current_tag_index :], [start for start, _ in self._tags]
                 )
                 yield_length = len(self._text) - held_back
                 if yield_length > 0:
