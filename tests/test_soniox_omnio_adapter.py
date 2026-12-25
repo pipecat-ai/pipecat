@@ -113,6 +113,29 @@ async def test_an_empty_context_has_no_instructions(adapter):
 
 
 @pytest.mark.asyncio
+async def test_an_interrupted_call_is_sent_as_cancelled(adapter):
+    context = LLMContext(
+        [
+            _tool_call_message("call_1"),
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": async_tool_messages.INTERRUPTED_TOOL_RESULT,
+            },
+        ]
+    )
+
+    params = await adapter.get_llm_invocation_params(context)
+
+    assert params["history"][-1] == {
+        "type": "tool_result",
+        "call_id": "call_1",
+        "output": "",
+        "status": "cancelled",
+    }
+
+
+@pytest.mark.asyncio
 async def test_a_conversation_becomes_history_items(adapter):
     context = LLMContext(
         [
