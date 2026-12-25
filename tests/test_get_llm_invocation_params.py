@@ -1271,6 +1271,78 @@ class TestGeminiGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(params["messages"]), 3)
         self.assertEqual(params["messages"][-1].parts[0].text, "How are you?")
 
+    async def test_assistant_text_with_tool_calls_preserved(self):
+        """Assistant content is preserved before function_call parts when tool_calls are present."""
+        tool_call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "SF"}'},
+        }
+        messages = [
+            {"role": "user", "content": "What's the weather?"},
+            {"role": "assistant", "content": "Let me check that.", "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "call_1", "content": '{"temp": 70}'},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking again."},
+                    {"type": "text", "text": ""},
+                ],
+                "tool_calls": [{**tool_call, "id": "call_2"}],
+            },
+            {"role": "tool", "tool_call_id": "call_2", "content": '{"temp": 71}'},
+            {"role": "assistant", "content": "", "tool_calls": [{**tool_call, "id": "call_3"}]},
+            {"role": "tool", "tool_call_id": "call_3", "content": '{"temp": 72}'},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{**tool_call, "id": "call_4"}],
+            },
+            {"role": "tool", "tool_call_id": "call_4", "content": '{"temp": 73}'},
+        ]
+        params = await self.adapter.get_llm_invocation_params(LLMContext(messages=messages))
+
+        # call_1: string content + function_call
+        msg_str = params["messages"][1]
+        self.assertEqual(msg_str.role, "model")
+        self.assertEqual(len(msg_str.parts), 2)
+        self.assertEqual(msg_str.parts[0].text, "Let me check that.")
+        self.assertEqual(msg_str.parts[1].function_call.id, "call_1")
+
+        # call_2: list content skips empty text block
+        msg_list = params["messages"][3]
+        self.assertEqual(len(msg_list.parts), 2)
+        self.assertEqual(msg_list.parts[0].text, "Checking again.")
+        self.assertEqual(msg_list.parts[1].function_call.id, "call_2")
+
+        # call_3 and call_4: empty or None content does not emit empty text Part
+        for idx, cid in ((5, "call_3"), (7, "call_4")):
+            msg_empty = params["messages"][idx]
+            self.assertEqual(len(msg_empty.parts), 1)
+            self.assertEqual(msg_empty.parts[0].function_call.id, cid)
+
+    def test_merge_parallel_tool_calls_with_leading_text(self):
+        """A signed tool-call message with leading text merges with parallel tool calls."""
+        first_call = self._tool_call_message("c1", signature="sig-c1")
+        first_with_text = Content(
+            role="model",
+            parts=[Part(text="Let me check both."), *first_call.parts],
+        )
+        messages = [
+            first_with_text,
+            self._tool_response_message("c1"),
+            self._tool_call_message("c2"),
+            self._tool_response_message("c2"),
+        ]
+        result = self.adapter._merge_parallel_tool_calls_for_thinking(
+            [self._thought_signature_dict("c1")], messages
+        )
+
+        self.assertEqual([m.role for m in result], ["model", "user"])
+        self.assertEqual(result[0].parts[0].text, "Let me check both.")
+        self.assertEqual([p.function_call.id for p in result[0].parts[1:]], ["c1", "c2"])
+        self.assertEqual([p.function_response.id for p in result[1].parts], ["c1", "c2"])
+
 
 class TestGeminiLiveGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -2731,6 +2803,50 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
 
         reasoning = messages[1]["content"][0]["reasoningContent"]["reasoningText"]
         self.assertEqual(reasoning, {"text": "Let me check.", "signature": "..."})
+
+    async def test_assistant_text_with_tool_calls_preserved(self):
+        """Assistant content is preserved before toolUse blocks when tool_calls are present."""
+        tool_call = {
+            "id": "t1",
+            "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "SF"}'},
+        }
+        messages = [
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": "Let me check.", "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "t1", "content": "Sunny"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking again."},
+                    {"type": "text", "text": ""},
+                ],
+                "tool_calls": [{**tool_call, "id": "t2"}],
+            },
+            {"role": "tool", "tool_call_id": "t2", "content": "Cloudy"},
+            {"role": "assistant", "content": "", "tool_calls": [{**tool_call, "id": "t3"}]},
+            {"role": "tool", "tool_call_id": "t3", "content": "Rainy"},
+            {"role": "assistant", "content": [], "tool_calls": [{**tool_call, "id": "t4"}]},
+            {"role": "tool", "tool_call_id": "t4", "content": "Windy"},
+            {"role": "assistant", "content": None, "tool_calls": [{**tool_call, "id": "t5"}]},
+            {"role": "tool", "tool_call_id": "t5", "content": "Clear"},
+            {"role": "assistant", "content": ""},
+        ]
+        params = await self.adapter.get_llm_invocation_params(LLMContext(messages=messages))
+
+        self.assertEqual(params["messages"][1]["content"][0], {"text": "Let me check."})
+        self.assertEqual(params["messages"][1]["content"][1]["toolUse"]["toolUseId"], "t1")
+
+        self.assertEqual(params["messages"][3]["content"][0], {"text": "Checking again."})
+        self.assertEqual(params["messages"][3]["content"][1]["toolUse"]["toolUseId"], "t2")
+        self.assertEqual(len(params["messages"][3]["content"]), 2)
+
+        for idx, tid in ((5, "t3"), (7, "t4"), (9, "t5")):
+            self.assertEqual(len(params["messages"][idx]["content"]), 1)
+            self.assertEqual(params["messages"][idx]["content"][0]["toolUse"]["toolUseId"], tid)
+
+        # Standalone empty assistant message still gets placeholder text
+        self.assertEqual(params["messages"][11]["content"], [{"text": "(empty)"}])
 
 
 class TestSanitizeBedrockDocumentName(unittest.IsolatedAsyncioTestCase):
