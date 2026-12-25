@@ -222,6 +222,34 @@ async def test_google_stream_that_never_closes_at_the_limit_is_replaced():
     assert not any(isinstance(f, ErrorFrame) for f in upstream)
 
 
+@pytest.mark.asyncio
+async def test_google_final_received_at_the_limit_survives_a_slow_transform():
+    """Handling a received final can outlast the wait for Google to end the stream."""
+
+    async def slow_transform(text, text_type):
+        await asyncio.sleep(0.3)
+        return text.upper()
+
+    client = FakeSpeechClient(
+        on_close=lambda stream: (
+            [response(transcript="last words", is_final=True)]
+            if stream is client.streams[0]
+            else []
+        )
+    )
+
+    with (
+        patch.object(GoogleSTTService, "STREAMING_LIMIT", 100),
+        patch.object(GoogleSTTService, "STREAM_CLOSE_TIMEOUT", 0.1),
+    ):
+        downstream, _ = await run_test(
+            make_service(client, text_transforms=[("*", slow_transform)]),
+            frames_to_send=[audio(), SleepFrame(sleep=0.2), audio(), SleepFrame(sleep=0.6)],
+        )
+
+    assert [f.text for f in transcriptions(downstream)] == ["LAST WORDS"]
+
+
 def test_adaptation_accepts_native_message():
     adaptation = cloud_speech.SpeechAdaptation()
 

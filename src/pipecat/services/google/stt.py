@@ -23,6 +23,7 @@ from pipecat.utils.tracing.service_decorators import traced_stt
 os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "false"
 
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Any, Literal, cast
 
 from loguru import logger
@@ -495,6 +496,41 @@ class GoogleSTTSettings(STTSettings):
     denoiser_config: dict[str, Any] | cloud_speech.DenoiserConfig | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+
+
+class _CloseTimeout:
+    """Limits each wait for Google once a call's requests have ended.
+
+    Time spent handling a response between waits does not count.
+    """
+
+    def __init__(self, seconds: float):
+        self._seconds = seconds
+        self._started = False
+        self._current: asyncio.Timeout | None = None
+        self.expired = False
+
+    def start(self):
+        """Apply the limit to the current wait and every later one."""
+        self._started = True
+        if self._current:
+            self._current.reschedule(asyncio.get_running_loop().time() + self._seconds)
+
+    @asynccontextmanager
+    async def wait(self):
+        """Wrap one wait for Google, ending it and setting ``expired`` past the limit."""
+        timeout = asyncio.timeout(self._seconds if self._started else None)
+        try:
+            async with timeout:
+                self._current = timeout
+                try:
+                    yield
+                finally:
+                    self._current = None
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+            self.expired = True
 
 
 class GoogleSTTService(STTService):
@@ -1055,7 +1091,7 @@ class GoogleSTTService(STTService):
         queue.put_nowait(None)
 
     async def _request_generator(
-        self, request_queue: asyncio.Queue[bytes | None], close_timeout: asyncio.Timeout
+        self, request_queue: asyncio.Queue[bytes | None], close_timeout: _CloseTimeout
     ):
         """Generates requests for one streaming recognize call.
 
@@ -1090,9 +1126,7 @@ class GoogleSTTService(STTService):
                     self._restart_counter += 1
                     # Put the current audio chunk back in the queue
                     await request_queue.put(audio_data)
-                    close_timeout.reschedule(
-                        asyncio.get_running_loop().time() + self.STREAM_CLOSE_TIMEOUT
-                    )
+                    close_timeout.start()
                     break
 
                 self._audio_input.append(audio_data)
@@ -1101,6 +1135,17 @@ class GoogleSTTService(STTService):
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
             raise
+
+    async def _read_responses(self, streaming_recognize, close_timeout: _CloseTimeout):
+        """Yield a call's responses until it ends or the close timeout expires."""
+        responses = aiter(streaming_recognize)
+        while True:
+            response = None
+            async with close_timeout.wait():
+                response = await anext(responses, None)
+            if response is None:
+                return
+            yield response
 
     async def _stream_audio(self):
         """Handle bi-directional streaming with Google STT."""
@@ -1112,22 +1157,25 @@ class GoogleSTTService(STTService):
                         await asyncio.sleep(0.01)
                         continue
 
-                    close_timeout = asyncio.timeout(None)
+                    close_timeout = _CloseTimeout(self.STREAM_CLOSE_TIMEOUT)
+                    streaming_recognize = None
                     try:
-                        async with close_timeout:
-                            # Start bi-directional streaming
+                        # Start bi-directional streaming
+                        async with close_timeout.wait():
                             streaming_recognize = await self._client.streaming_recognize(
                                 requests=self._request_generator(self._request_queue, close_timeout)
                             )
 
-                            # Process responses
-                            await self._process_responses(streaming_recognize)
-                    except TimeoutError:
-                        if not close_timeout.expired():
-                            raise
-                        logger.warning(
-                            f"{self} Google did not end the stream in time, replacing it"
-                        )
+                        # Process responses
+                        if streaming_recognize is not None:
+                            await self._process_responses(
+                                self._read_responses(streaming_recognize, close_timeout)
+                            )
+
+                        if close_timeout.expired:
+                            logger.warning(
+                                f"{self} Google did not end the stream in time, replacing it"
+                            )
                     finally:
                         self._replace_request_queue()
 
