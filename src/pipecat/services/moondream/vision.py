@@ -16,7 +16,6 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 from loguru import logger
-from PIL import Image
 
 from pipecat.frames.frames import (
     ErrorFrame,
@@ -28,7 +27,13 @@ from pipecat.frames.frames import (
 )
 from pipecat.services.settings import VisionSettings
 from pipecat.services.vision_service import VisionService
+from pipecat.utils.image import PILLOW_MISSING_MESSAGE
 from pipecat.utils.types import assert_given
+
+try:
+    from PIL import Image
+except ModuleNotFoundError as e:
+    raise ImportError(PILLOW_MISSING_MESSAGE) from e
 
 try:
     import torch

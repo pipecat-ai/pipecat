@@ -4,12 +4,38 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Image encoding helpers."""
+"""Image encoding helpers.
+
+Pillow is an optional dependency, installed with the ``image`` extra. Modules
+that handle images import it through :func:`import_pil_image` when an image is
+handled, so that Pipecat itself imports without it.
+"""
 
 import asyncio
 import io
+from types import ModuleType
 
-from PIL import Image
+PILLOW_MISSING_MESSAGE = (
+    'Handling images needs Pillow. Install it with `uv add "pipecat-ai[image]"` '
+    '(or `pip install "pipecat-ai[image]"`).'
+)
+
+
+def import_pil_image() -> ModuleType:
+    """Import Pillow's ``PIL.Image`` module.
+
+    Returns:
+        The ``PIL.Image`` module.
+
+    Raises:
+        ImportError: If Pillow is not installed. The message names the
+            ``image`` extra that installs it.
+    """
+    try:
+        from PIL import Image
+    except ModuleNotFoundError as e:
+        raise ImportError(PILLOW_MISSING_MESSAGE) from e
+    return Image
 
 
 async def encode_image(
@@ -31,6 +57,8 @@ async def encode_image(
     """
     if format and format.startswith("image/"):
         return image, format
+
+    Image = import_pil_image()
 
     def encode() -> bytes:
         buffer = io.BytesIO()

@@ -46,6 +46,7 @@ jobs:
             --extra daily \
             --extra deepgram \
             --extra google \
+            --extra image \
             --extra langchain \
             --extra livekit \
             --extra mcp \

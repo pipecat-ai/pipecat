@@ -17,7 +17,6 @@ from typing import Any
 import aiohttp
 from daily.daily import AudioData
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from pipecat.frames.frames import (
@@ -45,7 +44,13 @@ from pipecat.transports.daily.transport import (
     DailyTransportClient,
 )
 from pipecat.transports.lemonslice.api import LemonSliceApi
+from pipecat.utils.image import PILLOW_MISSING_MESSAGE
 from pipecat.utils.shared import acquires, releases
+
+try:
+    from PIL import Image
+except ModuleNotFoundError as e:
+    raise ImportError(PILLOW_MISSING_MESSAGE) from e
 
 
 class LemonSliceNewSessionRequest(BaseModel):
