@@ -646,7 +646,9 @@ class RTVIProcessor(FrameProcessor):
         The LLM service accepts it only for a call to a function registered
         with ``register_client_function()``.
         """
-        frame = ClientFunctionCallResultFrame(tool_call_id=data.tool_call_id, result=data.result)
+        frame = ClientFunctionCallResultFrame(
+            tool_call_id=data.tool_call_id, result=data.result, error=data.error
+        )
         await self.push_frame(frame)
 
     async def _send_bot_ready(self, about: Mapping[str, Any] | None = None):

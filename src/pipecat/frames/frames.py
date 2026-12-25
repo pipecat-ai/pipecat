@@ -2093,17 +2093,20 @@ class ClientFunctionCallResultFrame(SystemFrame):
 
     Answers a call whose :class:`FunctionCallInProgressFrame` has
     ``client_function`` set. Pushed toward the LLM service by whatever received
-    the client's answer. The service settles the call with ``result`` only if
-    ``tool_call_id`` is a client function call it is still waiting on; any other
-    result is ignored, so a client can't answer a call the server runs.
+    the client's answer. The service settles the call with ``result`` (or as
+    failed when ``error`` is set) only if ``tool_call_id`` is a client function
+    call it is still waiting on; any other result is ignored, so a client can't
+    answer a call the server runs.
 
     Parameters:
         tool_call_id: Identifier of the call this result answers.
-        result: The function's result.
+        result: The function's result, when execution succeeded.
+        error: Error message describing why execution failed on the client.
     """
 
     tool_call_id: str
-    result: Any
+    result: Any = None
+    error: str | None = None
 
 
 @dataclass
