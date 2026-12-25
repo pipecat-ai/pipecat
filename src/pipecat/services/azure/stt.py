@@ -11,8 +11,10 @@ Speech SDK for real-time audio transcription.
 """
 
 import asyncio
+import time
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Literal, cast
 
 from loguru import logger
@@ -31,12 +33,15 @@ from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import AZURE_TTFS_P99
 from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language
+from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.network import QuickFailureTracker, exponential_backoff_time
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 try:
     from azure.cognitiveservices.speech import (
+        CancellationErrorCode,
         CancellationReason,
         ProfanityOption,
         PropertyId,
@@ -127,12 +132,28 @@ class AzureSTTSettings(STTSettings):
     )
 
 
+_ERROR_CATEGORIES = {
+    CancellationErrorCode.AuthenticationFailure: ErrorCategory.AUTHENTICATION,
+    CancellationErrorCode.Forbidden: ErrorCategory.AUTHORIZATION,
+    CancellationErrorCode.BadRequest: ErrorCategory.INVALID_REQUEST,
+    CancellationErrorCode.TooManyRequests: ErrorCategory.RATE_LIMIT,
+    CancellationErrorCode.ConnectionFailure: ErrorCategory.CONNECTIVITY,
+    CancellationErrorCode.ServiceTimeout: ErrorCategory.CONNECTIVITY,
+    CancellationErrorCode.ServiceError: ErrorCategory.SERVER,
+    CancellationErrorCode.ServiceUnavailable: ErrorCategory.SERVER,
+}
+
+
 class AzureSTTService(STTService):
     """Azure Speech-to-Text service for real-time audio transcription.
 
     This service uses Azure Cognitive Services Speech SDK to convert speech
     audio into text transcriptions. It supports continuous recognition and
     provides real-time transcription results with timing information.
+
+    The SDK recovers from short connection drops itself. When it gives up and
+    cancels the session, the service opens a new one, unless the error is one
+    that retrying can't fix or sessions keep failing soon after they start.
     """
 
     Settings = AzureSTTSettings
@@ -234,6 +255,11 @@ class AzureSTTService(STTService):
 
         self._audio_stream = None
         self._speech_recognizer = None
+        self._reconnect_task: asyncio.Task | None = None
+        self._connect_time = 0.0
+        self._quick_failures = QuickFailureTracker(
+            min_stable_duration=30.0, max_consecutive_failures=6
+        )
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate performance metrics.
@@ -330,6 +356,7 @@ class AzureSTTService(STTService):
             }
             and self._audio_stream
         ):
+            self._quick_failures.reset()
             await self._disconnect()
             await self._connect()
 
@@ -366,6 +393,7 @@ class AzureSTTService(STTService):
     async def cleanup(self):
         """Release resources at pipeline teardown."""
         await super().cleanup()
+        await self._cancel_reconnect_task()
         await self._disconnect()
 
     async def stop(self, frame: EndFrame):
@@ -375,6 +403,7 @@ class AzureSTTService(STTService):
             frame: Frame indicating the end of processing.
         """
         await super().stop(frame)
+        await self._cancel_reconnect_task()
         await self._disconnect()
 
     async def cancel(self, frame: CancelFrame):
@@ -384,6 +413,7 @@ class AzureSTTService(STTService):
             frame: Frame indicating cancellation.
         """
         await super().cancel(frame)
+        await self._cancel_reconnect_task()
         await self._disconnect()
 
     async def _connect(self):
@@ -402,12 +432,34 @@ class AzureSTTService(STTService):
             )
             self._speech_recognizer.recognizing.connect(self._on_handle_recognizing)
             self._speech_recognizer.recognized.connect(self._on_handle_recognized)
-            self._speech_recognizer.canceled.connect(self._on_handle_canceled)
+            self._speech_recognizer.canceled.connect(
+                partial(self._on_handle_canceled, self._audio_stream)
+            )
+            self._connect_time = time.monotonic()
             self._speech_recognizer.start_continuous_recognition_async()
         except Exception as e:
             await self.push_error(
                 error_msg=f"Uncaught exception during initialization: {e}", exception=e
             )
+
+    async def _do_reconnect(self):
+        """Replace a canceled session after a backoff."""
+        canceled_stream = self._audio_stream
+        await asyncio.sleep(
+            exponential_backoff_time(
+                self._quick_failures.count, min_wait=0.5, max_wait=10.0, multiplier=0.5
+            )
+        )
+        # A settings update may have replaced the session during the backoff.
+        if self._audio_stream is canceled_stream:
+            await self._disconnect()
+            await self._connect()
+
+    async def _cancel_reconnect_task(self):
+        """Cancel a reconnect that is still running."""
+        if self._reconnect_task:
+            await self.cancel_task(self._reconnect_task)
+            self._reconnect_task = None
 
     async def _disconnect(self):
         """Stop recognition and close audio streams."""
@@ -472,12 +524,34 @@ class AzureSTTService(STTService):
             )
             asyncio.run_coroutine_threadsafe(self.push_frame(frame), self.get_event_loop())
 
-    def _on_handle_canceled(self, event):
+    def _on_handle_canceled(self, audio_stream, event):
         details = event.result.cancellation_details
         if details.reason == CancellationReason.Error:
             error_msg = f"Azure STT recognition canceled: {details.reason}"
             if details.error_details:
                 error_msg += f" - {details.error_details}"
             asyncio.run_coroutine_threadsafe(
-                self.push_error(error_msg=error_msg), self.get_event_loop()
+                self._handle_session_error(audio_stream, details.code, error_msg),
+                self.get_event_loop(),
             )
+
+    async def _handle_session_error(
+        self, audio_stream, code: CancellationErrorCode, error_msg: str
+    ):
+        """Report an error that ended a session and reconnect if that can help."""
+        if audio_stream is not self._audio_stream:
+            return
+
+        category = _ERROR_CATEGORIES.get(code, ErrorCategory.UNKNOWN)
+        failure = self._quick_failures.record(time.monotonic() - self._connect_time)
+        if failure.should_give_up and not category.is_permanent:
+            await self.push_error(
+                error_msg=f"{error_msg} (gave up after {self._quick_failures.count} failed sessions)",
+                category=category,
+                force_treat_as_permanent=True,
+            )
+            return
+
+        await self.push_error(error_msg=error_msg, category=category)
+        if not category.is_permanent:
+            self._reconnect_task = self.create_task(self._reconnect(), name="reconnect")
