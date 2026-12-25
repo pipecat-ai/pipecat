@@ -992,13 +992,21 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
 
     async def test_extra_fractional_digits_not_leaked(self):
         # Regression: a fraction with 3+ digits must be fully consumed by the match,
-        # read to cent precision, with no stray digit glued onto the subunit word.
+        # with no stray digit glued onto the subunit word.
         result = await expand_currency("The item costs $5.500 today", "*")
         self.assertEqual(result, "The item costs five dollars and fifty cents today")
         self.assertNotIn("cents0", result)
-        # Sub-cent precision is dropped (read like a 2-digit amount), not spoken.
-        self.assertEqual(await expand_currency("$3.567", "*"), "three dollars and fifty-six cents")
-        self.assertEqual(await expand_currency("£1.999", "*"), "one pound and ninety-nine pence")
+
+    async def test_more_than_two_decimals_read_in_full(self):
+        # Reading only the cents would quote a different price.
+        self.assertEqual(
+            await expand_currency("$3.999 per gallon", "*"),
+            "three point nine nine nine dollars per gallon",
+        )
+        self.assertEqual(await expand_currency("£0.125", "*"), "zero point one two five pounds")
+        self.assertEqual(
+            await expand_currency("$3.5670", "*"), "three point five six seven dollars"
+        )
 
     async def test_sub_cent_amount_not_read_as_zero(self):
         # A price under one cent has no whole cents, so it is read digit by digit
@@ -1009,8 +1017,8 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await expand_currency("$0.005", "*"), "zero point zero zero five dollars")
         self.assertEqual(await expand_currency("€0.001", "*"), "zero point zero zero one euros")
-        # An amount of a cent or more keeps the cent reading, and zero stays zero.
-        self.assertEqual(await expand_currency("$0.015", "*"), "zero dollars and one cent")
+        # A fraction of a cent above one cent is kept too, and zero stays zero.
+        self.assertEqual(await expand_currency("$0.015", "*"), "zero point zero one five dollars")
         self.assertEqual(await expand_currency("$0.000", "*"), "zero dollars")
         # Longer fractions and trailing zeros follow the scaled-amount reading.
         self.assertEqual(
