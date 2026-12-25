@@ -822,6 +822,217 @@ async def test_http_word_timestamps_punctuation_tokens():
     assert [f.text for f in text_frames_plain] == ["hello", "world", "!", "How", "are", "you", "?"]
 
 
+class _MockMultiMessageWSTTSService(TTSService):
+    """WebSocket-style TTS reporting word timestamps one provider message at a time."""
+
+    def __init__(
+        self,
+        messages: list[list[tuple[str, float]]],
+        *,
+        flush_after_message: bool = False,
+        **kwargs,
+    ):
+        super().__init__(
+            push_start_frame=True,
+            push_text_frames=False,
+            pause_frame_processing=False,
+            sample_rate=_SAMPLE_RATE,
+            **kwargs,
+        )
+        self._messages = messages
+        # Simulate a provider generation boundary (e.g. Inworld flushCompleted)
+        # after each message.
+        self._flush_after_message = flush_after_message
+
+    def can_generate_metrics(self) -> bool:
+        return False
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        async def _deliver():
+            await asyncio.sleep(0.01)
+            for message in self._messages:
+                await self.add_word_timestamps(message, context_id, pre_merge_tokens=True)
+                if self._flush_after_message:
+                    await self.flush_word_timestamps(context_id)
+            await self.append_to_audio_context(
+                context_id,
+                TTSAudioRawFrame(
+                    audio=_FAKE_AUDIO,
+                    sample_rate=_SAMPLE_RATE,
+                    num_channels=1,
+                    context_id=context_id,
+                ),
+            )
+            await self.append_to_audio_context(context_id, TTSStoppedFrame(context_id=context_id))
+            await self.remove_audio_context(context_id)
+
+        self.create_task(_deliver(), name=f"mock_multi_message_{context_id}")
+        if False:
+            yield
+
+
+@pytest.mark.asyncio
+async def test_a_number_split_across_messages_reads_as_one_word():
+    """Inworld reports a number a digit at a time, split over provider messages.
+
+    The digits reached the context as "2 5 0" and "20 26" while the audio said
+    "250" and "2026", so the model read its own reply with the numbers broken apart.
+    """
+    messages = [
+        [("We", 0.0)],
+        [(" ", 0.1), ("have", 0.2), (" ", 0.3), ("2", 0.4), ("5", 0.5), ("0", 0.6), (" ", 0.7)],
+        [("customers", 0.8), (" ", 0.9), ("across", 1.0), (" ", 1.1)],
+        [("20", 1.2)],
+        [("26", 1.3), (" ", 1.4), ("plans", 1.5), (". ", 1.6)],
+    ]
+
+    down, _ = await run_test(
+        _MockMultiMessageWSTTSService(messages),
+        frames_to_send=[
+            TTSSpeakFrame(text="We have 250 customers across 2026 plans.", append_to_context=False)
+        ],
+    )
+
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == [
+        "We",
+        "have",
+        "250",
+        "customers",
+        "across",
+        "2026",
+        "plans.",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_number_ending_the_context_is_still_spoken():
+    """A number held for the next message is emitted when the context ends.
+
+    The stop frame is queued before the context is removed (Inworld's
+    contextClosed order), so the held number must be flushed ahead of the
+    stop frame, with its own timestamp — not as force-completion fallback
+    text queued after it, which the sequencer drops as stale.
+    """
+    messages = [[("call", 0.0), (" ", 0.1), ("2", 0.2)], [("5", 0.3), ("0", 0.4)]]
+
+    down, _ = await run_test(
+        _MockMultiMessageWSTTSService(messages),
+        frames_to_send=[TTSSpeakFrame(text="call 250", append_to_context=False)],
+    )
+
+    text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in text_frames] == ["call", "250"]
+
+    stopped_idx = next(i for i, f in enumerate(down) if isinstance(f, TTSStoppedFrame))
+    number_idx = next(
+        i for i, f in enumerate(down) if isinstance(f, TTSTextFrame) and f.text == "250"
+    )
+    assert number_idx < stopped_idx, "held number must be spoken before TTSStoppedFrame"
+    assert text_frames[-1].pts - text_frames[0].pts == seconds_to_nanoseconds(0.2), (
+        "held number must carry its digit timestamps, not the force-complete fallback PTS"
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_at_a_generation_boundary_closes_the_number():
+    """A provider generation boundary releases a number the message ended on.
+
+    Without the flush, the next generation's number would be joined onto it
+    ("250300"); with it, each generation's number is queued with its own
+    message instead of waiting for a following message to close it.
+    """
+    messages = [
+        [("costs", 0.0), (" ", 0.1), ("2", 0.2), ("5", 0.3), ("0", 0.4)],
+        [("300", 0.5), (" ", 0.6), ("euros", 0.7), (". ", 0.8)],
+    ]
+
+    down, _ = await run_test(
+        _MockMultiMessageWSTTSService(messages, flush_after_message=True),
+        frames_to_send=[TTSSpeakFrame(text="costs 250 300 euros.", append_to_context=False)],
+    )
+
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == [
+        "costs",
+        "250",
+        "300",
+        "euros.",
+    ]
+
+
+class _MockInterleavedContextsWSTTSService(TTSService):
+    """Two contexts: the second holds a number while the first one ends."""
+
+    def __init__(self, **kwargs):
+        super().__init__(
+            push_start_frame=True,
+            push_text_frames=False,
+            pause_frame_processing=False,
+            sample_rate=_SAMPLE_RATE,
+            **kwargs,
+        )
+        self._calls = 0
+
+    def can_generate_metrics(self) -> bool:
+        return False
+
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+        self._calls += 1
+        call = self._calls
+
+        async def _deliver():
+            if call == 1:
+                await asyncio.sleep(0.1)
+                await self.add_word_timestamps([("alpha", 0.0)], context_id, pre_merge_tokens=True)
+            else:
+                await asyncio.sleep(0.01)
+                await self.add_word_timestamps(
+                    [("beta", 0.0), (" ", 0.1), ("2", 0.2)], context_id, pre_merge_tokens=True
+                )
+                # Continue the held number only after the first context ends.
+                await asyncio.sleep(0.5)
+                await self.add_word_timestamps(
+                    [("5", 0.3), (" ", 0.4)], context_id, pre_merge_tokens=True
+                )
+            await self.append_to_audio_context(
+                context_id,
+                TTSAudioRawFrame(
+                    audio=_FAKE_AUDIO,
+                    sample_rate=_SAMPLE_RATE,
+                    num_channels=1,
+                    context_id=context_id,
+                ),
+            )
+            await self.append_to_audio_context(context_id, TTSStoppedFrame(context_id=context_id))
+            await self.remove_audio_context(context_id)
+
+        self.create_task(_deliver(), name=f"mock_interleaved_{context_id}")
+        if False:
+            yield
+
+
+@pytest.mark.asyncio
+async def test_a_held_number_survives_another_context_ending():
+    """Context A's end-of-context reset must not drop context B's held number.
+
+    B's digit arrives while B is synthesizing; A ends (resetting word-timestamp
+    tracking) before B's next message continues the number. The joined word
+    keeps its digit timestamp — force-completion fallback would carry the
+    previous word's PTS instead.
+    """
+    down, _ = await run_test(
+        _MockInterleavedContextsWSTTSService(),
+        frames_to_send=[
+            TTSSpeakFrame(text="alpha", append_to_context=False),
+            TTSSpeakFrame(text="beta 25", append_to_context=False),
+        ],
+    )
+
+    text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in text_frames] == ["alpha", "beta", "25"]
+    pts = {f.text: f.pts for f in text_frames}
+    assert pts["25"] - pts["beta"] == seconds_to_nanoseconds(0.2)
+
+
 @pytest.mark.asyncio
 async def test_websocket_word_timestamps_verbatim_tokens():
     """WebSocket path: text, PTS order, and text-before-audio are all verified.
