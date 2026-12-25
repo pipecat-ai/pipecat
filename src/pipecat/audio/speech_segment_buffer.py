@@ -65,13 +65,12 @@ class SpeechSegmentBuffer:
             audio: 16-bit mono PCM audio.
         """
         self._buffer += audio
-        limit = self._max_size if self._speaking else self._pre_speech_size
-        if limit is not None and len(self._buffer) > limit:
-            del self._buffer[: len(self._buffer) - limit]
+        self._trim()
 
     def start(self):
         """Start a segment, with the audio kept from before it."""
         self._speaking = True
+        self._trim()
 
     def stop(self) -> bytes:
         """End the segment and return its audio, emptying the buffer.
@@ -83,3 +82,8 @@ class SpeechSegmentBuffer:
         segment = bytes(self._buffer)
         self._buffer.clear()
         return segment
+
+    def _trim(self):
+        limit = self._max_size if self._speaking else self._pre_speech_size
+        if limit is not None and len(self._buffer) > limit:
+            del self._buffer[: len(self._buffer) - limit]

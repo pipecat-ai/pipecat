@@ -66,9 +66,11 @@ class _Stub:
 
     name = "stub-realtime"
 
-    def __init__(self):
-        self._tracing_enabled = True
-        self._tracing_context = TracingContext()
+    def __init__(self, tracing_enabled: bool = True):
+        self.tracing_context = TracingContext()
+        # The decorator reads these, as it does on a service.
+        self._tracing_enabled = tracing_enabled
+        self._tracing_context = self.tracing_context
         self._model_name = "rt-model"
         self.pushed = []
         self.tasks = []
@@ -125,10 +127,27 @@ def svc():
 _GRACE_SECS = 0.05
 
 
+class _GraceAsyncio:
+    """``asyncio`` for the tracing decorators, with a fixed grace period.
+
+    The reply export grace period is the decorators' only sleep, so every
+    sleep there lasts ``grace_secs``.
+    """
+
+    def __init__(self, grace_secs: float):
+        self.grace_secs = grace_secs
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    async def sleep(self, delay, result=None):
+        return await asyncio.sleep(self.grace_secs, result)
+
+
 @pytest.fixture(autouse=True)
 def short_grace(monkeypatch):
     """Replies that answer speech export after the grace period; keep it short."""
-    monkeypatch.setattr(service_decorators, "_REALTIME_REPLY_EXPORT_GRACE_SECS", _GRACE_SECS)
+    monkeypatch.setattr(service_decorators, "asyncio", _GraceAsyncio(_GRACE_SECS))
 
 
 async def _settle():
@@ -434,11 +453,11 @@ async def test_reply_with_no_speech_before_it_has_no_input(exporter, svc):
 
 @pytest.mark.asyncio
 async def test_reply_is_parented_to_the_turn_of_its_speech_end(exporter, svc):
-    turn_a = _turn_context(svc._tracing_context, "turn")
+    turn_a = _turn_context(svc.tracing_context, "turn")
     await svc.push_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
     await svc.push_frame(TranscriptionFrame("Hi", "", "", finalized=False), UP)
     turn_a.end()
-    turn_b = _turn_context(svc._tracing_context, "turn")
+    turn_b = _turn_context(svc.tracing_context, "turn")
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMFullResponseEndFrame())
     await svc.start_llm_usage_metrics(_usage())
@@ -451,7 +470,7 @@ async def test_reply_is_parented_to_the_turn_of_its_speech_end(exporter, svc):
 
 @pytest.mark.asyncio
 async def test_reply_without_speech_end_is_parented_to_the_current_turn(exporter, svc):
-    turn = _turn_context(svc._tracing_context, "turn")
+    turn = _turn_context(svc.tracing_context, "turn")
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMFullResponseEndFrame())
     await svc.start_llm_usage_metrics(_usage())
@@ -491,7 +510,7 @@ async def test_pipeline_end_exports_a_pending_reply(exporter, svc):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("closer", ["end_frame", "next_reply"])
 async def test_exporting_a_reply_cancels_its_grace_timer(exporter, svc, monkeypatch, closer):
-    monkeypatch.setattr(service_decorators, "_REALTIME_REPLY_EXPORT_GRACE_SECS", 10.0)
+    monkeypatch.setattr(service_decorators, "asyncio", _GraceAsyncio(10.0))
     await svc.push_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMFullResponseEndFrame())
@@ -592,8 +611,8 @@ async def test_partial_usage_reports_are_summed(exporter, svc):
 
 
 @pytest.mark.asyncio
-async def test_tracing_disabled_records_nothing(exporter, svc):
-    svc._tracing_enabled = False
+async def test_tracing_disabled_records_nothing(exporter):
+    svc = Stub(tracing_enabled=False)
     await _normal_reply(svc, speech_end=time.time())
     await svc.push_frame(
         FunctionCallInProgressFrame(function_name="f", tool_call_id="c1", arguments={})
@@ -701,7 +720,7 @@ async def test_interrupted_reply_never_ends_before_its_start(exporter, svc):
 
 @pytest.mark.asyncio
 async def test_tool_call_span_covers_in_progress_to_final_result(exporter, svc):
-    turn = _turn_context(svc._tracing_context, "turn")
+    turn = _turn_context(svc.tracing_context, "turn")
     await svc.push_frame(
         FunctionCallInProgressFrame(
             function_name="get_weather", tool_call_id="c1", arguments={"city": "Rome"}

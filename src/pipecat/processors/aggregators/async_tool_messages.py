@@ -312,6 +312,29 @@ def build_cancelled_message(tool_call_id: str) -> LLMStandardMessage:
 # --- Parsing -----------------------------------------------------------------
 
 
+def is_pending_tool_message(message: LLMStandardMessage) -> bool:
+    """Whether a tool message still awaits its function call's result.
+
+    A function call in progress holds one such message in the context: the
+    ``"IN_PROGRESS"`` placeholder of a synchronous call, or the ``started``
+    message of an async one. The call's result takes its place, or for an
+    async call that the conversation moved past, follows in a ``final``
+    message.
+
+    Args:
+        message: A standard message from the LLM context.
+
+    Returns:
+        True for a tool message holding either placeholder.
+    """
+    if message.get("role") != "tool":
+        return False
+    if message.get("content") == "IN_PROGRESS":
+        return True
+    payload = parse_message(message)
+    return payload is not None and payload.kind == "started"
+
+
 def parse_message(message: LLMStandardMessage) -> AsyncToolMessagePayload | None:
     """Decode an async-tool message payload, or return None if not async-tool.
 

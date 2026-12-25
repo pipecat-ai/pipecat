@@ -107,7 +107,9 @@ class StripMarkdown:
         text = re.sub(r"[ \t]?~~(?=\S).+?(?<=\S)~~", "", text)
         # Horizontal rules (---, ***, * * *), before list bullets so a spaced one
         # isn't taken for an item
-        text = re.sub(r"^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$\n?", "", text, flags=re.MULTILINE)
+        text = re.sub(
+            r"^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*(?:\r?\n|\Z)", "", text, flags=re.MULTILINE
+        )
         # List bullets (-, +, *) at any indent, since nested items are indented
         text = re.sub(r"^([ \t]*)[-+*][ \t]+(?=\S)", r"\1", text, flags=re.MULTILINE)
         # Content asterisks between digits (2*3, 2**3)

@@ -7,25 +7,21 @@
 """Tests for the SIP transport's video plane."""
 
 import importlib.util
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import patch
 
 import numpy as np
 import pytest
+import pytest_asyncio
 
 # The ``sip`` extra is optional; skip the whole module when baresip-python
 # isn't installed, matching CI environments that don't pull it.
 pytest.importorskip("baresip")
 
-from pipecat.frames.frames import OutputImageRawFrame  # noqa: E402
-from pipecat.transports.sip.connection import SIPConnection  # noqa: E402
-from pipecat.transports.sip.transport import (  # noqa: E402
-    SIPOutputTransport,
-    SIPParams,
-    SIPTransport,
-    _i420_to_rgb,
-    _rgb_to_i420,
-)
+from baresip import VideoFrame  # noqa: E402
+
+from pipecat.frames.frames import InputImageRawFrame, OutputImageRawFrame  # noqa: E402
+from pipecat.transports.sip.transport import SIPParams, SIPTransport  # noqa: E402
+from tests.sip_transport_helpers import FakeBaresip, SIPCall, wait_until  # noqa: E402
 
 # The RGB/I420 conversions need OpenCV, which the ``sip`` extra installs;
 # tests that exercise them skip when it isn't installed.
@@ -35,15 +31,19 @@ requires_cv2 = pytest.mark.skipif(
 
 WIDTH, HEIGHT = 64, 48
 
+VIDEO_PARAMS = dict(
+    video_in_enabled=True,
+    video_out_enabled=True,
+    video_out_width=WIDTH,
+    video_out_height=HEIGHT,
+)
 
-def make_connection(**kwargs):
-    args = dict(user="1001", domain="example.com", password="secret")
-    args.update(kwargs)
-    connection = SIPConnection(**args)
-    connection.connect = AsyncMock()
-    connection.disconnect = AsyncMock()
-    connection.request_keyframe = AsyncMock()
-    return connection
+
+@pytest_asyncio.fixture
+async def baresip(monkeypatch):
+    fake = FakeBaresip(monkeypatch)
+    yield fake
+    await fake.close()
 
 
 def gradient_rgb() -> np.ndarray:
@@ -54,20 +54,42 @@ def gradient_rgb() -> np.ndarray:
     return rgb
 
 
+def image_frame(image: bytes, fmt: str = "RGB") -> OutputImageRawFrame:
+    return OutputImageRawFrame(image=image, size=(WIDTH, HEIGHT), format=fmt)
+
+
+def i420_frame(data: bytes) -> VideoFrame:
+    return VideoFrame(data=data, width=WIDTH, height=HEIGHT, timestamp_us=0)
+
+
 @requires_cv2
-def test_i420_rgb_round_trip_within_chroma_tolerance():
+@pytest.mark.asyncio
+async def test_video_round_trips_through_the_call_as_i420(baresip):
     rgb = gradient_rgb()
+    sip = SIPCall(baresip, **VIDEO_PARAMS)
 
-    i420 = _rgb_to_i420(rgb.tobytes(), WIDTH, HEIGHT)
+    async with sip.running():
+        call = await sip.dial_out()
+        await sip.send(image_frame(rgb.tobytes()))
+        await wait_until(lambda: call.video.writes, "a video frame to be written")
+
+        # The far end sends back the I420 frame the transport wrote.
+        i420 = call.video.writes[0]
+        call.video.receive(i420_frame(i420))
+        await wait_until(lambda: sip.downstream.of_type(InputImageRawFrame), "a video frame")
+
     assert len(i420) == WIDTH * HEIGHT * 3 // 2
-
-    back = np.frombuffer(_i420_to_rgb(i420, WIDTH, HEIGHT), np.uint8).reshape(HEIGHT, WIDTH, 3)
+    (received,) = sip.downstream.of_type(InputImageRawFrame)
+    assert received.size == (WIDTH, HEIGHT)
+    assert received.format == "RGB"
+    back = np.frombuffer(received.image, np.uint8).reshape(HEIGHT, WIDTH, 3)
     max_error = np.abs(back.astype(int) - rgb.astype(int)).max()
     assert max_error <= 8  # 4:2:0 chroma subsampling loss only
 
 
-def test_video_geometry_aligned_from_params_before_connect():
-    connection = make_connection()
+@pytest.mark.asyncio
+async def test_video_geometry_aligned_from_params_before_connect(baresip):
+    connection = baresip.connection()
     SIPTransport(
         connection,
         SIPParams(
@@ -77,13 +99,17 @@ def test_video_geometry_aligned_from_params_before_connect():
             video_out_framerate=15,
         ),
     )
-    assert connection._settings.video_size == (320, 240)
-    assert connection._settings.video_fps == 15.0
+
+    await connection.connect()
+
+    assert baresip.runtime.config.video_size == (320, 240)
+    assert baresip.runtime.config.video_fps == 15.0
 
 
-def test_video_geometry_mismatch_after_connect_raises():
-    connection = make_connection(video_size=(640, 480))
-    connection._connected = True
+@pytest.mark.asyncio
+async def test_video_geometry_mismatch_after_connect_raises(baresip):
+    connection = baresip.connection(video_size=(640, 480))
+    await connection.connect()
 
     with pytest.raises(RuntimeError, match="video geometry is fixed"):
         SIPTransport(
@@ -92,104 +118,86 @@ def test_video_geometry_mismatch_after_connect_raises():
         )
 
 
-def test_audio_only_transport_leaves_video_geometry_alone():
-    connection = make_connection(video_size=(640, 480))
+@pytest.mark.asyncio
+async def test_audio_only_transport_leaves_video_geometry_alone(baresip):
+    connection = baresip.connection(video_size=(640, 480))
     SIPTransport(connection, SIPParams(audio_in_enabled=True, audio_out_enabled=True))
-    assert connection._settings.video_size == (640, 480)
+
+    await connection.connect()
+
+    assert baresip.runtime.config.video_size == (640, 480)
+
+
+@pytest.mark.asyncio
+async def test_write_video_frame_rejects_non_rgb(baresip):
+    sip = SIPCall(baresip, **VIDEO_PARAMS)
+
+    with patch("pipecat.transports.sip.transport.logger") as logger:
+        async with sip.running():
+            call = await sip.dial_out()
+            await sip.send(image_frame(bytes(WIDTH * HEIGHT * 4), fmt="RGBA"))
+            await wait_until(lambda: logger.warning.called, "the frame to be dropped")
+
+    assert "need RGB" in logger.warning.call_args.args[0]
+    assert call.video.writes == []
 
 
 @requires_cv2
 @pytest.mark.asyncio
-async def test_write_video_frame_converts_rgb_to_i420():
-    connection = make_connection()
-    params = SIPParams(video_out_enabled=True, video_out_width=WIDTH, video_out_height=HEIGHT)
-    transport = SIPTransport(connection, params)
-    output = SIPOutputTransport(transport, connection, params)
-    connection.write_video_frame = Mock(return_value=True)
+async def test_write_video_frame_geometry_refusal_is_logged(baresip):
+    sip = SIPCall(baresip, **VIDEO_PARAMS)
 
-    frame = OutputImageRawFrame(image=gradient_rgb().tobytes(), size=(WIDTH, HEIGHT), format="RGB")
-    assert await output.write_video_frame(frame) is True
+    with patch("pipecat.transports.sip.transport.logger") as logger:
+        async with sip.running():
+            call = await sip.dial_out()
+            call.video.write_error = ValueError("expected 460800 bytes")
+            await sip.send(image_frame(gradient_rgb().tobytes()))
+            await wait_until(lambda: logger.warning.called, "the frame to be refused")
 
-    written = connection.write_video_frame.call_args.args[0]
-    assert len(written) == WIDTH * HEIGHT * 3 // 2
-
-
-@pytest.mark.asyncio
-async def test_write_video_frame_rejects_non_rgb():
-    connection = make_connection()
-    params = SIPParams(video_out_enabled=True)
-    transport = SIPTransport(connection, params)
-    output = SIPOutputTransport(transport, connection, params)
-    connection.write_video_frame = Mock(return_value=True)
-
-    frame = OutputImageRawFrame(image=b"\x00" * 16, size=(2, 2), format="RGBA")
-    assert await output.write_video_frame(frame) is False
-    connection.write_video_frame.assert_not_called()
+    assert "expected 460800 bytes" in logger.warning.call_args.args[0]
+    assert sip.errors() == []
 
 
 @requires_cv2
 @pytest.mark.asyncio
-async def test_write_video_frame_geometry_refusal_returns_false():
-    connection = make_connection()
-    params = SIPParams(video_out_enabled=True, video_out_width=WIDTH, video_out_height=HEIGHT)
-    transport = SIPTransport(connection, params)
-    output = SIPOutputTransport(transport, connection, params)
-    connection.write_video_frame = Mock(side_effect=ValueError("expected 460800 bytes"))
+async def test_receive_video_pushes_rgb_frames(baresip):
+    sip = SIPCall(baresip, **VIDEO_PARAMS)
+    # A black I420 frame: zero luma, neutral chroma.
+    black = bytes(WIDTH * HEIGHT) + bytes([128]) * (WIDTH * HEIGHT // 2)
 
-    frame = OutputImageRawFrame(image=gradient_rgb().tobytes(), size=(WIDTH, HEIGHT), format="RGB")
-    assert await output.write_video_frame(frame) is False
+    async with sip.running():
+        call = await sip.dial_out()
+        call.video.receive(i420_frame(black))
+        await wait_until(lambda: sip.downstream.of_type(InputImageRawFrame), "a video frame")
 
-
-@requires_cv2
-@pytest.mark.asyncio
-async def test_receive_video_pushes_rgb_frames():
-    import asyncio
-
-    from pipecat.transports.sip.transport import SIPInputTransport
-
-    connection = make_connection()
-    params = SIPParams(video_in_enabled=True)
-    transport = SIPTransport(connection, params)
-    input_transport = SIPInputTransport(transport, connection, params)
-    input_transport.push_video_frame = AsyncMock()
-
-    i420 = _rgb_to_i420(gradient_rgb().tobytes(), WIDTH, HEIGHT)
-    video_frame = SimpleNamespace(data=i420, width=WIDTH, height=HEIGHT, timestamp_us=0)
-    # One decoded frame, one empty poll (no video / nothing new), then
-    # cancellation — which must escape the reader untouched.
-    connection.read_video_frame = Mock(side_effect=[video_frame, None, asyncio.CancelledError()])
-
-    with pytest.raises(asyncio.CancelledError):
-        await input_transport._receive_video()
-
-    pushed = input_transport.push_video_frame.await_args.args[0]
-    assert pushed.size == (WIDTH, HEIGHT)
-    assert pushed.format == "RGB"
-    assert len(pushed.image) == WIDTH * HEIGHT * 3
+    (received,) = sip.downstream.of_type(InputImageRawFrame)
+    assert received.size == (WIDTH, HEIGHT)
+    assert received.format == "RGB"
+    assert len(received.image) == WIDTH * HEIGHT * 3
+    assert sip.errors() == []
 
 
 @pytest.mark.asyncio
-async def test_receive_video_surfaces_unexpected_errors():
-    from pipecat.transports.sip.transport import SIPInputTransport
+async def test_receive_video_surfaces_unexpected_errors(baresip):
+    sip = SIPCall(baresip, **VIDEO_PARAMS)
 
-    connection = make_connection()
-    params = SIPParams(video_in_enabled=True)
-    transport = SIPTransport(connection, params)
-    input_transport = SIPInputTransport(transport, connection, params)
-    input_transport.push_error = AsyncMock()
-    connection.read_video_frame = Mock(side_effect=RuntimeError("runtime is dead"))
+    async with sip.running():
+        call = await sip.dial_out()
+        call.video.read_error = RuntimeError("runtime is dead")
+        await wait_until(sip.errors, "the reader error")
 
-    await input_transport._receive_video()
-
-    input_transport.push_error.assert_awaited_once()
-    assert "runtime is dead" in input_transport.push_error.await_args.args[0]
+    (error,) = sip.errors()
+    assert "SIP video reader failed" in error
+    assert "runtime is dead" in error
 
 
 @pytest.mark.asyncio
-async def test_request_keyframe_delegates():
-    connection = make_connection()
-    transport = SIPTransport(connection, SIPParams(video_in_enabled=True))
+async def test_request_keyframe_reaches_the_call(baresip):
+    sip = SIPCall(baresip, **VIDEO_PARAMS)
 
-    await transport.request_keyframe()
+    async with sip.running():
+        await sip.transport.request_keyframe()  # no call: nothing to ask
+        call = await sip.dial_out()
+        await sip.transport.request_keyframe()
 
-    connection.request_keyframe.assert_awaited_once()
+    assert call.video.keyframe_requests == 1

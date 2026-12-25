@@ -1,0 +1,1 @@
+- `SarvamLLMService` now accepts `deepseekv4.1-flash-1214`, Sarvam's newest DeepSeek V4.1 Flash checkpoint, and sends it `reasoning_effort="none"` by default.
