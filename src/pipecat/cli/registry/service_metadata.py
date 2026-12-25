@@ -1398,6 +1398,14 @@ class ServiceRegistry:
             env_prefix="SIMLI",
             include_params=["api_key", "face_id"],
         ),
+        ServiceDefinition(
+            value="icosia_video",
+            label="ICOSIA",
+            package="pipecat-ai[icosia]",
+            class_name=["IcosiaVideoService"],
+            env_prefix="ICOSIA",
+            include_params=["api_key", "avatar_id"],
+        ),
     ]
 
 

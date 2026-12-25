@@ -900,6 +900,13 @@ SERVICE_CONFIGS = {
         '        face_id=os.environ["SIMLI_FACE_ID"]\n'
         "    )\n"
     ),
+    "icosia_video": (
+        "IcosiaVideoService(\n"
+        '        api_key=os.environ["ICOSIA_API_KEY"],\n'
+        "        session=session,\n"
+        '        avatar_id=os.getenv("ICOSIA_AVATAR_ID")\n'
+        "    )\n"
+    ),
 }
 
 # Each service's model and voice settings: the environment variable a generated
