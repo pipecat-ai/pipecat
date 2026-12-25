@@ -15,6 +15,7 @@ import time
 
 from loguru import logger
 
+from pipecat.audio.utils import mix_channels
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADState
 from pipecat.frames.frames import (
     Frame,
@@ -178,7 +179,11 @@ class VADController(BaseObject):
         """
         self._last_audio_time = time.monotonic()
 
-        self._vad_state = await self._handle_vad(frame.audio, self._vad_state)
+        # VAD windows count mono samples. Keep the original channels for downstream processors.
+        audio = frame.audio
+        if frame.num_channels > 1:
+            audio = mix_channels(audio, frame.num_channels)
+        self._vad_state = await self._handle_vad(audio, self._vad_state)
 
         if self._vad_state == VADState.SPEAKING:
             await self._maybe_speech_activity()
