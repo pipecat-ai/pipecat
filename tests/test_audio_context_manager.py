@@ -7,6 +7,7 @@
 """Tests for AudioContextManager."""
 
 import asyncio
+from unittest.mock import patch
 
 import pytest
 
@@ -154,3 +155,81 @@ async def test_remove_forgets_the_context_and_its_split_sample():
     await manager.create("a")
     await manager.append("a", TTSAudioRawFrame(b"\x04\x05", 16000, 1))
     assert (await manager.get("a", timeout=1)).audio == b"\x04\x05"
+
+
+@pytest.mark.asyncio
+async def test_item_queued_as_wait_expires_is_returned():
+    """An item queued as the wait expires is returned instead of raising TimeoutError."""
+    manager = AudioContextManager()
+    await manager.create("a")
+    frame = _audio(4)
+
+    async def expire_after_append(awaitable, timeout):
+        awaitable.close()
+        await manager.append("a", frame)
+        raise TimeoutError
+
+    with patch.object(asyncio, "wait_for", expire_after_append):
+        assert await manager.get("a", timeout=1) is frame
+
+
+@pytest.mark.asyncio
+async def test_keepalive_queued_as_wait_expires_restarts_the_wait():
+    """A keepalive queued as the wait expires restarts the wait for the next item."""
+    manager = AudioContextManager()
+    await manager.create("a")
+    frame = _audio(4)
+    real_wait_for = asyncio.wait_for
+    expired_once = False
+
+    async def expire_with_keepalive(awaitable, timeout):
+        nonlocal expired_once
+        if not expired_once:
+            expired_once = True
+            awaitable.close()
+            manager.keepalive("a")
+            raise TimeoutError
+        await manager.append("a", frame)
+        return await real_wait_for(awaitable, timeout)
+
+    with patch.object(asyncio, "wait_for", expire_with_keepalive):
+        assert await manager.get("a", timeout=1) is frame
+
+
+@pytest.mark.asyncio
+async def test_keepalive_at_timeout_still_times_out_when_idle():
+    """A keepalive at the deadline grants a fresh wait that still times out if nothing follows."""
+    manager = AudioContextManager()
+    await manager.create("a")
+    real_wait_for = asyncio.wait_for
+    calls = 0
+
+    async def expire_with_keepalive(awaitable, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            awaitable.close()
+            manager.keepalive("a")
+            raise TimeoutError
+        return await real_wait_for(awaitable, timeout)
+
+    with patch.object(asyncio, "wait_for", expire_with_keepalive):
+        with pytest.raises(TimeoutError):
+            await manager.get("a", timeout=0.05)
+
+    assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_end_marker_queued_as_wait_expires_returns_none():
+    """An end marker queued as the wait expires ends the context instead of raising."""
+    manager = AudioContextManager()
+    await manager.create("a")
+
+    async def expire_after_end(awaitable, timeout):
+        awaitable.close()
+        await manager.append("a", None)
+        raise TimeoutError
+
+    with patch.object(asyncio, "wait_for", expire_after_end):
+        assert await manager.get("a", timeout=1) is None

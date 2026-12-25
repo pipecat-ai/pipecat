@@ -15,6 +15,7 @@ to do its job so the pipeline worker and any ServiceSwitcher can act on it.
 import asyncio
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass
+from unittest.mock import patch
 
 import pytest
 
@@ -30,6 +31,7 @@ from pipecat.frames.frames import (
     TextFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
 )
@@ -525,3 +527,158 @@ async def test_slow_first_audio_is_not_a_silent_context(push_text_frames):
     assert "".join(_context_text(down)).strip() == "Hello there."
     kinds = [type(f) for f in down if isinstance(f, (TTSAudioRawFrame, TTSStoppedFrame))]
     assert kinds == [TTSAudioRawFrame, TTSStoppedFrame]
+
+
+@pytest.mark.asyncio
+async def test_audio_queued_as_idle_wait_expires_still_plays():
+    """Audio queued as the idle read expires plays in order without a silent-context error."""
+    deadline = asyncio.Event()
+    turn_queued = asyncio.Event()
+    idle_wait = 0.5
+    playback_task = None
+    real_wait_for = asyncio.wait_for
+
+    class DeadlineTTSService(TTSService):
+        def can_generate_metrics(self) -> bool:
+            return False
+
+        async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+            await deadline.wait()
+            yield TTSAudioRawFrame(
+                audio=_FAKE_AUDIO,
+                sample_rate=_SAMPLE_RATE,
+                num_channels=1,
+                context_id=context_id,
+            )
+
+        async def on_turn_context_completed(self):
+            await super().on_turn_context_completed()
+            turn_queued.set()
+
+    async def expire_after_turn_queues(awaitable, timeout):
+        nonlocal playback_task
+        if timeout == idle_wait and asyncio.current_task() is playback_task:
+            playback_task = None
+            awaitable.close()
+            deadline.set()
+            await turn_queued.wait()
+            raise TimeoutError
+        item = await real_wait_for(awaitable, timeout)
+        if timeout == idle_wait and isinstance(item, TTSStartedFrame):
+            playback_task = asyncio.current_task()
+        return item
+
+    tts = DeadlineTTSService(
+        push_start_frame=True,
+        push_stop_frames=True,
+        sample_rate=_SAMPLE_RATE,
+        stop_frame_timeout_s=idle_wait,
+    )
+
+    with patch.object(asyncio, "wait_for", expire_after_turn_queues):
+        down, up = await real_wait_for(
+            run_test(tts, frames_to_send=[TTSSpeakFrame("Hello.")]),
+            timeout=5.0,
+        )
+
+    assert _errors(up) == []
+    assert tts.is_usable
+    assert sum(isinstance(f, TTSAudioRawFrame) for f in down) == 1
+    assert _context_text(down) == ["Hello."]
+    kinds = [
+        type(f)
+        for f in down
+        if isinstance(f, (TTSStartedFrame, TTSAudioRawFrame, TTSTextFrame, TTSStoppedFrame))
+    ]
+    assert kinds == [TTSStartedFrame, TTSAudioRawFrame, TTSTextFrame, TTSStoppedFrame]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("push_text_frames", [True, False])
+async def test_late_audio_after_request_finishes_at_idle_deadline_still_plays(push_text_frames):
+    """A keepalive queued as a request ends at the deadline keeps the context open for late audio."""
+    deadline = asyncio.Event()
+    request_finished = asyncio.Event()
+    wait_restarted = asyncio.Event()
+    idle_wait = 0.5
+    playback_task = None
+    expired_once = False
+    real_wait_for = asyncio.wait_for
+
+    class DeadlineLateAudioTTSService(TTSService):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._delivery_task = None
+
+        def can_generate_metrics(self) -> bool:
+            return False
+
+        async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+            await deadline.wait()
+
+            async def _deliver_audio():
+                await wait_restarted.wait()
+                await self.append_to_audio_context(
+                    context_id,
+                    TTSAudioRawFrame(
+                        audio=_FAKE_AUDIO,
+                        sample_rate=_SAMPLE_RATE,
+                        num_channels=1,
+                        context_id=context_id,
+                    ),
+                )
+                await self.append_to_audio_context(
+                    context_id, TTSStoppedFrame(context_id=context_id)
+                )
+                await self.remove_audio_context(context_id)
+
+            self._delivery_task = self.create_task(
+                _deliver_audio(), name=f"deadline_late_audio_{context_id}"
+            )
+            if False:
+                yield
+
+        async def on_turn_context_completed(self):
+            await super().on_turn_context_completed()
+            request_finished.set()
+
+        async def cleanup(self):
+            if self._delivery_task:
+                await self.cancel_task(self._delivery_task)
+                self._delivery_task = None
+            await super().cleanup()
+
+    async def expire_after_request_finishes(awaitable, timeout):
+        nonlocal playback_task, expired_once
+        if timeout == idle_wait and asyncio.current_task() is playback_task:
+            if not expired_once:
+                expired_once = True
+                awaitable.close()
+                deadline.set()
+                await request_finished.wait()
+                raise TimeoutError
+            wait_restarted.set()
+            playback_task = None
+        item = await real_wait_for(awaitable, timeout)
+        if timeout == idle_wait and isinstance(item, TTSStartedFrame):
+            playback_task = asyncio.current_task()
+        return item
+
+    tts = DeadlineLateAudioTTSService(
+        push_start_frame=True,
+        push_stop_frames=True,
+        push_text_frames=push_text_frames,
+        sample_rate=_SAMPLE_RATE,
+        stop_frame_timeout_s=idle_wait,
+    )
+
+    with patch.object(asyncio, "wait_for", expire_after_request_finishes):
+        down, up = await real_wait_for(
+            run_test(tts, frames_to_send=[TTSSpeakFrame("Hello.")]),
+            timeout=5.0,
+        )
+
+    assert _errors(up) == []
+    assert tts.is_usable
+    assert sum(isinstance(f, TTSAudioRawFrame) for f in down) == 1
+    assert "".join(_context_text(down)).strip() == "Hello."
