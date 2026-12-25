@@ -270,6 +270,79 @@ class TestVADControllerAudioIdle(unittest.IsolatedAsyncioTestCase):
 
         await controller.cleanup()
 
+    async def test_audio_after_idle_stop_starts_from_quiet(self):
+        """Test that silence after a forced idle stop does not report speech again."""
+        analyzer = LoudnessVADAnalyzer()
+        controller = VADController(analyzer, audio_idle_timeout=AUDIO_IDLE_TIMEOUT)
+
+        events = []
+
+        @controller.event_handler("on_speech_started")
+        async def on_speech_started(_controller):
+            events.append("started")
+
+        @controller.event_handler("on_speech_stopped")
+        async def on_speech_stopped(_controller):
+            events.append("stopped")
+
+        await controller.setup(frame_processor_setup(self.task_manager))
+        await controller.start()
+
+        # 20 ms chunks, smaller than the analyzer's 32 ms analysis frame.
+        speech = InputAudioRawFrame(audio=b"\x00\x40" * 320, sample_rate=16000, num_channels=1)
+        silence = InputAudioRawFrame(audio=b"\x00\x00" * 320, sample_rate=16000, num_channels=1)
+
+        for _ in range(20):
+            await controller.process_frame(speech)
+        self.assertEqual(events, ["started"])
+
+        # The audio stops mid-speech (e.g. a muted microphone).
+        await asyncio.sleep(AUDIO_IDLE_TIMEOUT + 0.1)
+        self.assertEqual(events, ["started", "stopped"])
+
+        # The audio comes back as silence.
+        for _ in range(20):
+            await controller.process_frame(silence)
+        self.assertEqual(events, ["started", "stopped"])
+
+        # Speech after the gap is still detected.
+        for _ in range(20):
+            await controller.process_frame(speech)
+        self.assertEqual(events, ["started", "stopped", "started"])
+
+        await controller.cleanup()
+
+
+class LoudnessVADAnalyzer(VADAnalyzer):
+    """A VAD analyzer that reports speech for any non-silent analysis frame."""
+
+    def __init__(self):
+        super().__init__(sample_rate=16000, params=VADParams(min_volume=0.0))
+
+    def num_frames_required(self) -> int:
+        return 512
+
+    def voice_confidence(self, buffer: bytes) -> float:
+        return 1.0 if any(buffer) else 0.0
+
+
+class TestVADAnalyzerReset(unittest.TestCase):
+    def test_reset_returns_to_quiet_and_drops_buffered_audio(self):
+        analyzer = LoudnessVADAnalyzer()
+        analyzer.set_sample_rate(16000)
+        speech = b"\x00\x40" * 320
+
+        for _ in range(20):
+            state = analyzer._run_analyzer(speech)
+        self.assertEqual(state, VADState.SPEAKING)
+
+        analyzer.reset()
+
+        # Less than one analysis frame: nothing is analyzed yet.
+        self.assertEqual(analyzer._run_analyzer(b"\x00\x00" * 320), VADState.QUIET)
+        # The first analysis frame holds only the silence after the reset.
+        self.assertEqual(analyzer._run_analyzer(b"\x00\x00" * 320), VADState.QUIET)
+
 
 if __name__ == "__main__":
     unittest.main()
