@@ -12,41 +12,17 @@ Source: scripts/cli/imports/import_generator.py
 # Import statements mapping for services and transports
 IMPORTS = {
     # Transports - WebRTC
-    "daily": ["from pipecat.transports.daily.transport import DailyParams"],
-    "livekit": ["from pipecat.transports.livekit.transport import LiveKitParams"],
-    "smallwebrtc": ["from pipecat.transports.base_transport import TransportParams"],
-    "websocket": [
-        "from pipecat.serializers.protobuf import ProtobufFrameSerializer",
-        "from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams",
-    ],
     # Transports - Telephony
     "twilio": [
-        "from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams",
         "import aiohttp",
         "from pydantic import BaseModel",
     ],
-    "twilio_daily_sip_dialin": [
-        "from pipecat.transports.daily.transport import DailyParams, DailyTransport",
-        "from server_utils import AgentRequest",
-        "from twilio.rest import Client",
-    ],
-    "twilio_daily_sip_dialout": [
-        "from pipecat.transports.daily.transport import DailyParams, DailyTransport",
-        "from server_utils import AgentRequest, DialoutSettings",
-        "from typing import Any",
-    ],
-    "daily_pstn_dialin": [
-        "from pipecat.transports.daily.transport import DailyParams",
-        "from pipecat.runner.types import DailyDialinRequest",
-    ],
+    "daily_pstn_dialin": ["from pipecat.runner.types import DailyDialinRequest"],
     "daily_pstn_dialout": [
         "from pipecat.transports.daily.transport import DailyParams, DailyTransport",
         "from server_utils import AgentRequest, DialoutSettings",
         "from typing import Any",
     ],
-    "telnyx": ["from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams"],
-    "plivo": ["from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams"],
-    "exotel": ["from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams"],
     # STT Services
     "assemblyai_stt": ["from pipecat.services.assemblyai.stt import AssemblyAISTTService"],
     "aws_transcribe_stt": ["from pipecat.services.aws.stt import AWSTranscribeSTTService"],
@@ -68,11 +44,13 @@ IMPORTS = {
         "from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService"
     ],
     "fal_stt": ["from pipecat.services.fal.stt import FalSTTService"],
+    "funasr_stt": ["from pipecat.services.funasr.stt import FunASRSTTService"],
     "gemini_stt": ["from pipecat.services.google.gemini_live.stt import GeminiSTTService"],
     "gladia_stt": ["from pipecat.services.gladia.stt import GladiaSTTService"],
     "google_stt": ["from pipecat.services.google.stt import GoogleSTTService"],
     "gradium_stt": ["from pipecat.services.gradium.stt import GradiumSTTService"],
     "groq_stt": ["from pipecat.services.groq.stt import GroqSTTService"],
+    "inworld_stt": ["from pipecat.services.inworld.stt import InworldSTTService"],
     "meta_stt": ["from pipecat.services.meta.stt import MetaSTTService"],
     "mistral_stt": ["from pipecat.services.mistral.stt import MistralSTTService"],
     "nvidia_stt": ["from pipecat.services.nvidia.stt import NvidiaSTTService"],
@@ -81,10 +59,14 @@ IMPORTS = {
     ],
     "openai_stt": ["from pipecat.services.openai.stt import OpenAISTTService"],
     "openai_realtime_stt": ["from pipecat.services.openai.stt import OpenAIRealtimeSTTService"],
+    "rime_stt": ["from pipecat.services.rime.stt import RimeSTTService"],
     "sarvam_stt": ["from pipecat.services.sarvam.stt import SarvamSTTService"],
+    "plivo_stt": ["from pipecat.services.plivo.stt import PlivoSTTService"],
+    "sarvam_realtime_stt": ["from pipecat.services.sarvam.stt import SarvamRealtimeSTTService"],
     "smallest_stt": ["from pipecat.services.smallest.stt import SmallestSTTService"],
     "soniox_stt": ["from pipecat.services.soniox.stt import SonioxSTTService"],
     "speechmatics_stt": ["from pipecat.services.speechmatics.stt import SpeechmaticsSTTService"],
+    "together_stt": ["from pipecat.services.together.stt import TogetherSTTService"],
     "moonshine_stt": ["from pipecat.services.moonshine.stt import MoonshineSTTService"],
     "whisper_stt": ["from pipecat.services.whisper.stt import WhisperSTTService"],
     "xai_stt": ["from pipecat.services.xai.stt import XAISTTService"],
@@ -96,6 +78,7 @@ IMPORTS = {
     "baseten_llm": ["from pipecat.services.baseten.llm import BasetenLLMService"],
     "cerebras_llm": ["from pipecat.services.cerebras.llm import CerebrasLLMService"],
     "crusoe_llm": ["from pipecat.services.crusoe.llm import CrusoeLLMService"],
+    "deepgram_llm": ["from pipecat.services.deepgram.llm import DeepgramLLMService"],
     "deepseek_llm": ["from pipecat.services.deepseek.llm import DeepSeekLLMService"],
     "fireworks_llm": ["from pipecat.services.fireworks.llm import FireworksLLMService"],
     "google_gemini_llm": ["from pipecat.services.google.llm import GoogleLLMService"],
@@ -108,8 +91,9 @@ IMPORTS = {
     "google_vertex_llm": ["from pipecat.services.google.vertex.llm import GoogleVertexLLMService"],
     "xai_llm": ["from pipecat.services.xai.llm import GrokLLMService"],
     "groq_llm": ["from pipecat.services.groq.llm import GroqLLMService"],
-    "inception_llm": ["from pipecat.services.inception.llm import InceptionLLMService"],
     "mistral_llm": ["from pipecat.services.mistral.llm import MistralLLMService"],
+    "modal_llm": ["from pipecat.services.modal.llm import ModalLLMService"],
+    "nebius_llm": ["from pipecat.services.nebius.llm import NebiusLLMService"],
     "novita_llm": ["from pipecat.services.novita.llm import NovitaLLMService"],
     "nvidia_llm": ["from pipecat.services.nvidia.llm import NvidiaLLMService"],
     "ollama_llm": ["from pipecat.services.ollama.llm import OLLamaLLMService"],
@@ -149,6 +133,7 @@ IMPORTS = {
     "google_tts": ["from pipecat.services.google.tts import GoogleTTSService"],
     "gradium_tts": ["from pipecat.services.gradium.tts import GradiumTTSService"],
     "groq_tts": ["from pipecat.services.groq.tts import GroqTTSService"],
+    "heygen_tts": ["from pipecat.services.heygen.tts import HeyGenTTSService"],
     "inworld_tts": ["from pipecat.services.inworld.tts import InworldTTSService"],
     "kokoro_tts": ["from pipecat.services.kokoro.tts import KokoroTTSService"],
     "minimax_tts": ["from pipecat.services.minimax.tts import MiniMaxHttpTTSService"],
@@ -158,22 +143,26 @@ IMPORTS = {
     "nvidia_sagemaker_tts": [
         "from pipecat.services.nvidia.sagemaker.tts import NvidiaSageMakerTTSService"
     ],
-    "openai_tts": ["from pipecat.services.openai.tts import OpenAITTSService"],
+    "openai_tts": ["from pipecat.services.openai.tts import OpenAIRealtimeTTSService"],
     "piper_tts": ["from pipecat.services.piper.tts import PiperTTSService"],
+    "plivo_tts": ["from pipecat.services.plivo.tts import PlivoTTSService"],
     "pockettts_tts": ["from pipecat.services.pocket_tts.tts import PocketTTSService"],
     "resemble_tts": ["from pipecat.services.resembleai.tts import ResembleAITTSService"],
     "rime_tts": ["from pipecat.services.rime.tts import RimeTTSService"],
+    "rime_v1_tts": ["from pipecat.services.rime.tts_v1 import RimeV1TTSService"],
     "sarvam_tts": ["from pipecat.services.sarvam.tts import SarvamTTSService"],
     "smallest_tts": ["from pipecat.services.smallest.tts import SmallestTTSService"],
     "soniox_tts": ["from pipecat.services.soniox.tts import SonioxTTSService"],
+    "speechmatics_tts": ["from pipecat.services.speechmatics.tts import SpeechmaticsTTSService"],
     "speechify_tts": ["from pipecat.services.speechify.tts import SpeechifyHttpTTSService"],
+    "together_tts": ["from pipecat.services.together.tts import TogetherTTSService"],
     "xai_tts": ["from pipecat.services.xai.tts import XAITTSService"],
-    "xtts_tts": ["from pipecat.services.xtts.tts import XTTSService"],
+    "zoom_ai_tts": ["from pipecat.services.zoom_ai.tts import ZoomAIHttpTTSService"],
     # Realtime Services
     "aws_nova_realtime": ["from pipecat.services.aws.nova_sonic.llm import AWSNovaSonicLLMService"],
     "azure_realtime": [
         "from pipecat.services.azure.realtime.llm import AzureRealtimeLLMService",
-        "from pipecat.services.openai.realtime.events import SessionProperties, InputAudioTranscription",
+        "from pipecat.services.openai.realtime.events import SessionProperties, AudioConfiguration, AudioInput, InputAudioTranscription",
     ],
     "azure_voice_live": [
         "from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService",
@@ -185,6 +174,10 @@ IMPORTS = {
     "gemini_vertex_live_realtime": [
         "from pipecat.services.google.gemini_live.vertex.llm import GeminiLiveVertexLLMService"
     ],
+    "inworld_realtime": [
+        "from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService"
+    ],
+    "meta_realtime": ["from pipecat.services.meta.realtime.llm import MetaRealtimeLLMService"],
     "xai_realtime": [
         "from pipecat.services.xai.realtime.events import SessionProperties",
         "from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService",
@@ -192,6 +185,11 @@ IMPORTS = {
     "openai_realtime": [
         "from pipecat.services.openai.realtime.events import SessionProperties, AudioConfiguration, AudioInput, InputAudioTranscription, SemanticTurnDetection, InputAudioNoiseReduction",
         "from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService",
+    ],
+    "openai_live_realtime": ["from pipecat.services.openai.live.llm import OpenAILiveLLMService"],
+    "rime_realtime": ["from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService"],
+    "soniox_omnio_realtime": [
+        "from pipecat.services.soniox.omnio.llm import SonioxOmnioLLMService"
     ],
     "zoom_ai_realtime": [
         "from pipecat.services.zoom_ai.realtime.llm import ZoomAIRealtimeLLMService"
@@ -222,15 +220,15 @@ FEATURE_IMPORTS = {
     "transcription": [
         "from pipecat.processors.aggregators.llm_response_universal import AssistantTurnStoppedMessage, UserTurnStoppedMessage"
     ],
-    "vad": ["from pipecat.audio.vad.silero import SileroVADAnalyzer"],
     "pipeline": [
         "from pipecat.pipeline.pipeline import Pipeline",
-        "from pipecat.pipeline.worker import PipelineParams, PipelineWorker",
+        "from pipecat.pipeline.worker import PipelineWorker",
         "from pipecat.workers.runner import WorkerRunner",
     ],
+    "pipeline_params": ["from pipecat.pipeline.worker import PipelineParams"],
     "context": [
         "from pipecat.processors.aggregators.llm_context import LLMContext",
-        "from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair, LLMUserAggregatorParams",
+        "from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair",
     ],
     "runner": [
         "from dotenv import load_dotenv",
@@ -240,7 +238,6 @@ FEATURE_IMPORTS = {
     "llm_run_frame": ["from pipecat.frames.frames import LLMRunFrame"],
     "observability": ["from pipecat_whisker import WhiskerObserver"],
     "create_transport": ["from pipecat.runner.utils import create_transport"],
-    "eval": ["from pipecat.evals.transport import EvalTransportParams"],
     "video_in_sources": ["from pipecat.transports.base_transport import VideoInSourceParams"],
 }
 

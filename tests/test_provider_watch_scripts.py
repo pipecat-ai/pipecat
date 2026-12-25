@@ -12,6 +12,8 @@ researcher agents write; ``probe.py`` must refuse to run without credentials
 instead of failing later with a provider error. None of these touch the network.
 """
 
+import argparse
+import asyncio
 import json
 import os
 import re
@@ -34,6 +36,11 @@ def units():
     found = inventory.scan_services()
     inventory.enrich(found)
     return found
+
+
+def _service(units, name: str):
+    """The unit holding the service class ``name``, and that class."""
+    return next((u, c) for u in units for c in u.classes if c.name == name)
 
 
 class TestInventory:
@@ -247,6 +254,46 @@ class TestDigest:
         )
         assert text.rstrip().endswith("#the-weekly-loop).")
 
+    def test_render_issue_lists_only_high_priority_titles(self, reports_dir):
+        reports = digest.load_reports(reports_dir, "2026-08-20")
+        text = digest.render_issue(
+            reports,
+            date="2026-08-20",
+            highlights="- Big week for LLMs",
+            repo_url="https://x/y",
+            digest_url="https://x/y/blob/main/digests/2026-08-20.md",
+        )
+
+        assert text.startswith("# Provider watch — 2026-08-20\n\n- Big week for LLMs")
+        sections = [line for line in text.splitlines() if line.startswith("## ")]
+        assert sections == [
+            "## PRs to review",
+            "## Branches not opened as PRs (dry run)",
+            "## Changes to consider",
+            "## Did not complete",
+            "## Nothing new",
+        ]
+        consider = text.split("## Changes to consider")[1].split("## Did not complete")[0]
+        assert "emotion controls unreachable\n" in consider
+        assert "needs a call" not in consider
+        assert "sonic-4 preview" not in consider
+        assert (
+            "The [full digest](https://x/y/blob/main/digests/2026-08-20.md) lists every change "
+            "to consider with its notes, including 1 low." in consider
+        )
+        assert text.rstrip().endswith("#the-weekly-loop).")
+
+    def test_highlights_of_a_rendered_digest(self, reports_dir):
+        reports = digest.load_reports(reports_dir, "2026-08-20")
+        highlights = "- Big week for LLMs\n- **Two** services broke"
+        rendered = digest.render(
+            reports, date="2026-08-20", highlights=highlights, repo_url="https://x/y"
+        )
+        plain = digest.render(reports, date="2026-08-20", highlights=None, repo_url="https://x/y")
+
+        assert digest.highlights_of(rendered) == highlights
+        assert digest.highlights_of(plain) is None
+
     def test_cli_writes_file(self, reports_dir):
         out = reports_dir / "digests" / "2026-08-20.md"
         subprocess.run(
@@ -329,16 +376,28 @@ class TestProbe:
         assert not partial.ok and partial.ttfat_ms == 100
         assert partial.note.startswith("median of 1/2 runs")
 
-    def test_setting_values_parse_json_and_scalars(self):
+    def test_setting_values_parse_json_and_scalars(self, units, monkeypatch):
         import probe
 
-        assert probe._kv_pairs(['extra={"reasoning_effort": "low"}', "speed=1.5", "x=none"]) == {
-            "extra": {"reasoning_effort": "low"},
-            "speed": 1.5,
-            "x": None,
-        }
-        with pytest.raises(SystemExit):
-            probe._kv_pairs(["extra={not json"])
+        seen = []
+
+        def build_kwargs(cls, unit, entry, *, model, settings_overrides, kwarg_overrides):
+            seen.append(settings_overrides)
+            # A missing variable ends the probe before it runs anything.
+            return {}, ["MISSING_API_KEY"]
+
+        monkeypatch.setattr(probe, "build_kwargs", build_kwargs)
+        unit, info = _service(units, "OpenAILLMService")
+
+        def probe_with(*settings: str):
+            args = argparse.Namespace(setting=list(settings), kwarg=None)
+            with pytest.raises(SystemExit) as exit_info:
+                asyncio.run(probe.probe_one(unit, info, None, args))
+            return exit_info.value.code
+
+        probe_with('extra={"reasoning_effort": "low"}', "speed=1.5", "x=none")
+        assert seen == [{"extra": {"reasoning_effort": "low"}, "speed": 1.5, "x": None}]
+        assert str(probe_with("extra={not json")).startswith("expected JSON")
 
     def test_too_many_models_rejected(self):
         result = self._run(
@@ -353,12 +412,13 @@ class TestProbe:
 
         import probe
 
-        unit, info = probe._find_unit("OpenAIResponsesLLMService")
+        unit, info = _service(units, "OpenAIResponsesLLMService")
         cls = getattr(importlib.import_module(info.module), info.name)
+        entry = next((e for e in unit.registry if info.name in e.get("class_names", [])), None)
         kwargs, _ = probe.build_kwargs(
             cls,
             unit,
-            probe._registry_entry(unit, info.name),
+            entry,
             model="gpt-5-mini",
             settings_overrides={"system_instruction": "Be brief."},
             kwarg_overrides={},
@@ -371,8 +431,12 @@ class TestPublish:
     """publish.py against a fake git/gh so nothing leaves the machine."""
 
     class FakeShell:
-        def __init__(self, open_prs=None, branches=None, commits=None, label_prs=None):
+        def __init__(
+            self, open_prs=None, branches=None, commits=None, label_prs=None, push_failures=0
+        ):
             self.calls = []
+            # How many `git push` calls lose to another group's push before one lands.
+            self.push_failures = push_failures
             self.open_prs = open_prs or {}
             self.branches = set(branches or [])
             self.commits = commits or {}  # branch -> [(subject, body), ...]
@@ -383,6 +447,9 @@ class TestPublish:
 
         def run(self, *args, cwd=None, check=True):
             self.calls.append(args)
+            if args[:2] == ("git", "push") and self.push_failures:
+                self.push_failures -= 1
+                raise RuntimeError("git push: ! [rejected] main -> main (fetch first)")
             if args[:3] == ("gh", "pr", "list") and "--label" in args:
                 return json.dumps(self.label_prs)
             if args[:3] == ("gh", "pr", "list"):
@@ -661,6 +728,20 @@ class TestPublish:
         after = len([c for c in sh.calls if c[:3] == ("gh", "pr", "create")])
         assert before == 3 and after == 3
 
+    def test_push_reports_retries_until_the_push_lands(self, reports_dir):
+        tmp_path, publish = reports_dir
+        sh = self.FakeShell(push_failures=2)
+        assert publish.push_reports(sh, tmp_path, "2026-08-20")
+        pushes_and_pulls = [c[:2] for c in sh.calls if c[:2] in (("git", "push"), ("git", "pull"))]
+        assert pushes_and_pulls == [("git", "push"), ("git", "pull")] * 2 + [("git", "push")]
+
+    def test_push_reports_gives_up_after_push_attempts(self, reports_dir):
+        tmp_path, publish = reports_dir
+        sh = self.FakeShell(push_failures=publish.PUSH_ATTEMPTS)
+        with pytest.raises(RuntimeError):
+            publish.push_reports(sh, tmp_path, "2026-08-20")
+        assert sh.calls.count(("git", "push")) == publish.PUSH_ATTEMPTS
+
     def test_ensure_digest_keeps_the_rendered_digest(self, reports_dir):
         tmp_path, publish = reports_dir
         digest_file = tmp_path / "digests" / "2026-08-20.md"
@@ -677,6 +758,19 @@ class TestPublish:
         text = out.read_text(encoding="utf-8")
         assert out == tmp_path / "digests" / "2026-08-20.md"
         assert "3 units researched" in text and "fireworks/llm" in text
+
+    def test_issue_body_keeps_the_digest_highlights_and_links_it(self, reports_dir):
+        tmp_path, publish = reports_dir
+        digest_file = tmp_path / "digests" / "2026-08-20.md"
+        digest_file.parent.mkdir(parents=True)
+        digest_file.write_text(
+            "# Provider watch — 2026-08-20\n\n- authored highlight\n\n**3 units researched** — …\n",
+            encoding="utf-8",
+        )
+        body = publish.issue_body(tmp_path, "2026-08-20", "o/r", digest_file)
+
+        assert body.startswith("# Provider watch — 2026-08-20\n\n- authored highlight\n")
+        assert "3 units researched" in body and "fireworks/llm" in body
 
     def test_worth_an_issue(self, reports_dir, tmp_path):
         _, publish = reports_dir
@@ -717,9 +811,9 @@ class TestSdkVersions:
         return probe
 
     def test_sdk_requirements_come_from_pyproject_extras(self, probe, units):
-        deepgram = [u for u in units if u.provider == "deepgram"]
-        reqs = probe.sdk_requirements("deepgram", deepgram)
-        assert any(r.startswith("deepgram-sdk") for r in reqs)
+        azure = [u for u in units if u.provider == "azure"]
+        reqs = probe.sdk_requirements("azure", azure)
+        assert any(r.startswith("azure-cognitiveservices-speech") for r in reqs)
         assert not any(r.startswith("pipecat-ai") for r in reqs)
 
         google = [u for u in units if u.provider == "google"]

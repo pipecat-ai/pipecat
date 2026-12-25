@@ -5,7 +5,7 @@
 #
 
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import patch
 
 import numpy as np
 
@@ -16,6 +16,19 @@ except ImportError:
 
 from pipecat.audio.filters.rnnoise_filter import RNNoiseFilter
 from pipecat.frames.frames import FilterEnableFrame
+
+
+class SilenceDroppingResampler:
+    """A resampler that returns no audio for silence, and other audio unchanged."""
+
+    async def resample(self, audio: bytes, in_rate: int, out_rate: int) -> bytes:
+        audio_data = np.frombuffer(audio, dtype=np.int16)
+        if len(audio_data) == 0 or np.all(audio_data == 0):
+            return b""
+        return audio
+
+    async def reset(self):
+        pass
 
 
 class TestRNNoiseFilter(unittest.IsolatedAsyncioTestCase):
@@ -109,40 +122,51 @@ class TestRNNoiseFilter(unittest.IsolatedAsyncioTestCase):
         the resampler to return empty bytes. The filter should handle this gracefully
         without raising a memory error.
         """
-        filter = RNNoiseFilter()
-
-        # Initialize with a sample rate that requires resampling (not 48kHz)
-        await filter.start(sample_rate=16000)
+        with patch(
+            "pipecat.audio.filters.rnnoise_filter.create_stream_resampler", SilenceDroppingResampler
+        ):
+            filter = RNNoiseFilter()
+            # Initialize with a sample rate that requires resampling (not 48kHz)
+            await filter.start(sample_rate=16000)
 
         # Enable filtering
         await filter.process_frame(FilterEnableFrame(enable=True))
 
-        # Create mute/silence audio chunk (like "bx000" - all zeros)
-        # This simulates a mute sound that causes resampler to return empty bytes
-        mute_audio = b"\x00\x00" * 160  # 160 samples of silence at 16kHz (10ms)
-
-        # Mock the resampler to return empty bytes when given mute input
-        # This simulates the behavior where resampler returns b"" for mute sounds
-        async def mock_resample(audio, in_rate, out_rate):
-            # If input is all zeros (mute), return empty bytes
-            # This simulates the real-world scenario where resampler returns b"" for silence
-            audio_data = np.frombuffer(audio, dtype=np.int16)
-            if len(audio_data) == 0 or np.all(audio_data == 0):
-                return b""  # Return empty bytes - this triggers the bug
-            # Otherwise, do normal resampling
-            return audio
-
-        filter._resampler_in.resample = AsyncMock(side_effect=mock_resample)
+        # 160 samples of silence at 16kHz (10ms), which the resampler drops.
+        mute_audio = b"\x00\x00" * 160
 
         result = await filter.filter(mute_audio)
 
-        # When resampler returns empty bytes, filter should return empty bytes
-        # (or handle it gracefully without crashing)
         self.assertEqual(
             result, b"", "Filter should return empty bytes when resampler returns empty bytes"
         )
 
         await filter.stop()
+
+
+class TestRNNoiseFilterStartFailure(unittest.IsolatedAsyncioTestCase):
+    """A start failure is raised and the filter passes audio through."""
+
+    async def test_missing_pyrnnoise_is_raised_and_audio_passes_through(self):
+        filter = RNNoiseFilter()
+        with patch("pipecat.audio.filters.rnnoise_filter.RNNoise", None):
+            with self.assertRaises(ImportError):
+                await filter.start(sample_rate=48000)
+
+        audio = b"\x01\x00" * 480
+        self.assertEqual(await filter.filter(audio), audio)
+
+    async def test_initialization_error_is_raised_and_audio_passes_through(self):
+        filter = RNNoiseFilter()
+        with patch(
+            "pipecat.audio.filters.rnnoise_filter.RNNoise",
+            side_effect=RuntimeError("init failed"),
+        ):
+            with self.assertRaises(RuntimeError):
+                await filter.start(sample_rate=48000)
+
+        audio = b"\x01\x00" * 480
+        self.assertEqual(await filter.filter(audio), audio)
 
 
 if __name__ == "__main__":

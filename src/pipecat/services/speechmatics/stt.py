@@ -154,6 +154,18 @@ def _resolve_model(
     return resolved.value if isinstance(resolved, Model) else resolved
 
 
+# The only model that takes "multi" as its language.
+_MULTILINGUAL_MODEL = "linden-2"
+
+
+def _warn_speaker_active_format(stacklevel: int) -> None:
+    warn_deprecated(
+        "`speaker_active_format` is deprecated since 1.16.0 and will be removed in 2.0.0. "
+        "Use `speaker_format` instead.",
+        stacklevel=stacklevel,
+    )
+
+
 class TurnDetectionMode(StrEnum):
     """How turn boundaries (end of speech) are detected.
 
@@ -191,9 +203,22 @@ class SpeechmaticsSTTSettings(STTSettings):
     See ``SpeechmaticsSTTService.InputParams`` for detailed descriptions of each field.
 
     Parameters:
+        language: Language code for transcription. ``None`` transcribes any language on
+            ``linden-2`` and falls back to English on other models.
         domain: Domain for Speechmatics API.
         turn_detection_mode: Endpoint handling mode.
-        speaker_active_format: Formatter for speaker ID.
+        speaker_format: Optional format string for diarized transcripts. Use ``{speaker}`` for the
+            speaker label, ``{text}`` for the transcript text, and ``{speaker_number}`` for the
+            speaker's order of first appearance in the session (``1``, ``2``, ...), e.g.
+            ``"{speaker}: {text}"``. If None, transcript text is not modified. Applied locally, so
+            changing it does not reconnect.
+        speaker_active_format: Formatter for speaker ID, with the ``text``,
+            ``speaker_id``, ``ts`` and ``lang`` attributes. Takes precedence over
+            ``speaker_format``.
+
+            .. deprecated:: 1.16.0
+                Use ``speaker_format`` instead. Will be removed in 2.0.0.
+
         known_speakers: List of known speaker labels and identifiers.
         additional_vocab: List of additional vocabulary entries.
         model: Resolved transcription model (operating point). See ``_resolve_model``.
@@ -207,7 +232,9 @@ class SpeechmaticsSTTSettings(STTSettings):
             the turn, so each sentence is emitted as its own final transcription.
         punctuation_overrides: Punctuation overrides.
         transcript_filtering_config: Post-processing applied to the transcript.
-        enable_diarization: Enable speaker diarization.
+        enable_diarization: Enable speaker diarization. Transcripts carry the
+            Speechmatics speaker label (e.g. ``"S1"``, or the label you assigned in
+            ``known_speakers``) as ``speaker.label``.
         speaker_sensitivity: Diarization sensitivity.
         max_speakers: Maximum number of speakers to detect.
         prefer_current_speaker: Prefer current speaker ID.
@@ -215,7 +242,8 @@ class SpeechmaticsSTTSettings(STTSettings):
 
     domain: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     turn_detection_mode: TurnDetectionMode | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    speaker_active_format: str | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speaker_format: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speaker_active_format: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     known_speakers: list[SpeakerIdentifier] | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     additional_vocab: list[AdditionalVocabEntry] | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
@@ -236,7 +264,7 @@ class SpeechmaticsSTTSettings(STTSettings):
 
     #: Fields that are purely local (formatting templates) — no reconnect
     #: and no API call needed.
-    LOCAL_FIELDS: ClassVar[frozenset[str]] = frozenset({"speaker_active_format"})
+    LOCAL_FIELDS: ClassVar[frozenset[str]] = frozenset({"speaker_format", "speaker_active_format"})
 
 
 def _build_diarization_config(s: SpeechmaticsSTTSettings) -> SpeakerDiarizationConfig | None:
@@ -266,7 +294,8 @@ class SpeechmaticsSTTService(STTService):
 
     This service provides real-time speech-to-text transcription using the Speechmatics API.
     It supports partial and final transcriptions, multiple languages, various audio formats,
-    and speaker diarization.
+    and speaker diarization. With diarization enabled, each transcript carries its speaker
+    as ``speaker.label``; ``speaker_format`` optionally labels the text.
 
     Event handlers available (in addition to STTService events):
 
@@ -473,7 +502,8 @@ class SpeechmaticsSTTService(STTService):
             language=Language.EN,
             domain=None,
             turn_detection_mode=_DEFAULT_TURN_DETECTION_MODE,
-            speaker_active_format="{text}",
+            speaker_format=None,
+            speaker_active_format=None,
             known_speakers=[],
             additional_vocab=[],
             operating_point=None,
@@ -502,6 +532,9 @@ class SpeechmaticsSTTService(STTService):
         # --- 4. Settings delta (canonical API, always wins) ---
         if settings is not None:
             default_settings.apply_update(settings)
+
+        if default_settings.speaker_active_format is not None:
+            _warn_speaker_active_format(stacklevel=3)
 
         # Reconcile the preferred `model` with the deprecated `operating_point` alias
         # (model preferred, both-differ raises, default = DEFAULT_MODEL) before building
@@ -541,10 +574,9 @@ class SpeechmaticsSTTService(STTService):
     def _apply_legacy_params(settings: Settings, params: InputParams) -> AudioEncoding | None:
         """Fold the deprecated ``InputParams`` into canonical ``Settings``.
 
-        Every field the two shapes share by name is copied straight across. Two are
-        special-cased and excluded from the generic copy: ``speaker_active_format`` has a
-        diarization-aware default, and ``audio_encoding`` has no ``Settings`` field (it
-        reaches the client via the separate ``encoding`` argument).
+        Every field the two shapes share by name is copied straight across, except
+        ``audio_encoding``, which has no ``Settings`` field (it reaches the client via
+        the separate ``encoding`` argument).
 
         Args:
             settings: The canonical settings to populate in place.
@@ -556,14 +588,8 @@ class SpeechmaticsSTTService(STTService):
             the ``encoding`` argument.
         """
         shared = type(settings).__dataclass_fields__.keys() & type(params).model_fields.keys()
-        for name in shared - {"speaker_active_format"}:
+        for name in shared:
             setattr(settings, name, getattr(params, name))
-
-        # Output formatting default — prefix the speaker when diarizing.
-        fmt = params.speaker_active_format
-        if fmt is None:
-            fmt = "@{speaker_id}: {text}" if params.enable_diarization else "{text}"
-        settings.speaker_active_format = fmt
 
         return params.audio_encoding if "audio_encoding" in params.model_fields_set else None
 
@@ -627,6 +653,9 @@ class SpeechmaticsSTTService(STTService):
 
         if not changed:
             return changed
+
+        if "speaker_active_format" in changed and self._settings.speaker_active_format is not None:
+            _warn_speaker_active_format(stacklevel=3)
 
         # A runtime change to `model` or the deprecated `operating_point` alias must be
         # re-reconciled into `model` (the only field `_build_config` reads); resolve from
@@ -907,8 +936,13 @@ class SpeechmaticsSTTService(STTService):
 
         # The stored language may be a plain code rather than a Language, but the
         # mapping keys compare equal either way.
-        language = cast(Language, assert_given(s.language))
-        sm_language = self._language_to_speechmatics_language(language)
+        language = cast("Language | None", assert_given(s.language))
+        if language:
+            sm_language = self._language_to_speechmatics_language(language)
+            output_locale = self._locale_to_speechmatics_locale(sm_language, language)
+        else:
+            sm_language = self._unset_language_code(cast(str, assert_given(s.model)))
+            output_locale = None
 
         return TranscriptionConfig(
             language=sm_language,
@@ -918,7 +952,7 @@ class SpeechmaticsSTTService(STTService):
             diarization="speaker" if s.enable_diarization else None,
             speaker_diarization_config=_build_diarization_config(s),
             additional_vocab=[*s.additional_vocab] if s.additional_vocab else None,
-            output_locale=self._locale_to_speechmatics_locale(sm_language, language),
+            output_locale=output_locale,
             domain=s.domain or None,
             enable_partials=assert_given(s.enable_partials),
             emit_sentences=assert_given(s.emit_sentences),
@@ -1099,23 +1133,26 @@ class SpeechmaticsSTTService(STTService):
         ``language`` has no wire field, so it comes from the configured setting;
         ``result`` has no wire field and is left unset.
         """
-        # The stored language may be a plain code rather than a Language; the frame
-        # carries it as-is.
-        language = cast(Language, assert_given(self._settings.language))
-        active_format = assert_given(self._settings.speaker_active_format)
-        text = active_format.format(
-            speaker_id=segment.speaker or "UU",
-            text=segment.transcript,
-            ts=segment.start_time,
-            lang=language,
-        )
+        language = self._transcript_language()
+        speaker = self._speaker(segment.speaker or None)
+        active_format = self._settings.speaker_active_format
+        if isinstance(active_format, str):
+            text = active_format.format(
+                speaker_id=segment.speaker or "UU",
+                text=segment.transcript,
+                ts=segment.start_time,
+                lang=language,
+            )
+        else:
+            text = self._apply_speaker_format(segment.transcript, speaker)
 
         frame_cls = TranscriptionFrame if finalized else InterimTranscriptionFrame
         return frame_cls(
             text=text,
-            user_id=segment.speaker or "",
+            user_id=self._user_id,
             timestamp=time_now_iso8601(),
             language=language,
+            speaker=speaker,
         )
 
     async def _send_frame(self, segment: Segment, *, finalized: bool) -> None:
@@ -1129,7 +1166,7 @@ class SpeechmaticsSTTService(STTService):
 
         if finalized:
             await self._handle_transcription(
-                segment.transcript, is_final=True, language=assert_given(self._settings.language)
+                segment.transcript, is_final=True, language=self._transcript_language()
             )
             # Report usage before the transcription frame so tracing can attach it to the
             # STT span the frame closes.
@@ -1187,7 +1224,9 @@ class SpeechmaticsSTTService(STTService):
         return True
 
     @traced_stt
-    async def _handle_transcription(self, transcript: str, is_final: bool, language: Language):
+    async def _handle_transcription(
+        self, transcript: str, is_final: bool, language: Language | None
+    ):
         """Record transcription event for tracing."""
         pass
 
@@ -1211,6 +1250,27 @@ class SpeechmaticsSTTService(STTService):
     # ============================================================================
     # HELPERS
     # ============================================================================
+
+    def _unset_language_code(self, model: str) -> str:
+        """Return the language code to request when no language is set.
+
+        Args:
+            model: The transcription model in use.
+
+        Returns:
+            str: ``"multi"`` for a model that transcribes any language, else ``"en"``.
+        """
+        if model == _MULTILINGUAL_MODEL:
+            return "multi"
+        logger.warning(f"Speechmatics model {model!r} requires a language; using 'en'")
+        return "en"
+
+    def _transcript_language(self) -> Language | None:
+        """Return the language that transcription frames carry."""
+        language = cast("Language | None", assert_given(self._settings.language))
+        # The stored language may be a plain code rather than a Language; a frame
+        # carries it as-is.
+        return language or self._frame_language(self._config.language)
 
     def _language_to_speechmatics_language(self, language: Language) -> str:
         """Convert a Language enum to a Speechmatics language code.

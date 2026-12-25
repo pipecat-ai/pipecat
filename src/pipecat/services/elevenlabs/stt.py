@@ -17,7 +17,7 @@ import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlencode
 
 import aiohttp
@@ -42,6 +42,131 @@ from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
 
+# Source: https://elevenlabs.io/docs/capabilities/speech-to-text
+_LANGUAGE_MAP = {
+    Language.AF: "afr",  # Afrikaans
+    Language.AM: "amh",  # Amharic
+    Language.AR: "ara",  # Arabic
+    Language.HY: "hye",  # Armenian
+    Language.AS: "asm",  # Assamese
+    Language.AST: "ast",  # Asturian
+    Language.AZ: "aze",  # Azerbaijani
+    Language.BE: "bel",  # Belarusian
+    Language.BN: "ben",  # Bengali
+    Language.BS: "bos",  # Bosnian
+    Language.BG: "bul",  # Bulgarian
+    Language.MY: "mya",  # Burmese
+    Language.YUE: "yue",  # Cantonese
+    Language.CA: "cat",  # Catalan
+    Language.CEB: "ceb",  # Cebuano
+    Language.NY: "nya",  # Chichewa
+    Language.HR: "hrv",  # Croatian
+    Language.CS: "ces",  # Czech
+    Language.DA: "dan",  # Danish
+    Language.NL: "nld",  # Dutch
+    Language.EN: "eng",  # English
+    Language.ET: "est",  # Estonian
+    Language.FIL: "fil",  # Filipino
+    Language.FI: "fin",  # Finnish
+    Language.FR: "fra",  # French
+    Language.FF: "ful",  # Fulah
+    Language.GL: "glg",  # Galician
+    Language.LG: "lug",  # Ganda
+    Language.KA: "kat",  # Georgian
+    Language.DE: "deu",  # German
+    Language.EL: "ell",  # Greek
+    Language.GU: "guj",  # Gujarati
+    Language.HA: "hau",  # Hausa
+    Language.HE: "heb",  # Hebrew
+    Language.HI: "hin",  # Hindi
+    Language.HU: "hun",  # Hungarian
+    Language.IS: "isl",  # Icelandic
+    Language.IG: "ibo",  # Igbo
+    Language.ID: "ind",  # Indonesian
+    Language.GA: "gle",  # Irish
+    Language.IT: "ita",  # Italian
+    Language.JA: "jpn",  # Japanese
+    Language.JV: "jav",  # Javanese
+    Language.KEA: "kea",  # Kabuverdianu
+    Language.KN: "kan",  # Kannada
+    Language.KK: "kaz",  # Kazakh
+    Language.KM: "khm",  # Khmer
+    Language.KO: "kor",  # Korean
+    Language.KU: "kur",  # Kurdish
+    Language.KY: "kir",  # Kyrgyz
+    Language.LO: "lao",  # Lao
+    Language.LV: "lav",  # Latvian
+    Language.LN: "lin",  # Lingala
+    Language.LT: "lit",  # Lithuanian
+    Language.LUO: "luo",  # Luo
+    Language.LB: "ltz",  # Luxembourgish
+    Language.MK: "mkd",  # Macedonian
+    Language.MS: "msa",  # Malay
+    Language.ML: "mal",  # Malayalam
+    Language.MT: "mlt",  # Maltese
+    Language.ZH: "zho",  # Mandarin Chinese
+    Language.MI: "mri",  # Māori
+    Language.MR: "mar",  # Marathi
+    Language.MN: "mon",  # Mongolian
+    Language.NE: "nep",  # Nepali
+    Language.NSO: "nso",  # Northern Sotho
+    Language.NO: "nor",  # Norwegian
+    Language.OC: "oci",  # Occitan
+    Language.OR: "ori",  # Odia
+    Language.PS: "pus",  # Pashto
+    Language.FA: "fas",  # Persian
+    Language.PL: "pol",  # Polish
+    Language.PT: "por",  # Portuguese
+    Language.PA: "pan",  # Punjabi
+    Language.RO: "ron",  # Romanian
+    Language.RU: "rus",  # Russian
+    Language.SR: "srp",  # Serbian
+    Language.SN: "sna",  # Shona
+    Language.SD: "snd",  # Sindhi
+    Language.SK: "slk",  # Slovak
+    Language.SL: "slv",  # Slovenian
+    Language.SO: "som",  # Somali
+    Language.ES: "spa",  # Spanish
+    Language.SW: "swa",  # Swahili
+    Language.SV: "swe",  # Swedish
+    Language.TA: "tam",  # Tamil
+    Language.TG: "tgk",  # Tajik
+    Language.TE: "tel",  # Telugu
+    Language.TH: "tha",  # Thai
+    Language.TR: "tur",  # Turkish
+    Language.UK: "ukr",  # Ukrainian
+    Language.UMB: "umb",  # Umbundu
+    Language.UR: "urd",  # Urdu
+    Language.UZ: "uzb",  # Uzbek
+    Language.VI: "vie",  # Vietnamese
+    Language.CY: "cym",  # Welsh
+    Language.WO: "wol",  # Wolof
+    Language.XH: "xho",  # Xhosa
+    Language.ZU: "zul",  # Zulu
+}
+
+_LANGUAGES_BY_CODE = {code: language for language, code in _LANGUAGE_MAP.items()}
+
+
+def _code_to_language(code: str | None) -> Language | None:
+    """Read a language code ElevenLabs reports ("eng") as a Language.
+
+    Args:
+        code: The ISO 639-3 or ISO 639-1 code ElevenLabs returned, or ``None``.
+
+    Returns:
+        The language the code names, or the code as given when it names none:
+        Language is a StrEnum, so downstream reads either.
+    """
+    if code is None:
+        return None
+    if code in _LANGUAGES_BY_CODE:
+        return _LANGUAGES_BY_CODE[code]
+    try:
+        return Language(code)
+    except ValueError:
+        return cast(Language, code)
+
 
 def language_to_elevenlabs_language(language: Language) -> str:
     """Convert a Language enum to ElevenLabs language code.
@@ -58,109 +183,7 @@ def language_to_elevenlabs_language(language: Language) -> str:
         becomes ``eng``) and logs a warning (via
         ``resolve_language(..., use_base_code=True)``).
     """
-    LANGUAGE_MAP = {
-        Language.AF: "afr",  # Afrikaans
-        Language.AM: "amh",  # Amharic
-        Language.AR: "ara",  # Arabic
-        Language.HY: "hye",  # Armenian
-        Language.AS: "asm",  # Assamese
-        Language.AST: "ast",  # Asturian
-        Language.AZ: "aze",  # Azerbaijani
-        Language.BE: "bel",  # Belarusian
-        Language.BN: "ben",  # Bengali
-        Language.BS: "bos",  # Bosnian
-        Language.BG: "bul",  # Bulgarian
-        Language.MY: "mya",  # Burmese
-        Language.YUE: "yue",  # Cantonese
-        Language.CA: "cat",  # Catalan
-        Language.CEB: "ceb",  # Cebuano
-        Language.NY: "nya",  # Chichewa
-        Language.HR: "hrv",  # Croatian
-        Language.CS: "ces",  # Czech
-        Language.DA: "dan",  # Danish
-        Language.NL: "nld",  # Dutch
-        Language.EN: "eng",  # English
-        Language.ET: "est",  # Estonian
-        Language.FIL: "fil",  # Filipino
-        Language.FI: "fin",  # Finnish
-        Language.FR: "fra",  # French
-        Language.FF: "ful",  # Fulah
-        Language.GL: "glg",  # Galician
-        Language.LG: "lug",  # Ganda
-        Language.KA: "kat",  # Georgian
-        Language.DE: "deu",  # German
-        Language.EL: "ell",  # Greek
-        Language.GU: "guj",  # Gujarati
-        Language.HA: "hau",  # Hausa
-        Language.HE: "heb",  # Hebrew
-        Language.HI: "hin",  # Hindi
-        Language.HU: "hun",  # Hungarian
-        Language.IS: "isl",  # Icelandic
-        Language.IG: "ibo",  # Igbo
-        Language.ID: "ind",  # Indonesian
-        Language.GA: "gle",  # Irish
-        Language.IT: "ita",  # Italian
-        Language.JA: "jpn",  # Japanese
-        Language.JV: "jav",  # Javanese
-        Language.KEA: "kea",  # Kabuverdianu
-        Language.KN: "kan",  # Kannada
-        Language.KK: "kaz",  # Kazakh
-        Language.KM: "khm",  # Khmer
-        Language.KO: "kor",  # Korean
-        Language.KU: "kur",  # Kurdish
-        Language.KY: "kir",  # Kyrgyz
-        Language.LO: "lao",  # Lao
-        Language.LV: "lav",  # Latvian
-        Language.LN: "lin",  # Lingala
-        Language.LT: "lit",  # Lithuanian
-        Language.LUO: "luo",  # Luo
-        Language.LB: "ltz",  # Luxembourgish
-        Language.MK: "mkd",  # Macedonian
-        Language.MS: "msa",  # Malay
-        Language.ML: "mal",  # Malayalam
-        Language.MT: "mlt",  # Maltese
-        Language.ZH: "zho",  # Mandarin Chinese
-        Language.MI: "mri",  # Māori
-        Language.MR: "mar",  # Marathi
-        Language.MN: "mon",  # Mongolian
-        Language.NE: "nep",  # Nepali
-        Language.NSO: "nso",  # Northern Sotho
-        Language.NO: "nor",  # Norwegian
-        Language.OC: "oci",  # Occitan
-        Language.OR: "ori",  # Odia
-        Language.PS: "pus",  # Pashto
-        Language.FA: "fas",  # Persian
-        Language.PL: "pol",  # Polish
-        Language.PT: "por",  # Portuguese
-        Language.PA: "pan",  # Punjabi
-        Language.RO: "ron",  # Romanian
-        Language.RU: "rus",  # Russian
-        Language.SR: "srp",  # Serbian
-        Language.SN: "sna",  # Shona
-        Language.SD: "snd",  # Sindhi
-        Language.SK: "slk",  # Slovak
-        Language.SL: "slv",  # Slovenian
-        Language.SO: "som",  # Somali
-        Language.ES: "spa",  # Spanish
-        Language.SW: "swa",  # Swahili
-        Language.SV: "swe",  # Swedish
-        Language.TA: "tam",  # Tamil
-        Language.TG: "tgk",  # Tajik
-        Language.TE: "tel",  # Telugu
-        Language.TH: "tha",  # Thai
-        Language.TR: "tur",  # Turkish
-        Language.UK: "ukr",  # Ukrainian
-        Language.UMB: "umb",  # Umbundu
-        Language.UR: "urd",  # Urdu
-        Language.UZ: "uzb",  # Uzbek
-        Language.VI: "vie",  # Vietnamese
-        Language.CY: "cym",  # Welsh
-        Language.WO: "wol",  # Wolof
-        Language.XH: "xho",  # Xhosa
-        Language.ZU: "zul",  # Zulu
-    }
-
-    return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
+    return resolve_language(language, _LANGUAGE_MAP, use_base_code=True)
 
 
 class CommitStrategy(StrEnum):
@@ -168,6 +191,7 @@ class CommitStrategy(StrEnum):
 
     MANUAL = "manual"
     VAD = "vad"
+    TURN_PREDICTION = "turn_prediction"
 
 
 @dataclass
@@ -179,12 +203,22 @@ class ElevenLabsSTTSettings(STTSettings):
             (coughing) in the transcription.
         keyterms: List of key terms or phrases to bias transcription towards.
         no_verbatim: Whether to drop filler words, false starts and non-speech
-            sounds from the transcript. Supported by ``scribe_v2`` only.
+            sounds from the transcript. Supported by ``scribe_v2``,
+            ``scribe_v2_medical`` and ``scribe_v3``.
+        diarize: Whether to annotate which speaker is talking. Each contiguous
+            speaker run of a segment is emitted as its own frame with ElevenLabs'
+            speaker id (e.g. ``"speaker_0"``) as ``speaker.label``.
+        speaker_format: Optional format string for diarized speaker runs. Use ``{speaker}`` for the
+            speaker label, ``{text}`` for the transcript text, and ``{speaker_number}`` for the
+            speaker's order of first appearance in the session (``1``, ``2``, ...), e.g.
+            ``"{speaker}: {text}"``. If ``None``, transcript text is not modified.
     """
 
     tag_audio_events: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     keyterms: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     no_verbatim: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    diarize: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speaker_format: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 @dataclass
@@ -197,7 +231,10 @@ class ElevenLabsRealtimeSTTSettings(STTSettings):
         keyterms: List of key terms or phrases to bias transcription towards.
         no_verbatim: Whether to drop filler words, false starts and non-speech
             sounds from the transcript.
-        vad_silence_threshold_secs: Seconds of silence before VAD commits (0.3-3.0).
+        vad_silence_threshold_secs: Seconds of silence before VAD commits (0.192-3.0).
+        end_of_turn_threshold: End-of-turn confidence required to commit (0.7-0.95).
+            Only used with ``CommitStrategy.TURN_PREDICTION``. None uses the
+            ElevenLabs default of 0.9. The silence threshold remains a separate fallback.
         vad_threshold: VAD sensitivity (0.1-0.9, lower is more sensitive).
         min_speech_duration_ms: Minimum speech duration for VAD (50-2000ms).
         min_silence_duration_ms: Minimum silence duration for VAD (50-2000ms).
@@ -208,6 +245,7 @@ class ElevenLabsRealtimeSTTSettings(STTSettings):
     keyterms: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     no_verbatim: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_silence_threshold_secs: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    end_of_turn_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     vad_threshold: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     min_speech_duration_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     min_silence_duration_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -290,6 +328,8 @@ class ElevenLabsSTTService(SegmentedSTTService):
             tag_audio_events=None,
             keyterms=None,
             no_verbatim=None,
+            diarize=None,
+            speaker_format=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -376,6 +416,9 @@ class ElevenLabsSTTService(SegmentedSTTService):
         no_verbatim = self._settings.no_verbatim
         if is_given(no_verbatim) and no_verbatim is not None:
             data.add_field("no_verbatim", str(no_verbatim).lower())
+        diarize = self._settings.diarize
+        if is_given(diarize) and diarize is not None:
+            data.add_field("diarize", str(diarize).lower())
 
         async with self._session.post(url, data=data, headers=headers) as response:
             if response.status != 200:
@@ -416,21 +459,36 @@ class ElevenLabsSTTService(SegmentedSTTService):
             text = result.get("text", "").strip()
             if text:
                 # Use the language_code returned by the API
-                detected_language = result.get("language_code", "eng")
+                detected_language = _code_to_language(result.get("language_code", "eng"))
 
                 await self._handle_transcription(text, True, detected_language)
                 logger.debug(f"Transcription: [{text}]")
 
-                yield TranscriptionFrame(
-                    text,
-                    self._user_id,
-                    time_now_iso8601(),
-                    detected_language,
-                    result=result,
-                )
+                words = None
+                if self._settings.diarize:
+                    # Spacing and audio events carry no speaker of their own.
+                    words = [
+                        (word.get("text", ""), word.get("speaker_id"))
+                        for word in result.get("words") or []
+                        if word.get("type") == "word"
+                    ]
+                timestamp = time_now_iso8601()
+                for speaker, run_text in self._diarized_runs(text, words):
+                    yield TranscriptionFrame(
+                        run_text,
+                        self._user_id,
+                        timestamp,
+                        detected_language,
+                        result=result,
+                        speaker=speaker,
+                    )
 
         except Exception as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
+
+
+# PCM sample rates the Realtime API takes.
+_PCM_SAMPLE_RATES = (8000, 16000, 22050, 24000, 44100, 48000)
 
 
 def audio_format_from_sample_rate(sample_rate: int) -> str:
@@ -442,19 +500,8 @@ def audio_format_from_sample_rate(sample_rate: int) -> str:
     Returns:
         The ElevenLabs audio format string.
     """
-    match sample_rate:
-        case 8000:
-            return "pcm_8000"
-        case 16000:
-            return "pcm_16000"
-        case 22050:
-            return "pcm_22050"
-        case 24000:
-            return "pcm_24000"
-        case 44100:
-            return "pcm_44100"
-        case 48000:
-            return "pcm_48000"
+    if sample_rate in _PCM_SAMPLE_RATES:
+        return f"pcm_{sample_rate}"
     logger.warning(
         f"ElevenLabsRealtimeSTTService: No audio format available for {sample_rate} sample rate, using pcm_16000"
     )
@@ -489,15 +536,15 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
         Parameters:
             language_code: ISO-639-1 or ISO-639-3 language code. Leave None for auto-detection.
-            commit_strategy: How to segment speech - manual (Pipecat VAD) or vad (ElevenLabs VAD).
-            vad_silence_threshold_secs: Seconds of silence before VAD commits (0.3-3.0).
-                Only used when commit_strategy is VAD. None uses ElevenLabs default.
+            commit_strategy: Transcript segmentation strategy. See the service constructor.
+            vad_silence_threshold_secs: Seconds of silence before VAD commits (0.192-3.0).
+                Used in server commit modes. None uses the ElevenLabs default.
             vad_threshold: VAD sensitivity (0.1-0.9, lower is more sensitive).
-                Only used when commit_strategy is VAD. None uses ElevenLabs default.
+                Used in server commit modes. None uses the ElevenLabs default.
             min_speech_duration_ms: Minimum speech duration for VAD (50-2000ms).
-                Only used when commit_strategy is VAD. None uses ElevenLabs default.
+                Used in server commit modes. None uses the ElevenLabs default.
             min_silence_duration_ms: Minimum silence duration for VAD (50-2000ms).
-                Only used when commit_strategy is VAD. None uses ElevenLabs default.
+                Used in server commit modes. None uses the ElevenLabs default.
             include_timestamps: Whether to include word-level timestamps in transcripts.
             enable_logging: Whether to enable logging on ElevenLabs' side.
             include_language_detection: Whether to include language detection in transcripts.
@@ -534,9 +581,13 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         Args:
             api_key: ElevenLabs API key for authentication.
             base_url: Base URL for ElevenLabs WebSocket API.
-            commit_strategy: How to segment speech — ``CommitStrategy.MANUAL``
-                (Pipecat VAD) or ``CommitStrategy.VAD`` (ElevenLabs VAD).
-                Defaults to ``CommitStrategy.MANUAL``.
+            commit_strategy: Transcript segmentation strategy. ``CommitStrategy.MANUAL``
+                commits on Pipecat VAD stop and is the default.
+                ``CommitStrategy.VAD`` uses ElevenLabs silence detection.
+                ``CommitStrategy.TURN_PREDICTION`` adds model-predicted commits to
+                server silence detection. Use it with ``model="scribe_v3_live"``
+                in ``settings``. Pipecat's user turn and interruption strategies
+                continue to run independently.
             model: Model ID for transcription.
 
                 .. deprecated:: 0.0.105
@@ -561,9 +612,10 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="scribe_v2_realtime",
+            model="scribe_v3_live",
             language=None,
             vad_silence_threshold_secs=None,
+            end_of_turn_threshold=None,
             vad_threshold=None,
             min_speech_duration_ms=None,
             min_silence_duration_ms=None,
@@ -636,6 +688,17 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         """
         return language_to_elevenlabs_language(language)
 
+    @property
+    def send_sample_rate(self) -> int:
+        """Get the rate audio is sent at: the input rate, or 16 kHz if ElevenLabs doesn't take it.
+
+        Returns:
+            The sample rate in Hz.
+        """
+        if self.sample_rate in _PCM_SAMPLE_RATES:
+            return self.sample_rate
+        return 16000
+
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta and reconnect if anything changed.
 
@@ -663,7 +726,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             setup: Configuration object containing setup parameters.
         """
         await super().setup(setup)
-        self._audio_format = audio_format_from_sample_rate(self.sample_rate)
+        self._audio_format = audio_format_from_sample_rate(self.send_sample_rate)
         await self._connect()
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -684,7 +747,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
                             "message_type": "input_audio_chunk",
                             "audio_base_64": "",
                             "commit": True,
-                            "sample_rate": self.sample_rate,
+                            "sample_rate": self.send_sample_rate,
                         }
                         await self._websocket.send(json.dumps(commit_message))
                         logger.trace("Sent manual commit to ElevenLabs")
@@ -712,7 +775,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
                     "message_type": "input_audio_chunk",
                     "audio_base_64": audio_base64,
                     "commit": False,
-                    "sample_rate": self.sample_rate,
+                    "sample_rate": self.send_sample_rate,
                 }
                 await self._websocket.send(json.dumps(message))
             except Exception as e:
@@ -756,7 +819,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             "message_type": "input_audio_chunk",
             "audio_base_64": audio_base64,
             "commit": False,
-            "sample_rate": self.sample_rate,
+            "sample_rate": self.send_sample_rate,
         }
         await self._websocket.send(json.dumps(message))
 
@@ -803,8 +866,12 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
                     f"include_language_detection={str(self._include_language_detection).lower()}"
                 )
 
-            # Add VAD parameters if using VAD commit strategy and values are specified
-            if self._commit_strategy == CommitStrategy.VAD:
+            if self._commit_strategy == CommitStrategy.TURN_PREDICTION:
+                threshold = self._settings.end_of_turn_threshold
+                if is_given(threshold) and threshold is not None:
+                    params.append(f"end_of_turn_threshold={threshold}")
+
+            if self._commit_strategy in (CommitStrategy.VAD, CommitStrategy.TURN_PREDICTION):
                 if self._settings.vad_silence_threshold_secs is not None:
                     params.append(
                         f"vad_silence_threshold_secs={self._settings.vad_silence_threshold_secs}"
@@ -924,7 +991,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             return
 
         # Get language if provided
-        language = data.get("language_code")
+        language = _code_to_language(data.get("language_code"))
 
         logger.trace(f"Partial transcript: [{text}]")
 
@@ -962,7 +1029,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             return
 
         # Get language if provided
-        language = data.get("language_code")
+        language = _code_to_language(data.get("language_code"))
 
         logger.debug(f"Committed transcript: [{text}]")
 
@@ -1009,7 +1076,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             return
 
         # Get language if provided
-        language = data.get("language_code")
+        language = _code_to_language(data.get("language_code"))
 
         logger.debug(f"Committed transcript with timestamps: [{text}]")
 

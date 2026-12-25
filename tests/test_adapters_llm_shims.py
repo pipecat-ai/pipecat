@@ -20,6 +20,8 @@ OLD_PREFIX = "pipecat.adapters."
 # Modules added after the move, which never had an old path to keep.
 ADDED_AFTER_MOVE = {
     "pipecat.adapters.llm.services.gemini_interactions_adapter",
+    "pipecat.adapters.llm.services.meta_realtime_adapter",
+    "pipecat.adapters.llm.services.soniox_omnio_adapter",
 }
 
 

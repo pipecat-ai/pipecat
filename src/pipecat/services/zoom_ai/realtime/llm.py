@@ -20,7 +20,6 @@ import asyncio
 import base64
 import copy
 import json
-import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -31,12 +30,12 @@ from websockets.asyncio.client import connect as websocket_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.typing import Subprotocol
 
-from pipecat import version as pipecat_version
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import LLMFullResponseEndFrame, TTSStoppedFrame
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.openai.realtime import events as openai_events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+from pipecat.services.zoom_ai.utils import new_tracking_id, request_headers
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
@@ -127,11 +126,6 @@ def _merge(base: dict[str, Any], extra: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _tracking_id() -> str:
-    """A new ``x-zm-trackingid``, which Zoom support uses to find a session."""
-    return f"zoom_ai_community_pipecat_{uuid.uuid4()}"
-
-
 def _describe_refusal(exception: Exception) -> str | None:
     """Describe Zoom refusing the handshake (a bad API key, say), if that is what failed."""
     if isinstance(exception, InvalidStatus):
@@ -177,7 +171,7 @@ class _ZoomAIRealtimeWebSocket:
         self.terminal_error: dict[str, Any] | None = None
         self._output_rate = _VOICE_AGENT_OUTPUT_RATE
         # One stream per reply: never cleared on a gap between deltas (see above).
-        self._resampler = create_stream_resampler(clear_after_secs=None)
+        self._resampler = create_stream_resampler()
         # A delta can end mid-sample (an odd number of PCM16 bytes): the odd byte is kept
         # for the next one.
         self._partial_sample = b""
@@ -316,6 +310,13 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
     time limit), the service reconnects and restores the conversation; if
     reconnecting fails, it pushes a permanent error.
 
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
+
     Example::
 
         from pipecat.services.zoom_ai.realtime.events import Speak
@@ -411,16 +412,12 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
         try:
             if self._websocket:
                 return
-            self._tracking_id = _tracking_id()
+            self._tracking_id = new_tracking_id()
             logger.debug(f"Connecting to the Zoom Voice Agent (tracking_id={self._tracking_id})")
             websocket = await websocket_connect(
                 uri=self.base_url,
                 subprotocols=[Subprotocol("voice-agent.zoom.v2")],
-                additional_headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "User-Agent": f"pipecat/{pipecat_version()}",
-                    "x-zm-trackingid": self._tracking_id,
-                },
+                additional_headers=request_headers(self.api_key, self._tracking_id),
                 max_size=None,
             )
             self._listen_configured = False
@@ -496,7 +493,10 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
             await self.push_frame(LLMFullResponseEndFrame())
         self._current_assistant_response = None
         await self.stop_all_metrics()
-        # A new session knows none of the old call ids, and no response runs in it.
+        # A new session holds none of the old one's items. The context sync
+        # records the new ones when the conversation is restored.
+        self._context_sync.session_ended()
+        # A new session is waiting on none of the old calls, and no response runs in it.
         self._open_function_calls = set()
         self._pending_function_calls = {}
         self._call_items = {}
@@ -520,13 +520,10 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
 
     async def _restore_conversation(self):
         """Recreate the conversation so far in a new session."""
-        if not self._context or not self._llm_needs_conversation_setup:
+        context = self._context_sync.current_context
+        if not context or not self._llm_needs_conversation_setup:
             return
-        params = await self.get_llm_adapter().get_llm_invocation_params(self._context)
-        for item in params["messages"]:
-            evt = openai_events.ConversationItemCreateEvent(item=item)
-            self._messages_added_manually[evt.item.id] = True
-            await self.send_client_event(evt)
+        await self._send_context_items(context)
         self._llm_needs_conversation_setup = False
 
     async def send_client_event(self, event: openai_events.ClientEvent):
@@ -613,6 +610,7 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
         await self.send_client_event(
             openai_events.ConversationItemCreateEvent(previous_item_id=previous, item=item)
         )
+        self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
 
     async def _handle_evt_session_updated(self, evt):
         self._listen_configured = True
@@ -657,9 +655,10 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
         properties = assert_given(self._settings.session_properties)
         adapter = self.get_llm_adapter()
         instructions = properties.instructions
-        if self._context:
+        context = self._context_sync.current_context
+        if context:
             params = await adapter.get_llm_invocation_params(
-                self._context,
+                context,
                 system_instruction=assert_given(self._settings.system_instruction),
                 service_tools=properties.tools,
             )

@@ -116,7 +116,7 @@ ERROR_UPDATE_TYPE = "error"
 #: writes a note paragraph and then a marked one, so a mark at the start of a
 #: later line splits the message, a note before it and a spoken message from
 #: it on, rather than losing the result. The turn-completion markers are
-#: read the same way (``user_turn_completion_mixin``).
+#: read the same way (``user_turn_completion``).
 SPOKEN_MARK = ">>"
 
 #: Where a message's spoken part starts: the first line that begins with the mark.
@@ -500,6 +500,7 @@ class BackendLLMWorker(LLMContextWorker):
         pairing_instruction: str = BACKEND_PAIRING_INSTRUCTION,
         user_params: LLMUserAggregatorParams | None = None,
         assistant_params: LLMAssistantAggregatorParams | None = None,
+        **kwargs: Any,
     ):
         """Initialize the backend worker.
 
@@ -527,6 +528,9 @@ class BackendLLMWorker(LLMContextWorker):
                 default VAD and turn-analysis strategies (and the model the
                 latter loads) have nothing to do here.
             assistant_params: Optional parameters for the assistant aggregator.
+            **kwargs: Additional arguments forwarded to :class:`LLMContextWorker`
+                and on to ``PipelineWorker``, such as ``enable_tracing`` or
+                ``observers``.
 
         Raises:
             ValueError: If the LLM service declines the role.
@@ -543,6 +547,7 @@ class BackendLLMWorker(LLMContextWorker):
             context=context,
             user_params=user_params,
             assistant_params=assistant_params,
+            **kwargs,
         )
         self._attached: _AttachedFrontend | None = None
         self._transform_output = transform_output
@@ -964,7 +969,6 @@ class _BackendSession:
         self._group = await self._worker.create_job_group_and_request_job(
             [self._backend_name], params=JobGroupParams(name=ATTACH_JOB_NAME)
         )
-        self._group.event_queue = asyncio.Queue()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
@@ -982,7 +986,7 @@ class _BackendSession:
         return self
 
     async def __anext__(self) -> BackendEvent:
-        assert self._group is not None and self._group.event_queue is not None, "not open"
+        assert self._group is not None, "not open"
         while True:
             event = await self._group.event_queue.get()
             if event is None:

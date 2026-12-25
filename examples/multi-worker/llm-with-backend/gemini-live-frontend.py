@@ -38,17 +38,12 @@ from backend import FRONTEND_INSTRUCTIONS, build_backend
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import LLMRunFrame
-from pipecat.pipeline.llm_with_backend import LLMWithBackend
+from pipecat.pipeline.llm_with_backend import BackendConnector, LLMWithBackend
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
-)
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frameworks.rtvi import (
     RTVIFunctionCallReportLevel,
     RTVIObserverParams,
@@ -56,36 +51,10 @@ from pipecat.processors.frameworks.rtvi import (
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.livekit.transport import LiveKitParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
-
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "livekit": lambda: LiveKitParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -97,12 +66,12 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             settings=GeminiLiveLLMService.Settings(system_instruction=FRONTEND_INSTRUCTIONS),
         ),
         backend=build_backend(),
-        # To watch every exchange with the backend in a client's event log,
-        # such as the prebuilt UI's Events panel, pass a connector with
-        # client tracing on: each request, output, tool-call phase and
-        # cancellation is then sent to the client as an RTVI server message.
-        # from pipecat.pipeline.llm_with_backend import BackendConnector
-        # connector=BackendConnector(client_trace=True),
+        # Every exchange with the backend (each request, output, tool-call
+        # phase, error and idle) is sent to the client as an RTVI
+        # "server-message" whose data has "type": "llm-with-backend", so the
+        # prebuilt UI's Events panel shows the backend at work. Tracing is off
+        # by default; comment out the connector to leave it off.
+        connector=BackendConnector(client_trace=True),
     )
 
     # The frontend's tools are installed by the service; the real tools live
@@ -111,14 +80,11 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         [{"role": "developer", "content": "Greet the user and ask how you can help."}],
     )
     # Gemini Live drives the conversation server-side and emits no turn frames
-    # (UserStartedSpeakingFrame, UserStoppedSpeakingFrame). The local VAD adds
-    # supplemental turn frames for processors that expect them, such as RTVI,
+    # (UserStartedSpeakingFrame, UserStoppedSpeakingFrame). The user aggregator's local VAD
+    # adds supplemental turn frames for processors that expect them, such as RTVI,
     # whose clients start a new user transcript entry on them. They are
     # approximate: they may not always align with the server's turns.
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-    )
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
@@ -133,10 +99,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     worker = PipelineWorker(
         pipeline,
         name="frontend",
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         # The backend's calls are reported to the client with their names,
         # arguments and results, so a UI can show what the backend is doing.
         # The handoff itself is hidden, so those calls show at top level, as
@@ -171,7 +133,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

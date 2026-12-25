@@ -14,7 +14,7 @@ import base64
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Union
+from typing import Any, ClassVar, Literal, Union
 
 from loguru import logger
 from websockets.protocol import State
@@ -59,15 +59,27 @@ class ElevenLabsDialogueTTSSettings(ElevenLabsTTSSettingsBase):
             Text-to-Dialogue endpoints it also decides whether a v4
             Professional Voice Clone runs as a PVC or an IVC. Dropped with a
             warning on models that don't read it, such as eleven_v3.
+        apply_text_normalization: Whether ElevenLabs converts numbers, dates and
+            currencies to words before the model speaks them. ``"on"`` always
+            converts, so ``07/03/2026`` is read as "July third, twenty
+            twenty-six". ``"off"`` skips the conversion and leaves the text to the
+            model. ``"auto"`` (ElevenLabs' default) lets ElevenLabs decide. Word
+            timestamps, and so the LLM context, carry the original text in every
+            mode.
     """
 
     stability: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     clone_strength: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    apply_text_normalization: Literal["auto", "on", "off"] | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
 
     #: Fields in the WS URL — changing any of these requires a reconnect. Voice
     #: is absent because Text-to-Dialogue registers voices per context rather
     #: than in the URL, so a voice change only needs a new context.
-    URL_FIELDS: ClassVar[frozenset[str]] = frozenset({"model", "language"})
+    URL_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"model", "language", "apply_text_normalization"}
+    )
 
     #: Fields carried in the per-context registration message — changing these
     #: requires closing the current audio context so the next one picks them up.
@@ -213,6 +225,7 @@ class ElevenLabsDialogueTTSService(ElevenLabsTTSBase):
             language=None,
             stability=None,
             clone_strength=None,
+            apply_text_normalization=None,
         )
         if settings is not None:
             default_settings.apply_update(settings)
@@ -308,6 +321,10 @@ class ElevenLabsDialogueTTSService(ElevenLabsTTSBase):
         if self._seed is not None:
             url += f"&seed={self._seed}"
 
+        apply_text_normalization = assert_given(self._settings.apply_text_normalization)
+        if apply_text_normalization is not None:
+            url += f"&apply_text_normalization={apply_text_normalization}"
+
         language_code = elevenlabs_language_code(
             assert_given(model), assert_given(self._settings.language)
         )
@@ -317,7 +334,8 @@ class ElevenLabsDialogueTTSService(ElevenLabsTTSBase):
         return url
 
     async def _on_websocket_connected(self):
-        # run_tts can reconnect in place, bypassing the disconnect that clears this.
+        # Getting ready to speak can reconnect in place, bypassing the disconnect
+        # that clears this.
         self._clear_connection_state()
         await self._register_keepalive_context()
 
@@ -398,7 +416,7 @@ class ElevenLabsDialogueTTSService(ElevenLabsTTSBase):
 
         if msg.get("audio"):
             audio = base64.b64decode(msg["audio"])
-            frame = TTSAudioRawFrame(audio, self.sample_rate, 1, context_id=received_ctx_id)
+            frame = TTSAudioRawFrame(audio, self._output_sample_rate, 1, context_id=received_ctx_id)
             await self.append_to_audio_context(received_ctx_id, frame)
 
         raw_alignment = _select_alignment(

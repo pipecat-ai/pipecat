@@ -23,7 +23,7 @@ try:
     from tokenizers import Tokenizer
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
-    logger.error('In order to use Pipecat Tone, you need to `uv add "pipecat-ai[tone]"`.')
+    logger.error('In order to use Pipecat Tone, you need to `uv add "pipecat-ai[expressivity]"`.')
     raise ImportError(f"Missing module: {e}") from e
 
 TAGGER_REPO = "pipecat-ai/tone-models"
@@ -46,7 +46,7 @@ class PipecatToneTaggerModel:
             threads: The CPU threads for one sentence.
         """
         model_dir = Path(model_dir)
-        self.config = json.loads((model_dir / "config.json").read_text())
+        self.config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
         self._layout = Layout(**self.config["layout"])
         self._tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
         options = ort.SessionOptions()

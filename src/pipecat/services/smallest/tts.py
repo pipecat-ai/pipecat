@@ -122,6 +122,14 @@ class SmallestTTSSettings(TTSSettings):
         number_pronunciation_language: Language used to read numerals, currency,
             times and dates, independent of the synthesis language. If None, the
             API reads them in the synthesis language.
+        complete_backoff_ms: How long, in milliseconds (0–10000), the server waits
+            after the last audio chunk before sending the ``complete`` status that
+            ends the generation; the service stops its metrics on that status. If
+            None, the API default (4000ms) applies.
+        pronunciation_dicts: IDs of the pronunciation dictionaries to apply to the
+            text, as returned by ``POST /waves/v1/pronunciation-dicts``. Each
+            dictionary spells out how specific words — names, brands, acronyms —
+            are said. If None, no dictionary is applied.
     """
 
     speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -135,6 +143,8 @@ class SmallestTTSSettings(TTSSettings):
     number_pronunciation_language: Language | str | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+    complete_backoff_ms: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    pronunciation_dicts: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class SmallestTTSService(InterruptibleTTSService):
@@ -216,6 +226,8 @@ class SmallestTTSService(InterruptibleTTSService):
             content_filter=None,
             date_format=None,
             number_pronunciation_language=None,
+            complete_backoff_ms=None,
+            pronunciation_dicts=None,
         )
 
         if settings is not None:
@@ -248,7 +260,7 @@ class SmallestTTSService(InterruptibleTTSService):
         # are detected by a change in the message ``request_id`` (Smallest emits a
         # single ``complete`` for the whole turn, not one per request). Reset per
         # turn in on_turn_context_created(). This mirrors the cumulative-offset
-        # pattern used by the Rime, Inworld, and Hume TTS services.
+        # pattern used by the Rime and Inworld TTS services.
         self._cumulative_time: float = 0.0  # offset from prior requests in the turn
         self._request_end_time: float = 0.0  # max word end seen in the in-flight request
         self._wt_request_id: str | None = None  # request_id of the in-flight request
@@ -331,6 +343,12 @@ class SmallestTTSService(InterruptibleTTSService):
                 self.language_to_service_language(npl) if isinstance(npl, Language) else npl
             )
 
+        if self._settings.complete_backoff_ms is not None:
+            msg["complete_backoff_ms"] = self._settings.complete_backoff_ms
+
+        if self._settings.pronunciation_dicts is not None:
+            msg["pronunciation_dicts"] = self._settings.pronunciation_dicts
+
         if self._word_timestamps:
             msg["word_timestamps"] = True
 
@@ -376,8 +394,9 @@ class SmallestTTSService(InterruptibleTTSService):
         """Apply a settings delta.
 
         All fields (model, speed, math_notation, content_filter, date_format,
-        number_pronunciation_language, voice, language) take effect on the next
-        ``_build_msg`` call without reconnecting.
+        number_pronunciation_language, complete_backoff_ms, pronunciation_dicts,
+        voice, language) take effect on the next ``_build_msg`` call without
+        reconnecting.
         """
         return await super()._update_settings(delta)
 
@@ -387,8 +406,8 @@ class SmallestTTSService(InterruptibleTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
         if self._websocket:
             self._create_keepalive_task(interval=30)
@@ -553,9 +572,6 @@ class SmallestTTSService(InterruptibleTTSService):
             Frame: Audio arrives via WebSocket receive task.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 msg = self._build_msg(text=text, context_id=context_id)
                 await self._get_websocket().send(json.dumps(msg))

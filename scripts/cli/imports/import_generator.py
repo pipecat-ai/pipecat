@@ -53,6 +53,51 @@ def find_service_class_in_file(file_path: Path, target_class_name: str | None = 
         return None
 
 
+def reexports(init_file: Path, name: str) -> bool:
+    """
+    Check whether a package's ``__init__.py`` imports a name under its own name.
+
+    Args:
+        init_file: Path to the package's ``__init__.py``
+        name: Class or function name to look for
+
+    Returns:
+        True if the package re-exports the name, False otherwise
+    """
+    try:
+        tree = ast.parse(init_file.read_text(encoding="utf-8"))
+    except (FileNotFoundError, SyntaxError, UnicodeDecodeError):
+        return False
+    return any(
+        isinstance(node, ast.ImportFrom)
+        and any(alias.name == name and alias.asname in (None, name) for alias in node.names)
+        for node in tree.body
+    )
+
+
+def public_module(file_path: Path, name: str) -> Path:
+    """
+    Return the shallowest module that exposes a name defined in a file.
+
+    A class defined in ``tts/single.py`` and re-exported by ``tts/__init__.py``
+    is imported from the package, the path users are meant to use.
+
+    Args:
+        file_path: Path to the file that defines the name
+        name: Class or function name
+
+    Returns:
+        Path to the defining file, or to the ``__init__.py`` of the outermost
+        package that re-exports the name
+    """
+    module = file_path
+    package = file_path.parent
+    while reexports(package / "__init__.py", name):
+        module = package / "__init__.py"
+        package = package.parent
+    return module
+
+
 def find_class_in_directory(
     directory: Path, class_name: str, max_depth: int = 5
 ) -> tuple[Path, str] | None:
@@ -89,6 +134,7 @@ def find_class_in_directory(
                 # Check if this file contains the class
                 found_class = find_service_class_in_file(item, class_name)
                 if found_class:
+                    item = public_module(item, class_name)
                     # Build module path from file path. Use the LAST "pipecat" path
                     # component as the package root: when introspecting the local
                     # editable source the path contains "pipecat" twice (the repo dir
@@ -101,6 +147,7 @@ def find_class_in_directory(
                         # Build path from "pipecat" onwards, without .py extension
                         module_parts = parts[pipecat_index:]
                         module_path = ".".join(module_parts).replace(".py", "")
+                        module_path = module_path.removesuffix(".__init__")
                         return (item, module_path)
                     except ValueError:
                         print(
@@ -239,8 +286,11 @@ def generate_imports_dict() -> dict[str, list[str]]:
         for transport in transport_list:
             value = transport.value
             class_names = transport.class_name
-            # Search entire pipecat directory (not just transports/) to find serializers too
-            import_stmts = discover_import(value, pipecat_path, class_names, None)
+            # Search entire pipecat directory (not just transports/) to find serializers too.
+            # A transport the bot builds with create_transport() names no classes.
+            import_stmts = (
+                discover_import(value, pipecat_path, class_names, None) if class_names else []
+            )
 
             imports_list = []
             # discover_import now returns a list of import statements

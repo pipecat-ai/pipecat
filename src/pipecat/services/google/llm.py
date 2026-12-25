@@ -47,6 +47,7 @@ from pipecat.services.google.utils import (
     _MODELS_SUPPORTING_THINKING_LEVEL,
     _model_name,
     _thinking_default,
+    gemini_api_http_options,
     stream_with_retry,
     update_google_client_http_options,
 )
@@ -93,10 +94,12 @@ class GoogleThinkingConfig(BaseModel):
             "low", "medium", and "high". Gemini 3 Pro accepts "low" and "high".
             If not provided, the flash models default to "medium" and Pro
             defaults to "high".
-            Note: Gemini 2.5 series must use thinking_budget instead.
+            gemini-2.5-flash and gemini-2.5-pro, which Google serves with
+            Gemini 3.5 Flash-Lite and Gemini 3.8 Flash, take a level too.
+            Note: the other Gemini 2.5 models must use thinking_budget instead.
         thinking_budget: Token budget for thinking, for the Gemini 2.5 series.
             -1 for dynamic thinking (model decides), 0 to disable thinking,
-            or a specific token count (e.g., 128-32768 for 2.5 Pro).
+            or a specific token count within the model's range.
             If not provided, most models today default to dynamic thinking.
             See https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking#gemini-2-5-and-earlier-models
             for default values and allowed ranges.
@@ -193,7 +196,9 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
             top_p: Top-p sampling parameter between 0.0 and 1.0.
             thinking: Thinking configuration with thinking_budget, thinking_level, and include_thoughts.
                 Used to control the model's internal "thinking" process used before generating a response.
-                Gemini 2.5 series models use thinking_budget; Gemini 3 models use thinking_level.
+                Gemini 2.5 series models use thinking_budget; Gemini 3 models, and the
+                gemini-2.5-flash and gemini-2.5-pro names Google serves with them, use
+                thinking_level.
                 If this is not provided, Pipecat sends the lowest thinking setting Google
                 documents for the model, for the fastest responses, and logs what it sent.
                 Models Pipecat doesn't list run at Google's default.
@@ -337,7 +342,9 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
 
     def create_client(self):
         """Create the Gemini client instance. Subclasses can override this."""
-        self._client = genai.Client(api_key=self._api_key, http_options=self._http_options)
+        self._client = genai.Client(
+            api_key=self._api_key, http_options=gemini_api_http_options(self._http_options)
+        )
 
     @staticmethod
     def model_supports_response_schema(model: str) -> bool:
@@ -423,13 +430,16 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
         if response.candidates and response.candidates[0].finish_reason:
             self._handle_finish_reason(response.candidates[0].finish_reason)
 
-        # Extract text from response
+        # Extract the answer text, leaving out thought summaries, which come
+        # back as parts with `thought` set when `include_thoughts` is on.
+        text = ""
         if response.candidates and response.candidates[0].content:
-            for part in response.candidates[0].content.parts or []:
-                if part.text:
-                    return part.text
-
-        return None
+            text = "".join(
+                part.text
+                for part in response.candidates[0].content.parts or []
+                if part.text and not part.thought
+            )
+        return text or None
 
     def _build_generation_params(
         self,
@@ -547,7 +557,9 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
     # such requests, so this is a frozen legacy set: any model NOT matching is
     # assumed to reject them and gets a trailing user message injected when
     # needed. gemini-3.5-flash accepts them but shares a prefix with
-    # gemini-3.5-flash-lite, which doesn't, so it's left out.
+    # gemini-3.5-flash-lite, which doesn't, so it's left out. Models are matched
+    # by the name ``_model_name`` resolves, so a name Google reroutes is matched
+    # as the model serving it.
     _PREFILL_SUPPORTED_PATTERNS = (
         "gemini-2.",
         "gemini-3-",
@@ -563,7 +575,7 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
         Subclasses with other model naming can override
         ``_PREFILL_SUPPORTED_PATTERNS``.
         """
-        model = self._settings.model or ""
+        model = _model_name(self._settings.model or "")
         return not any(model.startswith(p) for p in self._PREFILL_SUPPORTED_PATTERNS)
 
     async def _stream_content(self, context: LLMContext) -> AsyncIterator[GenerateContentResponse]:

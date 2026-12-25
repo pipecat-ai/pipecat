@@ -149,6 +149,9 @@ class InworldTTSSettings(TTSSettings):
             :class:`InworldHttpTTSService` with ``inworld-tts-2``; the
             WebSocket API takes steering as inline ``[tags]`` in the text
             instead, so :class:`InworldTTSService` ignores this field.
+        enhance_generation: Whether to denoise the synthesized audio. Honored by
+            :class:`InworldHttpTTSService`; the WebSocket API has no equivalent,
+            so :class:`InworldTTSService` ignores this field.
     """
 
     speaking_rate: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -157,6 +160,7 @@ class InworldTTSSettings(TTSSettings):
         default_factory=lambda: NOT_GIVEN
     )
     instruction: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    enhance_generation: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
     _aliases: ClassVar[dict[str, str]] = {
         "voiceId": "voice",
@@ -260,6 +264,7 @@ class InworldHttpTTSService(TTSService):
             temperature=None,
             delivery_mode=None,
             instruction=None,
+            enhance_generation=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -450,6 +455,8 @@ class InworldHttpTTSService(TTSService):
             payload["deliveryMode"] = self._settings.delivery_mode
         if self._settings.instruction is not None:
             payload["instruction"] = self._settings.instruction
+        if self._settings.enhance_generation is not None:
+            payload["enhanceGeneration"] = self._settings.enhance_generation
         if self._settings.language is not None:
             payload["language"] = self._settings.language
 
@@ -771,6 +778,7 @@ class InworldTTSService(WebsocketTTSService):
             temperature=None,
             delivery_mode=None,
             instruction=None,
+            enhance_generation=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -1029,19 +1037,14 @@ class InworldTTSService(WebsocketTTSService):
             return self._websocket
         raise Exception("Websocket not connected")
 
-    @property
-    def _receive_loop_running(self) -> bool:
-        """Whether the receive loop is running, and so owns reconnecting."""
-        return self._receive_task is not None and not self._receive_task.done()
-
     async def _connect(self):
         """Connect to the Inworld WebSocket TTS service."""
         await super()._connect()
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_loop_running:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
         if self._websocket:
             self._create_keepalive_task(interval=60)
@@ -1329,18 +1332,8 @@ class InworldTTSService(WebsocketTTSService):
         logger.debug(f"{self}: Generating WebSocket TTS [{text}, for context: {context_id}]")
 
         try:
-            if not self._websocket or self._websocket.state is not State.OPEN:
-                if self._receive_loop_running:
-                    # The receive loop reconnects. A connection opened here
-                    # would race it, leaving this turn's audio on a connection
-                    # nothing reads. Pushed rather than yielded: this turn has
-                    # no audio context to carry the error.
-                    await self.push_error(error_msg=f"{self}: websocket reconnecting, skipping TTS")
-                    return
-                await self._connect()
-
-            if self._websocket is None:
-                logger.warning(f"{self}: websocket unavailable after connect attempt, skipping TTS")
+            if not self._connection_open():
+                logger.warning(f"{self}: websocket unavailable, skipping TTS")
                 yield ErrorFrame(error="websocket unavailable")
                 return
 

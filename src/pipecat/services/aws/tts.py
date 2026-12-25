@@ -17,7 +17,6 @@ from xml.sax.saxutils import escape
 from loguru import logger
 from pydantic import BaseModel
 
-from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -55,6 +54,9 @@ def language_to_aws_language(language: Language) -> str:
         # Arabic
         Language.AR: "arb",
         Language.AR_AE: "ar-AE",
+        # Basque
+        Language.EU: "eu-ES",
+        Language.EU_ES: "eu-ES",
         # Catalan
         Language.CA: "ca-ES",
         # Chinese
@@ -84,12 +86,18 @@ def language_to_aws_language(language: Language) -> str:
         Language.FR: "fr-FR",
         Language.FR_BE: "fr-BE",
         Language.FR_CA: "fr-CA",
+        # Galician
+        Language.GL: "gl-ES",
+        Language.GL_ES: "gl-ES",
         # German
         Language.DE: "de-DE",
         Language.DE_AT: "de-AT",
         Language.DE_CH: "de-CH",
         # Hindi
         Language.HI: "hi-IN",
+        # Hungarian
+        Language.HU: "hu-HU",
+        Language.HU_HU: "hu-HU",
         # Icelandic
         Language.IS: "is-IS",
         # Italian
@@ -112,6 +120,9 @@ def language_to_aws_language(language: Language) -> str:
         Language.RO: "ro-RO",
         # Russian
         Language.RU: "ru-RU",
+        # Slovak
+        Language.SK: "sk-SK",
+        Language.SK_SK: "sk-SK",
         # Spanish
         Language.ES: "es-ES",
         Language.ES_MX: "es-MX",
@@ -138,6 +149,13 @@ class AWSPollyTTSSettings(TTSSettings):
         rate: Speech rate adjustment.
         volume: Voice volume adjustment.
         lexicon_names: List of pronunciation lexicons to apply.
+
+            Another way to guide pronunciation is to pass
+            :func:`~pipecat.utils.text.transforms.replace_text` find-and-replace rules
+            through the ``text_transforms`` parameter. Pipecat applies them before the
+            text reaches the provider, so the same rules can work across TTS services
+            and depend less on what each provider supports. They're worth trying if this
+            setting isn't giving you the results you want.
     """
 
     engine: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
@@ -276,8 +294,6 @@ class AWSPollyTTSService(TTSService):
 
         self._aws_session = aiobotocore.session.get_session()
 
-        self._resampler = create_stream_resampler()
-
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
 
@@ -346,6 +362,8 @@ class AWSPollyTTSService(TTSService):
         try:
             # Construct the parameters dictionary
             ssml = self._construct_ssml(text)
+            # AWS only supports 8000 and 16000 for PCM.
+            sample_rate = 8000 if self.sample_rate == 8000 else 16000
 
             params = {
                 "Text": ssml,
@@ -353,8 +371,7 @@ class AWSPollyTTSService(TTSService):
                 "OutputFormat": "pcm",
                 "VoiceId": self._settings.voice,
                 "Engine": self._settings.engine,
-                # AWS only supports 8000 and 16000 for PCM. We select 16000.
-                "SampleRate": "16000",
+                "SampleRate": str(sample_rate),
                 "LexiconNames": self._settings.lexicon_names,
             }
 
@@ -374,8 +391,6 @@ class AWSPollyTTSService(TTSService):
                     logger.error(f"{self} No audio stream in response")
                     return
 
-                audio_data = await self._resampler.resample(audio_data, 16000, self.sample_rate)
-
                 await self.start_tts_usage_metrics(text)
 
                 CHUNK_SIZE = self.chunk_size
@@ -384,7 +399,7 @@ class AWSPollyTTSService(TTSService):
                     chunk = audio_data[i : i + CHUNK_SIZE]
                     if len(chunk) > 0:
                         await self.stop_ttfb_metrics()
-                        frame = TTSAudioRawFrame(chunk, self.sample_rate, 1, context_id=context_id)
+                        frame = TTSAudioRawFrame(chunk, sample_rate, 1, context_id=context_id)
                         yield frame
 
         except (BotoCoreError, ClientError) as error:

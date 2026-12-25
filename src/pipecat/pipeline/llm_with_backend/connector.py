@@ -18,7 +18,13 @@ from typing import Any
 from loguru import logger
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
-from pipecat.frames.frames import FunctionCallResultProperties, LLMMessagesAppendFrame
+from pipecat.frames.frames import (
+    BackgroundWorkFinishedFrame,
+    BackgroundWorkStartedFrame,
+    FunctionCallResultProperties,
+    LLMMessagesAppendFrame,
+    LLMServiceKind,
+)
 from pipecat.pipeline.llm_with_backend.prompts import (
     BACKEND_MESSAGE_PREFIX,
     BACKEND_MESSAGE_RELAY_INSTRUCTION,
@@ -56,13 +62,16 @@ class ConnectorContext:
 
     Parameters:
         backend_name: Name of the backend worker, local or registered elsewhere.
-        frontend_is_realtime: Whether the frontend is a speech-to-speech
-            service, whose context can lag the audio, which changes how a
-            delegation words its request.
+        frontend_kind: The kind of LLM service the frontend is. A connector
+            asks it what it needs to know. With a kind whose transcript of the
+            user can arrive after the user's turn has ended
+            (``user_transcript_can_arrive_after_turn_end``), the frontend's
+            context can lag the audio, which changes how a delegation words
+            its request.
     """
 
     backend_name: str
-    frontend_is_realtime: bool
+    frontend_kind: LLMServiceKind
 
 
 class BackendConnector:
@@ -133,6 +142,7 @@ class BackendConnector:
         self._context: ConnectorContext | None = None
         self._tools: list[FunctionSchema] = []
         self._session: _BackendSession | None = None
+        self._backend_working = False
         self._session_open = asyncio.Event()
 
     @property
@@ -177,22 +187,25 @@ class BackendConnector:
             context: The layers.
 
         Raises:
-            ValueError: If the frontend is speech-to-speech and the strategy
-                reads the frontend's context, which lags the audio there.
+            ValueError: If the frontend's context can lag the user's audio
+                and the strategy reads that context.
         """
         self._context = context
+        context_may_lack_latest_user_turn = (
+            context.frontend_kind.user_transcript_can_arrive_after_turn_end
+        )
         if self._request_strategy is None:
             self._request_strategy = (
                 ExplicitBackendRequestStrategy()
-                if context.frontend_is_realtime
+                if context_may_lack_latest_user_turn
                 else TranscriptBackendRequestStrategy()
             )
-        if context.frontend_is_realtime and self._request_strategy.requires_context:
+        if context_may_lack_latest_user_turn and self._request_strategy.requires_context:
             raise ValueError(
                 f"{type(self._request_strategy).__name__} reads the conversation from the "
-                "frontend's context, which lags the audio on a speech-to-speech frontend. "
-                "Use a request strategy that doesn't read the context, such as "
-                "ExplicitBackendRequestStrategy."
+                "frontend's context, which can lag the user's audio on a frontend that hears "
+                "the audio itself. Use a request strategy that doesn't read the context, such "
+                "as ExplicitBackendRequestStrategy."
             )
         self._tools = self.build_tools()
 
@@ -244,6 +257,9 @@ class BackendConnector:
         finally:
             self._session = None
             self._session_open.clear()
+        # The session ended on its own, with the frontend still running: work
+        # it was in the middle of is over.
+        await self._finish_work(frontend)
 
     async def _open_session(self) -> _BackendSession:
         """The session, once it is open; waits for it up to the timeout."""
@@ -280,6 +296,7 @@ class BackendConnector:
             {"status": "delegated", "backend": status},
             properties=FunctionCallResultProperties(run_llm=self._respond_on_delegate),
         )
+        await self._start_work(params.llm)
 
     async def deliver(self, frontend: LLMService[Any], event: BackendEvent) -> None:
         """Deliver one thing the backend produced to the frontend.
@@ -334,6 +351,7 @@ class BackendConnector:
         elif isinstance(event, BackendError):
             await self._trace(frontend, event="error", error=event.error)
             logger.warning(f"Backend error: {event.error}")
+            await self._finish_work(frontend)
             await self._append(
                 frontend,
                 LLMMessagesAppendFrame(
@@ -352,6 +370,27 @@ class BackendConnector:
         elif isinstance(event, BackendIdle):
             await self._trace(frontend, event="idle")
             logger.debug("Backend is idle")
+            await self._finish_work(frontend)
+
+    async def _start_work(self, frontend: LLMService[Any]) -> None:
+        """Tell the pipeline the backend's background work has started, once per lull."""
+        assert self._context is not None, "connector not bound"
+        if self._backend_working:
+            return
+        self._backend_working = True
+        await frontend.broadcast_frame(
+            BackgroundWorkStartedFrame, work_id=self._context.backend_name
+        )
+
+    async def _finish_work(self, frontend: LLMService[Any]) -> None:
+        """Tell the pipeline the backend's background work is over, if any was in progress."""
+        assert self._context is not None, "connector not bound"
+        if not self._backend_working:
+            return
+        self._backend_working = False
+        await frontend.broadcast_frame(
+            BackgroundWorkFinishedFrame, work_id=self._context.backend_name
+        )
 
     async def _trace(self, frontend: LLMService[Any], **data: Any) -> None:
         """Send one exchange with the backend to the client, when tracing is on."""

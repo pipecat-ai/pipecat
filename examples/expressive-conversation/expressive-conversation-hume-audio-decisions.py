@@ -12,11 +12,14 @@ from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.classifiers.base_classifier import ChoiceQuestion, YesNoQuestion
 from pipecat.classifiers.hume.audio_decisions.classifier import HumeAudioClassifier
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.expressive.expression import ExpressionDelivery, ExpressionSound
 from pipecat.expressive.perception import format_perception
 from pipecat.expressive.policy import ExpressionGuidance, ExpressionPolicy
-from pipecat.expressive.processors.perception_reader import PerceptionQuestion, PerceptionReader
+from pipecat.expressive.processors.perception_reader import (
+    PerceptionQuestion,
+    PerceptionReader,
+    PerceptionSource,
+)
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
@@ -31,10 +34,7 @@ from pipecat.runner.utils import create_transport
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
 from pipecat.services.elevenlabs.dialogue.tts import ElevenLabsDialogueTTSService
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.livekit.transport import LiveKitParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.turns.user_turn_strategies import (
     FilterIncompleteUserTurnStrategies,
     MergeMode,
@@ -44,31 +44,6 @@ from pipecat.workers.runner import WorkerRunner
 
 load_dotenv(override=True)
 
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "livekit": lambda: LiveKitParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
-
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
@@ -77,9 +52,10 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     # Hume hears how each turn sounded: the user's tone of voice and whether
     # they sound unsure. The LLM reads it at the head of the user's message.
-    # Hume hears at least 5 seconds of audio, so a short turn is heard with the
-    # audio just before it, and with silence at the start of a call.
-    reader = PerceptionReader(
+    # Hume answers best with at least 5 seconds of audio, so a short stretch of
+    # speech is topped up with the end of what the user said before it, back to
+    # when the bot last spoke.
+    hume = PerceptionSource(
         classifier=HumeAudioClassifier(api_key=os.environ["HUME_API_KEY"]),
         questions={
             "tone": PerceptionQuestion(
@@ -102,6 +78,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             ),
         },
     )
+    reader = PerceptionReader(sources=[hume])
 
     # Eleven v3 and v4 perform audio tags, which the Text-to-Dialogue service
     # serves.
@@ -190,8 +167,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     worker = PipelineWorker(
         pipeline,
         params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
             # The LLM writes expression tags into its responses, and the TTS
             # performs them.
             enable_expressive_conversation=True,
@@ -229,7 +204,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

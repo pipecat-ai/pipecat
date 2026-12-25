@@ -74,6 +74,7 @@ def language_to_rime_v1_language(language: Language) -> str:
         Language.HI: "hi",
         Language.IT: "it",
         Language.JA: "ja",
+        Language.NL: "nl",
         Language.PT: "pt",
     }
     return resolve_language(language, LANGUAGE_MAP)
@@ -209,7 +210,9 @@ class RimeV1TTSService(WebsocketTTSService):
 
         # Keep spelled-out text in one aggregate so a split never breaks a tag.
         self._text_aggregator = SkipTagsAggregator(
-            [("spell(", ")")], aggregation_type=self._text_aggregation_mode
+            [("spell(", ")")],
+            aggregation_type=self._text_aggregation_mode,
+            language=self._text_aggregator.language,
         )
 
         self._api_key = api_key
@@ -341,8 +344,8 @@ class RimeV1TTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -498,7 +501,9 @@ class RimeV1TTSService(WebsocketTTSService):
         if self._is_streaming_tokens:
             return [text]
         aggregator = SkipTagsAggregator(
-            [("spell(", ")")], aggregation_type=TextAggregationMode.SENTENCE
+            [("spell(", ")")],
+            aggregation_type=TextAggregationMode.SENTENCE,
+            language=self.text_aggregation_language,
         )
         sentences = [
             self._prepare_text_for_tts(aggregate.text)
@@ -523,9 +528,6 @@ class RimeV1TTSService(WebsocketTTSService):
         if context_id in self._failed_contexts:
             return
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 if context_id not in self._contexts:
                     await self._send(self._build_start_request(context_id))

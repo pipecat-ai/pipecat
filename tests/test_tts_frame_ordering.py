@@ -66,11 +66,13 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.services.tts_service import TextAggregationMode, TTSService
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.context.word_timestamp_tracker import WordTime
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.text.base_text_filter import BaseTextFilter
 from pipecat.utils.text.markdown_text_filter import MarkdownTextFilter
 from pipecat.utils.text.skip_tags_aggregator import SkipTagsAggregator
+from pipecat.utils.time import seconds_to_nanoseconds
 
 # ---------------------------------------------------------------------------
 # Test-only frame
@@ -756,7 +758,7 @@ async def test_http_word_timestamps_verbatim_tokens():
     tts_text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
     audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
 
-    assert [f.text for f in tts_text_frames] == ["hello", "world"]
+    assert [f.text for f in tts_text_frames] == ["hello", " world"]
 
     pts_values = [f.pts for f in tts_text_frames]
     assert pts_values == sorted(pts_values) and len(set(pts_values)) == len(pts_values), (
@@ -842,7 +844,7 @@ async def test_websocket_word_timestamps_verbatim_tokens():
     tts_text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
     audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
 
-    assert [f.text for f in tts_text_frames] == ["hello", "world"]
+    assert [f.text for f in tts_text_frames] == ["hello", " world"]
 
     pts_values = [f.pts for f in tts_text_frames]
     assert pts_values == sorted(pts_values) and len(set(pts_values)) == len(pts_values), (
@@ -897,7 +899,7 @@ class _MockPerCallWordTimestampHttpTTSService(TTSService):
 
     def __init__(
         self,
-        word_times_per_call: list[list[tuple[str, float]]],
+        word_times_per_call: list[list[WordTime]],
         **kwargs,
     ):
         super().__init__(
@@ -922,6 +924,49 @@ class _MockPerCallWordTimestampHttpTTSService(TTSService):
             num_channels=1,
             context_id=context_id,
         )
+
+
+@pytest.mark.asyncio
+async def test_next_context_words_start_where_previous_words_end():
+    """A context whose audio arrives while the one before is still playing is
+    timed from where that context's words end, not where its last word starts."""
+    tts = _MockPerCallWordTimestampHttpTTSService(
+        word_times_per_call=[
+            [("Hello", 0.0, 0.3), ("there.", 0.3, 0.8)],
+            [("Bye", 0.0, 0.2), ("now.", 0.2, 0.5)],
+        ]
+    )
+    down, _ = await run_test(
+        tts,
+        frames_to_send=[
+            TTSSpeakFrame(text="Hello there.", append_to_context=False),
+            TTSSpeakFrame(text="Bye now.", append_to_context=False),
+        ],
+    )
+
+    pts = {f.text: f.pts for f in down if isinstance(f, TTSTextFrame)}
+    assert pts["Bye"] - pts["Hello"] == seconds_to_nanoseconds(0.8)
+
+
+@pytest.mark.asyncio
+async def test_interruption_forgets_where_dropped_words_end():
+    """Words dropped by an interruption don't delay the next context's words."""
+    tts = _MockPerCallWordTimestampHttpTTSService(
+        word_times_per_call=[[("Hello.", 0.0, 30.0)], [("Bye.", 0.0, 0.2)]]
+    )
+    down, _ = await run_test(
+        tts,
+        frames_to_send=[
+            TTSSpeakFrame(text="Hello.", append_to_context=False),
+            SleepFrame(sleep=0.1),
+            InterruptionFrame(),
+            TTSSpeakFrame(text="Bye.", append_to_context=False),
+            SleepFrame(sleep=0.1),
+        ],
+    )
+
+    pts = {f.text: f.pts for f in down if isinstance(f, TTSTextFrame)}
+    assert pts["Bye."] - pts["Hello."] < seconds_to_nanoseconds(1)
 
 
 # ---------------------------------------------------------------------------
@@ -2591,7 +2636,15 @@ async def test_sentence_inline_tts_markup_tracks_word_by_word():
     only be committed whole. The words around it are byte-identical on both sides
     and must still advance progress one at a time.
     """
-    tts = _MockPerCallWordTimestampWSTTSService(
+
+    class _SpellTTSService(_MockPerCallWordTimestampWSTTSService):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._text_aggregator = SkipTagsAggregator(
+                [("<spell>", "</spell>")], aggregation_type=TextAggregationMode.SENTENCE
+            )
+
+    tts = _SpellTTSService(
         # One run_tts call carries the whole sentence, so all of its words arrive
         # from this single word-time list.
         # Cartesia echoes the tag block as one token; the service strips it to "1234.".
@@ -2599,9 +2652,6 @@ async def test_sentence_inline_tts_markup_tracks_word_by_word():
             [("I", 0.0), ("love", 0.2), ("to", 0.4), ("count", 0.6), ("1234.", 0.8)],
         ],
         text_aggregation_mode=TextAggregationMode.SENTENCE,
-    )
-    tts._text_aggregator = SkipTagsAggregator(
-        [("<spell>", "</spell>")], aggregation_type=TextAggregationMode.SENTENCE
     )
     frames_received = await run_test(
         tts,
@@ -2651,7 +2701,15 @@ async def test_token_inline_tts_markup_tracks_word_by_word():
     it. The result must match SENTENCE mode: only the tagged span is committed
     whole, every other word advancing progress on its own.
     """
-    tts = _MockTokenStreamingWSTTSService(
+
+    class _SpellTTSService(_MockTokenStreamingWSTTSService):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._text_aggregator = SkipTagsAggregator(
+                [("<spell>", "</spell>")], aggregation_type=TextAggregationMode.TOKEN
+            )
+
+    tts = _SpellTTSService(
         # One run_tts call per token, each with its own word-time list.
         # Cartesia echoes the tag block as one token; the service strips it to "1234.".
         word_times_per_call=[
@@ -2660,9 +2718,6 @@ async def test_token_inline_tts_markup_tracks_word_by_word():
             [("to", 0.4), ("count", 0.6), ("1234.", 0.8)],
         ],
         text_aggregation_mode=TextAggregationMode.TOKEN,
-    )
-    tts._text_aggregator = SkipTagsAggregator(
-        [("<spell>", "</spell>")], aggregation_type=TextAggregationMode.TOKEN
     )
     frames_received = await run_test(
         tts,

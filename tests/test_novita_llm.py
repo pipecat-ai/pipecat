@@ -11,8 +11,12 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from pipecat.frames.frames import LLMContextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.novita.llm import NovitaLLMService
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 @pytest.mark.asyncio
@@ -21,11 +25,11 @@ async def test_novita_llm_stream_closed_on_cancellation():
 
     This prevents socket leaks when the pipeline is interrupted (e.g., user interruption).
     """
-    with patch.object(NovitaLLMService, "create_client"):
+    with patch.object(NovitaLLMService, "create_client", return_value=AsyncMock()):
         service = NovitaLLMService(
             api_key="test-key", settings=NovitaLLMService.Settings(model="test-model")
         )
-        service._client = AsyncMock()
+        await service.setup(frame_processor_setup(TaskManager()))
 
         stream_closed = False
 
@@ -63,6 +67,7 @@ async def test_novita_llm_stream_closed_on_cancellation():
         )
 
         with pytest.raises(asyncio.CancelledError):
-            await service._process_context(context)
+            await service.process_frame(LLMContextFrame(context), FrameDirection.DOWNSTREAM)
 
         assert stream_closed, "Stream should be closed even when CancelledError occurs"
+        await service.cleanup()

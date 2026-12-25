@@ -48,6 +48,15 @@ class GeminiLiveVertexLLMService(GeminiLiveLLMService):
     This service enables real-time conversations with Gemini, supporting both
     text and audio modalities. It handles voice transcription, streaming audio
     responses, and tool usage.
+
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``. The Live API only adds to the end of its
+    conversation, so an update or a transform that does anything else changes
+    the ``LLMContext`` only.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
     """
 
     Settings = GeminiLiveVertexLLMSettings
@@ -78,7 +87,10 @@ class GeminiLiveVertexLLMService(GeminiLiveLLMService):
         Args:
             credentials: JSON string of service account credentials.
             credentials_path: Path to the service account JSON file.
-            location: GCP region for Vertex AI endpoint (e.g., "us-east4").
+            location: GCP region for the Vertex AI endpoint (e.g., "us-central1"). The Live
+                models are served from a subset of regions, narrower than the one the other
+                Gemini models reach; a region that doesn't serve the model rejects the
+                session when it connects.
             project_id: Google Cloud project ID.
             model: Model identifier to use.
 
@@ -216,10 +228,6 @@ class GeminiLiveVertexLLMService(GeminiLiveLLMService):
             http_options=http_options,
             **kwargs,
         )
-
-    def _get_history_config(self):
-        """Vertex AI does not support history_config."""
-        return None
 
     def create_client(self):
         """Create the Gemini client instance."""
