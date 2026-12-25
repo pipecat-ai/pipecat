@@ -133,6 +133,10 @@ def _adapt_gemini_schema(schema: Any, notes: set[str]) -> Any:
     if not isinstance(schema, dict):
         return schema
 
+    if isinstance(schema.get("const"), str):
+        notes.add("converted 'const' to 'enum'")
+        schema = {k: v for k, v in schema.items() if k != "const"} | {"enum": [schema["const"]]}
+
     if isinstance(schema.get("prefixItems"), list):
         # "items" then describes only the positions after the listed ones, and
         # false means there are none.
@@ -143,12 +147,9 @@ def _adapt_gemini_schema(schema: Any, notes: set[str]) -> Any:
     result: dict[str, Any] = {}
 
     for key, value in schema.items():
-        if key == "oneOf" and isinstance(value, list):
+        if key == "oneOf" and isinstance(value, list) and "anyOf" not in schema:
             notes.add("converted 'oneOf' to 'anyOf'")
             result["anyOf"] = [_adapt_gemini_schema(item, notes) for item in value]
-        elif key == "const" and isinstance(value, str):
-            notes.add("converted 'const' to 'enum'")
-            result["enum"] = [value]
         elif key == "items" and isinstance(value, list):
             notes.add("converted a tuple's item types to 'anyOf'")
             result[key] = {"anyOf": [_adapt_gemini_schema(item, notes) for item in value]}
@@ -159,9 +160,9 @@ def _adapt_gemini_schema(schema: Any, notes: set[str]) -> Any:
         elif key in ("default", "example"):
             # A value the parameter can take, not a schema.
             result[key] = value
-        elif key == "properties" and isinstance(value, dict):
-            # Keys here name the tool's parameters rather than schema keywords,
-            # so adapt the values but keep every key.
+        elif key in ("properties", "defs") and isinstance(value, dict):
+            # Keys here name the tool's parameters or definitions rather than
+            # schema keywords, so adapt the values but keep every key.
             result[key] = {name: _adapt_gemini_schema(prop, notes) for name, prop in value.items()}
         elif key == "type" and isinstance(value, list):
             notes.add("converted a union 'type' to 'anyOf'")

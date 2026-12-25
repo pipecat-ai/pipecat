@@ -242,6 +242,14 @@ class TestFunctionAdapters(unittest.TestCase):
                 {"type": "array", "items": string},
             ),
             "number_const": ({"type": "integer", "const": 2}, integer),
+            "const_and_enum": (
+                {"type": "string", "const": "a", "enum": ["a", "b"]},
+                {"type": "string", "enum": ["a"]},
+            ),
+            "one_of_after_any_of": (
+                {"anyOf": [string], "oneOf": [string, integer]},
+                {"anyOf": [string]},
+            ),
             "tagged_union": (
                 {"oneOf": [email, sms], "discriminator": {"propertyName": "kind"}},
                 {
@@ -274,6 +282,7 @@ class TestFunctionAdapters(unittest.TestCase):
             "draft_7_tuple": ({"type": "array", "items": [string, integer]}, string_or_integer),
             "any_value": (True, {}),
             "any_items": ({"type": "array", "items": True}, {"type": "array", "items": {}}),
+            "definitions": ({"type": "object", "defs": {"Pet": string}},) * 2,
             # The SDK takes its own spelling of a key too.
             "snake_case": ({"any_of": [{**string, "max_length": 5}]},) * 2,
             # These are values, so their keys aren't schema keywords.
