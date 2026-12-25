@@ -63,7 +63,7 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
     # and neither is a number written with the other convention's separators ("3.5" in
     # Spain). A clock time ("9:05") or ratio ("3:1") is not two numbers. No part of any
     # of them matches.
-    joined = re.escape(number_separators(spoken)) + ":"
+    joined = re.escape(number_separators(spoken)) + ":/"
     # A number grouped with spaces ("10 000") is left whole rather than read as two.
     number = (
         rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?\b"

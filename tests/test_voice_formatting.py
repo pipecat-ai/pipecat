@@ -1510,6 +1510,18 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
 
+    async def test_fraction_left_alone(self):
+        transform = expand_numbers(digit_cutoff=None)
+        cases = {
+            "Add 1/2 cup of flour.": "Add 1/2 cup of flour.",
+            "We're open 24/7.": "We're open 24/7.",
+            "Rated 4/5 stars": "Rated 4/5 stars",
+            "Use 2 / 3 of it": "Use two / three of it",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+
     async def test_decimal_without_leading_zero(self):
         # ".5" is "0.5": the fraction is read as a decimal, not left behind a stray dot.
         transform = expand_numbers(digit_cutoff=2025)
