@@ -40,9 +40,8 @@ class ErrorCategory(Enum):
             application-supplied content a provider rejected once the service
             has repaired its context (e.g. removed the rejected file message).
             Either way the failure says nothing about the service's own health.
-        CONTENT_FILTERED: The provider's content policy rejected the request's
-            content. The failure is about that content, not the service's
-            health, but no response is coming for the request.
+        CONTENT_FILTERED: The provider's content policy blocked the request or
+            interrupted the response. The processor remains usable.
     """
 
     UNKNOWN = "unknown"
