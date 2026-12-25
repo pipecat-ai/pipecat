@@ -59,10 +59,18 @@ def _price_pattern(spoken: SpokenLanguage) -> re.Pattern[str]:
     symbols = alternation(s for s, c in spoken.currency_symbols.items() if c in named)
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
     return re.compile(
-        rf"(?P<before>(?:(?<!\w)(?:{codes})|{symbols})\s?)?"
+        rf"(?P<before>(?:(?<!\w)(?:{codes})(?:(?<=\w)\.)?|{symbols})\s?)?"
         rf"(?<![\d.,])(?P<amount>\d+(?:[.,]\d+)*)(?!\d)"
         rf"(?P<after>\s?(?:(?:{codes})(?!\w)|{symbols}))?"
     )
+
+
+def prices_before(spoken: SpokenLanguage, text: str) -> list[tuple[int, int]]:
+    """Where *text* has numbers written after a currency symbol or code ("$5", "Rs 5").
+
+    Such a number is an amount of money, whatever is written after it ("$5cm").
+    """
+    return [m.span() for m in _price_pattern(spoken).finditer(text) if m["before"]]
 
 
 def unread_prices(

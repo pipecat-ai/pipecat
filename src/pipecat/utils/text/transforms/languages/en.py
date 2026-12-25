@@ -128,11 +128,14 @@ class English(SpokenLanguage):
     scale_abbreviations = {
         "k": "thousand",
         "m": "million",
+        # "MM" is finance shorthand for million.
+        "mm": "million",
         "mn": "million",
         "b": "billion",
         "bn": "billion",
         "t": "trillion",
         "tn": "trillion",
+        "l": "lakh",
         "cr": "crore",
     }
     cents_joiner = "and"

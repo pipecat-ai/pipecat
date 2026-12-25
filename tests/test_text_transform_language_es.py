@@ -183,6 +183,9 @@ CASES = {
         ),
     ],
     "expand_units": [
+        # The number after a currency symbol is a price, not a quantity.
+        (Language.ES, "Cuesta $5cm", "Cuesta $5cm"),
+        (Language.ES, "Por 5 € 3 kg", "Por 5 € tres kilogramos"),
         # A whole number agrees with the unit; a decimal is left as written.
         (Language.ES, "Solo 1 km", "Solo un kilómetro"),
         (Language.ES, "Corre 200 mi", "Corre doscientas millas"),
