@@ -16,6 +16,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosedError
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
 from pipecat.adapters.tts.services.fish_adapter import (
     FishAudioPairedTagExpressionAdapter,
@@ -990,6 +991,14 @@ async def test_a_line_spoken_during_a_reply_keeps_its_place(fish):
 
     assert _words(down) == [*TOTAL.split(), *HELLO.split(), *QUESTION.split()]
     assert _errors(up) == []
+
+
+@pytest.mark.asyncio
+async def test_the_connection_names_pipecat_in_its_user_agent(fish):
+    await _run(_service(), _reply(TOTAL))
+
+    user_agent = fish.connections[0].kwargs["user_agent_header"]
+    assert user_agent == f"pipecat/{pipecat_version()}"
 
 
 @pytest.mark.asyncio

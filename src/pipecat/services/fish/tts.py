@@ -36,6 +36,7 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.fish._user_agent import USER_AGENT
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import WebsocketTTSService
 from pipecat.transcriptions.language import Language
@@ -547,7 +548,10 @@ class FishAudioTTSService(WebsocketTTSService):
                 # With latency="normal", Fish sends a long sentence's audio in a few
                 # large messages, which can exceed the websockets default of 1 MiB.
                 self._websocket = await self._websocket_connect(
-                    self._base_url, additional_headers=headers, max_size=16 * 1024 * 1024
+                    self._base_url,
+                    additional_headers=headers,
+                    user_agent_header=USER_AGENT,
+                    max_size=16 * 1024 * 1024,
                 )
 
                 await self._call_event_handler("on_connected")
