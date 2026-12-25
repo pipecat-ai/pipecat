@@ -409,6 +409,14 @@ class TestHoldDetector(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(passed, ["Yes. The person", "you are speaking with", "Yes."])
         self.assertEqual(events, ["started", ("ended", "user_spoke")])
 
+    async def test_a_custom_pattern_ending_inside_a_word_learns_the_whole_word(self):
+        # No trailing \b: "line pe rakh" ends inside "rakhen".
+        detector, events = _detector(patterns=[r"line pe rakh", r"stay"])
+        loop = [_said("line pe"), _said("rakhen"), _said("stay")]
+        passed = await _run(detector, loop + loop)
+        self.assertEqual(passed, ["line pe", "rakhen"])
+        self.assertEqual(events, ["started"])
+
 
 if __name__ == "__main__":
     unittest.main()

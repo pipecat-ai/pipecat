@@ -301,12 +301,16 @@ class HoldDetector(FrameProcessor):
         matches = [m.span() for p in self._patterns for m in p.finditer(joined)]
         for start, end in spans[:-1]:
             for m_start, m_end in matches:
-                # Only the words inside the match: "Yes. The person" teaches
-                # "the" and "person", not "yes".
+                # Only the words the match touches, whole: "Yes. The person"
+                # teaches "the" and "person", not "yes", and a match that ends
+                # inside "rakhen" teaches "rakhen", not "rakh".
                 if m_start < end and m_end > start:
-                    self._announcement_words |= _words(
-                        joined[max(start, m_start) : min(end, m_end)]
-                    )
+                    lo, hi = max(start, m_start), min(end, m_end)
+                    while lo > start and not joined[lo - 1].isspace():
+                        lo -= 1
+                    while hi < end and not joined[hi].isspace():
+                        hi += 1
+                    self._announcement_words |= _words(joined[lo:hi])
 
     async def _announcement_over(self, reason: HoldEndReason):
         """The announcement stopped or the user spoke: end the hold, if any."""
