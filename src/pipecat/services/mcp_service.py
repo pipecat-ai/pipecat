@@ -12,9 +12,10 @@ import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 from loguru import logger
+from pydantic import BaseModel, ConfigDict
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
@@ -32,13 +33,56 @@ try:
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared.exceptions import MCPError
-    from mcp.types import CONNECTION_CLOSED, TextContent
+    from mcp.types import CONNECTION_CLOSED, ElicitResult, TextContent
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use an MCP client, you need to `uv add "pipecat-ai[mcp]"`.')
     raise ImportError(f"Missing module: {e}") from e
 
 ServerParameters: TypeAlias = StdioServerParameters | SseServerParameters | StreamableHttpParameters
+
+
+class MCPElicitationRequest(BaseModel):
+    """A server-initiated elicitation request received during an MCP tool call.
+
+    Parameters:
+        message: The human-readable prompt or question from the MCP server.
+        requested_schema: JSON Schema describing the expected response fields
+            for form-mode elicitation, or ``None`` for URL-mode elicitation.
+        mode: Elicitation mode: ``"form"`` for structured input or ``"url"``
+            for out-of-band URL interaction.
+        url: Target URL for the user to visit when ``mode == "url"``.
+        elicitation_id: Server-assigned identifier when ``mode == "url"``.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    message: str
+    requested_schema: dict[str, Any] | None = None
+    mode: Literal["form", "url"] = "form"
+    url: str | None = None
+    elicitation_id: str | None = None
+
+
+class MCPElicitationResponse(BaseModel):
+    """The application's response to an MCP server elicitation request.
+
+    Parameters:
+        action: User decision: ``"accept"``, ``"decline"``, or ``"cancel"``.
+        content: Structured response values matching ``requested_schema`` when
+            ``action == "accept"`` in form mode. Ignored for ``"decline"``,
+            ``"cancel"``, or URL-mode elicitation.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    action: Literal["accept", "decline", "cancel"]
+    content: dict[str, Any] | None = None
+
+
+ElicitationHandler: TypeAlias = Callable[
+    [MCPElicitationRequest], Awaitable[MCPElicitationResponse]
+]
 
 _MAX_ERROR_DETAIL = 200
 _STOCK_ERROR = "Sorry, could not call the MCP tool"
@@ -255,8 +299,21 @@ class MCPClient(BaseObject):
     different tasks — the session is owned by a dedicated internal task.
     Scoping the client with ``async with MCPClient(...)`` is also supported.
 
+    To allow an MCP server to ask the application for additional input mid-tool
+    call (MCP elicitation), pass an ``elicitation_handler``::
+
+        async def handle_elicitation(request: MCPElicitationRequest) -> MCPElicitationResponse:
+            # Present request.message (and request.requested_schema / request.url) to the user.
+            return MCPElicitationResponse(action="accept", content={"order_id": "1002"})
+
+        mcp = MCPClient(server_params=..., elicitation_handler=handle_elicitation)
+
+    The elicitation capability is advertised to the server only when
+    ``elicitation_handler`` is provided.
+
     Raises:
-        TypeError: If server_params is not a supported parameter type.
+        TypeError: If ``server_params`` is not a supported parameter type, or
+            if ``elicitation_handler`` is provided and not callable.
     """
 
     def __init__(
@@ -265,6 +322,7 @@ class MCPClient(BaseObject):
         tools_filter: list[str] | None = None,
         tools_output_filters: dict[str, Callable[[Any], Any]] | None = None,
         tools_arguments: dict[str, dict[str, Any]] | None = None,
+        elicitation_handler: ElicitationHandler | None = None,
         **kwargs,
     ):
         """Initialize the MCP client with server parameters.
@@ -278,6 +336,11 @@ class MCPClient(BaseObject):
                              merged into every call of that tool (overriding any
                              model-supplied values). The fixed parameter names are removed
                              from the advertised tool schema so the LLM never sees them.
+            elicitation_handler: Optional async callback invoked when the MCP server
+                                 sends an elicitation request during a tool call.
+                                 Receives an :class:`MCPElicitationRequest` and must
+                                 return an :class:`MCPElicitationResponse`. When omitted,
+                                 the client does not advertise elicitation support.
             **kwargs: Additional arguments passed to the parent BaseObject.
         """
         super().__init__(**kwargs)
@@ -285,6 +348,7 @@ class MCPClient(BaseObject):
         self._tools_filter = tools_filter
         self._tools_output_filters = tools_output_filters or {}
         self._tools_arguments = tools_arguments or {}
+        self._elicitation_handler = elicitation_handler
         self._exit_stack: AsyncExitStack | None = None
         self._active_session: ClientSession | None = None
         # One wrapper shared by every tool this client advertises, carrying the
@@ -313,6 +377,10 @@ class MCPClient(BaseObject):
             raise TypeError(
                 f"{self} invalid argument type: `server_params` must be either "
                 "StdioServerParameters, SseServerParameters, or StreamableHttpParameters."
+            )
+        if elicitation_handler is not None and not callable(elicitation_handler):
+            raise TypeError(
+                f"{self} invalid argument type: `elicitation_handler` must be callable."
             )
 
     async def start(self) -> None:
@@ -394,7 +462,12 @@ class MCPClient(BaseObject):
                     _streamable_http_transport(self._server_params)
                 )
 
-            session = await exit_stack.enter_async_context(ClientSession(read_stream, write_stream))
+            session_kwargs: dict[str, Any] = {}
+            if self._elicitation_handler is not None:
+                session_kwargs["elicitation_callback"] = self._handle_elicitation
+            session = await exit_stack.enter_async_context(
+                ClientSession(read_stream, write_stream, **session_kwargs)
+            )
             await session.initialize()
         except BaseException as raised:
             # A failing transport cancels this task from inside its own task
@@ -429,6 +502,37 @@ class MCPClient(BaseObject):
             self._active_session = None
             self._exit_stack = None
             await exit_stack.aclose()
+
+    async def _handle_elicitation(self, context: Any, params: Any) -> ElicitResult:
+        """Translate an MCP SDK elicitation request to/from ``elicitation_handler``."""
+        url = getattr(params, "url", None)
+        mode: Literal["form", "url"] = (
+            "url" if getattr(params, "mode", None) == "url" or url is not None else "form"
+        )
+        requested_schema = getattr(params, "requestedSchema", None)
+        if requested_schema is None:
+            requested_schema = getattr(params, "requested_schema", None)
+        elicitation_id = getattr(params, "elicitationId", None)
+        if elicitation_id is None:
+            elicitation_id = getattr(params, "elicitation_id", None)
+
+        request = MCPElicitationRequest(
+            message=params.message,
+            requested_schema=requested_schema,
+            mode=mode,
+            url=url,
+            elicitation_id=elicitation_id,
+        )
+        if self._elicitation_handler is None:
+            raise RuntimeError(f"{self} received elicitation request without a handler")
+        response = await self._elicitation_handler(request)
+        if not isinstance(response, MCPElicitationResponse):
+            raise TypeError(
+                f"{self} elicitation_handler must return MCPElicitationResponse, "
+                f"got {type(response).__name__}"
+            )
+        content = response.content if (response.action == "accept" and mode == "form") else None
+        return ElicitResult(action=response.action, content=content)
 
     async def close(self) -> None:
         """Close the persistent MCP connection.
