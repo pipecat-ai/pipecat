@@ -13,6 +13,7 @@ import inspect
 import io
 import textwrap
 import unittest
+import weakref
 
 from loguru import logger
 
@@ -36,6 +37,16 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import BaseTaskManager, TaskManager
 from pipecat.utils.tracing.turn_trace_observer import TurnTraceObserver
+
+
+async def wait_until(predicate, timeout=1.0):
+    """Wait until ``predicate`` holds, checking every 10 ms."""
+
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout)
 
 
 class RecordingObserver(BaseObserver):
@@ -293,7 +304,7 @@ class TestWorkerObserverMemory(unittest.IsolatedAsyncioTestCase):
                 timestamp=0,
             )
         )
-        await asyncio.gather(*(proxy.queue.join() for proxy in worker_observer._proxies.values()))
+        await wait_until(lambda: observer.pushes)
         self.assertEqual(observer.pushes, [("source", True)])
 
     async def test_a_frame_is_forgotten_once_the_pipeline_lets_go_of_it(self):
@@ -313,19 +324,25 @@ class TestWorkerObserverMemory(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
+        pushed = []
         for _ in range(10):
-            await push(TextFrame("hello"))
-        self.assertEqual(len(worker_observer._frames_pushed), 10)
+            frame = TextFrame("hello")
+            pushed.append(weakref.ref(frame))
+            await push(frame)
+        del frame
 
         # The proxy holds on to the last push it handled, so end with a frame
         # the test keeps and wait for it to be handed over.
         kept = TextFrame("kept")
         await push(kept)
-        await asyncio.gather(*(proxy.queue.join() for proxy in worker_observer._proxies.values()))
+        await wait_until(lambda: len(observer.pushes) == 11)
         gc.collect()
 
-        self.assertEqual(list(worker_observer._frames_pushed.values()), [kept])
-        self.assertEqual(len(observer.pushes), 11)
+        self.assertEqual([ref() for ref in pushed], [None] * 10)
+        # A frame still alive is still known: pushing it again isn't its first push.
+        await push(kept)
+        await wait_until(lambda: len(observer.pushes) == 12)
+        self.assertEqual(observer.pushes[-1], ("source", False))
 
         await worker_observer.cleanup()
 
@@ -379,10 +396,6 @@ class TestWorkerObserverRuntimeSetup(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    async def _wait_for_proxies(self):
-        queues = (proxy.queue.join() for proxy in self.worker_observer._proxies.values())
-        await asyncio.wait_for(asyncio.gather(*queues), timeout=1.0)
-
     async def test_an_observer_is_set_up_before_its_events(self):
         observer = SetupRecordingObserver(hold_setup=True)
         self.worker_observer.add_observer(observer)
@@ -391,7 +404,7 @@ class TestWorkerObserverRuntimeSetup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observer.set_up_when_pushed, [])
 
         observer.finish_setup.set()
-        await self._wait_for_proxies()
+        await wait_until(lambda: observer.set_up_when_pushed)
         self.assertEqual(observer.set_up_when_pushed, [True])
         self.assertIs(observer.task_manager, self.task_manager)
 
@@ -399,7 +412,7 @@ class TestWorkerObserverRuntimeSetup(unittest.IsolatedAsyncioTestCase):
         observer = SetupRecordingObserver(fail_setup=True)
         self.worker_observer.add_observer(observer)
         await self._push_text()
-        await self._wait_for_proxies()
+        await wait_until(lambda: observer.set_up_when_pushed)
         self.assertEqual(observer.set_up_when_pushed, [False])
 
     async def test_removing_an_observer_cancels_its_setup(self):
@@ -415,7 +428,7 @@ class TestWorkerObserverRuntimeSetup(unittest.IsolatedAsyncioTestCase):
         self.worker_observer.add_observer(observer)
         self.worker_observer.add_observer(observer)
         await self._push_text()
-        await self._wait_for_proxies()
+        await wait_until(lambda: observer.set_up_when_pushed)
         self.assertEqual(observer.setup_calls, 1)
         self.assertEqual(observer.set_up_when_pushed, [True])
         self.assertEqual(len(self.task_manager.current_tasks()), 1)
@@ -423,11 +436,11 @@ class TestWorkerObserverRuntimeSetup(unittest.IsolatedAsyncioTestCase):
     async def test_an_observer_added_again_after_removal_is_set_up_again(self):
         observer = SetupRecordingObserver()
         self.worker_observer.add_observer(observer)
-        await self._wait_for_proxies()
+        await wait_until(lambda: observer.is_set_up)
         await self.worker_observer.remove_observer(observer)
         self.worker_observer.add_observer(observer)
         await self._push_text()
-        await self._wait_for_proxies()
+        await wait_until(lambda: observer.set_up_when_pushed)
         self.assertEqual(observer.setup_calls, 2)
         self.assertEqual(observer.set_up_when_pushed, [True])
 

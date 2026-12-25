@@ -6,956 +6,867 @@
 
 """Tests for the MoQ (Media over QUIC) transport.
 
+The transport runs on a fake moq library and a fake clock (see
+``tests/moq_transport_helpers.py``): a test plays the relay and the peer
+through the fake, drives the bot through frames, and checks what the
+transport published, the frames and events it produced, and when.
+
 Areas covered:
 
-1. **``_downmix_s16_to_mono``** — the workaround for ``@moq/publish``'s
-   browser-side encoder publishing stereo even when the source mic
-   reports mono. Tests cover the no-op paths (already-mono, malformed
-   length) and the arithmetic (averaging, saturation guard).
+1. **Peer audio**: Decoded audio reaches the pipeline as mono, downmixed
+   when the browser publishes more channels than its mic has.
 
-2. **Cert-hash helpers in ``runner/run.py``** — ``_cert_hash_from_pem``
-   (client-mode PEM read) and ``_hex_to_b64`` (serve-mode fingerprint
-   conversion). We hit a real ``certHash=None`` bug here once; locking
-   the round-trip in stops a regression.
+2. **Runner**: ``/start``'s MoQ config (mode, namespace, relay URL, the
+   cert hash the browser pins) and ``MOQRunnerArguments``.
 
-3. **Mode + namespace resolution in ``runner/moq.py``** — which of serve
-   and client mode a given set of flags selects, and the namespace each
-   gets. Client mode meets the browser on a shared relay, so the
-   namespace carries isolation duty that serve mode's private socket
-   handles for free.
+3. **Construction**: The publish broadcast and transcript track exist as
+   soon as the transport does, the audio track opens once the output knows
+   its sample rate, and the paths, bind and TLS settings reach moq.
 
-4. **``MOQTransportClient.__init__`` characterization** — the publish
-   broadcast and transcript track must be created synchronously,
-   because :class:`MOQOutputTransport.start` opens the audio track
-   immediately without waiting for ``_run()``'s async bring-up. If a
-   future refactor moves either into ``_run()``, the bot will lose its
-   first few hundred ms of audio (this was a real bug PR #4557's
-   self-review fixed).
+4. **Transcript records**: Every published record carries ``seq`` and
+   ``epoch``, and the peer's replayed records are dropped.
 
-5. **Transcript record metadata** — every published record carries
-   ``seq`` and ``epoch``, and a subscriber drops the replay it gets on
-   every (re)subscribe while passing records without them through.
+5. **Session-ending marker**: Goes out once, before the final audio drains.
 
-6. **``MOQRunnerArguments.relay_url``** — reaches the transport unchanged,
-   query string included, and host/port still compose a URL.
+6. **Outbound audio**: Pacing, presentation timestamps, and the
+   interruption cut, which keeps uninterruptible audio playing.
 
-7. **Client-mode reconnect** — the session loop redials a dropped
-   session within ``connection_timeout``, redials one whose peer
-   subscription errored beneath it, never retries a refused dial,
-   reports the peer gone exactly once, and pushes errors with the
-   category and permanence the pipeline acts on.
+7. **Client events**: ``on_client_connected``/``on_client_disconnected``
+   handlers, including the legacy ``(transport)`` signature.
+
+8. **Sessions**: Which errors are a peer leaving and which are failures,
+   the client-mode redial within ``connection_timeout``, and the peer
+   watchdogs.
 """
 
-import argparse
+import array
 import asyncio
+import base64
+import contextlib
 import functools
-import itertools
-import time
-import unittest
+import hashlib
+import io
+import linecache
+import os
+import sys
+import types
 import warnings
 from collections import deque
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
-# The ``moq`` extra is optional; skip the whole module when ``moq-rs``
-# isn't installed, matching the default CI unit test environment which
-# doesn't pull optional extras.
 pytest.importorskip("moq")
+pytest.importorskip("fastapi")
 
 import moq  # noqa: E402
+from fastapi import FastAPI  # noqa: E402
+from fastapi.testclient import TestClient  # noqa: E402
 
-import pipecat.transports.moq.transport as moq_transport  # noqa: E402
-from pipecat.clocks.system_clock import SystemClock  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
-    CancelFrame,
+    ClientConnectedFrame,
+    EndFrame,
     InterruptionFrame,
-    StartFrame,
+    OutputTransportMessageFrame,
+    OutputTransportMessageUrgentFrame,
     TTSAudioRawFrame,
 )
-from pipecat.processors.frame_processor import (  # noqa: E402
-    FrameDirection,
-    FrameProcessorSetup,
-)
+from pipecat.runner import run  # noqa: E402
 from pipecat.runner.types import MOQRunnerArguments  # noqa: E402
 from pipecat.runner.utils import create_transport  # noqa: E402
 from pipecat.transports.moq.transport import (  # noqa: E402
-    _AUDIO_CUT_SILENCE_S,
     TRANSCRIPT_EPOCH_FIELD,
     TRANSCRIPT_SEQ_FIELD,
     MOQCallbacks,
-    MOQOutputTransport,
     MOQParams,
+    MOQTrack,
+    MOQTrackType,
     MOQTransport,
     MOQTransportClient,
-    _downmix_s16_to_mono,
-    _is_normal_close,
-    _is_peer_gone,
 )
-from pipecat.utils.asyncio.task_manager import TaskManager  # noqa: E402
-from pipecat.utils.deprecation import _warned_sites  # noqa: E402
 from pipecat.utils.errors import ErrorCategory  # noqa: E402
+from tests.moq_transport_helpers import (  # noqa: E402
+    DONE,
+    WAIT_TIMEOUT_SECS,
+    FakeMoq,
+    MoqCall,
+    audio_catalog,
+    fake_moq,
+    goodbye,
+    record,
+    wait_until,
+)
 
-# ----------------------------------------------------------------------
-# _downmix_s16_to_mono
-# ----------------------------------------------------------------------
+URL = "https://relay.example.com/?jwt=tok.en"
+
+RATE = 24000
+
+# How long the cut's silence lasts, in seconds.
+CUT_SILENCE_S = 0.02
+
+# The peer's broadcast is announced but its route died: the relay refuses
+# the subscription.
+NOT_FOUND = moq.Error.Protocol(
+    moq.ProtocolError(
+        scope=moq.ErrorScope.STREAM, code=13, kind=moq.ProtocolKind.NOT_FOUND, message="dropped"
+    )
+)
+
+# A relay's stream Cancel as the transcript and catalog readers report it.
+RELAY_CANCEL = moq.Error.Protocol(
+    moq.ProtocolError(
+        scope=moq.ErrorScope.STREAM, code=1, kind=moq.ProtocolKind.CANCEL, message="cancelled"
+    )
+)
+
+# What moq-ffi raises from ``Session.closed()`` when the relay refused the token.
+UNAUTHORIZED_CLOSE = moq.Error.Protocol(
+    moq.ProtocolError(
+        scope=moq.ErrorScope.SESSION,
+        code=2,
+        kind=moq.ProtocolKind.UNAUTHORIZED,
+        message="unauthorized",
+    )
+)
+
+# A subscribe stream failing beneath a live session.
+INTERNAL_ERROR = moq.Error.Audio("moq: internal error")
 
 
-def _pack(samples):
-    """Pack a list of signed-16 ints into bytes (little-endian S16)."""
-    import array
+@pytest.fixture
+def fake():
+    with fake_moq() as fake:
+        yield fake
 
+
+def pcm(*samples: int) -> bytes:
     return array.array("h", samples).tobytes()
 
 
-def _unpack(buf):
-    """Unpack S16 bytes back into a list of ints."""
-    import array
-
-    arr = array.array("h")
-    arr.frombytes(buf)
-    return list(arr)
+def samples(audio: bytes) -> list[int]:
+    values = array.array("h")
+    values.frombytes(audio)
+    return list(values)
 
 
-class TestDownmixS16ToMono(unittest.TestCase):
-    """Cover the channel-downmix helper used in ``_forward_peer_audio``.
+def tone(seconds: float, pattern: bytes = b"\x01\x02") -> bytes:
+    """Mono S16 audio at ``RATE`` of the given length."""
+    return pattern * int(RATE * seconds)
 
-    The browser side of ``@moq/publish`` 0.2.9 publishes stereo Opus
-    even when the source ``MediaStreamTrack`` reports mono, because
-    ``MediaStreamAudioSourceNode.channelCount`` defaults to 2 when
-    ``track.getSettings()`` omits the ``channelCount`` field (observed
-    on macOS). The bot's ``moq-rs`` Opus decoder won't downmix on its
-    own, so we decode at the source channel count and average in
-    Python before pushing audio downstream.
+
+def protocol_error(scope, code: int, kind, message: str = "reset") -> moq.Error:
+    return moq.Error.Protocol(moq.ProtocolError(scope=scope, code=code, kind=kind, message=message))
+
+
+def served(fake: FakeMoq, *peers, **params) -> MoqCall:
+    """A serve-mode bot whose session announces ``peers`` once the pipeline runs."""
+    fake.serve_peers = list(peers)
+    return MoqCall(fake, serve=True, **params)
+
+
+def dialing(fake: FakeMoq, *script, **params) -> MoqCall:
+    """A client-mode bot whose dials take ``script``'s outcomes in turn."""
+    fake.script = list(script)
+    return MoqCall(fake, relay_url=URL, **params)
+
+
+def joining(fake: FakeMoq, **kwargs):
+    """A peer that joins and sends a record, then stays."""
+    return fake.peer(records=[record("client-ready", 0)], **kwargs)
+
+
+def leaving(fake: FakeMoq, **kwargs):
+    """A peer that sends a record, then says goodbye and leaves."""
+    return fake.peer(records=[record("client-ready", 0), goodbye(1)], end=DONE, **kwargs)
+
+
+def silent(fake: FakeMoq):
+    """A peer whose broadcast is announced but serves nothing."""
+    return fake.peer(catalogs=[])
+
+
+def errors_of(call: MoqCall) -> list:
+    return [args[1] for args in call.recorded("on_error")]
+
+
+# ----------------------------------------------------------------------
+# Peer audio
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "channels, sent, received",
+    [
+        # Mono, or a catalog without a channel count, passes through.
+        (1, [100, 200, 300, 400], [100, 200, 300, 400]),
+        (0, [100, 200], [100, 200]),
+        # A buffer that doesn't divide into frames is left alone rather than
+        # decoded as a partial frame.
+        (2, [1, 2, 3, 4, 5], [1, 2, 3, 4, 5]),
+        # ``@moq/publish`` publishes a mono mic as stereo with equal channels.
+        (2, [1000, 1000, 2000, 2000, 3000, 3000], [1000, 2000, 3000]),
+        (2, [1000, 3000, 2000, 4000, 3000, 5000, 4000, 6000], [2000, 3000, 4000, 5000]),
+        (3, [3, 6, 9, 10, 20, 30], [6, 20]),
+        # The sum can't overflow before the average, and the average stays in range.
+        (2, [32767, 32767], [32767]),
+        (2, [-32768, -32768], [-32768]),
+    ],
+)
+async def test_the_peers_audio_reaches_the_pipeline_as_mono(fake, channels, sent, received):
+    """The moq Opus decoder won't remap channels, so the transport decodes at
+    the peer's channel count and averages them."""
+    peer = fake.peer(channels=channels, audio=[pcm(*sent)])
+    call = served(fake, peer, audio_in_sample_rate=16000)
+
+    async with call.running():
+        await call.until(call.audio_in, "the peer's audio")
+
+    (frame,) = call.audio_in()
+    assert samples(frame.audio) == received
+    assert (frame.sample_rate, frame.num_channels) == (16000, 1)
+    (output,) = peer.decoder_outputs
+    assert (output.channels, output.sample_rate) == (channels, 16000)
+
+
+@pytest.mark.asyncio
+async def test_the_peers_audio_track_is_subscribed_from_its_catalog(fake):
+    peer = fake.peer(catalogs=[SimpleNamespace(audio={}, video={}), audio_catalog(name="mic")])
+    call = served(fake, peer, audio_in_max_latency_ms=300)
+
+    async with call.running():
+        await call.until_event("on_track_subscribed")
+
+    assert call.recorded("on_track_subscribed") == [
+        (MOQTrack(broadcast_path="pipecat/request", name="mic", track_type=MOQTrackType.AUDIO),)
+    ]
+    # The first catalog, published before the mic permission resolves, has no
+    # audio; the transport waits for the one that does.
+    assert sorted(peer.subscriptions) == ["catalog", "mic", "transcript.json.z"]
+    assert peer.subscriptions.index("catalog") < peer.subscriptions.index("mic")
+    (output,) = peer.decoder_outputs
+    assert output.format == moq.AudioSampleFormat.S16
+    assert output.max_age_us == 300_000
+
+
+# ----------------------------------------------------------------------
+# Runner
+# ----------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def moq_runner(*argv: str, fingerprints: list[str] | None = None):
+    """Run the development runner's ``main()`` for ``-t moq`` without starting the server.
+
+    The bot reports ``fingerprints`` as its serve-mode cert and is ready at
+    once. Yields the app and the runner arguments each bot was started with.
     """
+    bots: list[MOQRunnerArguments] = []
 
-    def test_mono_passthrough_returns_input_unchanged(self):
-        """No-op when channels<=1 (callers shouldn't call us, but be safe)."""
-        pcm = _pack([100, 200, 300, 400])
-        self.assertIs(_downmix_s16_to_mono(pcm, 1), pcm)
-        self.assertIs(_downmix_s16_to_mono(pcm, 0), pcm)
+    async def bot(runner_args):
+        bots.append(runner_args)
+        runner_args.cert_fingerprints = list(fingerprints or [])
+        runner_args.ready_event.set()
 
-    def test_odd_length_returns_input_unchanged(self):
-        """Malformed buffer (not evenly divisible by channel count) is a
-        no-op rather than a partial-frame decode. Keeps push_received_audio
-        from crashing on a single byte split across an Opus frame
-        boundary."""
-        # 5 samples, 2 channels: not evenly divisible.
-        pcm = _pack([1, 2, 3, 4, 5])
-        self.assertIs(_downmix_s16_to_mono(pcm, 2), pcm)
-
-    def test_stereo_equal_channels_preserves_volume(self):
-        """When L=R (mono-delivered-as-fake-stereo, the common case
-        through ``@moq/publish``), the average equals each channel —
-        no volume loss."""
-        pcm = _pack([1000, 1000, 2000, 2000, 3000, 3000])
-        mono = _unpack(_downmix_s16_to_mono(pcm, 2))
-        self.assertEqual(mono, [1000, 2000, 3000])
-
-    def test_stereo_different_channels_averages(self):
-        """Genuine stereo input is averaged per frame."""
-        # L=[1000, 2000, 3000, 4000], R=[3000, 4000, 5000, 6000]
-        # → mono=[2000, 3000, 4000, 5000]
-        pcm = _pack([1000, 3000, 2000, 4000, 3000, 5000, 4000, 6000])
-        mono = _unpack(_downmix_s16_to_mono(pcm, 2))
-        self.assertEqual(mono, [2000, 3000, 4000, 5000])
-
-    def test_three_channels_averages(self):
-        """Defensive: the catalog could in principle advertise N>2
-        (multi-channel mic, surround). The helper averages across all
-        channels rather than only L+R."""
-        # 2 frames of 3 channels each.
-        # frame 0: [3, 6, 9] → 6
-        # frame 1: [10, 20, 30] → 20
-        pcm = _pack([3, 6, 9, 10, 20, 30])
-        mono = _unpack(_downmix_s16_to_mono(pcm, 3))
-        self.assertEqual(mono, [6, 20])
-
-    def test_does_not_overflow_int16_sum(self):
-        """``acc = sum(samples)`` uses Python ints (unbounded) so adding
-        two max-positive S16 values can't overflow before the divide.
-        Without this, a naive C-style implementation would wrap to
-        negative on the addition step."""
-        # Both channels at +32767. Sum would overflow int16 (=> 65534),
-        # but Python's int addition is fine, then //2 = 32767.
-        pcm = _pack([32767, 32767])
-        mono = _unpack(_downmix_s16_to_mono(pcm, 2))
-        self.assertEqual(mono, [32767])
-
-    def test_clips_to_int16_range(self):
-        """Saturation guard: even if the average somehow lands outside
-        the S16 range (rounding edge cases on negative-asymmetric inputs),
-        the output stays in [-32768, 32767]."""
-        # The averaged result should always fit, but the guard is
-        # belt-and-suspenders. Pick values that exercise the lower bound.
-        pcm = _pack([-32768, -32768])
-        mono = _unpack(_downmix_s16_to_mono(pcm, 2))
-        self.assertEqual(mono, [-32768])
+    module = types.ModuleType("bot")
+    module.bot = bot  # type: ignore[attr-defined]
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.dict(os.environ))
+        stack.enter_context(patch.dict(sys.modules, {"__main__": module}))
+        stack.enter_context(patch.object(run, "app", FastAPI()))
+        stack.enter_context(patch.object(run, "RUNNER_FILE_STORAGE", None))
+        stack.enter_context(patch.object(run, "RUNNER_DOWNLOADS_FOLDER", None))
+        stack.enter_context(patch.object(run, "RUNNER_HOST", "localhost"))
+        stack.enter_context(patch.object(run, "RUNNER_PORT", 7860))
+        stack.enter_context(patch.object(run, "logger"))
+        server = stack.enter_context(patch.object(run.uvicorn, "run"))
+        stack.enter_context(patch.object(sys, "argv", ["bot.py", "-t", "moq", *argv]))
+        stack.enter_context(patch.object(sys, "stdout", io.StringIO()))
+        run.main()
+        yield SimpleNamespace(app=run.app, bots=bots, server=server)
 
 
-# ----------------------------------------------------------------------
-# Cert hash helpers (runner/run.py)
-# ----------------------------------------------------------------------
+def start_moq(*argv: str, fingerprints: list[str] | None = None, sessions: int = 1) -> list[dict]:
+    """The MoQ config each of ``sessions`` ``/start`` requests returns."""
+    with moq_runner(*argv, fingerprints=fingerprints) as runner, TestClient(runner.app) as client:
+        responses = [client.post("/start", json={"transport": "moq"}) for _ in range(sessions)]
+    assert [response.status_code for response in responses] == [200] * sessions
+    return [response.json()["moq"] for response in responses]
 
 
-def _self_signed_pem(tmp_path):
-    """Mint a self-signed cert into ``tmp_path`` and return (pem_path,
-    expected_b64_sha256)."""
-    import base64
-    import hashlib
-
+def self_signed_pem(tmp_path) -> tuple[str, str]:
+    """Mint a self-signed cert into ``tmp_path``; return its path and base64 SHA-256."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.x509.oid import NameOID
 
-    # Use the same algorithm (ECDSA P-256) as the dev script + moq-rs
-    # in-process mint, so the helper sees a realistic input.
+    # The algorithm moq-rs mints its own certs with.
     key = ec.generate_private_key(ec.SECP256R1())
-    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    now = datetime.now(UTC)
     cert = (
         x509.CertificateBuilder()
-        .subject_name(subject)
-        .issuer_name(issuer)
+        .subject_name(name)
+        .issuer_name(name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(__import__("datetime").datetime.now(__import__("datetime").timezone.utc))
-        .not_valid_after(
-            __import__("datetime").datetime.now(__import__("datetime").timezone.utc)
-            + __import__("datetime").timedelta(days=1)
-        )
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=1))
         .sign(key, hashes.SHA256())
     )
-
-    pem_path = tmp_path / "test-cert.pem"
-    pem_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-
+    path = tmp_path / "cert.pem"
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     der = cert.public_bytes(serialization.Encoding.DER)
-    expected = base64.b64encode(hashlib.sha256(der).digest()).decode()
-    return str(pem_path), expected
+    return str(path), base64.b64encode(hashlib.sha256(der).digest()).decode()
 
 
-# A relay's stream Cancel as the transcript and catalog readers report it.
-_RELAY_CANCEL = moq.Error.Protocol(
-    moq.ProtocolError(
-        scope=moq.ErrorScope.STREAM,
-        code=1,
-        kind=moq.ProtocolKind.CANCEL,
-        message="cancelled",
-    )
+CLIENT_MODE = ("--moq-connect", "https://relay.example.com:4443/moq")
+
+
+def test_start_hands_the_browser_the_hash_of_the_relays_pem(tmp_path):
+    """In client mode the hash pins a self-signed relay's cert; it must match
+    ``openssl x509 -outform der | openssl dgst -sha256 | base64``."""
+    path, expected = self_signed_pem(tmp_path)
+    (config,) = start_moq(*CLIENT_MODE, "--moq-tls-cert", path)
+    assert config["certHash"] == expected
+    assert config["serve"] is False
+
+
+def test_start_sends_no_hash_for_an_unreadable_pem(tmp_path):
+    """The browser reads a null hash as a CA-signed cert."""
+    malformed = tmp_path / "bad.pem"
+    malformed.write_text("not a real cert\n")
+    for path in ("/nonexistent/cert.pem", str(malformed)):
+        (config,) = start_moq(*CLIENT_MODE, "--moq-tls-cert", path)
+        assert config["certHash"] is None
+
+
+def test_start_sends_no_hash_without_a_cert():
+    (config,) = start_moq(*CLIENT_MODE)
+    assert config["certHash"] is None
+
+
+def test_start_in_serve_mode_hands_the_browser_the_bots_own_cert():
+    """The bot reports its cert fingerprint as hex; the browser's
+    ``serverCertificateHashes`` wants base64 of the same bytes. Track names
+    aren't pinned: the browser reads them from the bot's catalog."""
+    digest = bytes(range(32))
+    (config,) = start_moq(fingerprints=[digest.hex()])
+    assert config == {
+        "relayUrl": "https://localhost:4080/moq",
+        "certHash": base64.b64encode(digest).decode(),
+        "serve": True,
+        "namespace": "pipecat",
+        "clientId": "request",
+        "botId": "response",
+        "transcriptTrack": "transcript.json.z",
+    }
+
+
+@pytest.mark.parametrize("fingerprint", ["not-hex", "a"])
+def test_start_sends_no_hash_for_a_malformed_fingerprint(fingerprint):
+    (config,) = start_moq(fingerprints=[fingerprint])
+    assert config["certHash"] is None
+
+
+@pytest.mark.parametrize(
+    "argv, serve, relay_url",
+    [
+        # Serving is the default, so a bare ``-t moq`` works offline.
+        ((), True, "https://localhost:4080/moq"),
+        # Naming a relay is the only thing that selects client mode.
+        (CLIENT_MODE, False, "https://relay.example.com:4443/moq"),
+        # A relay on standard HTTPS needn't spell out its port.
+        (("--moq-connect", "https://cdn.moq.dev/anon"), False, "https://cdn.moq.dev:443/anon"),
+        # An explicit --moq-serve isn't overridden by --moq-connect.
+        (("--moq-serve", *CLIENT_MODE), True, "https://localhost:4080/moq"),
+    ],
 )
+def test_start_resolves_the_mode_from_the_flags(argv, serve, relay_url):
+    (config,) = start_moq(*argv)
+    assert (config["serve"], config["relayUrl"]) == (serve, relay_url)
 
 
-# The runner module pulls in FastAPI/uvicorn (the `runner` extra). Skip
-# the cert-hash helper tests when that's not installed; the helpers are
-# defined in run.py, so import = require runner extra.
-class TestIsPeerGone(unittest.TestCase):
-    """``_is_peer_gone`` decides whether a per-peer subscription error is
-    the normal end of a call (peer closed its session, relay tore down
-    its broadcast) or a real failure that must propagate."""
-
-    def test_remote_error_code_is_peer_gone(self):
-        """The peer hanging up surfaces as ``remote error: code=N`` on the
-        audio/transcript subscription being consumed."""
-        self.assertTrue(_is_peer_gone(moq.Error.Audio("moq: remote error: code=4")))
-
-    def test_normal_close_is_peer_gone(self):
-        """Session-level normal close counts as the peer leaving too."""
-        self.assertTrue(
-            _is_peer_gone(
-                moq.Error.Protocol(
-                    moq.ProtocolError(
-                        scope=moq.ErrorScope.SESSION,
-                        code=0,
-                        kind=moq.ProtocolKind.CANCEL,
-                        message="webtransport error: closed",
-                    )
-                )
-            )
-        )
-
-    def test_dropped_producer_is_peer_gone(self):
-        """A peer that vanishes mid-call drops its producer without finishing.
-
-        moq-rs 0.4 raises that locally with the reason as the message tail
-        rather than as a reset code, and ``Dropped`` is the one normal-close
-        reason with no typed binding. Both shapes observed against a real
-        stack: bare from an in-process track, prefixed through the audio path.
-        """
-        self.assertTrue(_is_peer_gone(moq.Error.JsonTrack("dropped")))
-        self.assertTrue(_is_peer_gone(moq.Error.Audio("moq: dropped")))
-
-    def test_shutdown_variants_are_peer_gone(self):
-        """``Cancelled``/``Closed`` are typed, so they need no message match."""
-        self.assertTrue(_is_peer_gone(moq.Error.Cancelled()))
-        self.assertTrue(_is_peer_gone(moq.Error.Closed()))
-
-    def test_gracefully_closed_track_is_peer_gone(self):
-        """A peer that finishes its session cleanly closes with code 0 —
-        "no error" by moq-net convention — which the audio reader renders
-        as the message tail."""
-        self.assertTrue(_is_peer_gone(moq.Error.Audio("moq: no error")))
-
-    def test_cancelled_track_is_peer_gone(self):
-        """A relay cancels the subscription when the peer's publishing session
-        ends. The transcript and catalog readers report a ``CANCEL`` kind; the
-        audio reader renders the error to a string, so only its reason says
-        so, bare or behind moq-mux's prefix."""
-        for error in (
-            _RELAY_CANCEL,
-            moq.Error.Audio("cancelled"),
-            moq.Error.Audio("moq: cancelled"),
-        ):
-            with self.subTest(error=error):
-                self.assertTrue(_is_peer_gone(error))
-
-    def test_other_moq_errors_propagate(self):
-        """Only a whole reason counts; an error that merely mentions
-        cancellation is a failure."""
-        for error in (
-            moq.Error.Mux("json: expected value at line 1 column 1"),
-            moq.Error.Audio("moq: request cancelled early"),
-            moq.Error.JsonTrack("cancelled by application: bad record"),
-        ):
-            with self.subTest(error=error):
-                self.assertFalse(_is_peer_gone(error))
-
-    def test_non_moq_errors_propagate(self):
-        self.assertFalse(_is_peer_gone(RuntimeError("remote error: code=4")))
-
-    def test_unknown_code_text_is_peer_gone(self):
-        """A 0.14 peer's reset renders as ``unknown code=N`` under 0.15's
-        decode tables; the peer-gone codes cover NotFound and Unroutable
-        alongside the normal closes."""
-        for code in (13, 24, 25, 30):
-            with self.subTest(code=code):
-                self.assertTrue(_is_peer_gone(moq.Error.Audio(f"moq: unknown code={code}")))
-
-    def test_unrecognized_unknown_code_text_propagates(self):
-        self.assertFalse(_is_peer_gone(moq.Error.Audio("moq: unknown code=50")))
-
-    def test_legacy_code_on_a_protocol_error_is_peer_gone(self):
-        details = moq.ProtocolError(
-            scope=moq.ErrorScope.STREAM, code=30, kind=moq.ProtocolKind.UNKNOWN, message="reset"
-        )
-        self.assertTrue(_is_peer_gone(moq.Error.Protocol(details)))
+def test_serve_mode_gets_the_fixed_namespace():
+    (config,) = start_moq()
+    assert config["namespace"] == "pipecat"
 
 
-fastapi = pytest.importorskip("fastapi")
-from pipecat.runner.moq import (  # noqa: E402
-    _build_moq_client_config,
-    _cert_hash_from_pem,
-    _hex_to_b64,
-    _new_session_namespace,
-    _validate_moq_args,
+def test_client_mode_mints_an_unguessable_namespace_per_session():
+    """On a shared, possibly anonymous relay the namespace is all that keeps
+    sessions apart, so each ``/start`` mints its own: 8 random bytes in hex on
+    a readable prefix, in one path segment (it is joined into ``<namespace>/<id>``)."""
+    configs = start_moq("--moq-connect", "https://cdn.moq.dev/anon", sessions=20)
+    namespaces = [config["namespace"] for config in configs]
+    assert len(set(namespaces)) == 20
+    for namespace in namespaces:
+        assert namespace.startswith("pipecat-")
+        assert len(namespace.removeprefix("pipecat-")) == 16
+        assert "/" not in namespace
+
+
+@pytest.mark.parametrize("argv", [(), ("--moq-connect", "https://cdn.moq.dev/anon")])
+def test_an_explicit_namespace_survives_both_modes(argv):
+    (config,) = start_moq(*argv, "--moq-namespace", "my-room")
+    assert config["namespace"] == "my-room"
+
+
+async def _runner_transport(args: MOQRunnerArguments) -> MOQTransport:
+    transport = await create_transport(args, {"moq": lambda: MOQParams(audio_in_enabled=True)})
+    assert isinstance(transport, MOQTransport)
+    return transport
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args, dialed",
+    [
+        # The relay token rides in the query string.
+        (MOQRunnerArguments(relay_url=URL, namespace="ns"), URL),
+        (MOQRunnerArguments("relay.example.com", 4443), "https://relay.example.com:4443/moq"),
+    ],
 )
+async def test_runner_arguments_reach_the_transport(fake, args, dialed):
+    call = MoqCall(fake, transport=await _runner_transport(args))
+
+    async with call.running():
+        await call.until_event("on_connected")
+
+    assert fake.clients[0].url == dialed
+    assert fake.broadcast.path == f"{args.namespace}/response"
 
 
-class TestCertHashHelpers(unittest.TestCase):
-    """``/start`` must hand the browser a base64 SHA-256 of the cert that
-    the bot is presenting, so WebTransport's ``serverCertificateHashes``
-    pin matches at handshake. We hit a real ``certHash=None`` bug once
-    where the fallback path silently returned ``None``; lock in the
-    round-trip."""
+@pytest.mark.asyncio
+async def test_a_relay_url_wins_over_host_and_port_with_a_warning(fake):
+    with patch("pipecat.runner.types.logger") as log:
+        args = MOQRunnerArguments("other.example.com", 4443, relay_url=URL)
+    log.warning.assert_called_once()
+    call = MoqCall(fake, transport=await _runner_transport(args))
 
-    def test_cert_hash_from_pem_matches_openssl(self):
-        """``_cert_hash_from_pem`` should produce the same digest as
-        ``openssl x509 -outform der | openssl dgst -sha256 | base64``,
-        which is what the old dev script (and the WebTransport spec)
-        defines."""
-        import tempfile
-        from pathlib import Path
+    async with call.running():
+        await call.until_event("on_connected")
 
-        with tempfile.TemporaryDirectory() as td:
-            pem_path, expected = _self_signed_pem(Path(td))
-            got = _cert_hash_from_pem(pem_path)
-            self.assertEqual(got, expected)
+    assert fake.clients[0].url == URL
 
-    def test_cert_hash_from_pem_missing_file_returns_none(self):
-        """Bad path → ``None`` rather than crash. The /start handler
-        falls back to ``certHash: null`` in the JSON, which the browser
-        treats as ``cert=none`` (CA-signed)."""
-        self.assertIsNone(_cert_hash_from_pem("/nonexistent/cert.pem"))
 
-    def test_cert_hash_from_pem_malformed_pem_returns_none(self):
-        """A real file but not a PEM-encoded cert → ``None``."""
-        import tempfile
+def test_a_relay_url_alone_logs_no_warning():
+    with patch("pipecat.runner.types.logger") as log:
+        MOQRunnerArguments(relay_url="https://relay.example.com/")
+    log.warning.assert_not_called()
 
-        with tempfile.NamedTemporaryFile(suffix=".pem", mode="w", delete=False) as f:
-            f.write("not a real cert\n")
-            path = f.name
-        try:
-            self.assertIsNone(_cert_hash_from_pem(path))
-        finally:
-            import os
 
-            os.unlink(path)
+def test_client_mode_needs_a_dial_target():
+    with pytest.raises(ValueError):
+        MOQRunnerArguments()
+    with pytest.raises(ValueError):
+        MOQRunnerArguments(host="relay.example.com")
 
-    def test_hex_to_b64_round_trip(self):
-        """The bot's serve-mode ``cert_fingerprints()`` returns hex; the
-        browser wants base64. Verify the encoding is a straight
-        bytes-equal conversion."""
-        import base64
 
-        # Arbitrary 32-byte digest, hex-encoded.
-        digest = bytes(range(32))
-        hex_str = digest.hex()
-        expected = base64.b64encode(digest).decode()
-        self.assertEqual(_hex_to_b64(hex_str), expected)
-
-    def test_hex_to_b64_malformed_returns_none(self):
-        """Garbage hex → ``None``. /start handles the None by sending
-        ``certHash: null``."""
-        self.assertIsNone(_hex_to_b64("not-hex"))
-        self.assertIsNone(_hex_to_b64("a"))  # odd length
-
-    def test_build_moq_client_config_serve_uses_runner_fingerprint(self):
-        """In serve mode the bot's in-process cert fingerprint takes
-        precedence over any ``--moq-cert`` path. Verifies the priority
-        order in ``_build_moq_client_config`` so a future reshuffle
-        doesn't silently regress."""
-        args = MagicMock()
-        args.moq_host = "localhost"
-        args.moq_port = 4080
-        args.moq_path = "/"
-        args.moq_serve = True
-        args.moq_tls_cert = None  # serve-mode: no PEM on disk
-        args.moq_client_id = "request"
-        args.moq_bot_id = "response"
-
-        digest = bytes(range(32))
-        cfg = _build_moq_client_config(args, namespace="pipecat", cert_fingerprints=[digest.hex()])
-
-        import base64
-
-        self.assertEqual(cfg["certHash"], base64.b64encode(digest).decode())
-        self.assertEqual(cfg["relayUrl"], "https://localhost:4080/")
-        self.assertTrue(cfg["serve"])
-        # Track names are NOT pinned — the bot publishes a catalog and
-        # the browser reads track names from it at runtime.
-        self.assertNotIn("publishTrack", cfg)
-        self.assertNotIn("subscribeTrack", cfg)
-        self.assertEqual(cfg["transcriptTrack"], "transcript.json.z")
-
-    def test_build_moq_client_config_client_mode_falls_back_to_pem(self):
-        """In client mode (no serve, ``--moq-cert /path``), the helper
-        reads the PEM and computes the hash. Locks in the fallback
-        ordering."""
-        import tempfile
-        from pathlib import Path
-
-        with tempfile.TemporaryDirectory() as td:
-            pem_path, expected = _self_signed_pem(Path(td))
-
-            args = MagicMock()
-            args.moq_host = "relay.example.com"
-            args.moq_port = 4080
-            args.moq_path = "/moq"
-            args.moq_serve = False
-            args.moq_tls_cert = pem_path
-            args.moq_client_id = "request"
-            args.moq_bot_id = "response"
-
-            cfg = _build_moq_client_config(args, namespace="pipecat", cert_fingerprints=[])
-            self.assertEqual(cfg["certHash"], expected)
-            self.assertFalse(cfg["serve"])
-
-    def test_build_moq_client_config_no_cert_returns_null_hash(self):
-        """CA-signed deployment: no ``--moq-cert``, no serve-mode
-        fingerprint → ``certHash: None`` (becomes ``null`` in JSON,
-        which the browser interprets as "no pinning, trust normally")."""
-        args = MagicMock()
-        args.moq_host = "moq.example.com"
-        args.moq_port = 4080
-        args.moq_path = "/moq"
-        args.moq_serve = False
-        args.moq_tls_cert = None
-        args.moq_client_id = "request"
-        args.moq_bot_id = "response"
-
-        cfg = _build_moq_client_config(args, namespace="pipecat", cert_fingerprints=None)
-        self.assertIsNone(cfg["certHash"])
+def test_serve_mode_needs_no_dial_target():
+    assert MOQRunnerArguments(serve=True).serve
 
 
 # ----------------------------------------------------------------------
-# Mode + namespace resolution
+# Construction
 # ----------------------------------------------------------------------
 
 
-def _moq_args(**overrides) -> argparse.Namespace:
-    """Build an args namespace the way the parser leaves it before validation."""
-    defaults = dict(
-        moq_serve=None,
-        moq_connect=None,
-        moq_bind=None,
-        moq_namespace=None,
-        moq_tls_cert=None,
-        moq_tls_key=None,
-        moq_tls_generate=None,
-        moq_tls_insecure=False,
-        moq_bot_id="response",
-        moq_client_id="request",
+def test_the_broadcast_and_transcript_track_exist_before_the_session(fake):
+    """The output can write before the session is up, so the broadcast and the
+    transcript track are created with the transport, at their final path.
+    Otherwise the bot's first few hundred ms of speech are lost."""
+    MOQTransport(MOQParams(audio_in_enabled=True, audio_out_enabled=True))
+
+    (broadcast,) = fake.broadcasts
+    assert broadcast.path == "pipecat/response"
+    assert broadcast.events == ["publish_json_stream"]
+    assert broadcast.transcript is not None
+    assert (broadcast.transcript.name, broadcast.transcript.compression) == (
+        "transcript.json.z",
+        True,
     )
-    defaults.update(overrides)
-    return argparse.Namespace(**defaults)
+    assert not fake.clients and not fake.servers
 
 
-class TestMoqModeResolution(unittest.TestCase):
-    """Naming a relay with ``--moq-connect`` is the only thing that selects
-    client mode; there's no default relay. Server mode stays the default for
-    a bare ``-t moq`` so local dev keeps working offline."""
+@pytest.mark.asyncio
+async def test_the_audio_track_opens_at_the_pipelines_rate_then_the_broadcast_is_announced(fake):
+    """The output's sample rate is only known once the pipeline sets up, and
+    moq-rs routes only announced broadcasts, announced after their last track."""
+    call = served(fake, audio_out_sample_rate=16000, audio_out_frame_ms=10)
+    assert fake.broadcast.events == ["publish_json_stream"]
 
-    def test_no_flags_defaults_to_serve(self):
-        args = _moq_args()
-        self.assertTrue(_validate_moq_args(args))
-        self.assertTrue(args.moq_serve)
+    async with call.running():
+        pass
 
-    def test_connect_url_selects_client_mode(self):
-        """Passing a relay is what opts into client mode."""
-        args = _moq_args(moq_connect="https://relay.example.com:4443/moq")
-        self.assertTrue(_validate_moq_args(args))
-        self.assertFalse(args.moq_serve)
-        self.assertEqual(args.moq_host, "relay.example.com")
-        self.assertEqual(args.moq_port, 4443)
-        self.assertEqual(args.moq_path, "/moq")
-
-    def test_connect_url_may_omit_the_port(self):
-        """A relay on standard HTTPS needn't spell out :443."""
-        args = _moq_args(moq_connect="https://cdn.moq.dev/anon")
-        self.assertTrue(_validate_moq_args(args))
-        self.assertFalse(args.moq_serve)
-        self.assertEqual(args.moq_host, "cdn.moq.dev")
-        self.assertEqual(args.moq_port, 443)
-        self.assertEqual(args.moq_path, "/anon")
-
-    def test_explicit_serve_wins_over_connect(self):
-        """--moq-serve is explicit, so it isn't overridden by --moq-connect."""
-        args = _moq_args(moq_serve=True, moq_connect="https://relay.example.com:4443/moq")
-        self.assertTrue(_validate_moq_args(args))
-        self.assertTrue(args.moq_serve)
+    broadcast = fake.broadcast
+    assert broadcast.events[:3] == ["publish_json_stream", "encode_audio", "announce"]
+    assert broadcast.events.count("announce") == 1
+    audio = broadcast.audio
+    assert audio is not None
+    assert audio.name == "bot-audio"
+    assert (audio.encoder_input.sample_rate, audio.encoder_input.channels) == (16000, 1)
+    assert audio.encoder_input.format == moq.AudioSampleFormat.S16
+    # Browsers decode Opus at 48 kHz whatever the catalog says.
+    assert audio.encoder_output.sample_rate == 48000
+    assert audio.encoder_output.frame_duration_us == 10_000
 
 
-class TestMoqNamespaceResolution(unittest.TestCase):
-    """In client mode the namespace is the only thing separating one
-    session from another on a shared relay — and on an anonymous relay,
-    the only thing gating access. So it must be per-session and
-    unguessable there, while serve mode can keep a stable, readable name."""
+@pytest.mark.asyncio
+async def test_without_audio_out_the_transcript_track_is_announced_at_once(fake):
+    """With no audio track to wait for, the transcript is the last track, so
+    the broadcast is announced with the transport, once."""
+    call = served(fake, audio_out_enabled=False)
+    assert fake.broadcast.events == ["publish_json_stream", "announce"]
 
-    def test_serve_mode_gets_the_fixed_default(self):
-        args = _moq_args(moq_serve=True)
-        self.assertTrue(_validate_moq_args(args))
-        self.assertEqual(args.moq_namespace, "pipecat")
+    async with call.running():
+        pass
 
-    def test_client_mode_left_unresolved_for_per_session_minting(self):
-        """Left as None so each /start mints its own; a fixed default here
-        would silently put every session on the same public path."""
-        args = _moq_args(moq_connect="https://cdn.moq.dev/anon")
-        self.assertTrue(_validate_moq_args(args))
-        self.assertIsNone(args.moq_namespace)
-
-    def test_explicit_namespace_survives_both_modes(self):
-        for extra in ({"moq_serve": True}, {"moq_connect": "https://cdn.moq.dev/anon"}):
-            args = _moq_args(moq_namespace="my-room", **extra)
-            self.assertTrue(_validate_moq_args(args))
-            self.assertEqual(args.moq_namespace, "my-room")
-
-    def test_minted_namespaces_are_unique_and_unguessable(self):
-        minted = {_new_session_namespace() for _ in range(100)}
-        self.assertEqual(len(minted), 100)
-        # 8 bytes of entropy, rendered hex, on a readable prefix.
-        for ns in minted:
-            self.assertTrue(ns.startswith("pipecat-"))
-            self.assertEqual(len(ns.removeprefix("pipecat-")), 16)
-
-    def test_minted_namespace_is_a_single_path_segment(self):
-        """The namespace is joined into ``<namespace>/<id>``; a stray
-        separator would silently reshape the broadcast path."""
-        for _ in range(20):
-            self.assertNotIn("/", _new_session_namespace())
+    assert fake.broadcast.events.count("announce") == 1
+    assert "encode_audio" not in fake.broadcast.events
 
 
-# ----------------------------------------------------------------------
-# MOQTransport.__init__ characterization
-# ----------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, publish, subscribe",
+    [
+        ({}, "pipecat/response", "pipecat/request"),
+        (
+            {"namespace": "myroom", "participant_id": "alice", "peer_id": "bob"},
+            "myroom/alice",
+            "myroom/bob",
+        ),
+        # Explicit paths win over ``<namespace>/<id>``, for paths assigned
+        # elsewhere, e.g. by a relay that derives the bot's path from the peer's.
+        (
+            {
+                "namespace": "ignored",
+                "participant_id": "ignored",
+                "peer_id": "ignored",
+                "response_path": "room1/agent.hang",
+                "request_path": "room1.hang",
+            },
+            "room1/agent.hang",
+            "room1.hang",
+        ),
+        # Either may be set alone; the other still derives.
+        (
+            {"namespace": "myroom", "participant_id": "alice", "response_path": "somewhere/else"},
+            "somewhere/else",
+            "myroom/request",
+        ),
+        (
+            {"namespace": "myroom", "peer_id": "bob", "request_path": "somewhere/else"},
+            "myroom/response",
+            "somewhere/else",
+        ),
+    ],
+)
+async def test_the_broadcast_paths_come_from_the_params(fake, params, publish, subscribe):
+    call = served(fake, fake.peer(path=subscribe), **params)
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+
+    assert fake.broadcast.path == publish
+    assert fake.servers[0].subscribe.requests == [subscribe]
 
 
-class TestMOQTransportInit(unittest.TestCase):
-    """Lock in the synchronous-construction contract:
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, bind",
+    [
+        # Serve mode needs a listen address, by default on the constructor's port.
+        ({"serve": True}, "[::]:4080"),
+        ({"serve": True, "bind": "[::]:9000"}, "[::]:9000"),
+        # In client mode None dials from an ephemeral port; the serve default
+        # mustn't leak in, and a chosen source port isn't ignored.
+        ({}, None),
+        ({"bind": "[::]:9000"}, "[::]:9000"),
+    ],
+)
+async def test_the_bind_address(fake, params, bind):
+    call = MoqCall(fake, relay_url=URL, **params)
 
-    The publish broadcast and transcript track MUST be created in
-    ``MOQTransportClient.__init__``, NOT in ``_run()``'s async bring-up.
+    async with call.running():
+        await call.until_event("on_connected")
 
-    Why: :class:`MOQOutputTransport.start` runs as part of pipecat's
-    StartFrame propagation. It calls ``open_audio_track`` immediately,
-    which needs ``self._publish_broadcast`` to exist. If broadcast
-    creation were deferred to ``_run()`` (the connection task), the
-    output transport could try to publish audio before the broadcast
-    producer existed → silent drops, hundreds of ms of bot speech lost
-    at startup.
+    if params.get("serve"):
+        assert fake.servers[0].bind == bind
+    else:
+        assert fake.clients[0].kwargs["bind"] == bind
 
-    PR #4557's self-review commit explicitly fixed this regression.
-    These assertions stop a future refactor from re-introducing it.
-    """
 
-    def _make_transport(self, **params_kwargs):
-        """Construct a MOQTransport with the moq library's origin mocked so we
-        don't need a real QUIC stack just to check that the producer methods
-        got called."""
-        params_kwargs.setdefault("audio_in_enabled", True)
-        params_kwargs.setdefault("audio_out_enabled", True)
-        params = MOQParams(**params_kwargs)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, bind",
+    [
+        ({"serve_bind": "[::]:9000"}, "[::]:9000"),
+        ({"bind": "[::]:1", "serve_bind": "[::]:2"}, "[::]:1"),
+    ],
+)
+async def test_the_deprecated_serve_bind_still_sets_the_bind(fake, params, bind):
+    """Pydantic drops unknown fields, so without the alias a bot pinning
+    ``serve_bind`` would silently listen on the default address."""
+    with pytest.warns(DeprecationWarning):
+        call = MoqCall(fake, serve=True, **params)
 
-        # A broadcast is created ON an origin, so patch the origin and observe
-        # what __init__ asks it for without standing up an actual broadcast.
-        with patch("pipecat.transports.moq.transport.moq") as moq_mock:
-            broadcast = MagicMock(name="broadcast")
-            track = MagicMock(name="transcript_stream")
-            broadcast.publish_json_stream.return_value = track
-            origin = MagicMock(name="publish_origin")
-            origin.create_broadcast.return_value = broadcast
-            moq_mock.OriginProducer.return_value = origin
+    async with call.running():
+        await call.until_event("on_connected")
 
-            transport = MOQTransport(params=params, host="localhost", port=4080)
-            return transport, broadcast, track, moq_mock
+    assert fake.servers[0].bind == bind
 
-    def test_publish_broadcast_created_synchronously(self):
-        """The bot's broadcast producer exists immediately after
-        ``__init__`` — not lazily inside ``_run()``."""
-        transport, broadcast, _track, _moq = self._make_transport()
-        self.assertIsNotNone(transport._client._publish_broadcast)
-        self.assertIs(transport._client._publish_broadcast, broadcast)
-        # Created at its final path: the origin carries the broadcast into the
-        # session, so there is no later attach step to forget.
-        transport._client._publish_origin.create_broadcast.assert_called_once_with(
-            transport._client._broadcast_path
-        )
 
-    def test_transcript_track_created_synchronously(self):
-        """Same constraint for the transcript JSON stream: ``send_message``
-        on the output transport appends RTVI messages into it, and that can
-        happen before ``_run()`` finishes dialing. Compression is on (the
-        ``.z`` suffix)."""
-        transport, broadcast, track, _moq = self._make_transport()
-        self.assertIs(transport._client._transcript_out, track)
-        broadcast.publish_json_stream.assert_called_once_with("transcript.json.z", compression=True)
+def test_the_deprecated_serve_bind_warning_names_the_line_that_sets_it():
+    with pytest.warns(DeprecationWarning) as caught:
+        MOQParams(serve_bind="[::]:9000")
+    assert caught[0].filename == __file__
+    assert "MOQParams(serve_bind=" in linecache.getline(__file__, caught[0].lineno)
 
-    def test_audio_track_is_lazy(self):
-        """The audio track, by contrast, is intentionally lazy. We don't
-        know the pipeline's output sample rate until StartFrame arrives,
-        which fires :class:`MOQOutputTransport.start` → ``open_audio_track``.
-        If __init__ were to eagerly open the track here, we'd commit to
-        the wrong sample rate."""
-        transport, broadcast, _track, _moq = self._make_transport()
-        self.assertIsNone(transport._client._audio_out)
-        broadcast.publish_audio.assert_not_called()
 
-    def test_audio_on_defers_the_announce_to_open_audio_track(self):
-        """moq-rs 0.5 routes only announced broadcasts, and the announce
-        belongs after the last track a configuration creates — with audio
-        on, the audio track ``open_audio_track`` adds."""
-        transport, broadcast, _track, _moq = self._make_transport()
-        broadcast.announce.assert_not_called()
-        transport._client.open_audio_track(24000)
-        broadcast.announce.assert_called_once()
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, present, absent",
+    [
+        (
+            {},
+            {"reconnect": False, "tls_verify": True},
+            ["tls_cert", "tls_key", "tls_roots", "tls_fingerprints"],
+        ),
+        # A relay that authenticates its peers with mTLS needs the client cert.
+        (
+            {"client_tls_cert": "/c.pem", "client_tls_key": "/k.pem"},
+            {"tls_cert": "/c.pem", "tls_key": "/k.pem"},
+            [],
+        ),
+        # A cert without its key can't be loaded, so either alone is dropped.
+        ({"client_tls_cert": "/c.pem"}, {}, ["tls_cert", "tls_key"]),
+        ({"client_tls_key": "/k.pem"}, {}, ["tls_cert", "tls_key"]),
+        # A private CA and a pinned self-signed relay are verified, not trusted blindly.
+        (
+            {"client_tls_roots": ["/ca.pem"], "client_tls_fingerprints": ["ab:cd"]},
+            {"tls_roots": ["/ca.pem"], "tls_fingerprints": ["ab:cd"]},
+            [],
+        ),
+        ({"verify_ssl": False}, {"tls_verify": False}, []),
+    ],
+)
+async def test_the_client_tls_settings_reach_the_dial(fake, params, present, absent):
+    """The transport owns retry, so the library's own reconnect is off: it
+    would wrap a refused session's close in a retry-timeout error, hiding the
+    code that marks a refused token."""
+    call = MoqCall(fake, relay_url=URL, **params)
 
-    def test_audio_off_announces_after_the_transcript_track(self):
-        """With audio out disabled ``open_audio_track`` opens nothing, so the
-        transcript is the last track and ``__init__`` announces — without
-        this the peer can't route the transcript until a redial announces
-        the rebuilt broadcast."""
-        transport, broadcast, _track, _moq = self._make_transport(audio_out_enabled=False)
-        broadcast.announce.assert_called_once()
-        transport._client.open_audio_track(24000)
-        broadcast.announce.assert_called_once()
+    async with call.running():
+        await call.until_event("on_connected")
 
-    def test_broadcast_paths_built_from_params(self):
-        """``<namespace>/<participant_id>`` and ``<namespace>/<peer_id>``
-        are computed from MOQParams once at __init__ — the bot doesn't
-        re-resolve them per connection. A future "rooms" refactor that
-        wants per-connection namespacing would need to either re-thread
-        these or rebuild the transport per connection."""
-        params = MOQParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-            namespace="myroom",
-            participant_id="alice",
-            peer_id="bob",
-        )
-        with patch("pipecat.transports.moq.transport.moq") as moq_mock:
-            moq_mock.BroadcastProducer.return_value = MagicMock()
-            transport = MOQTransport(params=params, host="localhost", port=4080)
+    kwargs = fake.clients[0].kwargs
+    assert {key: kwargs[key] for key in present} == present
+    assert not set(absent) & set(kwargs)
 
-        self.assertEqual(transport._client._broadcast_path, "myroom/alice")
-        self.assertEqual(transport._client._peer_broadcast_path, "myroom/bob")
 
-    def _paths_for(self, **kwargs):
-        params = MOQParams(audio_in_enabled=True, audio_out_enabled=True, **kwargs)
-        with patch("pipecat.transports.moq.transport.moq") as moq_mock:
-            moq_mock.BroadcastProducer.return_value = MagicMock()
-            transport = MOQTransport(params=params, host="localhost", port=4080)
-        return transport._client._broadcast_path, transport._client._peer_broadcast_path
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, tls",
+    [
+        ({}, {"tls_generate": ["localhost"]}),
+        ({"serve_tls_host": "bot.local"}, {"tls_generate": ["bot.local"]}),
+        (
+            {"serve_tls_cert": "/c.pem", "serve_tls_key": "/k.pem"},
+            {"tls_cert": ["/c.pem"], "tls_key": ["/k.pem"]},
+        ),
+    ],
+)
+async def test_the_serve_tls_settings_reach_the_server(fake, params, tls):
+    call = served(fake, **params)
 
-    def _bind_for(self, **kwargs):
-        params = MOQParams(audio_in_enabled=True, audio_out_enabled=True, **kwargs)
-        with patch("pipecat.transports.moq.transport.moq") as moq_mock:
-            moq_mock.BroadcastProducer.return_value = MagicMock()
-            transport = MOQTransport(params=params, host="localhost", port=4080)
-        return transport._client._bind
+    async with call.running():
+        await call.until_event("on_connected")
 
-    def test_serve_mode_defaults_the_bind_to_the_port(self):
-        """Serve mode needs a concrete listen address; unset, it falls
-        back to the constructor's port."""
-        self.assertEqual(self._bind_for(serve=True), "[::]:4080")
+    kwargs = fake.servers[0].kwargs
+    assert {key: kwargs[key] for key in kwargs if key.startswith("tls_")} == tls
 
-    def test_serve_mode_honors_an_explicit_bind(self):
-        self.assertEqual(self._bind_for(serve=True, bind="[::]:9000"), "[::]:9000")
 
-    def test_client_mode_binds_ephemeral_by_default(self):
-        """None means moq.Client picks an ephemeral source port — the
-        port default is serve-only and must not leak into client mode."""
-        self.assertIsNone(self._bind_for(serve=False))
+@pytest.mark.asyncio
+async def test_the_cert_fingerprints_are_known_once_the_bot_has_bound(fake):
+    """The runner hands them to the browser to pin; before the bind, and
+    after the session, there are none."""
+    fake.fingerprints = ["0123"]
+    peer = fake.peer()
+    call = served(fake, peer)
+    assert call.transport.cert_fingerprints == []
 
-    def test_client_mode_honors_an_explicit_bind(self):
-        """A chosen, non-ephemeral source port is valid when dialing a
-        relay — it isn't ignored."""
-        self.assertEqual(self._bind_for(serve=False, bind="[::]:9000"), "[::]:9000")
-
-    def _client_kwargs(self, **params):
-        """The kwargs ``_make_transport`` hands ``moq.Client`` in client mode."""
-        p = MOQParams(audio_in_enabled=True, audio_out_enabled=True, serve=False, **params)
-        with patch("pipecat.transports.moq.transport.moq") as moq_mock:
-            moq_mock.BroadcastProducer.return_value = MagicMock()
-            transport = MOQTransport(params=p, host="localhost", port=4080)
-            client = transport._client
-            client._make_transport(MagicMock(), MagicMock())
-            return moq_mock.Client.call_args.kwargs
-
-    def test_client_cert_is_presented_when_both_halves_are_set(self):
-        """A relay that authenticates its peers with mTLS needs the client
-        cert; without it the dial is anonymous and the relay tiers it as an
-        ordinary connection."""
-        kwargs = self._client_kwargs(client_tls_cert="/c.pem", client_tls_key="/k.pem")
-        self.assertEqual(kwargs["tls_cert"], "/c.pem")
-        self.assertEqual(kwargs["tls_key"], "/k.pem")
-
-    def test_no_client_cert_by_default(self):
-        kwargs = self._client_kwargs()
-        self.assertNotIn("tls_cert", kwargs)
-        self.assertNotIn("tls_key", kwargs)
-
-    def test_half_a_client_cert_is_ignored(self):
-        """A cert without its key can't be loaded, so passing one alone would
-        fail the dial rather than degrade to anonymous."""
-        self.assertNotIn("tls_cert", self._client_kwargs(client_tls_cert="/c.pem"))
-        self.assertNotIn("tls_key", self._client_kwargs(client_tls_key="/k.pem"))
-
-    def test_custom_roots_and_pins_are_passed_through(self):
-        """Both are alternatives to switching ``verify_ssl`` off: a private CA
-        and a self-signed relay can each be verified rather than trusted
-        blindly."""
-        kwargs = self._client_kwargs(
-            client_tls_roots=["/ca.pem"], client_tls_fingerprints=["ab:cd"]
-        )
-        self.assertEqual(kwargs["tls_roots"], ["/ca.pem"])
-        self.assertEqual(kwargs["tls_fingerprints"], ["ab:cd"])
-
-    def test_no_roots_or_pins_by_default(self):
-        kwargs = self._client_kwargs()
-        self.assertNotIn("tls_roots", kwargs)
-        self.assertNotIn("tls_fingerprints", kwargs)
-
-    def test_library_reconnect_is_off(self):
-        """The transport owns retry (``_run_client``'s redial with backoff,
-        stall watchdog, fresh publisher per dial); the library's reconnect
-        wraps a refused session's close in a retry-timeout error, hiding
-        the code ``_is_unauthorized`` reads."""
-        self.assertIs(self._client_kwargs()["reconnect"], False)
-
-    def test_deprecated_serve_bind_still_sets_the_bind(self):
-        """Pydantic drops unknown fields, so without the alias a bot that
-        pinned the pre-1.8.0 ``serve_bind`` would silently listen on the
-        default address instead."""
-        with self.assertWarns(DeprecationWarning):
-            bind = self._bind_for(serve=True, serve_bind="[::]:9000")
-        self.assertEqual(bind, "[::]:9000")
-
-    def test_bind_wins_over_deprecated_serve_bind(self):
-        with self.assertWarns(DeprecationWarning):
-            bind = self._bind_for(serve=True, bind="[::]:1", serve_bind="[::]:2")
-        self.assertEqual(bind, "[::]:1")
-
-    def test_explicit_paths_override_the_namespace_layer(self):
-        """``response_path``/``request_path`` win over ``<namespace>/<id>``.
-
-        The namespace model needs both peers to agree on a namespace up
-        front. That works when one side hands the other a config blob, but
-        not when the paths are assigned externally — e.g. a relay that routes
-        on a path prefix and derives the bot's path from the peer's, so
-        there's no namespace to agree on.
-        """
-        publish, subscribe = self._paths_for(
-            namespace="ignored",
-            participant_id="ignored",
-            peer_id="ignored",
-            response_path="room1/agent.hang",
-            request_path="room1.hang",
-        )
-        self.assertEqual(publish, "room1/agent.hang")
-        self.assertEqual(subscribe, "room1.hang")
-
-    def test_paths_override_independently(self):
-        """Either path may be overridden alone; the other still derives.
-
-        Nothing requires both to come from the same place, and silently
-        ignoring one because the other was set would be a nasty surprise.
-        """
-        publish, subscribe = self._paths_for(
-            namespace="myroom",
-            participant_id="alice",
-            peer_id="bob",
-            response_path="somewhere/else",
-        )
-        self.assertEqual(publish, "somewhere/else")
-        self.assertEqual(subscribe, "myroom/bob")
-
-        publish, subscribe = self._paths_for(
-            namespace="myroom",
-            participant_id="alice",
-            peer_id="bob",
-            request_path="somewhere/else",
-        )
-        self.assertEqual(publish, "myroom/alice")
-        self.assertEqual(subscribe, "somewhere/else")
-
-    def test_paths_default_to_the_namespace_layer(self):
-        """Unset (the default), the namespace model is unchanged."""
-        publish, subscribe = self._paths_for()
-        self.assertEqual(publish, "pipecat/response")
-        self.assertEqual(subscribe, "pipecat/request")
-
-    def test_cert_fingerprints_initially_empty(self):
-        """Serve-mode cert fingerprints get populated by ``_run()`` once
-        the moq.Server has bound. Before that, the runner reads ``[]``
-        — which ``_build_moq_client_config`` falls through to the
-        ``--moq-cert`` path. Verifies the published initial state."""
-        transport, _broadcast, _track, _moq = self._make_transport()
-        self.assertEqual(transport.cert_fingerprints, [])
+    async with call.running():
+        await call.until_event("on_connected")
+        assert call.transport.cert_fingerprints == ["0123"]
+        peer.leave()
+        await call.until_event("on_disconnected")
+        assert call.transport.cert_fingerprints == []
 
 
 # ----------------------------------------------------------------------
-# _is_normal_close
+# Transcript records
 # ----------------------------------------------------------------------
 
 
-class TestIsNormalClose(unittest.TestCase):
-    """Cover which MoQ errors count as a hangup rather than a failure.
+@pytest.mark.asyncio
+async def test_published_records_are_numbered_from_zero_under_one_epoch(fake):
+    first = {"label": "rtvi-ai", "type": "a"}
+    second = {"label": "rtvi-ai", "type": "b"}
+    call = served(fake)
 
-    A disconnect surfaces at two levels: the session reports a
-    WebTransport close, and every in-flight track subscription is reset
-    with a numeric remote code. Misclassifying either turns an ordinary
-    hangup into an ERROR log, a traceback, and an ``on_error`` callback
-    that application code may act on.
-
-    The codes come from moq-net's ``Error::to_code``. Application codes
-    are offset by 64 there, so ``code=240`` (``App(176)``) shares a
-    prefix with the ``Dropped`` code and must not be matched by it.
-    """
-
-    def _audio_error(self, message):
-        import moq
-
-        return moq.Error.Audio(message)
-
-    def test_session_close_is_normal(self):
-        self.assertTrue(_is_normal_close(self._audio_error("webtransport error: closed")))
-
-    def test_peer_dropped_producer_is_normal(self):
-        """A browser leaving mid-call drops its mic producer without finishing."""
-        self.assertTrue(_is_normal_close(self._audio_error("moq: remote error: code=24")))
-
-    def test_cancelled_reason_is_normal(self):
-        """The reason form of ``Cancel``, as the audio reader reports it."""
-        self.assertTrue(_is_normal_close(self._audio_error("moq: cancelled")))
-
-    def test_no_error_reason_is_normal(self):
-        """The reason form of a code-0 graceful close (``close(0)``, "no
-        error" by moq-net convention), as the audio reader reports it."""
-        self.assertTrue(_is_normal_close(self._audio_error("moq: no error")))
-
-    def test_cancel_and_closed_are_normal(self):
-        for code in (0, 25):
-            with self.subTest(code=code):
-                self.assertTrue(
-                    _is_normal_close(self._audio_error(f"moq: remote error: code={code}"))
-                )
-
-    def test_real_failures_are_not_normal(self):
-        # Decode, Lagged, and an application code that starts with "24".
-        for code in (5, 26, 240):
-            with self.subTest(code=code):
-                self.assertFalse(
-                    _is_normal_close(self._audio_error(f"moq: remote error: code={code}"))
-                )
-
-    def test_non_moq_exception_is_not_normal(self):
-        self.assertFalse(_is_normal_close(RuntimeError("moq: remote error: code=24")))
-
-    def test_unknown_code_text_is_normal(self):
-        """moq-ffi 0.4 decodes with 0.15's tables, where 0.14's codes are
-        unregistered; a 0.14 peer's reset renders as ``unknown code=N``."""
-        for code in (24, 25):
-            with self.subTest(code=code):
-                self.assertTrue(_is_normal_close(self._audio_error(f"moq: unknown code={code}")))
-
-    def test_unknown_code_text_real_failures_are_not_normal(self):
-        for code in (5, 26, 240):
-            with self.subTest(code=code):
-                self.assertFalse(_is_normal_close(self._audio_error(f"moq: unknown code={code}")))
-
-    def test_legacy_code_on_a_protocol_error_is_normal(self):
-        """0.15's stream table decodes 0.14's Cancel as Internal and has no
-        entry for Dropped or Closed; the verbatim wire code still
-        identifies the hangup."""
-        for code, kind in (
-            (0, moq.ProtocolKind.INTERNAL),
-            (24, moq.ProtocolKind.UNKNOWN),
-            (25, moq.ProtocolKind.UNKNOWN),
-        ):
-            with self.subTest(code=code):
-                details = moq.ProtocolError(
-                    scope=moq.ErrorScope.STREAM, code=code, kind=kind, message="reset"
-                )
-                self.assertTrue(_is_normal_close(moq.Error.Protocol(details)))
-
-    def test_unrecognized_protocol_code_is_not_normal(self):
-        details = moq.ProtocolError(
-            scope=moq.ErrorScope.STREAM, code=50, kind=moq.ProtocolKind.UNKNOWN, message="reset"
+    async with call.running():
+        await call.send(
+            OutputTransportMessageUrgentFrame(message=first),
+            OutputTransportMessageFrame(message=second),
         )
-        self.assertFalse(_is_normal_close(moq.Error.Protocol(details)))
+        await wait_until(lambda: len(fake.broadcast.transcript.records) == 2, "two records")
+
+    a, b, *_ = fake.broadcast.transcript.records
+    assert (a[TRANSCRIPT_SEQ_FIELD], b[TRANSCRIPT_SEQ_FIELD]) == (0, 1)
+    assert a[TRANSCRIPT_EPOCH_FIELD] == b[TRANSCRIPT_EPOCH_FIELD]
+    assert fake.broadcast.transcript.messages()[:2] == [first, second]
+    # The message itself is not modified.
+    assert first == {"label": "rtvi-ai", "type": "a"}
+
+
+@pytest.mark.asyncio
+async def test_each_transport_has_its_own_epoch(fake):
+    """A restarted bot is a new peer, so its count must not collide with the
+    watermark a subscriber kept from the previous one."""
+    epochs = []
+    for _ in range(2):
+        call = served(fake)
+        async with call.running():
+            await call.send(OutputTransportMessageUrgentFrame(message={"type": "x"}))
+            await wait_until(lambda: fake.broadcast.transcript.records, "a record")
+        epochs.append(fake.broadcast.transcript.records[0][TRANSCRIPT_EPOCH_FIELD])
+    assert epochs[0] != epochs[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "records, messages",
+    [
+        # The transport fields are stripped.
+        ([record("a", 0, "e1")], [record("a")]),
+        # A resubscribe replays the whole log; what was delivered is dropped.
+        (
+            [
+                record(t, s, "e")
+                for t, s in [("a", 0), ("b", 1), ("c", 2), ("a", 0), ("b", 1), ("c", 2), ("d", 3)]
+            ],
+            [record(t) for t in "abcd"],
+        ),
+        # A new epoch is a new peer instance, whose count starts over.
+        (
+            [record("a", 5, "old"), record("b", 0, "new"), record("b", 0, "new")],
+            [record("a"), record("b")],
+        ),
+        # A peer that predates the fields can't be deduplicated, but must work.
+        ([record("client-ready"), record("client-ready")], [record("client-ready")] * 2),
+        ([{"type": "a", "seq": True}], [{"type": "a", "seq": True}]),
+    ],
+)
+async def test_the_peers_replayed_records_are_dropped(fake, records, messages):
+    call = served(fake, fake.peer(records=records, end=DONE))
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert call.messages() == messages
 
 
 # ----------------------------------------------------------------------
-# Transcript record metadata and replay dedupe
+# Session-ending marker
 # ----------------------------------------------------------------------
 
 
-def _fake_origin(**_kwargs):
-    """A stand-in ``moq.OriginProducer`` whose broadcast hands out mock producers."""
-    origin = MagicMock(name="origin")
-    broadcast = MagicMock(name="broadcast")
-    broadcast.publish_json_stream.return_value = MagicMock(name="transcript_stream")
-    broadcast.publish_audio.return_value = MagicMock(name="audio_track")
-    origin.create_broadcast.return_value = broadcast
-    return origin
+def markers(stream) -> list[dict]:
+    return [
+        r
+        for r in stream.records
+        if r.get("label") == "moq-transport" and r.get("type") == "session-ending"
+    ]
 
 
-def _client_with_fake_moq(params: MOQParams | None = None, url: str = "https://relay/moq"):
-    """Build a ``MOQTransportClient`` whose moq origins and producers are mocks.
+async def _speak(call: MoqCall, seconds: float, *, interruptible: bool = True) -> bytes:
+    """Queue TTS audio, wait until the transport has written all of it, and return it."""
+    audio = call.fake.broadcast.audio
+    before = len(audio.writes)
+    frame = TTSAudioRawFrame(tone(seconds), RATE, 1)
+    frame.interruptible = interruptible
+    await call.queue(frame)
+    chunks = -(-len(frame.audio) // call.transport.output().audio_chunk_size)
+    await wait_until(lambda: len(audio.writes) >= before + chunks, "the audio to be written")
+    return frame.audio
 
-    Returns the client and the transcript stream mock its records land on.
-    """
-    params = params or MOQParams(audio_in_enabled=True, audio_out_enabled=True)
+
+@pytest.mark.asyncio
+async def test_ending_publishes_the_marker_before_the_final_audio_drains(fake):
+    """The browser must learn the call is over while the final audio still
+    plays, not after a drain that can run to ``audio_out_max_buffer_ms``.
+    The marker rides the transcript stream with ``seq`` and ``epoch``, and
+    both transports releasing the session, then the disconnect, publish it
+    once."""
+    call = served(fake, joining(fake), audio_out_end_silence_secs=0)
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        await _speak(call, 1.0)
+        start = fake.clock.now
+        await call.queue(EndFrame())
+        stream = fake.broadcast.transcript
+        await wait_until(lambda: markers(stream) and fake.clock.sleeping, "the marker")
+        # The drain, the second of audio ahead plus the jitter margin, is still on.
+        assert fake.clock.now == start
+        assert fake.clock.sleeps[0] == pytest.approx(1.3)
+        await call.until(call.run_task.done, "the pipeline to end")
+
+    (marker,) = markers(stream)
+    assert {TRANSCRIPT_SEQ_FIELD, TRANSCRIPT_EPOCH_FIELD} <= set(marker)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_publishes_the_marker_once(fake):
+    """Cancellation doesn't drain, but the browser still needs the marker
+    before the WebTransport vanishes."""
+    call = served(fake, joining(fake))
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        await _speak(call, 1.0)
+        cancelled = fake.clock.now
+
+    assert len(markers(fake.broadcast.transcript)) == 1
+    # The marker is given a quarter second to reach the wire before the
+    # broadcast is torn down.
+    assert fake.broadcast.finished_at == pytest.approx(cancelled + 0.25)
+    assert fake.broadcast.audio.finished
+    assert fake.broadcast.transcript.finished
+    assert fake.broadcast.events[-1] == "finish"
+
+
+@pytest.mark.asyncio
+async def test_cleanup_publishes_the_marker_when_no_holder_released_the_session(fake):
+    """The last-resort cleanup of a pipeline torn down without stop or cancel
+    still gets the marker out."""
+    transport = MOQTransport(MOQParams(audio_in_enabled=True, audio_out_enabled=True))
+    cleanup = asyncio.create_task(transport.output().cleanup())
+    await fake.clock.run_until(cleanup.done, "the cleanup")
+    await cleanup
+    assert len(markers(fake.broadcast.transcript)) == 1
+
+
+# ----------------------------------------------------------------------
+# Outbound audio: pacing, timestamps and the interruption cut
+# ----------------------------------------------------------------------
+
+
+def audio_client(fake: FakeMoq, **params) -> MOQTransportClient:
+    """A transport client with its audio track open at ``RATE``."""
     callbacks = MOQCallbacks(
         on_connected=AsyncMock(),
         on_disconnected=AsyncMock(),
@@ -966,743 +877,396 @@ def _client_with_fake_moq(params: MOQParams | None = None, url: str = "https://r
         on_audio_received=AsyncMock(),
         on_message_received=AsyncMock(),
     )
-    with patch.object(moq_transport.moq, "OriginProducer") as origin_cls:
-        stream = MagicMock(name="transcript_stream")
-        broadcast = MagicMock(name="broadcast")
-        broadcast.publish_json_stream.return_value = stream
-        origin_cls.return_value.create_broadcast.return_value = broadcast
-        client = MOQTransportClient(params=params, url=url, bind=None, callbacks=callbacks)
-    return client, stream
+    client = MOQTransportClient(
+        params=MOQParams(audio_in_enabled=True, audio_out_enabled=True, **params),
+        url="https://relay/moq",
+        bind=None,
+        callbacks=callbacks,
+    )
+    client.open_audio_track(RATE)
+    return client
 
 
-class TestTranscriptRecords(unittest.TestCase):
-    """Every published record carries ``seq`` and ``epoch``; a subscriber
-    uses them to drop the replay it gets on every (re)subscribe."""
-
-    def test_records_are_numbered_from_zero_per_instance(self):
-        client, stream = _client_with_fake_moq()
-        client.publish_transcript({"label": "rtvi-ai", "type": "a"})
-        client.publish_transcript({"label": "rtvi-ai", "type": "b"})
-        first, second = (call.args[0] for call in stream.append.call_args_list)
-        self.assertEqual(first[TRANSCRIPT_SEQ_FIELD], 0)
-        self.assertEqual(second[TRANSCRIPT_SEQ_FIELD], 1)
-        self.assertEqual(first[TRANSCRIPT_EPOCH_FIELD], second[TRANSCRIPT_EPOCH_FIELD])
-        self.assertEqual(first["type"], "a")
-
-    def test_epoch_differs_between_instances(self):
-        """A restarted bot is a new peer, so its count must not collide with
-        the watermark a subscriber kept from the previous one."""
-        a, stream_a = _client_with_fake_moq()
-        b, stream_b = _client_with_fake_moq()
-        a.publish_transcript({"type": "x"})
-        b.publish_transcript({"type": "x"})
-        self.assertNotEqual(
-            stream_a.append.call_args.args[0][TRANSCRIPT_EPOCH_FIELD],
-            stream_b.append.call_args.args[0][TRANSCRIPT_EPOCH_FIELD],
-        )
-
-    def test_the_message_itself_is_not_modified(self):
-        client, _stream = _client_with_fake_moq()
-        message = {"label": "rtvi-ai", "type": "a"}
-        client.publish_transcript(message)
-        self.assertEqual(message, {"label": "rtvi-ai", "type": "a"})
-
-    def test_new_records_are_delivered_with_the_fields_stripped(self):
-        client, _stream = _client_with_fake_moq()
-        record = {"label": "rtvi-ai", "type": "a", "seq": 0, "epoch": "e1"}
-        self.assertEqual(client._accept_peer_record(record), {"label": "rtvi-ai", "type": "a"})
-
-    def test_replayed_records_are_dropped(self):
-        client, _stream = _client_with_fake_moq()
-        for seq in (0, 1, 2):
-            self.assertIsNotNone(
-                client._accept_peer_record({"type": "a", "seq": seq, "epoch": "e"})
-            )
-        # The whole log comes back on a resubscribe.
-        for seq in (0, 1, 2):
-            self.assertIsNone(client._accept_peer_record({"type": "a", "seq": seq, "epoch": "e"}))
-        self.assertIsNotNone(client._accept_peer_record({"type": "a", "seq": 3, "epoch": "e"}))
-
-    def test_a_new_epoch_starts_the_count_over(self):
-        client, _stream = _client_with_fake_moq()
-        client._accept_peer_record({"type": "a", "seq": 5, "epoch": "old"})
-        self.assertIsNotNone(client._accept_peer_record({"type": "a", "seq": 0, "epoch": "new"}))
-        self.assertIsNone(client._accept_peer_record({"type": "a", "seq": 0, "epoch": "new"}))
-
-    def test_records_without_a_sequence_pass_through_unchanged(self):
-        """A peer that predates the fields cannot be deduplicated, but it
-        must keep working."""
-        client, _stream = _client_with_fake_moq()
-        record = {"label": "rtvi-ai", "type": "client-ready"}
-        self.assertIs(client._accept_peer_record(record), record)
-        self.assertIs(client._accept_peer_record(record), record)
-
-    def test_a_boolean_sequence_is_not_a_sequence(self):
-        client, _stream = _client_with_fake_moq()
-        record = {"type": "a", "seq": True}
-        self.assertIs(client._accept_peer_record(record), record)
-
-    def test_the_marker_record_carries_seq_and_epoch(self):
-        """The session-ending marker rides the same transcript stream as
-        every other record, so it carries the dedupe fields a redialed
-        peer needs to place it."""
-        client, stream = _client_with_fake_moq()
-        client._publish_session_ending()
-        (record,) = [call.args[0] for call in stream.append.call_args_list]
-        self.assertEqual(
-            {k: record[k] for k in ("label", "type")},
-            {"label": "moq-transport", "type": "session-ending"},
-        )
-        self.assertIn(TRANSCRIPT_SEQ_FIELD, record)
-        self.assertIn(TRANSCRIPT_EPOCH_FIELD, record)
+async def cut(client: MOQTransportClient):
+    """Cut the audio; it must finish without waiting on the clock."""
+    await asyncio.wait_for(client.cut_audio(), WAIT_TIMEOUT_SECS)
 
 
-# ----------------------------------------------------------------------
-# Session-ending marker
-# ----------------------------------------------------------------------
+def started(coroutine) -> asyncio.Task:
+    return asyncio.ensure_future(coroutine)
 
 
-class TestSessionEndingMarker(unittest.IsolatedAsyncioTestCase):
-    """The session-ending marker must go out BEFORE teardown, not after it.
-
-    Why: an EndFrame is a ControlFrame — it queues strictly in order
-    behind every frame of an in-flight LLM/TTS turn — and once it does
-    reach the transports, the graceful path drained up to
-    ``audio_out_max_buffer_ms`` (25s default) of paced audio before
-    ``disconnect`` published the marker. The browser saw a live call that
-    had in fact been over the whole time (observed as 60+s hangs; if the
-    turn wedges, the marker never came). The first holder release now
-    publishes it before any drain; the drain afterwards only paces the
-    final audio out.
-    """
-
-    async def asyncSetUp(self):
-        p = patch.object(moq_transport, "_SESSION_ENDING_SETTLE_S", 0.001)
-        p.start()
-        self.addCleanup(p.stop)
-
-    @staticmethod
-    def _markers_on(stream):
-        return [
-            call.args[0]
-            for call in stream.append.call_args_list
-            if call.args[0].get("label") == "moq-transport"
-            and call.args[0].get("type") == "session-ending"
-        ]
-
-    async def test_stop_publishes_the_marker_before_the_drain(self):
-        """The marker is on the stream by the time ``wait_for_audio_drain``
-        starts — the drain can no longer delay it."""
-        client, stream = _client_with_fake_moq()
-        client._holders = 2  # both transports are holding the session
-        real_drain = client.wait_for_audio_drain
-        markers_when_drain_began: list[int] = []
-
-        async def drain_and_record(**kw):
-            markers_when_drain_began.append(len(TestSessionEndingMarker._markers_on(stream)))
-            await real_drain(**kw)
-
-        client.wait_for_audio_drain = drain_and_record  # type: ignore[method-assign]
-
-        await client.stop()
-
-        self.assertEqual(markers_when_drain_began, [1])
-        self.assertEqual(len(self._markers_on(stream)), 1)
-
-    async def test_the_marker_is_published_once_across_the_whole_teardown(self):
-        """Two holder releases (input then output) plus the disconnect they
-        trigger still publish exactly one marker."""
-        client, stream = _client_with_fake_moq()
-        client._holders = 2
-        await client.stop()
-        await client.stop()
-        self.assertEqual(len(self._markers_on(stream)), 1)
-
-    async def test_the_cancel_path_publishes_the_marker_too(self):
-        """Cancellation is immediate — no drain — but the browser still
-        needs the marker before the WebTransport vanishes."""
-        client, stream = _client_with_fake_moq()
-        client._holders = 2
-        await client.cancel()
-        await client.cancel()
-        self.assertEqual(len(self._markers_on(stream)), 1)
-
-    async def test_cleanup_publishes_the_marker_when_no_holder_released(self):
-        """The last-resort FrameProcessor cleanup hook (e.g. a wedged
-        pipeline torn down without stop/cancel) still gets the marker out."""
-        client, stream = _client_with_fake_moq()
-        await client.cleanup()
-        self.assertEqual(len(self._markers_on(stream)), 1)
+async def until_sleeping(fake: FakeMoq):
+    await wait_until(lambda: fake.clock.sleeping, "a pacing sleep")
 
 
-# ----------------------------------------------------------------------
-# Encoder epoch re-anchoring
-# ----------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_the_first_write_re_anchors_the_encoder_epoch(fake):
+    client = audio_client(fake)
+    await client.publish_audio(tone(0.02))
+    audio = fake.broadcast.audio
+    assert audio.log[0] == "reset_epoch"
+    assert audio.data == [tone(0.02)]
 
 
-class TestEpochReanchor(unittest.IsolatedAsyncioTestCase):
-    """``reset_epoch`` drops the encoder's pending samples and lookahead
-    and publishes a discontinuity, so a mid-utterance delivery stall must
-    not trip it; only the first write and a real idle gap re-anchor."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap, resets", [(0.1, 1), (1.0, 2)])
+async def test_only_an_idle_gap_re_anchors_the_epoch(fake, gap, resets):
+    """Re-anchoring drops the encoder's pending samples and lookahead, so a
+    delivery stall mid-utterance mustn't trip it; a gap between turns does."""
+    client = audio_client(fake)
+    await client.publish_audio(tone(0.02))
+    fake.clock.advance(0.02 + gap)
+    await client.publish_audio(tone(0.02))
+    assert fake.broadcast.audio.resets == resets
 
-    def _client_with_audio(self, params: MOQParams | None = None):
-        client, _stream = _client_with_fake_moq(params)
-        client._audio_out = MagicMock(name="audio_out")
-        client._audio_out_sample_rate = 24000
-        return client
 
-    async def test_first_write_re_anchors(self):
-        client = self._client_with_audio()
-        await client.publish_audio(b"\x00" * 480)
-        client._audio_out.reset_epoch.assert_called_once()
+@pytest.mark.asyncio
+async def test_a_pacing_reset_mid_sleep_re_anchors_the_waiting_write(fake):
+    """An interruption can reset the pacing while a write sleeps. The write
+    still lands, re-anchored like a fresh one, and the clock runs from it."""
+    client = audio_client(fake, audio_out_max_buffer_ms=50)
+    await client.publish_audio(tone(0.3))
+    writer = started(client.publish_audio(tone(0.3)))
+    await until_sleeping(fake)
+    client.reset_audio_pacing()
+    fake.clock.advance(0.25)
+    await writer
+    audio = fake.broadcast.audio
+    assert audio.resets == 2
+    # The timeline never moves back over the cancelled lookahead.
+    assert audio.timestamps == [0, 300_000]
+    # The clock runs from the late write: the next one waits its 0.3 s less the budget.
+    next_write = started(client.publish_audio(tone(0.02)))
+    await until_sleeping(fake)
+    assert fake.clock.sleeps[-1] == pytest.approx(0.25)
+    fake.clock.advance(0.25)
+    await next_write
 
-    async def test_a_delivery_stall_does_not_re_anchor(self):
-        client = self._client_with_audio()
-        client._publish_audio_clock = time.monotonic() - 0.1
-        await client.publish_audio(b"\x00" * 480)
-        client._audio_out.reset_epoch.assert_not_called()
 
-    async def test_an_idle_gap_re_anchors(self):
-        client = self._client_with_audio()
-        client._publish_audio_clock = time.monotonic() - 1.0
-        await client.publish_audio(b"\x00" * 480)
-        client._audio_out.reset_epoch.assert_called_once()
+@pytest.mark.asyncio
+async def test_a_late_wake_keeps_the_pacing_clock_on_schedule(fake):
+    """With a budget at or below the event loop's wake-up delay every pacing
+    sleep ends late. Absorbing that delay each write would publish slower
+    than real time and run the player's buffer dry."""
+    client = audio_client(fake, audio_out_max_buffer_ms=0)
+    await client.publish_audio(tone(0.02))
+    writer = started(client.publish_audio(tone(0.02)))
+    await until_sleeping(fake)
+    assert fake.clock.sleeps[-1] == pytest.approx(0.02)
+    # Wakes 10 ms late.
+    fake.clock.advance(0.03)
+    await writer
+    # Two chunks are due by 40 ms: the third waits 10 ms, not another 20.
+    third = started(client.publish_audio(tone(0.02)))
+    await until_sleeping(fake)
+    assert fake.clock.sleeps[-1] == pytest.approx(0.01)
+    fake.clock.advance(0.01)
+    await third
 
-    async def test_a_pacing_reset_mid_sleep_re_anchors(self):
-        """``reset_audio_pacing`` (interruption) can land while a paced
-        write sleeps. The write must complete — re-anchored like a fresh
-        write — with the frame written and the clock advanced."""
-        client = self._client_with_audio()
-        budget = client._params.audio_out_max_buffer_ms / 1000.0
-        client._publish_audio_clock = time.monotonic() + budget + 0.2
-        write = asyncio.ensure_future(client.publish_audio(b"\x00" * 480))
-        await asyncio.sleep(0.05)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_the_timestamps_carry_the_gap_between_turns(fake, interrupted):
+    """The player anchors to wall clock on its first frame, so a timeline that
+    advanced only by audio duration would play every later turn late by the
+    silence before it. A plain turn gap re-anchors by itself, an interruption
+    through the pacing reset."""
+    client = audio_client(fake)
+    await client.publish_audio(tone(0.02))
+    if interrupted:
         client.reset_audio_pacing()
-        await write
-        client._audio_out.reset_epoch.assert_called_once()
-        client._audio_out.write.assert_called_once()
-        duration_s = 480 / (client._audio_out_sample_rate * 2)
-        self.assertAlmostEqual(
-            client._publish_audio_clock, time.monotonic() + duration_s, delta=0.1
-        )
+    fake.clock.advance(5.0)
+    await client.publish_audio(tone(0.02))
+    audio = fake.broadcast.audio
+    assert audio.resets == 2
+    assert audio.timestamps[0] == 0
+    assert audio.timestamps[1] == pytest.approx(5_000_000, abs=20_000)
 
-    async def test_a_late_wake_keeps_the_clock_on_schedule(self):
-        """With a budget at or below the event loop's wake-up delay the
-        pacing sleep always ends past the clock. The clock must stay on
-        schedule; absorbing the wake-up delay each write publishes slower
-        than real time and runs the player's buffer dry."""
-        client = self._client_with_audio(
-            MOQParams(audio_in_enabled=True, audio_out_enabled=True, audio_out_max_buffer_ms=0)
-        )
-        clock = time.monotonic() + 0.05
-        client._publish_audio_clock = clock
-        await client.publish_audio(b"\x00" * 480)
-        duration_s = 480 / (client._audio_out_sample_rate * 2)
-        self.assertEqual(client._publish_audio_clock, clock + duration_s)
 
-    async def test_the_pts_timeline_tracks_wall_clock_across_an_automatic_idle_gap(self):
-        """A turn gap with no interruption (the LLM just took a while)
-        re-anchors on the next write by itself — no ``reset_audio_pacing``
-        call — and the pts carries the gap."""
-        client = self._client_with_audio()
-        chunk = b"\x00" * 480
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(chunk)
-            clock.t += 5.0
-            await client.publish_audio(chunk)
-            second = client._audio_out.write.call_args[0][0].timestamp_us
-        self.assertEqual(client._audio_out.reset_epoch.call_count, 2)
-        self.assertAlmostEqual(second, 5_000_000, delta=20_000)
+@pytest.mark.asyncio
+async def test_a_continuous_run_of_writes_stays_future_dated(fake):
+    """Within an utterance the bot writes faster than real time and the
+    timeline advances by audio duration, so the player buffers the lookahead."""
+    client = audio_client(fake)
+    await client.publish_audio(tone(0.02))
+    await client.publish_audio(tone(0.02))
+    assert fake.broadcast.audio.timestamps == [0, 20_000]
+    assert fake.broadcast.audio.resets == 1
 
-    async def test_the_pts_timeline_tracks_wall_clock_across_a_gap(self):
-        """Silence between turns is real delay the player schedules
-        against. A presentation timeline that advances only by audio
-        duration is shorter than wall clock by the whole of it, so every
-        turn after the first plays late by the silence before it."""
-        client = self._client_with_audio()
-        chunk = b"\x00" * 480
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(chunk)
-            first = client._audio_out.write.call_args[0][0].timestamp_us
-            # Turn boundary: interruption re-anchors the pacing clock, then
-            # the user talks and the LLM thinks for 5s.
-            client.reset_audio_pacing()
-            clock.t += 5.0
-            await client.publish_audio(chunk)
-            second = client._audio_out.write.call_args[0][0].timestamp_us
-        self.assertEqual(first, 0)
-        self.assertAlmostEqual(second, 5_000_000, delta=20_000)
 
-    async def test_a_continuous_run_of_writes_stays_future_dated(self):
-        """Within one utterance the bot writes faster than real time and
-        the timeline advances by audio duration, so the player buffers the
-        lookahead instead of re-anchoring per frame."""
-        client = self._client_with_audio()
-        chunk = b"\x00" * 480
-        duration_us = int(480 / (24000 * 2) * 1_000_000)
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(chunk)
-            await client.publish_audio(chunk)
-            second = client._audio_out.write.call_args[0][0].timestamp_us
-        self.assertEqual(second, duration_us)
-
-    async def test_a_teardown_mid_sleep_drops_the_write(self):
-        """``_run``'s finally clears ``_audio_out`` while a paced write
-        sleeps (peer left with a full buffer). The write must return
-        without raising and without touching the closed producer."""
-        client = self._client_with_audio()
-        producer = client._audio_out
-        budget = client._params.audio_out_max_buffer_ms / 1000.0
-        client._publish_audio_clock = time.monotonic() + budget + 0.2
-        write = asyncio.ensure_future(client.publish_audio(b"\x00" * 480))
-        await asyncio.sleep(0.05)
-        client._audio_out = None
-        await write
-        producer.write.assert_not_called()
-
-    async def test_a_teardown_and_reset_mid_sleep_drops_the_write(self):
-        """A teardown and a pacing reset landing in the same sleep must
-        not re-anchor the closed producer's epoch."""
-        client = self._client_with_audio()
-        producer = client._audio_out
-        budget = client._params.audio_out_max_buffer_ms / 1000.0
-        client._publish_audio_clock = time.monotonic() + budget + 0.2
-        write = asyncio.ensure_future(client.publish_audio(b"\x00" * 480))
-        await asyncio.sleep(0.05)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True])
+async def test_a_teardown_mid_sleep_drops_the_waiting_write(fake, reset):
+    """The peer left with a full buffer: the session is torn down while a
+    write sleeps. The write is dropped without touching the finished track,
+    even if a pacing reset landed in the same sleep."""
+    client = audio_client(fake, audio_out_max_buffer_ms=50)
+    await client.publish_audio(tone(1.0))
+    writer = started(client.publish_audio(tone(0.02)))
+    await until_sleeping(fake)
+    if reset:
         client.reset_audio_pacing()
-        client._audio_out = None
-        await write
-        producer.reset_epoch.assert_not_called()
-        producer.write.assert_not_called()
-
-    async def test_an_interruption_cut_publishes_a_discontinuity_and_silence(self):
-        """The browser flushes only its playback ring on interruption;
-        the cancelled write-ahead keeps playing until an epoch
-        discontinuity truncates it. The discontinuity reaches the wire
-        with the next write, so the cut carries it on a short silence."""
-        client = self._client_with_audio()
-        await client.publish_audio(b"\x00" * 480)
-        client._audio_out.reset_epoch.reset_mock()
-        client._audio_out.write.reset_mock()
-        await client.cut_audio()
-        client._audio_out.reset_epoch.assert_called_once()
-        client._audio_out.write.assert_called_once()
-        silence = client._audio_out.write.call_args[0][0].data
-        self.assertEqual(silence, b"\x00" * len(silence))
-        self.assertEqual(len(silence), int(24000 * 0.02) * 2)
-
-    async def test_an_interruption_with_nothing_written_leaves_the_track_alone(self):
-        client = self._client_with_audio()
-        await client.cut_audio()
-        client._audio_out.reset_epoch.assert_not_called()
-        client._audio_out.write.assert_not_called()
-
-    async def test_the_cut_keeps_the_pts_timeline_monotonic(self):
-        """The cut's silence lands after the cancelled lookahead, so the
-        next utterance's re-anchor can't rewind past published frames."""
-        client = self._client_with_audio()
-        chunk = b"\x00" * 480
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(chunk)
-            await client.cut_audio()
-            silence_pts = client._audio_out.write.call_args[0][0].timestamp_us
-            clock.t += 2.0
-            await client.publish_audio(chunk)
-            reply_pts = client._audio_out.write.call_args[0][0].timestamp_us
-        duration_us = int(480 / (24000 * 2) * 1_000_000)
-        self.assertEqual(silence_pts, duration_us)
-        self.assertGreater(reply_pts, silence_pts)
+    disconnect = started(client.disconnect())
+    await fake.clock.run_until(lambda: disconnect.done() and writer.done(), "the teardown")
+    await disconnect
+    await writer
+    assert fake.broadcast.audio.log == ["reset_epoch", tone(1.0), "finish"]
 
 
-# ----------------------------------------------------------------------
-# Interruption cut: uninterruptible audio already handed to moq
-# ----------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_an_interruption_cut_publishes_a_discontinuity_on_silence(fake):
+    """The browser flushes only its playback ring on interruption; the
+    cancelled write-ahead plays until an epoch discontinuity truncates it,
+    which reaches the wire with the next write, so the cut writes a short
+    silence. The timeline stays monotonic for the next reply."""
+    client = audio_client(fake)
+    await client.publish_audio(tone(0.02))
+    await cut(client)
+    audio = fake.broadcast.audio
+    assert audio.log[2] == "reset_epoch"
+    silence = audio.data[1]
+    assert silence == b"\x00" * int(RATE * CUT_SILENCE_S) * 2
+    assert audio.timestamps[1] == 20_000
+    fake.clock.advance(2.0)
+    await client.publish_audio(tone(0.02))
+    assert audio.timestamps[2] > audio.timestamps[1]
 
 
-class TestInterruptionCutProtection(unittest.IsolatedAsyncioTestCase):
-    """The cut's discontinuity drops everything the player has buffered,
-    so uninterruptible audio already handed to moq must be re-published
-    after it — base_output preserves its queued uninterruptible frames,
-    and the published lookahead deserves the same protection."""
-
-    RATE = 24000
-
-    def _client_with_audio(self, params: MOQParams | None = None):
-        client, _stream = _client_with_fake_moq(params)
-        client._audio_out = MagicMock(name="audio_out")
-        client._audio_out_sample_rate = self.RATE
-        return client
-
-    def _pcm(self, seconds: float, pattern: bytes = b"\x01\x02") -> bytes:
-        return pattern * int(self.RATE * seconds)
-
-    def _written(self, client) -> list[bytes]:
-        return [call.args[0].data for call in client._audio_out.write.call_args_list]
-
-    async def test_the_cut_republishes_the_unplayed_protected_remainder(self):
-        """An uninterruptible announcement interrupted 25ms in keeps its
-        remaining 75ms: the cut publishes the discontinuity silence, then
-        the unplayed remainder in the new epoch."""
-        client = self._client_with_audio()
-        announcement = self._pcm(0.1)
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(announcement, interruptible=False)
-            clock.t += 0.025
-            client._audio_out.write.reset_mock()
-            client._audio_out.reset_epoch.reset_mock()
-            await client.cut_audio()
-        client._audio_out.reset_epoch.assert_called_once()
-        silence, remainder = self._written(client)
-        self.assertEqual(silence, b"\x00" * len(silence))
-        self._assert_remainder(remainder, announcement, played_s=0.025)
-
-    def _assert_remainder(self, remainder: bytes, source: bytes, *, played_s: float):
-        """The remainder is the source's tail, trimmed by the played
-        duration to within a sample (the trim truncates float seconds)."""
-        self.assertTrue(source.endswith(remainder))
-        expected = len(source) - int(played_s * self.RATE) * 2
-        # Each trim truncates float seconds to samples; a repeated cut
-        # trims twice, so allow a couple of samples.
-        self.assertAlmostEqual(len(remainder), expected, delta=4)
-
-    async def test_the_cut_drops_an_interruptible_lookahead_entirely(self):
-        client = self._client_with_audio()
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(self._pcm(0.1))
-            clock.t += 0.025
-            client._audio_out.write.reset_mock()
-            await client.cut_audio()
-        (silence,) = self._written(client)
-        self.assertEqual(silence, b"\x00" * len(silence))
-
-    async def test_protected_audio_already_played_is_not_republished(self):
-        client = self._client_with_audio()
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(self._pcm(0.1), interruptible=False)
-            clock.t += 1.0
-            client._audio_out.write.reset_mock()
-            await client.cut_audio()
-        (silence,) = self._written(client)
-        self.assertEqual(silence, b"\x00" * len(silence))
-
-    async def test_the_interruptible_tail_behind_the_announcement_is_still_cut(self):
-        """Announcement then ordinary speech, interrupted mid-announcement:
-        only the announcement's remainder comes back."""
-        client = self._client_with_audio()
-        announcement = self._pcm(0.1)
-        speech = self._pcm(0.1, b"\x03\x04")
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(announcement, interruptible=False)
-            await client.publish_audio(speech)
-            clock.t += 0.025
-            client._audio_out.write.reset_mock()
-            await client.cut_audio()
-        silence, remainder = self._written(client)
-        self.assertEqual(silence, b"\x00" * len(silence))
-        self._assert_remainder(remainder, announcement, played_s=0.025)
-
-    async def test_a_second_cut_still_protects_the_remainder(self):
-        """The re-published remainder is protected again, so a second
-        interruption during the announcement preserves what's left."""
-        client = self._client_with_audio()
-        announcement = self._pcm(0.1)
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(announcement, interruptible=False)
-            clock.t += 0.025
-            await client.cut_audio()
-            clock.t += 0.025
-            client._audio_out.write.reset_mock()
-            await client.cut_audio()
-        silence, remainder = self._written(client)
-        self.assertEqual(silence, b"\x00" * len(silence))
-        # First cut at 25ms kept 75ms, re-anchored behind 20ms of
-        # silence; the second cut 25ms later has played that silence
-        # plus 5ms of the remainder.
-        total_played = 0.025 + (0.025 - _AUDIO_CUT_SILENCE_S)
-        self._assert_remainder(remainder, announcement, played_s=total_played)
-
-    async def test_played_out_protected_entries_are_pruned_on_write(self):
-        client = self._client_with_audio()
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(self._pcm(0.1), interruptible=False)
-            clock.t += 1.0
-            await client.publish_audio(self._pcm(0.1))
-        self.assertEqual(len(client._publish_protected), 0)
-
-    async def test_the_cut_commits_without_yielding(self):
-        """base_output's audio task calls ``publish_audio`` concurrently
-        with the cut; an await between the drain and the last replayed
-        write would let a later chunk land inside the replay. A remainder
-        past the pacing budget replays without a single sleep."""
-        params = MOQParams(
-            audio_in_enabled=True, audio_out_enabled=True, audio_out_max_buffer_ms=10
-        )
-        client = self._client_with_audio(params)
-        first = self._pcm(0.04)
-        second = self._pcm(0.04, b"\x03\x04")
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(first, interruptible=False)
-            await client.publish_audio(second, interruptible=False)
-            client._audio_out.write.reset_mock()
-            sleep = AsyncMock()
-            with patch.object(moq_transport.asyncio, "sleep", sleep):
-                await client.cut_audio()
-        sleep.assert_not_awaited()
-        silence, one, two = self._written(client)
-        self.assertEqual(silence, b"\x00" * len(silence))
-        self.assertEqual(one, first)
-        self.assertEqual(two, second)
-
-    async def test_a_protected_write_in_flight_at_the_cut_lands_after_the_replay(self):
-        """A protected chunk sleeping in ``publish_audio``'s pacing when
-        the interruption lands commits after the whole cut, behind the
-        replayed remainder, and is recorded as protected."""
-        params = MOQParams(
-            audio_in_enabled=True, audio_out_enabled=True, audio_out_max_buffer_ms=10
-        )
-        client = self._client_with_audio(params)
-        committed = self._pcm(0.04)
-        in_flight = self._pcm(0.04, b"\x03\x04")
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        with patch.object(moq_transport, "time", clock):
-            await client.publish_audio(committed, interruptible=False)
-            writer = asyncio.ensure_future(client.publish_audio(in_flight, interruptible=False))
-            for _ in range(3):
-                await asyncio.sleep(0)
-            await client.cut_audio()
-            await writer
-        first, silence, replay, late = self._written(client)
-        self.assertEqual(first, committed)
-        self.assertEqual(silence, b"\x00" * len(silence))
-        self.assertEqual(replay, committed)
-        self.assertEqual(late, in_flight)
-        self.assertEqual(client._publish_protected[-1][1], in_flight)
-
-    async def test_a_cut_landing_late_in_the_writers_pacing_sleep_still_replays_first(self):
-        """A writer whose pacing sleep expires just as the cut lands can
-        only commit after the whole cut: a replay that paced its writes
-        would yield mid-cut and let the woken writer land inside it."""
-        params = MOQParams(
-            audio_in_enabled=True, audio_out_enabled=True, audio_out_max_buffer_ms=10
-        )
-        client = self._client_with_audio(params)
-        committed = self._pcm(0.04)
-        in_flight = self._pcm(0.04, b"\x03\x04")
-        clock = SimpleNamespace(monotonic=lambda: clock.t, t=1000.0)
-        real_sleep = asyncio.sleep
-        release = asyncio.Event()
-
-        async def paced_sleep(delay):
-            if not release.is_set():
-                # Writer's pacing sleep: hold until released.
-                await release.wait()
-            else:
-                # Pacing sleep after release (a non-atomic cut's replay):
-                # hand the woken writer the loop.
-                for _ in range(3):
-                    await real_sleep(0)
-
-        with patch.object(moq_transport, "time", clock):
-            with patch.object(moq_transport.asyncio, "sleep", paced_sleep):
-                await client.publish_audio(committed, interruptible=False)
-                writer = asyncio.ensure_future(client.publish_audio(in_flight, interruptible=False))
-                for _ in range(3):
-                    await real_sleep(0)
-                clock.t += 0.025
-                # Writer's sleep expires as the interruption lands.
-                release.set()
-                await client.cut_audio()
-                await writer
-        first, silence, replay, late = self._written(client)
-        self.assertEqual(first, committed)
-        self.assertEqual(silence, b"\x00" * len(silence))
-        self._assert_remainder(replay, committed, played_s=0.025)
-        self.assertEqual(late, in_flight)
-        self.assertEqual(client._publish_protected[-1][1], in_flight)
+@pytest.mark.asyncio
+async def test_an_interruption_with_nothing_written_leaves_the_track_alone(fake):
+    client = audio_client(fake)
+    await cut(client)
+    assert fake.broadcast.audio.log == []
 
 
-# ----------------------------------------------------------------------
-# Write-ahead cap: default and pacing bound
-# ----------------------------------------------------------------------
+def assert_remainder(remainder: bytes, source: bytes, *, played_s: float):
+    """The remainder is the source's tail, less what played, to a sample or two."""
+    assert source.endswith(remainder)
+    assert len(remainder) == pytest.approx(len(source) - int(played_s * RATE) * 2, abs=4)
 
 
-class TestAudioWriteAheadCap(unittest.IsolatedAsyncioTestCase):
-    """``audio_out_max_buffer_ms`` bounds the published lookahead — the
-    audio a cancelled utterance keeps playing after an interruption."""
+def written_after(audio, count: int) -> list[bytes]:
+    return audio.data[count:]
 
-    def _client_with_audio(self, params: MOQParams | None = None):
-        client, _stream = _client_with_fake_moq(params)
-        client._audio_out = MagicMock(name="audio_out")
-        client._audio_out_sample_rate = 24000
-        return client
 
-    def test_the_default_cap_is_2s(self):
-        params = MOQParams(audio_in_enabled=True, audio_out_enabled=True)
-        self.assertEqual(params.audio_out_max_buffer_ms, 2000)
+@pytest.mark.asyncio
+async def test_the_cut_republishes_the_unplayed_protected_remainder(fake):
+    """An uninterruptible announcement interrupted 25 ms in keeps its
+    remaining 75 ms: silence carries the discontinuity, then the remainder."""
+    client = audio_client(fake)
+    announcement = tone(0.1)
+    await client.publish_audio(announcement, interruptible=False)
+    fake.clock.advance(0.025)
+    await cut(client)
+    audio = fake.broadcast.audio
+    assert audio.resets == 2
+    silence, remainder = written_after(audio, 1)
+    assert silence == b"\x00" * len(silence)
+    assert_remainder(remainder, announcement, played_s=0.025)
 
-    async def test_pacing_holds_the_lookahead_to_the_cap(self):
-        """Writing 200ms of audio against a 50ms cap sleeps for the
-        difference and never runs more than cap + one chunk ahead."""
-        client = self._client_with_audio(
-            MOQParams(audio_in_enabled=True, audio_out_enabled=True, audio_out_max_buffer_ms=50)
-        )
-        chunk = b"\x00" * 960  # 20ms at 24kHz S16 mono
-        start = time.monotonic()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interruptible, played", [(True, 0.025), (False, 1.0)], ids=["interruptible", "played-out"]
+)
+async def test_the_cut_republishes_nothing_else(fake, interruptible, played):
+    """Ordinary speech is cut entirely, and protected audio that has
+    already played isn't played again."""
+    client = audio_client(fake)
+    await client.publish_audio(tone(0.1), interruptible=interruptible)
+    fake.clock.advance(played)
+    await cut(client)
+    (silence,) = written_after(fake.broadcast.audio, 1)
+    assert silence == b"\x00" * len(silence)
+
+
+@pytest.mark.asyncio
+async def test_the_interruptible_tail_behind_an_announcement_is_still_cut(fake):
+    client = audio_client(fake)
+    announcement = tone(0.1)
+    await client.publish_audio(announcement, interruptible=False)
+    await client.publish_audio(tone(0.1, b"\x03\x04"))
+    fake.clock.advance(0.025)
+    await cut(client)
+    silence, remainder = written_after(fake.broadcast.audio, 2)
+    assert silence == b"\x00" * len(silence)
+    assert_remainder(remainder, announcement, played_s=0.025)
+
+
+@pytest.mark.asyncio
+async def test_a_second_cut_still_protects_the_remainder(fake):
+    """The republished remainder is protected again."""
+    client = audio_client(fake)
+    announcement = tone(0.1)
+    await client.publish_audio(announcement, interruptible=False)
+    fake.clock.advance(0.025)
+    await cut(client)
+    fake.clock.advance(0.025)
+    await cut(client)
+    silence, remainder = written_after(fake.broadcast.audio, 3)
+    assert silence == b"\x00" * len(silence)
+    # The first cut kept 75 ms behind 20 ms of silence; 25 ms later the
+    # silence and 5 ms of the remainder have played.
+    assert_remainder(remainder, announcement, played_s=0.025 + (0.025 - CUT_SILENCE_S))
+
+
+@pytest.mark.asyncio
+async def test_the_cut_commits_without_waiting_on_the_pacing(fake):
+    """The output's audio task writes concurrently with the cut; a wait
+    between the drain and the last replayed write would let a later chunk
+    land inside the replay. A replay past the pacing budget still doesn't wait."""
+    client = audio_client(fake, audio_out_max_buffer_ms=10)
+    first, second = tone(0.04), tone(0.04, b"\x03\x04")
+    await client.publish_audio(first, interruptible=False)
+    writer = started(client.publish_audio(second, interruptible=False))
+    await fake.clock.run_until(writer.done, "the second write")
+    sleeps = len(fake.clock.sleeps)
+    await cut(client)
+    assert len(fake.clock.sleeps) == sleeps
+    silence, tail, whole = written_after(fake.broadcast.audio, 2)
+    assert silence == b"\x00" * len(silence)
+    assert_remainder(tail, first, played_s=0.03)
+    assert whole == second
+
+
+@pytest.mark.asyncio
+async def test_a_protected_write_in_flight_at_the_cut_lands_after_the_replay(fake):
+    """A protected chunk waiting on the pacing when the interruption lands
+    is written after the whole cut, behind the replayed remainder, and is
+    protected by the next cut in turn."""
+    client = audio_client(fake, audio_out_max_buffer_ms=10)
+    committed, in_flight = tone(0.04), tone(0.04, b"\x03\x04")
+    await client.publish_audio(committed, interruptible=False)
+    writer = started(client.publish_audio(in_flight, interruptible=False))
+    await until_sleeping(fake)
+    await cut(client)
+    fake.clock.advance(0.03)
+    await writer
+    first, silence, replay, late = fake.broadcast.audio.data
+    assert first == replay == committed
+    assert silence == b"\x00" * len(silence)
+    assert late == in_flight
+    await cut(client)
+    assert fake.broadcast.audio.data[-1] == in_flight
+
+
+@pytest.mark.asyncio
+async def test_a_cut_landing_as_the_writers_pacing_sleep_ends_still_replays_first(fake):
+    """A writer whose sleep ends just as the cut lands can only write after
+    the whole cut: a replay that waited on the pacing would let it in."""
+    client = audio_client(fake, audio_out_max_buffer_ms=10)
+    committed, in_flight = tone(0.04), tone(0.04, b"\x03\x04")
+    await client.publish_audio(committed, interruptible=False)
+    writer = started(client.publish_audio(in_flight, interruptible=False))
+    await until_sleeping(fake)
+    # The cut is scheduled before the clock wakes the writer, so it runs first.
+    cutting = started(client.cut_audio())
+    fake.clock.advance(0.03)
+    await wait_until(lambda: cutting.done() and writer.done(), "the cut and the write")
+    await cutting
+    await writer
+    first, silence, replay, late = fake.broadcast.audio.data
+    assert first == committed
+    assert silence == b"\x00" * len(silence)
+    assert_remainder(replay, committed, played_s=0.03)
+    assert late == in_flight
+
+
+def test_the_default_write_ahead_cap_is_2s():
+    assert MOQParams().audio_out_max_buffer_ms == 2000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cap_ms, lookahead_s", [(50, 0.05), (1000, 0.2)])
+async def test_the_cap_bounds_how_far_ahead_the_bot_writes(fake, cap_ms, lookahead_s):
+    """The lookahead is what a cancelled utterance keeps playing after an
+    interruption: 200 ms written against a 50 ms cap paces to it, never more
+    than a chunk past it, while a 1 s cap takes it all at once."""
+    client = audio_client(fake, audio_out_max_buffer_ms=cap_ms)
+    start = fake.clock.now
+
+    async def write():
         for _ in range(10):
-            await client.publish_audio(chunk)
-            self.assertLessEqual(client._publish_audio_clock - time.monotonic(), 0.05 + 0.021)
-        self.assertGreaterEqual(time.monotonic() - start, 0.2 - 0.05 - 0.03)
+            await client.publish_audio(tone(0.02))
 
-    async def test_an_explicit_cap_raises_the_lookahead(self):
-        """The same 200ms under a 1s cap is all lookahead: no pacing
-        sleep, the clock runs the full 200ms ahead."""
-        client = self._client_with_audio(
-            MOQParams(audio_in_enabled=True, audio_out_enabled=True, audio_out_max_buffer_ms=1000)
-        )
-        chunk = b"\x00" * 960
-        start = time.monotonic()
-        for _ in range(10):
-            await client.publish_audio(chunk)
-        self.assertLess(time.monotonic() - start, 0.1)
-        self.assertAlmostEqual(client._publish_audio_clock - time.monotonic(), 0.2, delta=0.05)
+    writer = started(write())
+    await fake.clock.run_until(writer.done, "the writes")
+    audio = fake.broadcast.audio
+    ahead = [
+        (timestamp / 1e6 + 0.02) - (when - start)
+        for timestamp, when in zip(audio.timestamps, audio.write_times, strict=True)
+    ]
+    assert max(ahead) <= cap_ms / 1000 + 0.021
+    assert ahead[-1] == pytest.approx(lookahead_s, abs=0.021)
+    assert fake.clock.now - start == pytest.approx(0.2 - lookahead_s, abs=0.021)
 
 
-# ----------------------------------------------------------------------
-# MOQOutputTransport: interruption through process_frame
-# ----------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_an_uninterruptible_announcement_survives_an_interruption_frame(fake):
+    """Through the pipeline: the announcement already handed to moq is
+    republished after the cut's discontinuity."""
+    call = served(fake)
+
+    async with call.running():
+        announcement = await _speak(call, 0.04, interruptible=False)
+        await call.send(InterruptionFrame())
+        first, silence, republished = fake.broadcast.audio.data
+
+    assert first == announcement
+    assert silence == b"\x00" * len(silence)
+    assert republished and announcement.endswith(republished)
 
 
-class TestOutputTransportInterruption(unittest.IsolatedAsyncioTestCase):
-    """InterruptionFrame through ``MOQOutputTransport.process_frame`` —
-    the pipeline-level path that fires ``cut_audio`` — with base_output's
-    chunking and audio task in the loop."""
+@pytest.mark.asyncio
+async def test_ordinary_speech_is_cut_by_an_interruption_frame(fake):
+    call = served(fake)
 
-    RATE = 24000
+    async with call.running():
+        await _speak(call, 0.04)
+        await call.queue(InterruptionFrame())
+        await wait_until(lambda: len(fake.broadcast.audio.data) >= 2, "the cut")
+        await call.send()
 
-    async def _make_transport(self, **params_kwargs):
-        params_kwargs.setdefault("audio_in_enabled", True)
-        params_kwargs.setdefault("audio_out_enabled", True)
-        params_kwargs.setdefault("audio_out_sample_rate", self.RATE)
-        params = MOQParams(**params_kwargs)
-        client, _stream = _client_with_fake_moq(params)
-        client.connect = MagicMock()
-        client.cancel = AsyncMock()
-        transport = MOQOutputTransport(client, params)
-        transport.push_frame = AsyncMock()
-        await transport.setup(
-            FrameProcessorSetup(
-                clock=SystemClock(),
-                task_manager=TaskManager(),
-                pipeline_worker=SimpleNamespace(app_resources=None),  # type: ignore[arg-type]
-            )
-        )
-        start = StartFrame(audio_out_sample_rate=self.RATE)
-        await transport.process_frame(start, FrameDirection.DOWNSTREAM)
-        await transport.set_transport_ready(start)
-        return transport, client
+    speech, silence = fake.broadcast.audio.data
+    assert silence == b"\x00" * len(silence)
 
-    async def _wait_for_writes(self, producer, count: int):
-        for _ in range(200):
-            if producer.write.call_count >= count:
-                return
-            await asyncio.sleep(0.01)
-        self.fail(f"expected {count} writes, got {producer.write.call_count}")
 
-    def _written(self, client) -> list[bytes]:
-        return [call.args[0].data for call in client._audio_out.write.call_args_list]
+@pytest.mark.asyncio
+async def test_an_interruption_frame_cuts_while_a_write_waits_on_the_pacing(fake):
+    """The discontinuity goes out at once; the chunk being written still
+    lands after it, on the timeline right behind the silence."""
+    call = served(fake, audio_out_max_buffer_ms=50)
 
-    def _audio_frame(self, transport, pattern: bytes, *, interruptible: bool):
-        sender = transport._media_senders[None]
-        frame = TTSAudioRawFrame(
-            pattern * (sender.audio_chunk_size // len(pattern)), sender.sample_rate, 1
-        )
-        frame.interruptible = interruptible
-        return frame
-
-    async def test_an_uninterruptible_announcement_survives_the_interruption(self):
-        """The announcement's unplayed remainder is re-published after the
-        cut's discontinuity, so the player keeps playing it."""
-        transport, client = await self._make_transport()
-        try:
-            producer = client._audio_out
-            announcement = self._audio_frame(transport, b"\x01\x02", interruptible=False)
-            await transport.process_frame(announcement, FrameDirection.DOWNSTREAM)
-            await self._wait_for_writes(producer, 1)
-            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-            await self._wait_for_writes(producer, 3)
-            first, silence, republished = self._written(client)
-            self.assertEqual(first, announcement.audio)
-            self.assertEqual(silence, b"\x00" * len(silence))
-            self.assertGreater(len(republished), 0)
-            self.assertTrue(announcement.audio.endswith(republished))
-        finally:
-            await transport.cancel(CancelFrame())
-
-    async def test_ordinary_speech_is_cut_with_nothing_republished(self):
-        transport, client = await self._make_transport()
-        try:
-            producer = client._audio_out
-            speech = self._audio_frame(transport, b"\x03\x04", interruptible=True)
-            await transport.process_frame(speech, FrameDirection.DOWNSTREAM)
-            await self._wait_for_writes(producer, 1)
-            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-            await self._wait_for_writes(producer, 2)
-            await asyncio.sleep(0.05)
-            first, silence = self._written(client)
-            self.assertEqual(first, speech.audio)
-            self.assertEqual(silence, b"\x00" * len(silence))
-        finally:
-            await transport.cancel(CancelFrame())
-
-    async def test_an_interruption_lands_while_a_pacing_write_sleeps(self):
-        """The cut's discontinuity goes out at once while the paced write
-        sleeps; the in-flight chunk is still delivered after it (matching
-        base_output, which delivers the frame being written) and the
-        pacing clock lands on the silence plus the chunk."""
-        transport, client = await self._make_transport(audio_out_max_buffer_ms=50)
-        try:
-            producer = client._audio_out
-            budget = 0.05
-            client._publish_audio_clock = time.monotonic() + budget + 0.3
-            speech = self._audio_frame(transport, b"\x05\x06", interruptible=True)
-            await transport.process_frame(speech, FrameDirection.DOWNSTREAM)
-            await asyncio.sleep(0.05)
-            self.assertEqual(producer.write.call_count, 0)
-            cut_time = time.monotonic()
-            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-            await self._wait_for_writes(producer, 1)
-            self.assertEqual(self._written(client)[0], b"\x00" * int(self.RATE * 0.02) * 2)
-            producer.reset_epoch.assert_called_once()
-            await self._wait_for_writes(producer, 2)
-            self.assertEqual(self._written(client)[1], speech.audio)
-            chunk_s = len(speech.audio) / (self.RATE * 2)
-            self.assertAlmostEqual(
-                client._publish_audio_clock,
-                cut_time + _AUDIO_CUT_SILENCE_S + chunk_s,
-                delta=0.1,
-            )
-        finally:
-            await transport.cancel(CancelFrame())
+    async with call.running():
+        output = call.transport.output()
+        frame = TTSAudioRawFrame(tone(0.2), RATE, 1)
+        await call.queue(frame)
+        await wait_until(lambda: fake.clock.sleeps, "a pacing sleep")
+        audio = fake.broadcast.audio
+        written = len(audio.data)
+        await call.queue(InterruptionFrame())
+        await wait_until(lambda: len(audio.data) > written, "the cut's silence")
+        assert audio.data[written] == b"\x00" * int(RATE * CUT_SILENCE_S) * 2
+        assert audio.resets == 2
+        await fake.clock.run_until(lambda: len(audio.data) > written + 1, "the waiting chunk")
+        chunk = audio.data[written + 1]
+        assert len(chunk) == output.audio_chunk_size
+        assert audio.timestamps[written + 1] == audio.timestamps[written] + 20_000
+        assert audio.resets == 2
 
 
 # ----------------------------------------------------------------------
-# Client event handler signatures
+# Client events
 # ----------------------------------------------------------------------
 
+CLIENT_EVENTS = ("on_client_connected", "on_client_disconnected")
 
-class _LegacySyncCallable:
-    """Hashable synchronous callable object with the legacy ``(transport)`` arity."""
+CLIENT = {"id": "request"}
+
+
+class LegacySyncCallable:
+    """A hashable callable object with the legacy ``(transport)`` arity."""
 
     def __init__(self):
         self.calls = []
@@ -1711,12 +1275,12 @@ class _LegacySyncCallable:
         self.calls.append(transport)
 
 
-class _UnhashableLegacySyncCallable(_LegacySyncCallable):
-    __hash__ = None
+class UnhashableLegacySyncCallable(LegacySyncCallable):
+    __hash__ = None  # type: ignore[assignment]
 
 
-class _NewSyncCallable:
-    """Hashable synchronous callable object with the ``(transport, client)`` arity."""
+class NewSyncCallable:
+    """A hashable callable object with the ``(transport, client)`` arity."""
 
     def __init__(self):
         self.calls = []
@@ -1725,11 +1289,11 @@ class _NewSyncCallable:
         self.calls.append((transport, client))
 
 
-class _UnhashableNewSyncCallable(_NewSyncCallable):
-    __hash__ = None
+class UnhashableNewSyncCallable(NewSyncCallable):
+    __hash__ = None  # type: ignore[assignment]
 
 
-class _EqualTaggedCallable:
+class EqualTaggedCallable:
     """Distinct callable objects that all compare equal to each other."""
 
     def __init__(self, calls, tag):
@@ -1740,10 +1304,12 @@ class _EqualTaggedCallable:
         self.calls.append(self.tag)
 
     def __eq__(self, other):
-        return isinstance(other, _EqualTaggedCallable)
+        return isinstance(other, EqualTaggedCallable)
+
+    __hash__ = object.__hash__
 
 
-class _HandlerMethods:
+class HandlerMethods:
     """Bound-method handlers of every arity."""
 
     def __init__(self):
@@ -1763,1643 +1329,1190 @@ class _HandlerMethods:
         self.new_calls.append((transport, client))
 
 
-class TestClientEventHandlerSignatures(unittest.IsolatedAsyncioTestCase):
-    """``on_client_connected`` / ``on_client_disconnected`` handlers take
-    ``(transport, client)``; a legacy ``(transport)``-only handler keeps
-    firing through an adapter, with a deprecation warning."""
+def client_transport() -> MOQTransport:
+    return MOQTransport(MOQParams(audio_in_enabled=True, audio_out_enabled=True, serve=True))
 
-    def _make_transport(self):
-        params = MOQParams(audio_in_enabled=True, audio_out_enabled=True)
-        with patch("pipecat.transports.moq.transport.moq") as moq_mock:
-            broadcast = MagicMock(name="broadcast")
-            broadcast.publish_json_stream.return_value = MagicMock(name="transcript_stream")
-            origin = MagicMock(name="origin")
-            origin.create_broadcast.return_value = broadcast
-            moq_mock.OriginProducer.return_value = origin
-            return MOQTransport(params=params)
 
-    async def _settle(self, seen):
-        for _ in range(100):
-            if seen:
-                return
-            await asyncio.sleep(0.01)
-        self.fail("event handler never fired")
+async def fire_client_events(fake: FakeMoq, transport: MOQTransport) -> MoqCall:
+    """Have the peer join and leave, firing each client event once."""
+    peer = fake.peer()
+    fake.serve_peers = [peer]
+    call = MoqCall(fake, transport=transport)
+    async with call.running():
+        await call.until_event("on_client_connected")
+        peer.leave()
+        await call.until_event("on_client_disconnected")
+        await fake.clock.settle()
+    return call
 
-    async def test_handlers_receive_the_client(self):
-        transport = self._make_transport()
-        seen = []
+
+def add_legacy(transport: MOQTransport, event_name: str, handler):
+    with pytest.warns(DeprecationWarning, match=event_name):
+        transport.add_event_handler(event_name, handler)
+
+
+@pytest.mark.asyncio
+async def test_client_event_handlers_receive_the_client(fake):
+    transport = client_transport()
+    seen = []
+
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(transport, client):
+        seen.append(("connected", client))
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(transport, client):
+        seen.append(("disconnected", client))
+
+    call = await fire_client_events(fake, transport)
+
+    assert seen == [("connected", CLIENT), ("disconnected", CLIENT)]
+    assert len(call.downstream.of_type(ClientConnectedFrame)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_single_argument_handler_still_fires(fake):
+    transport = client_transport()
+    seen = []
+
+    with pytest.warns(DeprecationWarning, match="on_client_connected"):
 
         @transport.event_handler("on_client_connected")
-        async def on_client_connected(transport, client):
-            seen.append(client)
+        async def on_client_connected(transport):
+            seen.append(("connected", transport))
 
-        await transport._on_client_connected()
-        await self._settle(seen)
-        self.assertEqual(seen, [{"id": transport._params.peer_id}])
+    with pytest.warns(DeprecationWarning, match="on_client_disconnected"):
 
-    async def test_a_legacy_single_argument_handler_still_fires(self):
-        transport = self._make_transport()
-        seen = []
+        @transport.event_handler("on_client_disconnected")
+        def on_client_disconnected(transport):
+            seen.append(("disconnected", transport))
 
-        with pytest.warns(DeprecationWarning, match="on_client_connected"):
+    await fire_client_events(fake, transport)
 
-            @transport.event_handler("on_client_connected")
-            async def on_client_connected(transport):
-                seen.append(transport)
+    assert seen == [("connected", transport), ("disconnected", transport)]
 
-        await transport._on_client_connected()
-        await self._settle(seen)
-        self.assertEqual(seen, [transport])
 
-    async def test_a_legacy_sync_handler_still_fires(self):
-        transport = self._make_transport()
-        seen = []
+def legacy_handler_cases():
+    sync_partial_calls = []
 
-        with pytest.warns(DeprecationWarning, match="on_client_disconnected"):
+    def sync_target(tag, transport):
+        sync_partial_calls.append(transport)
 
-            @transport.event_handler("on_client_disconnected")
-            def on_client_disconnected(transport):
-                seen.append(transport)
+    async_partial_calls = []
 
-        await transport._on_client_disconnected()
-        await self._settle(seen)
-        self.assertEqual(seen, [transport])
+    async def async_target(tag, transport):
+        async_partial_calls.append(transport)
 
-    def _client_events(self):
-        return [
-            ("on_client_connected", lambda t: t._on_client_connected()),
-            ("on_client_disconnected", lambda t: t._on_client_disconnected()),
-        ]
+    sync_methods = HandlerMethods()
+    async_methods = HandlerMethods()
+    hashable = LegacySyncCallable()
+    unhashable = UnhashableLegacySyncCallable()
+    return {
+        "sync bound method": (sync_methods.legacy_sync, sync_methods.legacy_calls),
+        "async bound method": (async_methods.legacy_async, async_methods.legacy_calls),
+        "hashable callable object": (hashable, hashable.calls),
+        "unhashable callable object": (unhashable, unhashable.calls),
+        "sync partial": (functools.partial(sync_target, "tag"), sync_partial_calls),
+        "async partial": (functools.partial(async_target, "tag"), async_partial_calls),
+    }
 
-    async def _assert_explicit_removal(self, event_name, fire):
-        transport = self._make_transport()
-        seen = []
 
-        async def handler(transport):
-            seen.append(transport)
+def new_handler_cases():
+    sync_fn_calls = []
 
-        with pytest.warns(DeprecationWarning):
+    def sync_fn(transport, client):
+        sync_fn_calls.append((transport, client))
+
+    async_fn_calls = []
+
+    async def async_fn(transport, client):
+        async_fn_calls.append((transport, client))
+
+    sync_partial_calls = []
+
+    def sync_target(tag, transport, client):
+        sync_partial_calls.append((transport, client))
+
+    async_partial_calls = []
+
+    async def async_target(tag, transport, client):
+        async_partial_calls.append((transport, client))
+
+    sync_methods = HandlerMethods()
+    async_methods = HandlerMethods()
+    hashable = NewSyncCallable()
+    unhashable = UnhashableNewSyncCallable()
+    return {
+        "sync function": (sync_fn, sync_fn_calls),
+        "async function": (async_fn, async_fn_calls),
+        "sync bound method": (sync_methods.new_sync, sync_methods.new_calls),
+        "async bound method": (async_methods.new_async, async_methods.new_calls),
+        "hashable callable object": (hashable, hashable.calls),
+        "unhashable callable object": (unhashable, unhashable.calls),
+        "sync partial": (functools.partial(sync_target, "tag"), sync_partial_calls),
+        "async partial": (functools.partial(async_target, "tag"), async_partial_calls),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(legacy_handler_cases()))
+async def test_legacy_arity_variants_fire_with_the_transport_alone(fake, case):
+    transport = client_transport()
+    handler, calls = legacy_handler_cases()[case]
+    for event_name in CLIENT_EVENTS:
+        add_legacy(transport, event_name, handler)
+
+    await fire_client_events(fake, transport)
+
+    assert calls == [transport, transport]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(new_handler_cases()))
+async def test_new_arity_variants_receive_the_client(fake, case):
+    transport = client_transport()
+    handler, calls = new_handler_cases()[case]
+    with warnings.catch_warnings(record=True) as caught:
+        for event_name in CLIENT_EVENTS:
             transport.add_event_handler(event_name, handler)
-        transport.remove_event_handler(event_name, handler)
-        self.assertEqual(transport._event_handlers[event_name].handlers, [])
-        await fire(transport)
-        await asyncio.sleep(0.05)
-        self.assertEqual(seen, [])
+    assert not [w for w in caught if issubclass(w.category, DeprecationWarning)]
 
-    async def test_a_legacy_handler_is_removed_by_its_original_callback(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                await self._assert_explicit_removal(event_name, fire)
+    await fire_client_events(fake, transport)
 
-    async def _assert_self_removal_fires_once(self, event_name, fire):
-        transport = self._make_transport()
-        seen = []
+    assert calls == [(transport, CLIENT), (transport, CLIENT)]
 
-        with pytest.warns(DeprecationWarning):
 
-            @transport.event_handler(event_name)
-            async def handler(transport):
-                transport.remove_event_handler(event_name, handler)
-                seen.append(transport)
+@pytest.mark.asyncio
+async def test_an_opaque_builtin_handler_gets_the_legacy_call(fake):
+    """A handler whose signature can't be inspected keeps the legacy call."""
+    transport = client_transport()
+    appended = deque()
+    added = set()
+    add_legacy(transport, "on_client_connected", appended.append)
+    add_legacy(transport, "on_client_disconnected", added.add)
 
-        await fire(transport)
-        await self._settle(seen)
-        await fire(transport)
-        await asyncio.sleep(0.05)
-        self.assertEqual(len(seen), 1)
+    await fire_client_events(fake, transport)
 
-    async def test_a_legacy_handler_that_removes_itself_fires_once(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                await self._assert_self_removal_fires_once(event_name, fire)
+    assert list(appended) == [transport]
+    assert added == {transport}
 
-    async def _assert_cycles_leave_one_registration(self, event_name, fire):
-        transport = self._make_transport()
-        seen = []
 
-        async def handler(transport):
-            seen.append(transport)
+@pytest.mark.asyncio
+async def test_an_explicit_wrapper_delivers_the_client_to_an_opaque_callable(fake):
+    transport = client_transport()
+    calls = deque()
 
-        for _ in range(3):
-            _warned_sites.clear()
-            with pytest.warns(DeprecationWarning):
-                transport.add_event_handler(event_name, handler)
-            transport.remove_event_handler(event_name, handler)
-        _warned_sites.clear()
-        with pytest.warns(DeprecationWarning):
-            transport.add_event_handler(event_name, handler)
-        self.assertEqual(len(transport._event_handlers[event_name].handlers), 1)
-        await fire(transport)
-        await self._settle(seen)
-        await asyncio.sleep(0.05)
-        self.assertEqual(len(seen), 1)
+    def wrapper(transport, client):
+        calls.append((transport, client))
 
-    async def test_repeated_registration_and_cleanup_leaves_one_registration(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                await self._assert_cycles_leave_one_registration(event_name, fire)
+    for event_name in CLIENT_EVENTS:
+        transport.add_event_handler(event_name, wrapper)
 
-    async def test_duplicate_legacy_registrations_are_removed_one_at_a_time(self):
-        transport = self._make_transport()
+    await fire_client_events(fake, transport)
 
-        async def handler(transport):
-            pass
+    assert list(calls) == [(transport, CLIENT), (transport, CLIENT)]
 
-        with pytest.warns(DeprecationWarning):
-            transport.add_event_handler("on_client_connected", handler)
-        _warned_sites.clear()
-        with pytest.warns(DeprecationWarning):
-            transport.add_event_handler("on_client_connected", handler)
-        transport.remove_event_handler("on_client_connected", handler)
-        self.assertEqual(len(transport._event_handlers["on_client_connected"].handlers), 1)
-        transport.remove_event_handler("on_client_connected", handler)
-        self.assertEqual(transport._event_handlers["on_client_connected"].handlers, [])
 
-    async def _assert_two_argument_removal(self, event_name, fire):
-        transport = self._make_transport()
-        seen = []
-
-        async def handler(transport, client):
-            seen.append(client)
-
-        transport.add_event_handler(event_name, handler)
-        transport.remove_event_handler(event_name, handler)
-        self.assertEqual(transport._event_handlers[event_name].handlers, [])
-        await fire(transport)
-        await asyncio.sleep(0.05)
-        self.assertEqual(seen, [])
-
-    async def test_a_two_argument_handler_is_removed(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                await self._assert_two_argument_removal(event_name, fire)
-
-    def _add_legacy(self, transport, event_name, handler):
-        _warned_sites.clear()
-        with pytest.warns(DeprecationWarning, match=event_name):
-            transport.add_event_handler(event_name, handler)
-
-    async def _settle_len(self, seen, n):
-        for _ in range(100):
-            if len(seen) >= n:
-                break
-            await asyncio.sleep(0.01)
-        await asyncio.sleep(0.05)
-
-    def _expected_client(self, transport):
-        return {"id": transport._params.peer_id}
-
-    def _legacy_handler_cases(self):
-        sync_partial_calls = []
-
-        def sync_target(tag, transport):
-            sync_partial_calls.append(transport)
-
-        async_partial_calls = []
-
-        async def async_target(tag, transport):
-            async_partial_calls.append(transport)
-
-        sync_methods = _HandlerMethods()
-        async_methods = _HandlerMethods()
-        hashable_obj = _LegacySyncCallable()
-        unhashable_obj = _UnhashableLegacySyncCallable()
-        return [
-            ("sync bound method", sync_methods.legacy_sync, sync_methods.legacy_calls),
-            ("async bound method", async_methods.legacy_async, async_methods.legacy_calls),
-            ("hashable callable object", hashable_obj, hashable_obj.calls),
-            ("unhashable callable object", unhashable_obj, unhashable_obj.calls),
-            ("sync partial", functools.partial(sync_target, "tag"), sync_partial_calls),
-            ("async partial", functools.partial(async_target, "tag"), async_partial_calls),
-        ]
-
-    async def test_legacy_arity_variants_fire_with_the_transport_alone(self):
-        for event_name, fire in self._client_events():
-            for label, handler, calls in self._legacy_handler_cases():
-                with self.subTest(event=event_name, handler=label):
-                    transport = self._make_transport()
-                    self._add_legacy(transport, event_name, handler)
-                    await fire(transport)
-                    await self._settle_len(calls, 1)
-                    self.assertEqual(calls, [transport])
-
-    def _new_handler_cases(self):
-        sync_fn_calls = []
-
-        def sync_fn(transport, client):
-            sync_fn_calls.append((transport, client))
-
-        async_fn_calls = []
-
-        async def async_fn(transport, client):
-            async_fn_calls.append((transport, client))
-
-        sync_partial_calls = []
-
-        def sync_target(tag, transport, client):
-            sync_partial_calls.append((transport, client))
-
-        async_partial_calls = []
-
-        async def async_target(tag, transport, client):
-            async_partial_calls.append((transport, client))
-
-        sync_methods = _HandlerMethods()
-        async_methods = _HandlerMethods()
-        hashable_obj = _NewSyncCallable()
-        unhashable_obj = _UnhashableNewSyncCallable()
-        return [
-            ("sync function", sync_fn, sync_fn_calls),
-            ("async function", async_fn, async_fn_calls),
-            ("sync bound method", sync_methods.new_sync, sync_methods.new_calls),
-            ("async bound method", async_methods.new_async, async_methods.new_calls),
-            ("hashable callable object", hashable_obj, hashable_obj.calls),
-            ("unhashable callable object", unhashable_obj, unhashable_obj.calls),
-            ("sync partial", functools.partial(sync_target, "tag"), sync_partial_calls),
-            ("async partial", functools.partial(async_target, "tag"), async_partial_calls),
-        ]
-
-    async def test_new_arity_variants_receive_the_client(self):
-        for event_name, fire in self._client_events():
-            for label, handler, calls in self._new_handler_cases():
-                with self.subTest(event=event_name, handler=label):
-                    transport = self._make_transport()
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("error", DeprecationWarning)
-                        transport.add_event_handler(event_name, handler)
-                    await fire(transport)
-                    await self._settle_len(calls, 1)
-                    self.assertEqual(calls, [(transport, self._expected_client(transport))])
-
-    async def test_an_opaque_builtin_handler_gets_the_legacy_call_once(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name, handler="deque.append"):
-                transport = self._make_transport()
-                d = deque()
-                self._add_legacy(transport, event_name, d.append)
-                await fire(transport)
-                await self._settle_len(d, 1)
-                self.assertEqual(list(d), [transport])
-            with self.subTest(event=event_name, handler="set.add"):
-                transport = self._make_transport()
-                s = set()
-                self._add_legacy(transport, event_name, s.add)
-                await fire(transport)
-                await self._settle_len(s, 1)
-                self.assertEqual(s, {transport})
-
-    async def test_an_explicit_wrapper_delivers_the_client_to_an_opaque_callable(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                transport = self._make_transport()
-                d = deque()
-
-                def wrapper(transport, client, _d=d):
-                    _d.append((transport, client))
-
-                transport.add_event_handler(event_name, wrapper)
-                await fire(transport)
-                await self._settle_len(d, 1)
-                self.assertEqual(list(d), [(transport, self._expected_client(transport))])
-
-    async def test_an_unhashable_handler_is_removed_by_the_original(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                transport = self._make_transport()
-                handler = _UnhashableLegacySyncCallable()
-                self._add_legacy(transport, event_name, handler)
-                transport.remove_event_handler(event_name, handler)
-                self.assertEqual(transport._event_handlers[event_name].handlers, [])
-                await fire(transport)
-                await asyncio.sleep(0.05)
-                self.assertEqual(handler.calls, [])
-
-    async def test_unrelated_removals_with_an_unhashable_handler_are_no_ops(self):
-        transport = self._make_transport()
-        transport.remove_event_handler("on_connected", _UnhashableLegacySyncCallable())
-        transport.remove_event_handler("on_unknown_event", _UnhashableLegacySyncCallable())
-
-    async def test_removing_a_never_added_handler_is_a_no_op(self):
-        transport = self._make_transport()
-        for event_name, _ in self._client_events():
-            transport.remove_event_handler(event_name, _UnhashableLegacySyncCallable())
-            transport.remove_event_handler(event_name, lambda t: None)
-
-    async def test_unknown_event_addition_does_not_register(self):
-        transport = self._make_transport()
-        transport.add_event_handler("on_unknown_event", _UnhashableLegacySyncCallable())
-        self.assertNotIn("on_unknown_event", transport._event_handlers)
-
-    async def test_a_fresh_bound_method_removes_the_registration(self):
-        for event_name, fire in self._client_events():
-            for label in ("legacy", "new"):
-                with self.subTest(event=event_name, handler=label):
-                    transport = self._make_transport()
-                    methods = _HandlerMethods()
-                    if label == "legacy":
-                        self._add_legacy(transport, event_name, methods.legacy_sync)
-                        transport.remove_event_handler(event_name, methods.legacy_sync)
-                    else:
-                        transport.add_event_handler(event_name, methods.new_sync)
-                        transport.remove_event_handler(event_name, methods.new_sync)
-                    self.assertEqual(transport._event_handlers[event_name].handlers, [])
-                    await fire(transport)
-                    await asyncio.sleep(0.05)
-                    self.assertEqual(methods.legacy_calls, [])
-                    self.assertEqual(methods.new_calls, [])
-
-    async def test_equal_distinct_callables_remove_the_first_registration(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                transport = self._make_transport()
-                calls = []
-                first = _EqualTaggedCallable(calls, "first")
-                second = _EqualTaggedCallable(calls, "second")
-                self._add_legacy(transport, event_name, first)
-                self._add_legacy(transport, event_name, second)
-                transport.remove_event_handler(event_name, second)
-                await fire(transport)
-                await self._settle_len(calls, 1)
-                self.assertEqual(calls, ["second"])
-
-    async def _assert_aba_removal_order(self, event_name, fire):
-        transport = self._make_transport()
-        calls = []
-
-        def handler_a(transport):
-            calls.append("a")
-
-        def handler_b(transport):
-            calls.append("b")
-
-        self._add_legacy(transport, event_name, handler_a)
-        self._add_legacy(transport, event_name, handler_b)
-        self._add_legacy(transport, event_name, handler_a)
-        transport.remove_event_handler(event_name, handler_a)
-        await fire(transport)
-        await self._settle_len(calls, 2)
-        self.assertEqual(calls, ["b", "a"])
-
-    async def test_aba_removal_runs_the_remaining_handlers_in_base_order(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                await self._assert_aba_removal_order(event_name, fire)
-
-    async def _assert_dispatch_snapshot_spares_a_removed_handler(self, event_name, fire):
-        transport = self._make_transport()
-        calls = []
-
-        def handler_b(transport):
-            calls.append("b")
-
-        def handler_a(transport):
-            calls.append("a")
-            transport.remove_event_handler(event_name, handler_b)
-
-        self._add_legacy(transport, event_name, handler_a)
-        self._add_legacy(transport, event_name, handler_b)
-        await fire(transport)
-        await self._settle_len(calls, 2)
-        self.assertEqual(calls, ["a", "b"])
-        await fire(transport)
-        await self._settle_len(calls, 3)
-        self.assertEqual(calls, ["a", "b", "a"])
-
-    async def test_removing_another_handler_during_dispatch_spares_the_current_round(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                await self._assert_dispatch_snapshot_spares_a_removed_handler(event_name, fire)
-
-    async def test_removing_one_events_registration_leaves_the_other(self):
-        transport = self._make_transport()
-        calls = []
-
-        def handler(transport):
-            calls.append("x")
-
-        self._add_legacy(transport, "on_client_connected", handler)
-        self._add_legacy(transport, "on_client_disconnected", handler)
-        transport.remove_event_handler("on_client_connected", handler)
-        await transport._on_client_connected()
-        await transport._on_client_disconnected()
-        await self._settle_len(calls, 1)
-        self.assertEqual(calls, ["x"])
-
-    async def _assert_type_error_invokes_once(self, event_name, fire):
-        transport = self._make_transport()
-        calls = []
-
-        def handler(transport):
-            calls.append("x")
-            raise TypeError("boom")
-
-        self._add_legacy(transport, event_name, handler)
-        await fire(transport)
-        await self._settle_len(calls, 1)
-        self.assertEqual(calls, ["x"])
-
-    async def test_a_handlers_own_type_error_invokes_it_once(self):
-        for event_name, fire in self._client_events():
-            with self.subTest(event=event_name):
-                await self._assert_type_error_invokes_once(event_name, fire)
-
-
-# ----------------------------------------------------------------------
-# Runner arguments: relay_url
-# ----------------------------------------------------------------------
-
-
-class TestRunnerRelayUrl(unittest.IsolatedAsyncioTestCase):
-    """``MOQRunnerArguments.relay_url`` reaches the transport unchanged."""
-
-    async def _transport_for(self, args: MOQRunnerArguments) -> MOQTransport:
-        with patch("pipecat.transports.moq.transport.moq") as moq_mock:
-            moq_mock.BroadcastProducer.return_value = MagicMock()
-            transport = await create_transport(
-                args, {"moq": lambda: MOQParams(audio_in_enabled=True)}
-            )
-        return transport
-
-    async def test_relay_url_is_dialed_as_given_query_string_included(self):
-        url = "https://relay.example.com/?jwt=eyJhbGciOi.eyJyb290Ijo.sig"
-        transport = await self._transport_for(MOQRunnerArguments(relay_url=url, namespace="ns"))
-        self.assertEqual(transport._client._url, url)
-        self.assertEqual(transport._params.relay_url, url)
-        self.assertEqual(transport._params.namespace, "ns")
-
-    async def test_host_and_port_still_compose_the_url(self):
-        transport = await self._transport_for(MOQRunnerArguments("relay.example.com", 4443))
-        self.assertEqual(transport._client._url, "https://relay.example.com:4443/moq")
-
-    async def test_relay_url_wins_over_host_and_port_with_a_warning(self):
-        url = "https://relay.example.com/?jwt=t"
-        with patch("pipecat.runner.types.logger") as log:
-            args = MOQRunnerArguments("other.example.com", 4443, relay_url=url)
-        log.warning.assert_called_once()
-        transport = await self._transport_for(args)
-        self.assertEqual(transport._client._url, url)
-
-    def test_relay_url_alone_logs_no_warning(self):
-        with patch("pipecat.runner.types.logger") as log:
-            MOQRunnerArguments(relay_url="https://relay.example.com/")
-        log.warning.assert_not_called()
-
-    def test_client_mode_needs_a_dial_target(self):
-        with self.assertRaises(ValueError):
-            MOQRunnerArguments()
-        with self.assertRaises(ValueError):
-            MOQRunnerArguments(host="relay.example.com")
-
-    def test_serve_mode_needs_no_dial_target(self):
-        self.assertTrue(MOQRunnerArguments(serve=True).serve)
-
-
-# ----------------------------------------------------------------------
-# Client-mode reconnect
-# ----------------------------------------------------------------------
-
-
-class _FakeSession:
-    """A dialed session that closes when the test says so, with or without an error."""
-
-    def __init__(self, closed: bool = False, error: Exception | None = None):
-        self._closed = asyncio.Event()
-        self._error = error
-        if closed:
-            self._closed.set()
-
-    async def closed(self):
-        await self._closed.wait()
-        if self._error is not None:
-            raise self._error
-
-    def drop(self, error: Exception | None = None):
-        self._error = error
-        self._closed.set()
-
-
-# What moq-ffi raises from ``Session.closed()`` when the relay refused the token.
-_UNAUTHORIZED_CLOSE = moq.ProtocolError(
-    scope=moq.ErrorScope.SESSION,
-    code=2,
-    kind=moq.ProtocolKind.UNAUTHORIZED,
-    message="unauthorized",
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "legacy function",
+        "two-argument function",
+        "unhashable legacy object",
+        "legacy bound method",
+        "two-argument bound method",
+    ],
 )
+async def test_a_handler_is_removed_by_the_callback_that_added_it(fake, case):
+    transport = client_transport()
+    calls = []
+
+    async def legacy(transport):
+        calls.append(transport)
+
+    async def new(transport, client):
+        calls.append(transport)
+
+    methods = HandlerMethods()
+    unhashable = UnhashableLegacySyncCallable()
+    # A bound method is a new object on every attribute read, so it is
+    # removed by an equal one.
+    added, removed, is_legacy = {
+        "legacy function": (legacy, legacy, True),
+        "two-argument function": (new, new, False),
+        "unhashable legacy object": (unhashable, unhashable, True),
+        "legacy bound method": (methods.legacy_sync, methods.legacy_sync, True),
+        "two-argument bound method": (methods.new_sync, methods.new_sync, False),
+    }[case]
+    for event_name in CLIENT_EVENTS:
+        if is_legacy:
+            add_legacy(transport, event_name, added)
+        else:
+            transport.add_event_handler(event_name, added)
+        transport.remove_event_handler(event_name, removed)
+
+    await fire_client_events(fake, transport)
+
+    assert calls == unhashable.calls == methods.legacy_calls == methods.new_calls == []
 
 
-class _FakeClient:
-    """Stands in for ``moq.Client``: each dial takes the next scripted outcome.
+@pytest.mark.asyncio
+async def test_a_legacy_handler_that_removes_itself_fires_once(fake):
+    transport = client_transport()
+    seen = []
 
-    An outcome is a :class:`_FakeSession` (the dial succeeds and yields it)
-    or an exception (the dial raises it). Every dial's URL is recorded.
-    """
+    async def handler(transport):
+        transport.remove_event_handler("on_client_connected", handler)
+        seen.append(transport)
 
-    def __init__(self, script: list, dials: list, url: str, **kwargs):
-        self._script = script
-        self._dials = dials
-        self._url = url
-        self.session = None
+    add_legacy(transport, "on_client_connected", handler)
 
-    async def __aenter__(self):
-        self._dials.append(self._url)
-        outcome = self._script.pop(0)
-        if isinstance(outcome, BaseException):
-            raise outcome
-        self.session = outcome
-        return self
+    await fire_client_events(fake, transport)
 
-    async def __aexit__(self, *exc):
-        return None
+    assert seen == [transport]
 
 
-class TestClientReconnect(unittest.IsolatedAsyncioTestCase):
-    """The client-mode session loop: redial on a dropped session, stop on a
-    refused dial, give up at the end of the window.
+@pytest.mark.asyncio
+async def test_repeated_registration_and_removal_leaves_one_registration(fake):
+    transport = client_transport()
+    seen = []
 
-    ``_consume_peer`` is replaced by a stand-in that reports the peer
-    available the way the real one does and then either waits (the peer
-    stays) or returns (the peer left); the real one is exercised against
-    a relay, not here.
-    """
+    async def handler(transport):
+        seen.append(transport)
 
-    URL = "https://relay.example.com/?jwt=tok.en"
+    with pytest.warns(DeprecationWarning):
+        for event_name in CLIENT_EVENTS:
+            for _ in range(3):
+                transport.add_event_handler(event_name, handler)
+                transport.remove_event_handler(event_name, handler)
+            transport.add_event_handler(event_name, handler)
 
-    async def asyncSetUp(self):
-        self.dials: list[str] = []
-        self.script: list = []
-        patches = [
-            patch.object(moq_transport.moq, "OriginProducer", side_effect=_fake_origin),
-            patch.object(moq_transport, "_RECONNECT_BACKOFF_INITIAL_S", 0.001),
-            patch.object(moq_transport, "_RECONNECT_BACKOFF_MAX_S", 0.002),
-            patch.object(moq_transport, "_SESSION_CLOSE_GRACE_S", 0.01),
-            patch.object(moq_transport, "_SESSION_STALL_POLL_S", 0.005),
-            patch.object(moq_transport, "_SESSION_STALL_S", 0.02),
-            patch.object(
-                moq_transport.moq,
-                "Client",
-                side_effect=lambda url, **kw: _FakeClient(self.script, self.dials, url, **kw),
-            ),
-        ]
-        for p in patches:
-            p.start()
-            self.addCleanup(p.stop)
+    await fire_client_events(fake, transport)
 
-    def _make_client(self, **params) -> MOQTransportClient:
-        client, _stream = _client_with_fake_moq(
-            MOQParams(audio_in_enabled=True, audio_out_enabled=True, **params), url=self.URL
-        )
-        client._task_manager = TaskManager()
-        return client
+    assert seen == [transport, transport]
 
-    @staticmethod
-    def _peer_stays(client: MOQTransportClient):
-        """A stand-in ``_consume_peer``: the peer is seen and never leaves."""
 
-        async def consume(_origin):
-            await client._on_peer_available()
-            await client._on_peer_data()
-            await asyncio.Event().wait()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("removals, calls", [(1, 1), (2, 0)])
+async def test_duplicate_legacy_registrations_are_removed_one_at_a_time(fake, removals, calls):
+    transport = client_transport()
+    seen = []
 
-        client._consume_peer = consume  # type: ignore[method-assign]
+    async def handler(transport):
+        seen.append(transport)
 
-    @staticmethod
-    def _peer_leaves_after(client: MOQTransportClient, sessions_seen: int):
-        """A stand-in ``_consume_peer`` whose peer says goodbye and leaves during session N."""
-        seen = 0
+    with pytest.warns(DeprecationWarning):
+        transport.add_event_handler("on_client_connected", handler)
+        transport.add_event_handler("on_client_connected", handler)
+    for _ in range(removals):
+        transport.remove_event_handler("on_client_connected", handler)
 
-        async def consume(_origin):
-            nonlocal seen
-            seen += 1
-            await client._on_peer_available()
-            await client._on_peer_data()
-            if seen >= sessions_seen:
-                client._peer_goodbye = True
-                return True
-            await asyncio.Event().wait()
+    await fire_client_events(fake, transport)
 
-        client._consume_peer = consume  # type: ignore[method-assign]
+    assert len(seen) == calls
 
-    @staticmethod
-    def _peer_tracks_end_without_goodbye(client: MOQTransportClient, comes_back: bool):
-        """A stand-in ``_consume_peer``: in the first session the peer is seen and
-        its tracks keep ending without the marker, so the session is dropped.
-        On the next session the peer either comes back and then says goodbye,
-        or never appears."""
-        seen = 0
 
-        async def consume(_origin):
-            nonlocal seen
-            seen += 1
-            if seen == 1:
-                await client._on_peer_available()
-                await client._on_peer_data()
-                return False
-            if comes_back:
-                await client._on_peer_available()
-                await client._on_peer_data()
-                client._peer_goodbye = True
-            return True
+@pytest.mark.asyncio
+async def test_removing_an_unrelated_or_unknown_handler_is_a_no_op(fake):
+    transport = client_transport()
+    seen = []
 
-        client._consume_peer = consume  # type: ignore[method-assign]
+    async def handler(transport, client):
+        seen.append(client)
 
-    @staticmethod
-    def _peer_never_returns(client: MOQTransportClient):
-        """A stand-in ``_consume_peer``: the peer is seen in the first session only."""
-        seen = 0
+    transport.add_event_handler("on_client_connected", handler)
+    transport.remove_event_handler("on_connected", UnhashableLegacySyncCallable())
+    transport.remove_event_handler("on_unknown_event", UnhashableLegacySyncCallable())
+    for event_name in CLIENT_EVENTS:
+        transport.remove_event_handler(event_name, UnhashableLegacySyncCallable())
+        transport.remove_event_handler(event_name, lambda t: None)
 
-        async def consume(_origin):
-            nonlocal seen
-            seen += 1
-            if seen == 1:
-                await client._on_peer_available()
-                await client._on_peer_data()
-            await asyncio.Event().wait()
+    await fire_client_events(fake, transport)
 
-        client._consume_peer = consume  # type: ignore[method-assign]
+    assert seen == [CLIENT]
 
-    async def _wait_for_dials(self, n: int):
-        for _ in range(200):
-            if len(self.dials) >= n:
-                return
-            await asyncio.sleep(0.005)
-        self.fail(f"expected {n} dials, saw {len(self.dials)}")
 
-    async def test_a_dropped_session_is_redialed_and_the_peer_survives_it(self):
-        first, second = _FakeSession(), _FakeSession()
-        self.script[:] = [first, second]
-        client = self._make_client()
-        self._peer_leaves_after(client, sessions_seen=2)
+def test_an_unknown_event_isnt_registered(fake):
+    transport = client_transport()
+    with patch("pipecat.utils.base_object.logger") as log:
+        transport.add_event_handler("on_unknown_event", UnhashableLegacySyncCallable())
+    log.warning.assert_called_once()
+    assert "on_unknown_event" in log.warning.call_args.args[0]
 
-        run = asyncio.create_task(client._run())
-        await self._wait_for_dials(1)
+
+@pytest.mark.asyncio
+async def test_removing_one_of_equal_callables_removes_the_first_registration(fake):
+    transport = client_transport()
+    calls = []
+    first = EqualTaggedCallable(calls, "first")
+    second = EqualTaggedCallable(calls, "second")
+    add_legacy(transport, "on_client_connected", first)
+    with pytest.warns(DeprecationWarning):
+        transport.add_event_handler("on_client_connected", second)
+    transport.remove_event_handler("on_client_connected", second)
+
+    await fire_client_events(fake, transport)
+
+    assert calls == ["second"]
+
+
+@pytest.mark.asyncio
+async def test_removing_a_handler_registered_twice_keeps_the_later_one_in_order(fake):
+    transport = client_transport()
+    calls = []
+
+    def handler_a(transport):
+        calls.append("a")
+
+    def handler_b(transport):
+        calls.append("b")
+
+    with pytest.warns(DeprecationWarning):
+        for handler in (handler_a, handler_b, handler_a):
+            transport.add_event_handler("on_client_connected", handler)
+    transport.remove_event_handler("on_client_connected", handler_a)
+
+    await fire_client_events(fake, transport)
+
+    assert calls == ["b", "a"]
+
+
+@pytest.mark.asyncio
+async def test_removing_another_handler_during_dispatch_spares_the_current_round(fake):
+    transport = client_transport()
+    calls = []
+
+    def handler_b(transport):
+        calls.append("b")
+
+    def handler_a(transport):
+        calls.append("a")
+        transport.remove_event_handler("on_client_connected", handler_b)
+
+    with pytest.warns(DeprecationWarning):
+        transport.add_event_handler("on_client_connected", handler_a)
+        transport.add_event_handler("on_client_connected", handler_b)
+
+    await fire_client_events(fake, transport)
+
+    assert calls == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_removing_one_events_registration_leaves_the_other(fake):
+    transport = client_transport()
+    calls = []
+
+    def handler(transport):
+        calls.append(transport)
+
+    for event_name in CLIENT_EVENTS:
+        add_legacy(transport, event_name, handler)
+    transport.remove_event_handler("on_client_connected", handler)
+
+    await fire_client_events(fake, transport)
+
+    assert calls == [transport]
+
+
+@pytest.mark.asyncio
+async def test_a_handlers_own_type_error_invokes_it_once(fake):
+    """The adapter calls a legacy handler with the transport alone, and
+    doesn't retry it on a ``TypeError`` of its own."""
+    transport = client_transport()
+    calls = []
+
+    def handler(transport):
+        calls.append(transport)
+        raise TypeError("boom")
+
+    for event_name in CLIENT_EVENTS:
+        add_legacy(transport, event_name, handler)
+
+    await fire_client_events(fake, transport)
+
+    assert calls == [transport, transport]
+
+
+# ----------------------------------------------------------------------
+# Sessions: a peer leaving or a failure
+# ----------------------------------------------------------------------
+
+STREAM = moq.ErrorScope.STREAM
+SESSION = moq.ErrorScope.SESSION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, gone",
+    [
+        # The peer hanging up resets its tracks with a remote code.
+        (moq.Error.Audio("moq: remote error: code=4"), True),
+        (protocol_error(SESSION, 0, moq.ProtocolKind.CANCEL, "webtransport error: closed"), True),
+        # A peer vanishing mid-call drops its producer without finishing.
+        (moq.Error.JsonTrack("dropped"), True),
+        (moq.Error.Audio("moq: dropped"), True),
+        (moq.Error.Cancelled(), True),
+        (moq.Error.Closed(), True),
+        # A graceful close with code 0, "no error" by moq-net convention.
+        (moq.Error.Audio("moq: no error"), True),
+        # A relay cancels a subscription when the peer's session ends.
+        (RELAY_CANCEL, True),
+        (moq.Error.Audio("cancelled"), True),
+        (moq.Error.Audio("moq: cancelled"), True),
+        # Only the whole reason counts.
+        (moq.Error.Mux("json: expected value at line 1 column 1"), False),
+        (moq.Error.Audio("moq: request cancelled early"), False),
+        (moq.Error.JsonTrack("cancelled by application: bad record"), False),
+        (RuntimeError("remote error: code=4"), False),
+        # A 0.14 peer's reset reads as an unknown code under 0.15's tables;
+        # NotFound and Unroutable count alongside the normal closes.
+        *[(moq.Error.Audio(f"moq: unknown code={code}"), True) for code in (13, 24, 25, 30)],
+        (moq.Error.Audio("moq: unknown code=50"), False),
+        (protocol_error(STREAM, 30, moq.ProtocolKind.UNKNOWN), True),
+    ],
+)
+async def test_which_errors_end_the_peers_tracks_as_the_peer_leaving(fake, error, gone):
+    """Anything else is a transport failure, reported through ``on_error``."""
+    peer = fake.peer(records=[record("client-ready", 0)], end=DONE, transcript_end=error)
+    call = served(fake, peer)
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert call.count("on_client_disconnected") == 1
+    assert errors_of(call) == ([] if gone else [error])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, normal",
+    [
+        (moq.Error.Audio("webtransport error: closed"), True),
+        (moq.Error.Audio("moq: remote error: code=24"), True),
+        (moq.Error.Audio("moq: cancelled"), True),
+        (moq.Error.Audio("moq: no error"), True),
+        *[(moq.Error.Audio(f"moq: remote error: code={code}"), True) for code in (0, 25)],
+        # Decode, Lagged, and an application code that starts with "24".
+        *[(moq.Error.Audio(f"moq: remote error: code={code}"), False) for code in (5, 26, 240)],
+        (RuntimeError("moq: remote error: code=24"), False),
+        *[(moq.Error.Audio(f"moq: unknown code={code}"), True) for code in (24, 25)],
+        *[(moq.Error.Audio(f"moq: unknown code={code}"), False) for code in (5, 26, 240)],
+        # 0.15's stream table reads 0.14's Cancel as Internal and has no entry
+        # for Dropped or Closed; the wire code still says hangup.
+        (protocol_error(STREAM, 0, moq.ProtocolKind.INTERNAL), True),
+        (protocol_error(STREAM, 24, moq.ProtocolKind.UNKNOWN), True),
+        (protocol_error(STREAM, 25, moq.ProtocolKind.UNKNOWN), True),
+        (protocol_error(STREAM, 50, moq.ProtocolKind.UNKNOWN), False),
+    ],
+)
+async def test_which_errors_closing_the_server_are_a_normal_close(fake, error, normal):
+    """A hangup is the expected end of a session, not a failure to report."""
+    fake.serve_error = error
+    call = served(fake)
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert errors_of(call) == ([] if normal else [error])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error, category",
+    [
+        (moq.Error.Unauthorized(), ErrorCategory.AUTHENTICATION),
+        (moq.Error.Forbidden(), ErrorCategory.AUTHORIZATION),
+        (UNAUTHORIZED_CLOSE, ErrorCategory.AUTHENTICATION),
+        # A 0.14 relay's Unauthorized close, which 0.15's session table reads
+        # as KEY_VALUE_FORMATTING.
+        (
+            protocol_error(SESSION, 6, moq.ProtocolKind.KEY_VALUE_FORMATTING, "kv"),
+            ErrorCategory.AUTHENTICATION,
+        ),
+        (protocol_error(SESSION, 3, moq.ProtocolKind.PROTOCOL_VIOLATION), None),
+        (protocol_error(SESSION, 0, moq.ProtocolKind.CANCEL), None),
+        (protocol_error(SESSION, 9, moq.ProtocolKind.SESSION_CLOSED), None),
+        # Stream code 6 is unregistered in 0.15's table.
+        (protocol_error(STREAM, 6, moq.ProtocolKind.UNKNOWN), None),
+        (ConnectionError("unauthorized"), None),
+    ],
+)
+async def test_a_refused_token_is_never_redialed(fake, error, category):
+    """The same token would be refused again; anything else is redialed."""
+    call = dialing(fake, error)
+
+    async with call.running():
+        if category:
+            await call.until_event("on_error")
+            await fake.clock.run_for(10)
+        else:
+            await call.until(lambda: len(fake.dials) == 2, "a redial")
+
+    if category:
+        assert len(fake.dials) == 1
+        (frame,) = call.errors()
+        assert frame.category is category
+        assert frame.exception is error
+    else:
+        assert not call.errors()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_dial_reaches_the_pipeline(fake):
+    """The error fires ``on_error`` and is pushed from the input transport;
+    no session was ever up, and no peer was ever seen."""
+    call = dialing(fake, moq.Error.Forbidden())
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    (frame,) = call.errors()
+    assert frame.processor is call.transport.input()
+    assert isinstance(frame.exception, moq.Error.Forbidden)
+    assert frame.category is ErrorCategory.AUTHORIZATION
+    assert call.recorded("on_error") == [(frame.error, frame.exception)]
+    assert call.count("on_connected") == call.count("on_client_disconnected") == 0
+    assert call.count("on_disconnected") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", [None, UNAUTHORIZED_CLOSE])
+async def test_a_refused_token_mid_call_ends_it(fake, close):
+    """The token expired: the relay closes the session as unauthorized, or
+    closes it and refuses the redial. The peer is reported gone, then the
+    refusal."""
+    first = fake.session(peers=[joining(fake)])
+    refusal = moq.Error.Unauthorized()
+    call = dialing(fake, first, refusal)
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        first.drop(close)
+        await call.until_event("on_error")
+        await fake.clock.run_for(10)
+
+    assert len(fake.dials) == (1 if close else 2)
+    (frame,) = call.errors()
+    assert frame.exception is (close or refusal)
+    assert frame.category is ErrorCategory.AUTHENTICATION
+    events = [name for name, *_ in call.events if name != "on_track_subscribed"]
+    assert events.index("on_client_disconnected") < events.index("on_error")
+    assert call.count("on_connected") == call.count("on_disconnected") == 1
+    assert call.count("on_client_disconnected") == 1
+
+
+# ----------------------------------------------------------------------
+# Sessions: the client-mode redial
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_session_is_redialed_and_the_peer_survives_it(fake):
+    """Each relay session connects and disconnects on its own, but the peer
+    joined once and left once. Its transcript, replayed in full on the new
+    session, is delivered once."""
+    first = fake.session(peers=[joining(fake)])
+    second = fake.session(
+        peers=[fake.peer(records=[record("client-ready", 0), record("b", 1), goodbye(2)], end=DONE)]
+    )
+    call = dialing(fake, first, second)
+
+    async with call.running():
+        await call.until_event("on_client_connected")
         first.drop()
-        await asyncio.wait_for(run, timeout=2)
+        await call.until_event("on_disconnected", 2)
 
-        cb = client._callbacks
-        # Each relay session is a connect and a disconnect of its own.
-        self.assertEqual(cb.on_connected.await_count, 2)
-        self.assertEqual(cb.on_disconnected.await_count, 2)
-        # The peer joined once; its return after the redial is a
-        # reconnect, not a second client. It was reported gone exactly
-        # once, when it left the second session, not when the first
-        # session dropped.
-        cb.on_client_connected.assert_awaited_once()
-        cb.on_client_disconnected.assert_awaited_once()
-        cb.on_error.assert_not_awaited()
-        self.assertEqual(self.dials, [self.URL, self.URL])
+    assert [client.url for client in fake.clients] == [URL, URL]
+    assert call.count("on_connected") == 2
+    assert call.count("on_client_connected") == call.count("on_client_disconnected") == 1
+    assert not errors_of(call)
+    assert call.messages() == [record("client-ready"), record("b")]
 
-    async def test_a_session_whose_inbound_traffic_stalls_is_redialed(self):
-        """A dead network path freezes the inbound byte counter long before
-        QUIC's idle timeout reports the session closed; the stall alone
-        forces the redial."""
-        first, second = _FakeSession(), _FakeSession()
-        first.stats = lambda: SimpleNamespace(bytes_received=1000)  # type: ignore[attr-defined]
-        self.script[:] = [first, second]
-        client = self._make_client()
-        self._peer_leaves_after(client, sessions_seen=2)
 
-        await asyncio.wait_for(client._run(), timeout=2)
+@pytest.mark.asyncio
+async def test_the_redial_backs_off_up_to_a_cap(fake):
+    """A dial is one QUIC handshake, so the delay doubles from half a second
+    to a cap of two, which is what the caller waits once the relay is back."""
+    first = fake.session(peers=[joining(fake)])
+    call = dialing(fake, first, connection_timeout=10)
+    fake.on_dial = lambda: ConnectionError("refused")
 
-        self.assertEqual(self.dials, [self.URL] * 2)
-        self.assertEqual(client._callbacks.on_connected.await_count, 2)
-
-    async def test_a_session_with_flowing_traffic_is_not_redialed(self):
-        """Keepalive/ACK traffic keeps the counter moving on a healthy
-        session, so the watchdog stays quiet."""
-        counter = itertools.count(1)
-        session = _FakeSession()
-        session.stats = lambda: SimpleNamespace(bytes_received=next(counter))  # type: ignore[attr-defined]
-        self.script[:] = [session]
-        client = self._make_client()
-        self._peer_leaves_after(client, sessions_seen=1)
-
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        self.assertEqual(self.dials, [self.URL])
-        client._callbacks.on_connected.assert_awaited_once()
-
-    async def test_a_session_reporting_no_counters_is_not_redialed(self):
-        """The WebSocket fallback reports no counters; the watchdog stays
-        dormant and ``session.closed()`` remains the only drop signal."""
-        session = _FakeSession()
-        session.stats = lambda: SimpleNamespace(bytes_received=None)  # type: ignore[attr-defined]
-        self.script[:] = [session]
-        client = self._make_client()
-        self._peer_leaves_after(client, sessions_seen=1)
-
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        self.assertEqual(self.dials, [self.URL])
-        client._callbacks.on_connected.assert_awaited_once()
-
-    async def test_the_token_stays_out_of_the_logged_url(self):
-        client = self._make_client()
-        self.assertEqual(client._url, self.URL)
-        self.assertEqual(client._url_for_logs, "https://relay.example.com/")
-
-    async def test_the_url_is_dialed_unchanged_on_every_attempt(self):
-        """The relay token rides in the query string, so the redial must send
-        the URL byte for byte."""
-        self.script[:] = [ConnectionError("refused"), ConnectionError("refused"), _FakeSession()]
-        client = self._make_client()
-        self._peer_leaves_after(client, sessions_seen=1)
-        await asyncio.wait_for(client._run(), timeout=2)
-        self.assertEqual(self.dials, [self.URL] * 3)
-
-    async def test_a_refused_first_dial_is_not_retried(self):
-        self.script[:] = [moq.Error.Forbidden()]
-        client = self._make_client()
-        self._peer_stays(client)
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        cb = client._callbacks
-        self.assertEqual(self.dials, [self.URL])
-        cb.on_connected.assert_not_awaited()
-        cb.on_client_disconnected.assert_not_awaited()
-        cb.on_error.assert_awaited_once()
-        _message, exc, category, permanent = cb.on_error.await_args.args
-        self.assertIsInstance(exc, moq.Error.Forbidden)
-        self.assertIs(category, ErrorCategory.AUTHORIZATION)
-        self.assertFalse(permanent)
-        cb.on_disconnected.assert_awaited_once()
-
-    async def test_a_refused_redial_ends_the_call(self):
-        """The token expired mid-session: the relay closed the session and
-        refuses the redial. The peer it had is reported gone, then the
-        refusal."""
-        first = _FakeSession()
-        self.script[:] = [first, moq.Error.Unauthorized()]
-        client = self._make_client()
-        self._peer_stays(client)
-
-        run = asyncio.create_task(client._run())
-        await self._wait_for_dials(1)
+    async with call.running():
+        await call.until_event("on_client_connected")
+        dropped = fake.clock.now
         first.drop()
-        await asyncio.wait_for(run, timeout=2)
+        await call.until_event("on_error")
 
-        cb = client._callbacks
-        cb.on_connected.assert_awaited_once()
-        cb.on_disconnected.assert_awaited_once()
-        cb.on_client_disconnected.assert_awaited_once()
-        _message, exc, category, _permanent = cb.on_error.await_args.args
-        self.assertIsInstance(exc, moq.Error.Unauthorized)
-        self.assertIs(category, ErrorCategory.AUTHENTICATION)
+    times = [dropped, *fake.dials[1:]]
+    gaps = [later - earlier for earlier, later in zip(times, times[1:])]
+    assert gaps[:5] == pytest.approx([0.5, 1.0, 2.0, 2.0, 2.0])
 
-    async def test_an_unauthorized_session_close_is_not_retried(self):
-        """The relay accepts the connection and then closes the session as
-        unauthorized, so the refusal is read off the close, not the dial."""
-        first = _FakeSession()
-        self.script[:] = [first, _FakeSession(), _FakeSession()]
-        client = self._make_client()
-        self._peer_stays(client)
 
-        run = asyncio.create_task(client._run())
-        await self._wait_for_dials(1)
-        first.drop(moq.Error.Protocol(_UNAUTHORIZED_CLOSE))
-        await asyncio.wait_for(run, timeout=2)
+@pytest.mark.asyncio
+async def test_a_session_whose_inbound_traffic_stalls_is_redialed(fake):
+    """A dead network path freezes the inbound byte counter long before QUIC's
+    idle timeout reports the session closed; 15 s of it forces the redial."""
+    first = fake.session(peers=[joining(fake)], traffic="frozen")
+    call = dialing(fake, first, fake.session(peers=[leaving(fake)]))
 
-        cb = client._callbacks
-        self.assertEqual(self.dials, [self.URL])
-        cb.on_disconnected.assert_awaited_once()
-        cb.on_client_disconnected.assert_awaited_once()
-        _message, exc, category, _permanent = cb.on_error.await_args.args
-        self.assertIsInstance(exc, moq.Error.Protocol)
-        self.assertIs(category, ErrorCategory.AUTHENTICATION)
+    async with call.running():
+        await call.until_event("on_disconnected", 2)
 
-    async def test_sessions_that_close_before_the_peer_is_back_keep_the_window_running(self):
-        """A relay that accepts every dial and closes the session at once
-        must not restart the window on each dial, or the loop never ends."""
-        first = _FakeSession()
-        self.script[:] = [first] + [_FakeSession(closed=True) for _ in range(1000)]
-        client = self._make_client(connection_timeout=0.05)
-        self._peer_never_returns(client)
-        # The window runs on a clock that moves 10 ms a dial, so it closes
-        # after a fixed number of dials however slowly the test runs.
-        clock = SimpleNamespace(monotonic=lambda: len(self.dials) * 0.01)
+    assert call.count("on_connected") == 2
+    assert fake.dials[1] - fake.dials[0] == pytest.approx(15 + 0.5)
 
-        with patch.object(moq_transport, "time", clock):
-            run = asyncio.create_task(client._run())
-            await self._wait_for_dials(1)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("traffic", ["flowing", None])
+async def test_a_session_with_traffic_or_without_counters_is_not_redialed(fake, traffic):
+    """Keepalive traffic keeps a healthy session's counter moving. The
+    WebSocket fallback reports no counters, which leaves ``closed()`` as the
+    only sign of a drop."""
+    peer = joining(fake)
+    call = dialing(fake, fake.session(peers=[peer], traffic=traffic))
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        await fake.clock.run_for(60)
+        peer.hang_up()
+        await call.until_event("on_disconnected")
+
+    assert len(fake.dials) == 1
+    assert call.count("on_connected") == 1
+
+
+@pytest.mark.asyncio
+async def test_the_token_stays_out_of_the_logs(fake):
+    """The relay token rides in the URL's query string."""
+    first = fake.session(peers=[joining(fake)])
+    with patch("pipecat.transports.moq.transport.logger") as log:
+        call = dialing(fake, first, fake.session(peers=[leaving(fake)]))
+        async with call.running():
+            await call.until_event("on_client_connected")
             first.drop()
-            await asyncio.wait_for(run, timeout=2)
-
-        cb = client._callbacks
-        self.assertGreater(len(self.dials), 2)
-        self.assertLess(len(self.dials), 1000)
-        cb.on_client_disconnected.assert_awaited_once()
-        _message, _exc, category, permanent = cb.on_error.await_args.args
-        self.assertIs(category, ErrorCategory.CONNECTIVITY)
-        self.assertTrue(permanent)
-
-    async def test_the_window_bounds_the_redials(self):
-        first = _FakeSession()
-        self.script[:] = [first] + [ConnectionError("refused")] * 1000
-        client = self._make_client(connection_timeout=0.05)
-        self._peer_stays(client)
-
-        run = asyncio.create_task(client._run())
-        await self._wait_for_dials(1)
-        first.drop()
-        await asyncio.wait_for(run, timeout=2)
-
-        cb = client._callbacks
-        self.assertGreater(len(self.dials), 1)
-        self.assertLess(len(self.dials), 1000)
-        cb.on_client_disconnected.assert_awaited_once()
-        _message, exc, category, permanent = cb.on_error.await_args.args
-        self.assertIsInstance(exc, ConnectionError)
-        self.assertIsInstance(exc.__cause__, ConnectionError)
-        self.assertIs(category, ErrorCategory.CONNECTIVITY)
-        self.assertTrue(permanent)
-        cb.on_disconnected.assert_awaited_once()
-
-    async def test_a_redial_that_succeeds_does_not_restart_the_count(self):
-        """Only the peer coming back stops the count, so a relay that is
-        back while the peer is not leaves what was left of it."""
-        first, second = _FakeSession(), _FakeSession()
-        self.script[:] = [first, second]
-        client = self._make_client(connection_timeout=30)
-        self._peer_never_returns(client)
-
-        run = asyncio.create_task(client._run())
-        await self._wait_for_dials(1)
-        first.drop()
-        await self._wait_for_dials(2)
-        started = client._peer_missing_since
-        self.assertIsNotNone(started)
-        await asyncio.sleep(0.02)
-        self.assertEqual(client._peer_missing_since, started)
-        self.assertLess(client._peer_wait_remaining(), 30)
-
-        run.cancel()
-        await asyncio.gather(run, return_exceptions=True)
-
-    async def test_the_peer_coming_back_stops_the_count(self):
-        first, second = _FakeSession(), _FakeSession()
-        self.script[:] = [first, second]
-        client = self._make_client()
-        self._peer_stays(client)
-
-        run = asyncio.create_task(client._run())
-        await self._wait_for_dials(1)
-        first.drop()
-        await self._wait_for_dials(2)
-        for _ in range(200):
-            if client._peer_missing_since is None:
-                break
-            await asyncio.sleep(0.005)
-        self.assertIsNone(client._peer_missing_since)
-        self.assertEqual(client._redial_attempt, 0)
-
-        run.cancel()
-        await asyncio.gather(run, return_exceptions=True)
-
-    async def test_a_redial_presents_a_fresh_publisher_and_replays_the_log(self):
-        """A relay that still holds a dead route for the old publisher never
-        serves a re-announce under that identity, so every redial publishes
-        from a new origin, with the log replayed and the audio track reopened."""
-        first, second = _FakeSession(), _FakeSession()
-        self.script[:] = [first, second]
-        client = self._make_client()
-        self._peer_leaves_after(client, sessions_seen=2)
-        client.open_audio_track(24000)
-        client.publish_transcript({"type": "a"})
-        client.publish_transcript({"type": "b"})
-        old_origin, old_stream = client._publish_origin, client._transcript_out
-        old_audio = client._audio_out
-
-        run = asyncio.create_task(client._run())
-        await self._wait_for_dials(1)
-        self.assertIs(client._publish_origin, old_origin)
-        first.drop()
-        await asyncio.wait_for(run, timeout=2)
-
-        self.assertIsNot(client._publish_origin, old_origin)
-        old_stream.finish.assert_called_once()
-        old_audio.finish.assert_called()
-        new_stream = client._transcript_out
-        self.assertIsNot(new_stream, old_stream)
-        self.assertEqual([call.args[0]["seq"] for call in new_stream.append.call_args_list], [0, 1])
-        self.assertEqual(new_stream.append.call_args_list[1].args[0]["type"], "b")
-        self.assertIsNot(client._audio_out, old_audio)
-        client._publish_broadcast.encode_audio.assert_called_once()
-
-    async def test_peer_tracks_ending_without_goodbye_redial_and_the_peer_comes_back(self):
-        """A relay between the peers failing ends the peer's tracks the way a
-        hangup does; without the marker the transport redials and the peer
-        reappears on the new session."""
-        self.script[:] = [_FakeSession(), _FakeSession()]
-        client = self._make_client()
-        self._peer_tracks_end_without_goodbye(client, comes_back=True)
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        cb = client._callbacks
-        self.assertEqual(self.dials, [self.URL, self.URL])
-        self.assertEqual(cb.on_connected.await_count, 2)
-        cb.on_client_connected.assert_awaited_once()
-        cb.on_client_disconnected.assert_awaited_once()
-        cb.on_error.assert_not_awaited()
-
-    async def test_peer_tracks_ending_without_goodbye_and_no_return_report_the_peer_gone(self):
-        """A hard hangup also ends the tracks without the marker; the peer
-        then fails to appear on the redialed session and is reported gone."""
-        self.script[:] = [_FakeSession(), _FakeSession()]
-        client = self._make_client()
-        self._peer_tracks_end_without_goodbye(client, comes_back=False)
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        cb = client._callbacks
-        self.assertEqual(self.dials, [self.URL, self.URL])
-        self.assertEqual(cb.on_connected.await_count, 2)
-        cb.on_client_disconnected.assert_awaited_once()
-        cb.on_error.assert_not_awaited()
-        self.assertEqual(cb.on_disconnected.await_count, 2)
-
-    async def test_a_pump_fault_on_a_live_session_ends_the_transport(self):
-        """A fault that is not a subscribe stream error (a decode fault, say)
-        would be met again on every dial, so it is reported instead of being
-        taken for the peer's tracks ending or being redialed away."""
-        self.script[:] = [_FakeSession(), _FakeSession()]
-        client = self._make_client()
-        boom = RuntimeError("decode failed")
-
-        async def consume(_origin):
-            await client._on_peer_available()
-            await client._on_peer_data()
-            raise boom
-
-        client._consume_peer = consume  # type: ignore[method-assign]
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        cb = client._callbacks
-        self.assertEqual(self.dials, [self.URL])
-        cb.on_client_disconnected.assert_awaited_once()
-        cb.on_error.assert_awaited_once()
-        _message, exc, _category, permanent = cb.on_error.await_args.args
-        self.assertIs(exc, boom)
-        self.assertFalse(permanent)
-
-    async def test_a_subscribe_failure_on_a_live_session_is_redialed(self):
-        """A peer that dropped uncleanly leaves a group range the relay
-        cannot serve, so the subscription a redial resumes at errors
-        (``Error.Audio("moq: internal error")``) while the session itself is
-        fine. That failure is the peer's path through the relay, not the
-        session, and only a fresh session clears it."""
-        first, second = _FakeSession(), _FakeSession()
-        self.script[:] = [first, second]
-        client = self._make_client()
-        seen = 0
-
-        async def consume(_origin):
-            nonlocal seen
-            seen += 1
-            await client._on_peer_available()
-            await client._on_peer_data()
-            if seen == 1:
-                raise moq.Error.Audio("moq: internal error")
-            client._peer_goodbye = True
-            return True
-
-        client._consume_peer = consume  # type: ignore[method-assign]
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        cb = client._callbacks
-        self.assertEqual(self.dials, [self.URL, self.URL])
-        cb.on_error.assert_not_awaited()
-        # The peer never left: its tracks were served again on the new session.
-        self.assertEqual(cb.on_connected.await_count, 2)
-        cb.on_client_connected.assert_awaited_once()
-        cb.on_client_disconnected.assert_awaited_once()
-
-    async def test_a_subscribe_failure_that_never_clears_ends_the_window(self):
-        """The redial a subscribe failure earns is bounded by
-        ``connection_timeout`` like every other one: the peer's tracks never
-        come back, so the loop gives up and reports the peer gone."""
-        self.script[:] = [_FakeSession() for _ in range(1000)]
-        client = self._make_client(connection_timeout=0.05)
-
-        async def consume(_origin):
-            await client._on_peer_available()
-            raise moq.Error.Audio("moq: internal error")
-
-        client._consume_peer = consume  # type: ignore[method-assign]
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        cb = client._callbacks
-        self.assertGreater(len(self.dials), 1)
-        self.assertLess(len(self.dials), 1000)
-        cb.on_client_disconnected.assert_awaited_once()
-        _message, exc, category, permanent = cb.on_error.await_args.args
-        self.assertIsInstance(exc, ConnectionError)
-        self.assertIsInstance(exc.__cause__, moq.Error.Audio)
-        self.assertIs(category, ErrorCategory.CONNECTIVITY)
-        self.assertTrue(permanent)
-
-    async def test_a_consumer_failure_as_the_session_closes_is_redialed(self):
-        """A dropped connection fails the subscriptions a beat before the
-        session reports closed; that is an outage, not a consumer failure."""
-        first, second = _FakeSession(), _FakeSession()
-        self.script[:] = [first, second]
-        client = self._make_client()
-        seen = 0
-
-        async def consume(_origin):
-            nonlocal seen
-            seen += 1
-            await client._on_peer_available()
-            await client._on_peer_data()
-            if seen == 1:
-                first.drop()
-                raise RuntimeError("connection lost")
-            client._peer_goodbye = True
-            return True
-
-        client._consume_peer = consume  # type: ignore[method-assign]
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        self.assertEqual(self.dials, [self.URL, self.URL])
-        client._callbacks.on_error.assert_not_awaited()
-
-    async def test_records_published_during_a_replay_keep_their_order(self):
-        """The replay yields to the event loop on a long log; a record
-        published meanwhile lands after the records before it, once."""
-        client = self._make_client()
-        for i in range(5):
-            client.publish_transcript({"type": f"r{i}"})
-
-        with patch.object(moq_transport, "_TRANSCRIPT_REPLAY_SLICE", 2):
-            rebuild = asyncio.create_task(client._rebuild_publish_side())
-            await asyncio.sleep(0)
-            self.assertTrue(client._transcript_replaying)
-            client.publish_transcript({"type": "late"})
-            await asyncio.wait_for(rebuild, timeout=2)
-
-        self.assertFalse(client._transcript_replaying)
-        appended = [call.args[0] for call in client._transcript_out.append.call_args_list]
-        self.assertEqual([r["seq"] for r in appended], [0, 1, 2, 3, 4, 5])
-        self.assertEqual(appended[-1]["type"], "late")
-
-    async def test_a_peer_that_leaves_ends_the_loop_without_redialing(self):
-        self.script[:] = [_FakeSession()]
-        client = self._make_client()
-        self._peer_leaves_after(client, sessions_seen=1)
-        await asyncio.wait_for(client._run(), timeout=2)
-
-        cb = client._callbacks
-        self.assertEqual(self.dials, [self.URL])
-        cb.on_connected.assert_awaited_once()
-        cb.on_client_disconnected.assert_awaited_once()
-        cb.on_error.assert_not_awaited()
-
-
-class _FakeJsonStream:
-    """Stands in for a ``JsonStreamConsumer``: yields scripted records, then ends."""
-
-    def __init__(self, records):
-        self._records = list(records)
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if not self._records:
-            raise StopAsyncIteration
-        return self._records.pop(0)
-
-    def cancel(self):
-        pass
-
-
-class _FakeAnnounced:
-    """Stands in for ``AnnouncedBroadcast``: resolves to a broadcast token at
-    once, or never when ``broadcast`` is ``None``."""
-
-    def __init__(self, broadcast):
-        self._broadcast = broadcast
-
-    async def available(self):
-        if self._broadcast is None:
-            await asyncio.Event().wait()
-        return self._broadcast
-
-    def cancel(self):
-        pass
-
-
-class TestConsumePeer(unittest.IsolatedAsyncioTestCase):
-    """``_consume_peer`` in client mode: one more subscription on the same
-    session when the peer's tracks end without its marker, and a
-    subscription that serves nothing is given up on."""
-
-    async def asyncSetUp(self):
-        p = patch.object(moq_transport, "_PEER_DATA_GRACE_S", 0.05)
-        p.start()
-        self.addCleanup(p.stop)
-
-    def _client(self, **params) -> MOQTransportClient:
-        client, _stream = _client_with_fake_moq(
-            MOQParams(audio_in_enabled=True, audio_out_enabled=True, **params)
-        )
-        client._task_manager = TaskManager()
-        return client
-
-    @staticmethod
-    def _origin(*broadcasts):
-        """An origin whose announcements resolve to each broadcast in turn;
-        ``None`` never resolves. The last one repeats."""
-        broadcasts = list(broadcasts) or ["peer-broadcast"]
-        origin = MagicMock(name="subscribe_origin")
-
-        def announced(_path):
-            broadcast = broadcasts.pop(0) if len(broadcasts) > 1 else broadcasts[0]
-            return _FakeAnnounced(broadcast)
-
-        origin.consume.return_value.announced_broadcast.side_effect = announced
-        return origin
-
-    @staticmethod
-    def _tracks(client: MOQTransportClient, outcomes: list[str]):
-        """Script ``_forward_peer_tracks``: ``data`` delivers then ends,
-        ``silent`` delivers nothing and never ends, ``goodbye`` delivers the
-        marker then ends."""
-        calls: list[str] = []
-
-        async def forward(_broadcast):
-            outcome = outcomes[len(calls)]
-            calls.append(outcome)
-            if outcome == "silent":
-                # Like a real pump: it ends only when its moq consumer is
-                # cancelled, which is what the watchdog does.
-                ended = asyncio.Event()
-                consumer = MagicMock(name="silent_consumer")
-                consumer.cancel.side_effect = ended.set
-                client._active_consumers.append(consumer)
-                await ended.wait()
-                return
-            await client._on_peer_data()
-            if outcome == "goodbye":
-                client._peer_goodbye = True
-
-        client._forward_peer_tracks = forward  # type: ignore[method-assign]
-        return calls
-
-    async def test_tracks_ending_twice_without_goodbye_drop_the_session(self):
-        client = self._client()
-        calls = self._tracks(client, ["data", "data"])
-        gone = await asyncio.wait_for(client._consume_peer(self._origin()), timeout=2)
-        self.assertEqual(calls, ["data", "data"])
-        self.assertFalse(gone)
-        client._callbacks.on_client_connected.assert_awaited_once()
-
-    async def test_a_peer_that_redialed_carries_on_after_one_more_subscription(self):
-        """The peer's tracks end once (its redial), then it says goodbye at
-        the end of the call: one retry, then the peer is gone."""
-        client = self._client()
-        calls = self._tracks(client, ["data", "goodbye"])
-        gone = await asyncio.wait_for(client._consume_peer(self._origin()), timeout=2)
-        self.assertEqual(calls, ["data", "goodbye"])
-        self.assertTrue(gone)
-
-    async def test_goodbye_ends_without_another_subscription(self):
-        client = self._client()
-        calls = self._tracks(client, ["goodbye", "data"])
-        gone = await asyncio.wait_for(client._consume_peer(self._origin()), timeout=2)
-        self.assertEqual(calls, ["goodbye"])
-        self.assertTrue(gone)
-
-    async def test_a_peer_that_does_not_reappear_is_gone(self):
-        """After a hangup without the marker the broadcast never comes
-        back; waiting ``connection_timeout`` on this session settles it
-        without a redial."""
-        client = self._client(connection_timeout=0.05)
-        calls = self._tracks(client, ["data"])
-        gone = await asyncio.wait_for(
-            client._consume_peer(self._origin("peer-broadcast", None)), timeout=2
-        )
-        self.assertEqual(calls, ["data"])
-        self.assertTrue(gone)
-
-    async def test_a_silent_subscription_is_given_up_on(self):
-        """A relay keeps announcing a path whose route died and serves
-        nothing on it; waiting on it forever would hide the outage."""
-        client = self._client()
-        calls = self._tracks(client, ["data", "silent"])
-        gone = await asyncio.wait_for(client._consume_peer(self._origin()), timeout=2)
-        self.assertEqual(calls, ["data", "silent"])
-        self.assertFalse(gone)
-        self.assertFalse(client._peer_data_seen)
-
-    async def test_the_subscription_a_peer_joins_on_has_no_watchdog(self):
-        """A client may hold its first message until it is ready to hear
-        the bot, so silence from a peer that has just joined is not a
-        failure; from one seen before, on a retry or a redialed session,
-        it is."""
-        flags: list[bool] = []
-        client = self._client()
-        real = client._forward_peer
-
-        async def spy(broadcast, watchdog):
-            flags.append(watchdog)
-            return await real(broadcast, watchdog)
-
-        client._forward_peer = spy  # type: ignore[method-assign]
-        self._tracks(client, ["data", "goodbye"])
-        await asyncio.wait_for(client._consume_peer(self._origin()), timeout=2)
-        self.assertEqual(flags, [False, True])
-
-        # A redialed session, for a peer seen before the outage.
-        flags.clear()
-        client = self._client()
-        client._peer_connected = True
-        client._peer_missing_since = time.monotonic()
-        real = client._forward_peer
-        client._forward_peer = spy  # type: ignore[method-assign]
-        self._tracks(client, ["goodbye"])
-        await asyncio.wait_for(client._consume_peer(self._origin()), timeout=2)
-        self.assertEqual(flags, [True])
-
-    async def test_a_peer_joining_after_failed_dials_has_no_watchdog(self):
-        """Dials that failed before the peer was ever seen leave the count
-        running; the peer's first subscription is still a join."""
-        flags: list[bool] = []
-        client = self._client()
-        client._peer_missing_since = time.monotonic()
-        client._redial_attempt = 2
-        real = client._forward_peer
-
-        async def spy(broadcast, watchdog):
-            flags.append(watchdog)
-            return await real(broadcast, watchdog)
-
-        client._forward_peer = spy  # type: ignore[method-assign]
-        self._tracks(client, ["goodbye"])
-        await asyncio.wait_for(client._consume_peer(self._origin()), timeout=2)
-        self.assertEqual(flags, [False])
-
-    async def test_a_join_stops_the_count_and_an_announcement_in_an_outage_does_not(self):
-        client = self._client()
-        client._peer_missing_since = time.monotonic()
-        await client._on_peer_available()
-        self.assertIsNone(client._peer_missing_since)
-
-        client._peer_missing_since = started = time.monotonic()
-        await client._on_peer_available()
-        self.assertEqual(client._peer_missing_since, started)
-        await client._on_peer_data()
-        self.assertIsNone(client._peer_missing_since)
-
-    async def test_the_wait_for_the_peer_gets_what_is_left_of_the_count(self):
-        """A redialed session does not give a missing peer a fresh
-        ``connection_timeout``."""
-        client = self._client(connection_timeout=30)
-        client._peer_connected = True
-        client._peer_missing_since = time.monotonic() - 29.95
-        gone = await asyncio.wait_for(client._consume_peer(self._origin(None)), timeout=2)
-        self.assertTrue(gone)
-
-    async def test_a_pump_failure_propagates(self):
-        """The pumps run as a task-manager task, whose wrapper logs and
-        drops an exception; the failure still has to reach the caller."""
-        client = self._client()
-        boom = RuntimeError("decode failed")
-
-        async def forward(_broadcast):
-            await client._on_peer_data()
-            raise boom
-
-        client._forward_peer_tracks = forward  # type: ignore[method-assign]
-        with self.assertRaises(RuntimeError) as raised:
-            await asyncio.wait_for(client._consume_peer(self._origin()), timeout=2)
-        self.assertIs(raised.exception, boom)
-
-    async def test_cancelling_a_watched_subscription_leaves_no_task_behind(self):
-        client = self._client()
-        client._peer_connected = True
-        self._tracks(client, ["silent"])
-        with patch.object(moq_transport, "_PEER_DATA_GRACE_S", 30):
-            consume = asyncio.create_task(client._consume_peer(self._origin()))
-            for _ in range(200):
-                if client._peer_data_event is not None:
-                    break
-                await asyncio.sleep(0.005)
-            await asyncio.sleep(0.01)
-            consume.cancel()
-            await asyncio.gather(consume, return_exceptions=True)
-
-        await asyncio.sleep(0)
-        self.assertEqual([t.get_name() for t in client._task_manager.current_tasks()], [])
-
-    async def test_serve_mode_takes_the_tracks_ending_at_face_value(self):
-        client = self._client(serve=True)
-        calls = self._tracks(client, ["data", "data"])
-        gone = await asyncio.wait_for(client._consume_peer(self._origin()), timeout=2)
-        self.assertEqual(calls, ["data"])
-        self.assertTrue(gone)
-
-
-class TestPeerGoodbye(unittest.IsolatedAsyncioTestCase):
-    """The peer's session-ending marker is read off its transcript stream and
-    never reaches the pipeline."""
-
-    async def test_marker_sets_goodbye_and_is_not_forwarded(self):
-        client, _stream = _client_with_fake_moq()
-        peer_broadcast = MagicMock()
-        peer_broadcast.subscribe_json_stream = AsyncMock(
-            return_value=_FakeJsonStream(
-                [
-                    {"label": "rtvi-ai", "type": "client-ready", "seq": 0, "epoch": "e"},
-                    {"label": "moq-transport", "type": "session-ending", "seq": 1, "epoch": "e"},
-                ]
-            )
-        )
-
-        await client._forward_peer_transcript(peer_broadcast)
-
-        client._callbacks.on_message_received.assert_awaited_once_with(
-            {"label": "rtvi-ai", "type": "client-ready"}
-        )
-        self.assertTrue(client._peer_goodbye)
-
-    async def test_tracks_ending_without_the_marker_leave_goodbye_unset(self):
-        client, _stream = _client_with_fake_moq()
-        peer_broadcast = MagicMock()
-        peer_broadcast.subscribe_json_stream = AsyncMock(
-            return_value=_FakeJsonStream([{"label": "rtvi-ai", "type": "client-ready"}])
-        )
-
-        await client._forward_peer_transcript(peer_broadcast)
-
-        self.assertFalse(client._peer_goodbye)
-
-
-class _FakeCatalogs:
-    """Stands in for a catalog subscription: yields scripted catalogs, then ends."""
-
-    def __init__(self, catalogs):
-        self._catalogs = list(catalogs)
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if not self._catalogs:
-            raise StopAsyncIteration
-        return self._catalogs.pop(0)
-
-    def cancel(self):
-        pass
-
-
-def _opus_catalog():
-    audio = MagicMock(codec="opus", channel_count=1, sample_rate=48000)
-    return MagicMock(audio={"mic": audio}, video={})
-
-
-class TestSubscribeRefusedAsPeerGone(unittest.IsolatedAsyncioTestCase):
-    """A relay that still announces a path whose route died refuses the
-    subscription itself. That is the peer's tracks ending, which the session
-    loop answers with a retry and then a redial, not a transport failure."""
-
-    DROPPED = moq.Error.Protocol(
-        moq.ProtocolError(
-            scope=moq.ErrorScope.STREAM,
-            code=13,
-            kind=moq.ProtocolKind.NOT_FOUND,
-            message="dropped",
-        )
+            await call.until_event("on_disconnected", 2)
+
+    logged = [str(c.args[0]) for method in log.method_calls for c in [method] if c.args]
+    assert any("https://relay.example.com/" in line for line in logged)
+    assert not any("tok.en" in line for line in logged)
+
+
+@pytest.mark.asyncio
+async def test_the_url_is_dialed_unchanged_on_every_attempt(fake):
+    call = dialing(
+        fake,
+        ConnectionError("refused"),
+        ConnectionError("refused"),
+        fake.session(peers=[leaving(fake)]),
     )
 
-    async def test_a_refused_catalog_subscribe_ends_the_audio_pump(self):
-        client, _stream = _client_with_fake_moq()
-        peer_broadcast = MagicMock()
-        peer_broadcast.subscribe_catalog = AsyncMock(side_effect=self.DROPPED)
-        await client._forward_peer_audio(peer_broadcast)
-        peer_broadcast.decode_audio.assert_not_called()
+    async with call.running():
+        await call.until_event("on_client_disconnected")
 
-    async def test_a_refused_audio_subscribe_ends_the_audio_pump(self):
-        client, _stream = _client_with_fake_moq()
-        peer_broadcast = MagicMock()
-        peer_broadcast.subscribe_catalog = AsyncMock(return_value=_FakeCatalogs([_opus_catalog()]))
-        peer_broadcast.decode_audio = AsyncMock(side_effect=self.DROPPED)
-        await client._forward_peer_audio(peer_broadcast)
-        peer_broadcast.decode_audio.assert_awaited_once()
+    assert [client.url for client in fake.clients] == [URL] * 3
 
-    async def test_a_refused_transcript_subscribe_ends_the_transcript_pump(self):
-        client, _stream = _client_with_fake_moq()
-        peer_broadcast = MagicMock()
-        peer_broadcast.subscribe_json_stream = AsyncMock(side_effect=self.DROPPED)
-        await client._forward_peer_transcript(peer_broadcast)
-        client._callbacks.on_message_received.assert_not_awaited()
 
-    async def test_any_other_subscribe_error_still_propagates(self):
-        client, _stream = _client_with_fake_moq()
-        peer_broadcast = MagicMock()
-        boom = moq.Error.Protocol(
-            moq.ProtocolError(
-                scope=moq.ErrorScope.STREAM, code=50, kind=moq.ProtocolKind.UNKNOWN, message="boom"
-            )
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redial", ["refused", "closes at once"])
+async def test_the_window_bounds_the_redials(fake, redial):
+    """``connection_timeout`` counts from the loss, and a relay that accepts
+    every dial and closes the session at once doesn't restart it. When it
+    runs out, the peer is reported gone and the transport unusable."""
+    first = fake.session(peers=[joining(fake)])
+    call = dialing(fake, first, connection_timeout=5)
+    if redial == "refused":
+        fake.on_dial = lambda: ConnectionError("refused")
+    else:
+        fake.on_dial = lambda: fake.session(closed=True)
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        dropped = fake.clock.now
+        first.drop()
+        await call.until_event("on_error")
+
+    assert 2 < len(fake.dials) < 20
+    (frame,) = call.errors()
+    assert isinstance(frame.exception, ConnectionError)
+    if redial == "refused":
+        assert isinstance(frame.exception.__cause__, ConnectionError)
+    assert frame.category is ErrorCategory.CONNECTIVITY
+    assert not frame.processor.is_usable
+    assert call.time_of("on_error") == pytest.approx(dropped + 5)
+    assert call.count("on_client_disconnected") == 1
+    if redial == "refused":
+        assert call.count("on_disconnected") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_redial_that_succeeds_does_not_restart_the_count(fake):
+    """Only the peer coming back stops it, so a relay that is back while the
+    peer isn't waits out what was left of it."""
+    first = fake.session(peers=[joining(fake)])
+    refused = [ConnectionError("refused")] * 3
+    call = dialing(fake, first, *refused, fake.session(), connection_timeout=30)
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        dropped = fake.clock.now
+        first.drop()
+        await call.until_event("on_client_disconnected")
+
+    assert len(fake.dials) == 5
+    assert call.time_of("on_client_disconnected") == pytest.approx(dropped + 30, abs=1)
+    assert not errors_of(call)
+
+
+@pytest.mark.asyncio
+async def test_the_peer_coming_back_stops_the_count(fake):
+    """Data from the peer ends the outage: the backoff starts over, and the
+    next outage gets a full ``connection_timeout``."""
+    first = fake.session(peers=[joining(fake)])
+    third = fake.session(peers=[fake.peer(records=[record("client-ready", 0)])])
+    call = dialing(fake, first, ConnectionError("refused"), third, connection_timeout=10)
+    fake.on_dial = lambda: ConnectionError("refused")
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        first.drop()
+        await call.until(lambda: len(fake.dials) == 3, "the peer back")
+        await fake.clock.run_for(20)
+        dropped = fake.clock.now
+        third.drop()
+        await call.until_event("on_error")
+
+    assert fake.dials[3] == pytest.approx(dropped + 0.5)
+    assert call.time_of("on_error") == pytest.approx(dropped + 10)
+
+
+@pytest.mark.asyncio
+async def test_a_redial_presents_a_fresh_publisher_and_replays_the_log(fake):
+    """A relay holding a dead route for the old publisher never serves a
+    re-announce under it, so every redial publishes from a new origin, with
+    the transcript replayed and the audio track reopened."""
+    first = fake.session(peers=[joining(fake)])
+    call = dialing(fake, first, fake.session(peers=[leaving(fake)]))
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        await call.send(
+            OutputTransportMessageUrgentFrame(message={"type": "a"}),
+            OutputTransportMessageUrgentFrame(message={"type": "b"}),
         )
-        peer_broadcast.subscribe_catalog = AsyncMock(side_effect=boom)
-        with self.assertRaises(moq.Error.Protocol):
-            await client._forward_peer_audio(peer_broadcast)
+        first.drop()
+        await call.until_event("on_disconnected", 2)
 
-    async def test_the_session_is_dropped_for_a_fresh_one_rather_than_failed(self):
-        """Through the real pumps, for a peer seen before: both subscriptions
-        refused, so nothing is served and the session is dropped for a
-        redial rather than the transport failing."""
-        client, _stream = _client_with_fake_moq()
-        client._task_manager = TaskManager()
-        client._peer_connected = True
-        peer_broadcast = MagicMock()
-        peer_broadcast.subscribe_catalog = AsyncMock(side_effect=self.DROPPED)
-        peer_broadcast.subscribe_json_stream = AsyncMock(side_effect=self.DROPPED)
-        origin = MagicMock(name="subscribe_origin")
-        origin.consume.return_value.announced_broadcast.side_effect = lambda _path: _FakeAnnounced(
-            peer_broadcast
+    old_origin, new_origin = (client.kwargs["publish"] for client in fake.clients)
+    assert new_origin is not old_origin
+    (old,) = old_origin.broadcasts
+    (new,) = new_origin.broadcasts
+    assert old.events[-1] == "finish"
+    assert old.transcript.finished and old.audio.finished
+    assert new.path == old.path
+    assert new.events[:3] == ["publish_json_stream", "encode_audio", "announce"]
+    assert new.audio.encoder_input.sample_rate == old.audio.encoder_input.sample_rate
+    assert new.transcript.records[:2] == old.transcript.records[:2]
+    assert [r["seq"] for r in new.transcript.records[:2]] == [0, 1]
+    assert [r["type"] for r in new.transcript.records[:2]] == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_records_published_during_a_replay_keep_their_order(fake):
+    """A long log's replay yields to the event loop; a record published
+    meanwhile lands after the records before it, once."""
+    first = fake.session(peers=[joining(fake)])
+    call = dialing(fake, first, fake.session(peers=[leaving(fake)]))
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        await call.send(
+            *[OutputTransportMessageUrgentFrame(message={"type": f"r{i}"}) for i in range(1001)]
         )
-        with patch.object(moq_transport, "_PEER_DATA_GRACE_S", 0.05):
-            gone = await asyncio.wait_for(client._consume_peer(origin), timeout=2)
-        self.assertFalse(gone)
-        peer_broadcast.subscribe_json_stream.assert_awaited_once()
-        client._callbacks.on_error.assert_not_awaited()
+        gate = fake.clock.hold(0)
+        first.drop()
+        await call.until(lambda: gate.held, "the replay to yield")
+        await call.send(OutputTransportMessageUrgentFrame(message={"type": "late"}))
+        gate.release()
+        await call.until_event("on_disconnected", 2)
+
+    records = fake.clients[1].kwargs["publish"].broadcasts[0].transcript.records
+    *published, marker = records
+    assert [r["seq"] for r in records] == list(range(len(records)))
+    assert [r["type"] for r in published] == [f"r{i}" for i in range(1001)] + ["late"]
+    assert (marker["label"], marker["type"]) == ("moq-transport", "session-ending")
 
 
-class _FakeTrackEndingWith:
-    """Stands in for a track consumer: yields scripted items, then raises ``error``."""
+@pytest.mark.asyncio
+async def test_a_peer_that_leaves_ends_the_loop_without_redialing(fake):
+    call = dialing(fake, fake.session(peers=[leaving(fake)]))
 
-    def __init__(self, items, error):
-        self._items = list(items)
-        self._error = error
+    async with call.running():
+        await call.until_event("on_disconnected")
+        await fake.clock.run_for(10)
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if not self._items:
-            raise self._error
-        return self._items.pop(0)
-
-    def cancel(self):
-        pass
-
-
-class TestTrackCancelledAsPeerGone(unittest.IsolatedAsyncioTestCase):
-    """A relay cancels a live subscription when the session publishing the
-    broadcast ends, including when a reconnecting peer replaces its broadcast
-    with a fresh one. That is the peer's tracks ending: the session loop
-    subscribes again rather than failing the transport."""
-
-    async def test_cancelled_audio_ends_the_audio_pump(self):
-        client, _stream = _client_with_fake_moq()
-        peer_broadcast = MagicMock()
-        peer_broadcast.subscribe_catalog = AsyncMock(return_value=_FakeCatalogs([_opus_catalog()]))
-        peer_broadcast.decode_audio = AsyncMock(
-            return_value=_FakeTrackEndingWith(
-                [MagicMock(data=b"\x00\x01" * 160)], moq.Error.Audio("moq: cancelled")
-            )
-        )
-        await client._forward_peer_audio(peer_broadcast)
-        client._callbacks.on_audio_received.assert_awaited_once()
-
-    async def test_the_peer_is_followed_to_its_fresh_broadcast(self):
-        """Through the real pumps: the first broadcast's audio and transcript
-        are cancelled mid-call, and the transport subscribes to the peer's
-        fresh broadcast and carries on until the peer says goodbye."""
-        client, _stream = _client_with_fake_moq()
-        client._task_manager = TaskManager()
-        client._peer_connected = True
-        first = MagicMock(name="first_broadcast")
-        first.subscribe_catalog = AsyncMock(return_value=_FakeCatalogs([_opus_catalog()]))
-        first.decode_audio = AsyncMock(
-            return_value=_FakeTrackEndingWith(
-                [MagicMock(data=b"\x00\x01" * 160)], moq.Error.Audio("moq: cancelled")
-            )
-        )
-        first.subscribe_json_stream = AsyncMock(
-            return_value=_FakeTrackEndingWith(
-                [{"label": "rtvi-ai", "type": "client-ready", "seq": 0, "epoch": "e1"}],
-                _RELAY_CANCEL,
-            )
-        )
-        fresh = MagicMock(name="fresh_broadcast")
-        fresh.subscribe_catalog = AsyncMock(return_value=_FakeCatalogs([]))
-        fresh.subscribe_json_stream = AsyncMock(
-            return_value=_FakeJsonStream(
-                [
-                    {"label": "rtvi-ai", "type": "client-message", "seq": 0, "epoch": "e2"},
-                    {"label": "moq-transport", "type": "session-ending", "seq": 1, "epoch": "e2"},
-                ]
-            )
-        )
-        broadcasts = iter([first, fresh])
-        origin = MagicMock(name="subscribe_origin")
-        origin.consume.return_value.announced_broadcast.side_effect = lambda _path: _FakeAnnounced(
-            next(broadcasts)
-        )
-        gone = await asyncio.wait_for(client._consume_peer(origin), timeout=2)
-        self.assertTrue(gone)
-        self.assertTrue(client._peer_goodbye)
-        fresh.subscribe_json_stream.assert_awaited_once()
-        client._callbacks.on_audio_received.assert_awaited_once()
-        self.assertEqual(client._callbacks.on_message_received.await_count, 2)
-        client._callbacks.on_error.assert_not_awaited()
-
-
-class TestIsUnauthorized(unittest.TestCase):
-    """A refused token shows up either as an HTTP status on the dial or as
-    the session closing with moq-net's ``Unauthorized`` code."""
-
-    def test_http_refusals_count(self):
-        self.assertTrue(moq_transport._is_unauthorized(moq.Error.Unauthorized()))
-        self.assertTrue(moq_transport._is_unauthorized(moq.Error.Forbidden()))
-
-    def test_unauthorized_session_close_counts(self):
-        self.assertTrue(moq_transport._is_unauthorized(moq.Error.Protocol(_UNAUTHORIZED_CLOSE)))
-
-    def test_other_closes_do_not(self):
-        for kind, code, message in (
-            (moq.ProtocolKind.PROTOCOL_VIOLATION, 3, "transport"),
-            (moq.ProtocolKind.CANCEL, 0, "remote err"),
-            (moq.ProtocolKind.SESSION_CLOSED, 9, "closed"),
-        ):
-            with self.subTest(kind=kind):
-                details = moq.ProtocolError(
-                    scope=moq.ErrorScope.SESSION, code=code, kind=kind, message=message
-                )
-                self.assertFalse(moq_transport._is_unauthorized(moq.Error.Protocol(details)))
-
-    def test_a_0_14_relay_refusal_counts(self):
-        """A 0.14 relay closes a refused session with the old registry's
-        Unauthorized code, which 0.15's session table decodes as
-        ``KEY_VALUE_FORMATTING``."""
-        details = moq.ProtocolError(
-            scope=moq.ErrorScope.SESSION,
-            code=6,
-            kind=moq.ProtocolKind.KEY_VALUE_FORMATTING,
-            message="key-value formatting error",
-        )
-        self.assertTrue(moq_transport._is_unauthorized(moq.Error.Protocol(details)))
-
-    def test_a_stream_scope_code_6_does_not(self):
-        """Only the session-scope decode (KEY_VALUE_FORMATTING) marks a
-        refusal; stream code 6 is unregistered in 0.15's table."""
-        details = moq.ProtocolError(
-            scope=moq.ErrorScope.STREAM, code=6, kind=moq.ProtocolKind.UNKNOWN, message="reset"
-        )
-        self.assertFalse(moq_transport._is_unauthorized(moq.Error.Protocol(details)))
-
-    def test_non_moq_errors_do_not(self):
-        self.assertFalse(moq_transport._is_unauthorized(ConnectionError("unauthorized")))
+    assert len(fake.dials) == 1
+    assert call.count("on_connected") == call.count("on_client_disconnected") == 1
+    assert not errors_of(call)
 
 
 # ----------------------------------------------------------------------
-# Errors reach the pipeline
+# Sessions: the peer's tracks
 # ----------------------------------------------------------------------
 
 
-class TestErrorsReachThePipeline(unittest.IsolatedAsyncioTestCase):
-    """A transport error fires ``on_error`` and pushes an ``ErrorFrame`` from
-    the input transport, with the category and permanence the session loop
-    worked out."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("comes_back", [True, False])
+async def test_peer_tracks_ending_twice_without_goodbye_drop_the_session(fake, comes_back):
+    """A failing relay between the peers ends the peer's tracks the way a
+    hangup does. Without the marker the transport subscribes once more on the
+    session, then redials; the peer either reappears or is reported gone."""
+    first, retry = (fake.peer(records=[record("client-ready", 0)], end=DONE) for _ in range(2))
+    second = fake.session(peers=[leaving(fake)] if comes_back else [])
+    call = dialing(fake, fake.session(peers=[first, retry]), second, connection_timeout=10)
 
-    def _transport(self) -> MOQTransport:
-        with patch("pipecat.transports.moq.transport.moq") as moq_mock:
-            moq_mock.BroadcastProducer.return_value = MagicMock()
-            transport = MOQTransport(
-                params=MOQParams(audio_in_enabled=True), host="localhost", port=4080
-            )
-        transport.input()
-        transport._input.push_error = AsyncMock()  # type: ignore[method-assign]
-        return transport
+    async with call.running():
+        await call.until_event("on_client_disconnected")
+        await call.until_event("on_disconnected", 2)
 
-    async def test_error_is_pushed_from_the_input_transport(self):
-        transport = self._transport()
-        seen = []
-        fired = asyncio.Event()
-
-        @transport.event_handler("on_error")
-        async def on_error(_transport, message, exception):
-            seen.append((message, exception))
-            fired.set()
-
-        exc = moq.Error.Unauthorized()
-        await transport._on_error("401", exc, ErrorCategory.AUTHENTICATION, False)
-
-        # Event handlers run in a background task.
-        await asyncio.wait_for(fired.wait(), timeout=1)
-        self.assertEqual(seen, [("401", exc)])
-        transport._input.push_error.assert_awaited_once_with(
-            "401", exc, category=ErrorCategory.AUTHENTICATION, force_treat_as_permanent=False
-        )
-
-    async def test_permanence_is_forwarded(self):
-        transport = self._transport()
-        exc = ConnectionError("gave up")
-        await transport._on_error("gave up", exc, ErrorCategory.CONNECTIVITY, True)
-        transport._input.push_error.assert_awaited_once_with(
-            "gave up", exc, category=ErrorCategory.CONNECTIVITY, force_treat_as_permanent=True
-        )
+    assert retry.subscriptions
+    assert len(fake.dials) == 2
+    assert call.count("on_connected") == 2
+    assert call.count("on_client_connected") == call.count("on_client_disconnected") == 1
+    assert not errors_of(call)
 
 
-if __name__ == "__main__":
-    unittest.main()
+@pytest.mark.asyncio
+async def test_a_peer_that_redialed_carries_on_after_one_more_subscription(fake):
+    """The peer's tracks end once (its own redial), then it says goodbye."""
+    first = fake.peer(records=[record("client-ready", 0)], end=DONE)
+    retry = fake.peer(records=[record("client-ready", 0), record("b", 1), goodbye(2)], end=DONE)
+    call = dialing(fake, fake.session(peers=[first, retry]))
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert len(fake.dials) == 1
+    assert call.count("on_client_disconnected") == 1
+    assert call.messages() == [record("client-ready"), record("b")]
+
+
+@pytest.mark.asyncio
+async def test_goodbye_ends_without_another_subscription(fake):
+    """The marker is read off the transcript and never reaches the pipeline."""
+    after = fake.peer()
+    call = dialing(fake, fake.session(peers=[leaving(fake), after]))
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert after.subscriptions == []
+    assert call.messages() == [record("client-ready")]
+
+
+@pytest.mark.asyncio
+async def test_a_peer_that_does_not_reappear_is_gone_without_a_redial(fake):
+    """After a hangup without the marker the broadcast never comes back;
+    waiting ``connection_timeout`` on the session settles it."""
+    peer = fake.peer(records=[record("client-ready", 0)], end=DONE)
+    call = dialing(fake, fake.session(peers=[peer]), connection_timeout=10)
+
+    async with call.running():
+        await call.until_event("on_client_disconnected")
+        left = call.time_of("on_client_connected")
+
+    assert len(fake.dials) == 1
+    # The session gets its close grace once the peer is given up on.
+    assert call.time_of("on_client_disconnected") == pytest.approx(left + 10 + 0.5)
+
+
+@pytest.mark.asyncio
+async def test_a_silent_subscription_is_given_up_on(fake):
+    """A relay keeps announcing a path whose route died and serves nothing on
+    it. A subscription that delivers nothing within 5 s is cancelled and the
+    session dropped for a fresh one."""
+    first = fake.peer(records=[record("client-ready", 0)], end=DONE)
+    quiet = silent(fake)
+    call = dialing(fake, fake.session(peers=[first, quiet]), fake.session(peers=[leaving(fake)]))
+
+    async with call.running():
+        await call.until_event("on_disconnected", 2)
+
+    assert quiet.cancelled
+    # The watchdog, the session's close grace, then the first backoff.
+    assert fake.dials[1] - fake.dials[0] == pytest.approx(5 + 0.5 + 0.5)
+    assert not errors_of(call)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_dials", [0, 2])
+async def test_the_subscription_a_peer_joins_on_has_no_watchdog(fake, failed_dials):
+    """A client may hold its first message until it is ready to hear the bot,
+    even when dials failed before it ever joined."""
+    quiet = silent(fake)
+    call = dialing(fake, *[ConnectionError("refused")] * failed_dials, fake.session(peers=[quiet]))
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        await fake.clock.run_for(30)
+        assert not quiet.cancelled
+
+    assert len(fake.dials) == failed_dials + 1
+
+
+@pytest.mark.asyncio
+async def test_a_redialed_session_watches_a_peer_seen_before(fake):
+    first = fake.session(peers=[joining(fake)])
+    quiet = silent(fake)
+    call = dialing(fake, first, fake.session(peers=[quiet]), fake.session(peers=[leaving(fake)]))
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        first.drop()
+        await call.until_event("on_disconnected", 3)
+
+    assert quiet.cancelled
+    assert len(fake.dials) == 3
+
+
+@pytest.mark.asyncio
+async def test_an_announcement_alone_does_not_end_an_outage(fake):
+    """A relay keeps announcing a path whose route died, so only the peer's
+    data ends the outage; sessions that announce a silent peer keep the
+    window running."""
+    first = fake.session(peers=[joining(fake)])
+    call = dialing(fake, first, connection_timeout=10)
+    fake.on_dial = lambda: fake.session(peers=[silent(fake)])
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        dropped = fake.clock.now
+        first.drop()
+        await call.until_event("on_error")
+
+    (frame,) = call.errors()
+    assert frame.category is ErrorCategory.CONNECTIVITY
+    assert dropped + 10 <= call.time_of("on_error") < dropped + 20
+
+
+@pytest.mark.asyncio
+async def test_a_join_stops_the_count_from_failed_dials(fake):
+    """Dials that failed before the peer joined started the count; the join
+    stops it, so a later outage gets a full window."""
+    quiet = silent(fake)
+    third = fake.session(peers=[quiet])
+    refused = ConnectionError("refused")
+    call = dialing(fake, refused, refused, third, connection_timeout=10)
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        fake.on_dial = lambda: ConnectionError("refused")
+        await fake.clock.run_for(20)
+        dropped = fake.clock.now
+        third.drop()
+        await call.until_event("on_error")
+
+    assert len(fake.dials) > 3
+    assert call.time_of("on_error") == pytest.approx(dropped + 10)
+
+
+@pytest.mark.asyncio
+async def test_a_pump_fault_on_a_live_session_ends_the_transport(fake):
+    """A fault that isn't a subscribe stream error (a decode fault, say)
+    would be met again on every dial, so it's reported, once the session has
+    had half a second to report closing instead."""
+    boom = RuntimeError("decode failed")
+    peer = fake.peer(records=[record("client-ready", 0), boom], end=DONE)
+    call = dialing(fake, fake.session(peers=[peer]))
+
+    async with call.running():
+        await call.until_event("on_error")
+        await fake.clock.run_for(10)
+
+    assert len(fake.dials) == 1
+    assert errors_of(call) == [boom]
+    assert call.count("on_client_disconnected") == 1
+    assert call.time_of("on_error") - call.time_of("on_client_connected") == pytest.approx(0.5)
+    (frame,) = call.errors()
+    assert frame.processor.is_usable
+
+
+@pytest.mark.asyncio
+async def test_a_consumer_failure_as_the_session_closes_is_redialed(fake):
+    """A dropped connection fails the subscriptions a beat before the session
+    reports closed; that is an outage, not a consumer failure."""
+    peer = joining(fake)
+    first = fake.session(peers=[peer])
+    call = dialing(fake, first, fake.session(peers=[leaving(fake)]))
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        peer.leave(RuntimeError("connection lost"))
+        first.drop()
+        await call.until_event("on_disconnected", 2)
+
+    assert len(fake.dials) == 2
+    assert not errors_of(call)
+
+
+@pytest.mark.asyncio
+async def test_a_subscribe_failure_on_a_live_session_is_redialed(fake):
+    """A peer that dropped uncleanly leaves a group range the relay can't
+    serve: the subscription errors while the session is fine. Only a fresh
+    session clears it, and the peer carries on there."""
+    failing = fake.peer(records=[record("client-ready", 0)], end=DONE, audio_end=INTERNAL_ERROR)
+    call = dialing(fake, fake.session(peers=[failing]), fake.session(peers=[leaving(fake)]))
+
+    async with call.running():
+        await call.until_event("on_disconnected", 2)
+
+    assert len(fake.dials) == 2
+    assert call.count("on_connected") == 2
+    assert call.count("on_client_connected") == call.count("on_client_disconnected") == 1
+    assert not errors_of(call)
+
+
+@pytest.mark.asyncio
+async def test_a_subscribe_failure_that_never_clears_ends_the_window(fake):
+    call = dialing(fake, connection_timeout=5)
+    fake.on_dial = lambda: fake.session(peers=[fake.peer(end=DONE, audio_end=INTERNAL_ERROR)])
+
+    async with call.running():
+        await call.until_event("on_error")
+
+    assert len(fake.dials) > 1
+    (frame,) = call.errors()
+    assert isinstance(frame.exception, ConnectionError)
+    assert frame.exception.__cause__ is INTERNAL_ERROR
+    assert frame.category is ErrorCategory.CONNECTIVITY
+    assert not frame.processor.is_usable
+    assert call.count("on_client_disconnected") == 1
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_watched_subscription_leaves_no_task_behind(fake):
+    """The session closing mid-watch cancels the peer's pumps and the watchdog."""
+    first = fake.session(peers=[joining(fake)])
+    second = fake.session(peers=[silent(fake)])
+    call = dialing(fake, first, second)
+
+    def peer_tasks() -> list[str]:
+        names = [task.get_name() for task in call.task_manager.current_tasks()]
+        return [name for name in names if "moq_peer" in name]
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        first.drop()
+        await call.until(lambda: len(fake.dials) == 2 and len(peer_tasks()) == 2, "the watch")
+        second.drop()
+        await call.until(lambda: len(fake.dials) == 3, "the third dial")
+        assert peer_tasks() == []
+
+
+@pytest.mark.asyncio
+async def test_serve_mode_takes_the_tracks_ending_at_face_value(fake):
+    after = fake.peer()
+    call = served(fake, fake.peer(records=[record("client-ready", 0)], end=DONE), after)
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert call.count("on_client_disconnected") == 1
+    assert after.subscriptions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refused, delivered",
+    [
+        ({"catalog_error": NOT_FOUND}, ["messages"]),
+        ({"audio_error": NOT_FOUND}, ["messages"]),
+        ({"transcript_error": NOT_FOUND}, ["audio"]),
+    ],
+)
+async def test_a_refused_subscription_ends_that_track_as_the_peer_leaving(fake, refused, delivered):
+    """A relay still announcing a path whose route died refuses the
+    subscription itself. That ends the track, not the transport."""
+    peer = fake.peer(records=[record("client-ready", 0)], audio=[pcm(1, 2)], end=DONE, **refused)
+    call = served(fake, peer)
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert not errors_of(call)
+    assert bool(call.messages()) == ("messages" in delivered)
+    assert bool(call.audio_in()) == ("audio" in delivered)
+    if "audio_error" in refused:
+        assert "mic" in peer.subscriptions
+    if "catalog_error" in refused:
+        assert "mic" not in peer.subscriptions
+
+
+@pytest.mark.asyncio
+async def test_any_other_subscribe_error_is_a_failure(fake):
+    boom = protocol_error(STREAM, 50, moq.ProtocolKind.UNKNOWN, "boom")
+    call = served(fake, fake.peer(end=DONE, catalog_error=boom))
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert errors_of(call) == [boom]
+
+
+@pytest.mark.asyncio
+async def test_refused_subscriptions_drop_a_redialed_session_for_a_fresh_one(fake):
+    """For a peer seen before, nothing served means the session is dropped
+    for a redial rather than the transport failing."""
+    first = fake.session(peers=[joining(fake)])
+    refusing = fake.peer(catalog_error=NOT_FOUND, transcript_error=NOT_FOUND)
+    call = dialing(fake, first, fake.session(peers=[refusing]), fake.session(peers=[leaving(fake)]))
+
+    async with call.running():
+        await call.until_event("on_client_connected")
+        first.drop()
+        await call.until_event("on_disconnected", 3)
+
+    assert refusing.subscriptions.count("transcript.json.z") == 1
+    assert len(fake.dials) == 3
+    assert not errors_of(call)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_audio_ends_the_audio_track(fake):
+    """A relay cancels a live subscription when the peer's session ends."""
+    peer = fake.peer(audio=[pcm(1, 2), moq.Error.Audio("moq: cancelled")], end=DONE)
+    call = served(fake, peer)
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert len(call.audio_in()) == 1
+    assert not errors_of(call)
+
+
+@pytest.mark.asyncio
+async def test_the_peer_is_followed_to_its_fresh_broadcast(fake):
+    """A reconnecting peer replaces its broadcast: the first one's tracks are
+    cancelled mid-call, and the transport subscribes to the fresh one and
+    carries on until the peer says goodbye."""
+    first = fake.peer(
+        records=[record("client-ready", 0, "e1")],
+        audio=[pcm(1, 2)],
+        audio_end=moq.Error.Audio("moq: cancelled"),
+        transcript_end=RELAY_CANCEL,
+    )
+    fresh = fake.peer(
+        catalogs=[], records=[record("client-message", 0, "e2"), goodbye(1, "e2")], end=DONE
+    )
+    call = dialing(fake, fake.session(peers=[first, fresh]))
+
+    async with call.running():
+        await call.until_event("on_disconnected")
+
+    assert fresh.subscriptions.count("transcript.json.z") == 1
+    assert len(call.audio_in()) == 1
+    assert call.messages() == [record("client-ready"), record("client-message")]
+    assert call.count("on_client_disconnected") == 1
+    assert len(fake.dials) == 1
+    assert not errors_of(call)

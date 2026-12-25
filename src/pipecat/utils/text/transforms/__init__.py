@@ -23,21 +23,27 @@ Or use :class:`VoiceFormatter` for a single configurable bundle::
     )
 """
 
+from pipecat.utils.text.transforms.abbreviations import expand_abbreviations
 from pipecat.utils.text.transforms.acronyms import normalize_acronyms
 from pipecat.utils.text.transforms.currency import expand_currency
 from pipecat.utils.text.transforms.dates import normalize_dates
 from pipecat.utils.text.transforms.email import email_to_speech
 from pipecat.utils.text.transforms.numbers import expand_numbers
+from pipecat.utils.text.transforms.ordinals import expand_ordinals
 from pipecat.utils.text.transforms.percentages import expand_percentages
 from pipecat.utils.text.transforms.phone import expand_phone_numbers
 from pipecat.utils.text.transforms.replacements import replace_text
 from pipecat.utils.text.transforms.strip_markdown import StripMarkdown, strip_markdown
 from pipecat.utils.text.transforms.text_transform import TextTransform
+from pipecat.utils.text.transforms.times import normalize_times
 from pipecat.utils.text.transforms.units import expand_units
 from pipecat.utils.text.transforms.voice_formatter import VoiceFormatter
 
 __all__ = [
     "TextTransform",
+    "expand_abbreviations",
+    "expand_ordinals",
+    "normalize_times",
     "normalize_acronyms",
     "expand_currency",
     "normalize_dates",

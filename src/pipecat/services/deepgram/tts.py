@@ -19,6 +19,7 @@ import aiohttp
 from loguru import logger
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
@@ -32,6 +33,8 @@ from pipecat.services.tts_service import TTSService, WebsocketTTSService
 from pipecat.utils.text.phonemes import ipa_phones, normalize_ipa, stress_before_vowels
 from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import NOT_GIVEN, NotGiven
+
+USER_AGENT = f"pipecat/{pipecat_version()}"
 
 
 @dataclass
@@ -210,8 +213,8 @@ class DeepgramTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Disconnect from Deepgram WebSocket and clean up tasks."""
@@ -267,7 +270,9 @@ class DeepgramTTSService(WebsocketTTSService):
 
             headers = {"Authorization": f"Token {self._api_key}"}
 
-            websocket = await self._websocket_connect(url, additional_headers=headers)
+            websocket = await self._websocket_connect(
+                url, additional_headers=headers, user_agent_header=USER_AGENT
+            )
             self._websocket = websocket
 
             # `response` is populated after the handshake completes (which it
@@ -385,15 +390,12 @@ class DeepgramTTSService(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech, plus start/stop frames.
         """
         try:
-            # Reconnect if the websocket is closed
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             # Send text message to Deepgram
             # Note: We don't send Flush here - that should only be sent when the
             # LLM finishes a complete response via flush_audio()
             speak_msg = {"type": "Speak", "text": text}
             await self._get_websocket().send(json.dumps(speak_msg))
+            await self.start_tts_usage_metrics(text)
 
             # The audio frames will be handled in _receive_messages
             yield None
@@ -517,7 +519,11 @@ class DeepgramHttpTTSService(TTSService):
         # Build URL with parameters
         url = f"{self._base_url}/v1/speak"
 
-        headers = {"Authorization": f"Token {self._api_key}", "Content-Type": "application/json"}
+        headers = {
+            "Authorization": f"Token {self._api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        }
 
         params = {
             "model": self._settings.voice,

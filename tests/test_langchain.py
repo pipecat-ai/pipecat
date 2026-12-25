@@ -19,6 +19,7 @@ from pipecat.frames.frames import (
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    SpeechControlParamsFrame,
     TextFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
@@ -93,6 +94,7 @@ class TestLangchain(unittest.IsolatedAsyncioTestCase):
             SleepFrame(sleep=1.0),
         ]
         expected_down_frames = [
+            SpeechControlParamsFrame,
             VADUserStartedSpeakingFrame,
             UserStartedSpeakingFrame,
             InterruptionFrame,

@@ -18,6 +18,8 @@ from pipecat.classifiers.typesafe.jev.classifier import JevClassifier
 from pipecat.classifiers.typesafe.jev.client import DEFAULT_MODEL, JevClient
 from pipecat.evals.judge import EvalJudge
 
+_ASYNC_CLIENT = httpx.AsyncClient
+
 
 class _FakeApi:
     """Stands in for Jev's API behind an httpx mock transport: records each request and answers it.
@@ -30,6 +32,8 @@ class _FakeApi:
     def __init__(self, responses: list | Callable[[dict], tuple[int, dict]]):
         self._responses = responses if callable(responses) else list(responses)
         self.requests: list[dict] = []
+        # The HTTP connections clients opened to the API.
+        self.connections: list[httpx.AsyncClient] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -50,9 +54,13 @@ class _FakeApi:
         return [r for r in self.requests if r["method"] == "POST"]
 
     def client(self, **kwargs) -> JevClient:
-        client = JevClient(**{"api_key": "k", **kwargs})
-        client._http._transport = httpx.MockTransport(self.handle)
-        return client
+        with patch.object(httpx, "AsyncClient", self._connection):
+            return JevClient(**{"api_key": "k", **kwargs})
+
+    def _connection(self, **kwargs) -> httpx.AsyncClient:
+        connection = _ASYNC_CLIENT(transport=httpx.MockTransport(self.handle), **kwargs)
+        self.connections.append(connection)
+        return connection
 
     def classifier(self) -> JevClassifier:
         return JevClassifier(client=self.client())
@@ -63,7 +71,7 @@ class _FakeLLMService:
         self._responses = list(responses)
         self.calls = 0
 
-    async def run_inference(self, context, max_tokens=None, system_instruction=None):
+    async def run_inference(self, context, **kwargs):
         self.calls += 1
         return self._responses.pop(0)
 
@@ -217,32 +225,51 @@ class TestJevConnection(unittest.IsolatedAsyncioTestCase):
         api = _FakeApi([])
         judge = _config_judge(api, {"factory": _FACTORY, "explainer": False})
         await judge.close()
-        self.assertTrue(judge.classifier.client._http.is_closed)
+        self.assertTrue(api.connections[0].is_closed)
 
     async def test_close_leaves_a_connection_the_judge_was_given_open(self):
         api = _FakeApi([])
         classifier = api.classifier()
         await EvalJudge(classifier=classifier).close()
-        self.assertFalse(classifier.client._http.is_closed)
+        self.assertFalse(api.connections[0].is_closed)
+        await classifier.client.close()
 
 
 class TestJevConfig(unittest.IsolatedAsyncioTestCase):
+    async def _evaluate(self, api: _FakeApi, config: dict, explaining=None):
+        """Judge one reply with the judge ``config`` builds, its explainer ``explaining``."""
+        with patch(
+            "pipecat.evals.judge.llm_service_from_config", return_value=explaining
+        ) as build_llm:
+            judge = _config_judge(api, config)
+        judge.add_assistant_message("It rains.")
+        verdict = await judge.evaluate("mentions weather")
+        await judge.close()
+        return judge, verdict, build_llm
+
     async def test_service_typesafe_judges_with_jev_and_explains_with_an_llm(self):
-        judge = _config_judge(_FakeApi([]), {"factory": _FACTORY, "model": "jev-9"})
+        api = _FakeApi([_ok({"verdict": _choice("no")})])
+        explaining = _FakeLLMService(['{"reason": "never mentions rain"}'])
+        judge, verdict, build_llm = await self._evaluate(
+            api, {"factory": _FACTORY, "model": "jev-9"}, explaining
+        )
         self.assertIsInstance(judge.classifier, JevClassifier)
         self.assertEqual(judge.classifier.model, "jev-9")
-        self.assertIsNotNone(judge._explainer)
-        await judge.close()
+        build_llm.assert_called_once_with(None, where="judge.eval.explainer")
+        self.assertEqual(verdict.reason, "never mentions rain")
+        self.assertEqual(explaining.calls, 1)
 
     async def test_explainer_false_builds_no_explainer(self):
-        judge = _config_judge(_FakeApi([]), {"factory": _FACTORY, "explainer": False})
-        self.assertIsNone(judge._explainer)
-        await judge.close()
+        api = _FakeApi([_ok({"verdict": _choice("no")})])
+        _, verdict, build_llm = await self._evaluate(api, {"factory": _FACTORY, "explainer": False})
+        build_llm.assert_not_called()
+        self.assertTrue(verdict.reason.startswith("P(yes)="), verdict.reason)
 
     async def test_allow_continue_is_read_from_the_config(self):
-        judge = _config_judge(_FakeApi([]), {"factory": _FACTORY, "allow_continue": False})
-        self.assertNotIn("continue", judge._reply_outcomes)
-        await judge.close()
+        api = _FakeApi([_ok({"verdict": _choice("yes")})])
+        await self._evaluate(api, {"factory": _FACTORY, "allow_continue": False})
+        question = api.posts[0]["body"]["questions"]["verdict"]
+        self.assertEqual(set(question["criteria"]), {"yes", "no"})
 
     def test_a_missing_api_key_is_an_error(self):
         with patch.dict(os.environ, {}, clear=True):
