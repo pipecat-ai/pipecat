@@ -1031,3 +1031,22 @@ async def test_update_unrelated_field_leaves_model_untouched(clients):
 
     assert service.settings.model == "linden-1"
     assert service.settings.domain == "finance"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, wire_language, frame_language",
+    [("linden-1", "en", Language.EN), ("linden-2", "multi", None)],
+)
+async def test_unset_language(clients, model, wire_language, frame_language):
+    """Without a language, the request and the frames follow what the model accepts."""
+    service = _service(settings=SpeechmaticsSTTService.Settings(language=None, model=model))
+
+    async with started(service) as (_, after):
+        client = clients.last
+        assert client.kwargs["transcription_config"].language == wire_language
+
+        client.emit(segment("Hello there."))
+        [transcription] = await after.wait_for(TranscriptionFrame)
+
+    assert transcription.language == frame_language

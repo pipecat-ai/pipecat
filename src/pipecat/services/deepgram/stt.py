@@ -6,6 +6,7 @@
 
 """Deepgram speech-to-text service implementation."""
 
+import asyncio
 import json
 import urllib.parse
 from collections.abc import AsyncGenerator
@@ -36,6 +37,8 @@ from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 USER_AGENT = f"pipecat/{pipecat_version()}"
+
+CONFIGURE_MODEL_PREFIX = "nova-3"
 
 
 @deprecated(
@@ -466,6 +469,14 @@ class DeepgramSTTService(WebsocketSTTService):
         self._mip_opt_out = mip_opt_out
         self._receive_task = None
 
+        self._is_configure_supported = True
+        self._connected_model: Any = None
+        self._accepted_keyterm: Any = None
+        self._configure_sent_keyterm: Any = None
+        self._is_configure_in_flight = False
+        self._has_pending_configure = False
+        self._keyterm_reconnect_task: asyncio.Task | None = None
+
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
 
@@ -475,7 +486,6 @@ class DeepgramSTTService(WebsocketSTTService):
         return True
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
-        """Apply a settings delta and reconnect if a connection setting changed."""
         if isinstance(delta, self.Settings):
             delta = delta.copy()
             delta._sync_extra_to_fields()
@@ -489,10 +499,70 @@ class DeepgramSTTService(WebsocketSTTService):
         if isinstance(self._settings, self.Settings):
             self._settings._sync_extra_to_fields()
 
-        if changed.keys() - self.Settings.LOCAL_FIELDS:
+        connection_fields = changed.keys() - self.Settings.LOCAL_FIELDS
+        if connection_fields == {"keyterm"} and self._can_configure_keyterms():
+            await self._send_keyterm_configure()
+        elif connection_fields:
             await self._request_reconnect()
 
         return changed
+
+    def _can_configure_keyterms(self) -> bool:
+        return (
+            self._is_configure_supported
+            and str(self._connected_model).startswith(CONFIGURE_MODEL_PREFIX)
+            and self._websocket is not None
+            and self._websocket.state is State.OPEN
+        )
+
+    async def _send_keyterm_configure(self):
+        if self._is_configure_in_flight:
+            self._has_pending_configure = True
+            return
+        assert self._websocket is not None
+        self._has_pending_configure = False
+        keyterm = self._settings.keyterm
+        self._configure_sent_keyterm = keyterm
+        self._is_configure_in_flight = True
+        keyterms = [] if keyterm is None else _query_values(keyterm)
+        try:
+            await self._websocket.send(json.dumps({"type": "Configure", "keyterms": keyterms}))
+        except Exception as e:
+            logger.warning(f"{self}: Configure send failed: {e}")
+
+    async def _on_configure_success(self):
+        self._accepted_keyterm = self._configure_sent_keyterm
+        await self._finish_configure()
+
+    async def _on_configure_failure(self, message: dict):
+        code = message.get("code", "unknown")
+        description = message.get("description", "no description")
+        await self.push_error(error_msg=f"{self} Configure rejected: [{code}] {description}")
+        if code == "CONFIGURE_KEYTERMS_NOT_SUPPORTED":
+            self._stop_configuring_and_reconnect()
+            return
+        if self._settings.keyterm == self._configure_sent_keyterm:
+            self._settings.keyterm = self._accepted_keyterm
+        await self._finish_configure()
+
+    async def _on_configure_error(self, message: dict):
+        description = message.get("description", "no description")
+        await self.push_error(error_msg=f"{self} Configure answered with Error: {description}")
+        self._stop_configuring_and_reconnect()
+
+    def _stop_configuring_and_reconnect(self):
+        self._is_configure_supported = False
+        self._is_configure_in_flight = False
+        self._has_pending_configure = False
+        if self._keyterm_reconnect_task is None or self._keyterm_reconnect_task.done():
+            self._keyterm_reconnect_task = self.create_task(
+                self._request_reconnect(), name="keyterm_reconnect"
+            )
+
+    async def _finish_configure(self):
+        self._is_configure_in_flight = False
+        if self._has_pending_configure and self._can_configure_keyterms():
+            await self._send_keyterm_configure()
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the service and connect.
@@ -590,6 +660,11 @@ class DeepgramSTTService(WebsocketSTTService):
     async def _disconnect(self):
         """Stop the receive loop, then close the connection."""
         await super()._disconnect()
+        task = self._keyterm_reconnect_task
+        if task and task is not asyncio.current_task():
+            self._keyterm_reconnect_task = None
+            if not task.done():
+                await self.cancel_task(task)
         if self._receive_task:
             await self.cancel_task(self._receive_task)
             self._receive_task = None
@@ -601,11 +676,17 @@ class DeepgramSTTService(WebsocketSTTService):
                 return
             logger.debug(f"{self}: Connecting to Deepgram")
             query = urllib.parse.urlencode(self._query_params())
+            connected_model = self._settings.model
+            connected_keyterm = self._settings.keyterm
             self._websocket = await self._websocket_connect(
                 f"{self._url}?{query}",
                 additional_headers={"Authorization": f"Token {self._api_key}"},
                 user_agent_header=USER_AGENT,
             )
+            self._connected_model = connected_model
+            self._accepted_keyterm = connected_keyterm
+            self._is_configure_in_flight = False
+            self._has_pending_configure = False
             request_id = None
             if self._websocket.response:
                 request_id = self._websocket.response.headers.get("dg-request-id")
@@ -667,8 +748,20 @@ class DeepgramSTTService(WebsocketSTTService):
         pass
 
     async def _on_message(self, message: dict):
-        if message.get("type") != "Results":
-            return
+        match message.get("type"):
+            case "ConfigureSuccess":
+                await self._on_configure_success()
+                return
+            case "ConfigureFailure":
+                await self._on_configure_failure(message)
+                return
+            case "Error" if self._is_configure_in_flight:
+                await self._on_configure_error(message)
+                return
+            case "Results":
+                pass
+            case _:
+                return
         alternatives = (message.get("channel") or {}).get("alternatives") or []
         if not alternatives:
             return

@@ -139,6 +139,7 @@ class _UnitPatterns:
     missing_zero: re.Pattern[str]
     range: re.Pattern[str]
     negative: re.Pattern[str]
+    duration: re.Pattern[str]
 
 
 @cache
@@ -188,7 +189,27 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
     )
     quantity = grouped + attached
 
+    def written(unit: Unit) -> str:
+        """The language's and the shared abbreviations for *unit*, none in capitals."""
+        abbreviations = alternation(a for a, u in units.items() if u is unit and a != "m")
+        return rf"{_NOT_ACRONYM_UNIT}(?i:{abbreviations})"
+
+    # A duration: "1h 30m", "1hr 30m 10s", "45m 30s". Its minutes and seconds are below
+    # 60, so "100m 12s" and "1 hour 500m" keep their meters.
+    hour = rf"(?:h|(?i:hours?)|{written(Unit.HOUR)})"
+    minute = rf"(?:m|{written(Unit.MINUTE)})"
+    second = rf"(?:s|{written(Unit.SECOND)})"
+    below_60 = r"[0-5]?\d"
+    duration = re.compile(
+        rf"(?<![\w.,])(?:(\d+(?:[.,]\d+)*)\s*{hour}{SPACES}*)?"
+        rf"({below_60})\s*{minute}"
+        rf"(?:{SPACES}*({below_60}(?:[.,]\d+)?)\s*{second})?\b"
+        # Seconds spelled out mark a duration and stay as written.
+        rf"(?P<spelled>(?={SPACES}*{below_60}(?:[.,]\d+)?\s*(?i:seconds?)\b))?"
+    )
+
     return _UnitPatterns(
+        duration=duration,
         # A rate expands whole, so it is matched before single units. The slash
         # marks any unit as one, so even an ambiguous unit may follow a space
         # ("9.8 m/s"). Optional spaces around the slash cover the common written
@@ -312,6 +333,25 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
             TransformCategory.UNITS,
         )
 
+    def _replace_duration(match: re.Match) -> str:
+        if is_price(match):
+            return match.group(0)
+        hours, minutes, seconds = match.group(1, 2, 3)
+        if not (hours or seconds or match["spelled"] is not None) or patterns.rate.match(
+            match.string, match.start(2)
+        ):
+            # "45m" on its own is meters, and so is the "m" of a rate ("1h 5m/s").
+            return match.group(0)
+        if not is_sure_at(spoken, TransformCategory.UNITS, match.string, *match.span()):
+            return match.group(0)
+        # The patterns below read these abbreviations, which only stand for time.
+        parts = ((hours, "hr"), (minutes, "min"), (seconds, "sec"))
+        return " ".join(f"{number} {unit}" for number, unit in parts if number)
+
+    # Durations are read only by a language that names hours, minutes and seconds.
+    if RATE_UNITS <= set(names):
+        is_price = _price_check(text)
+        text = patterns.duration.sub(_replace_duration, text)
     text = patterns.missing_zero.sub("0", text)
     is_price = _price_check(text)
     text = patterns.range.sub(lambda m: m.group(0) if is_price(m) else _replace_range(m), text)
@@ -330,6 +370,8 @@ async def expand_units(
     A quantity of exactly one takes the singular form of the unit. The number is
     kept as written unless the language spells it: Spanish spells a whole number in
     agreement with the unit (``"1 mi"`` is ``"una milla"``) and keeps a decimal.
+
+    ``m`` is minutes in a duration (``"1h 30m"``, ``"5m 30s"``) and meters anywhere else.
 
     Args:
         text: Input text possibly containing unit expressions.
@@ -350,6 +392,9 @@ async def expand_units(
 
         result = await expand_units("Only 1km left", "*")
         # "Only 1 kilometer left"
+
+        result = await expand_units("It takes 1h 30m", "*")
+        # "It takes 1 hour 30 minutes"
 
         result = await expand_units("Faltan 2,5 km", "*", Language.ES)
         # "Faltan 2,5 kilómetros"

@@ -743,6 +743,10 @@ class GenesysAudioHookSerializer(FrameSerializer):
             logger.error(f"Failed to parse AudioHook message: {e}")
             return []
 
+        if not isinstance(message, dict):
+            logger.error("Failed to parse AudioHook message: expected a JSON object")
+            return []
+
         frame = await self._handle_control_message(message)
         return [frame] if frame else []
 
