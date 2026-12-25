@@ -207,6 +207,74 @@ async def _run_user_turns(
 
 
 class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
+    async def _resume_while_the_turn_is_written(self, *after: Frame) -> list[Frame]:
+        """Have the user speak again while the turn's words are being written.
+
+        The aggregator awaits ``on_before_push_frame`` while it broadcasts the
+        user turn. The handler starts the user speaking again there, so the
+        speech lands after inference was triggered but before it runs.
+        """
+        user_aggregator = LLMUserAggregator(
+            LLMContext(),
+            params=LLMUserAggregatorParams(
+                user_turn_strategies=FilterIncompleteUserTurnStrategies(
+                    stop=[
+                        SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+                    ]
+                ),
+            ),
+        )
+        resumed = False
+
+        @user_aggregator.event_handler("on_before_push_frame")
+        async def on_before_push_frame(processor, frame):
+            nonlocal resumed
+            if isinstance(frame, LLMContextUserTurnFrame) and not resumed:
+                resumed = True
+                await user_aggregator.queue_frame(VADUserStartedSpeakingFrame())
+                await asyncio.sleep(0.05)
+
+        down, _ = await run_test(
+            user_aggregator,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(),
+                _transcription("Book a table"),
+                SleepFrame(),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+                *after,
+            ],
+        )
+        self.assertTrue(resumed)
+        return down
+
+    async def test_speech_while_the_turn_is_written_defers_its_answer(self):
+        """The words are kept, and the answer runs once, with the words that follow."""
+        down = await self._resume_while_the_turn_is_written(
+            _transcription("for two"),
+            SleepFrame(),
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+        )
+
+        answers = [f for f in down if isinstance(f, LLMContextFrame)]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(
+            [m["content"] for m in answers[0].context.messages if m["role"] == "user"],
+            ["Book a table", "for two"],
+        )
+
+    async def test_speech_without_words_while_the_turn_is_written_answers_it(self):
+        """With nothing new, the deferred answer runs on the words already written."""
+        down = await self._resume_while_the_turn_is_written(
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.1),
+        )
+
+        answers = [f for f in down if isinstance(f, LLMContextFrame)]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual(answers[0].context.messages, [{"role": "user", "content": "Book a table"}])
+
     async def test_llm_run(self):
         context = LLMContext()
 
