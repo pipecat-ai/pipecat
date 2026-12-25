@@ -7,6 +7,7 @@
 import io
 import unittest
 
+from google.genai.types import GenerateContentConfig
 from loguru import logger
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
@@ -223,6 +224,85 @@ class TestFunctionAdapters(unittest.TestCase):
         ]
         tools_def = ToolsSchema(standard_tools=[function_def])
         assert GeminiLLMAdapter().to_provider_tools_format(tools_def) == expected
+
+    def test_gemini_adapter_adapts_json_schema_keywords_gemini_has_no_field_for(self):
+        """Test Gemini adapter handling the JSON Schema keywords MCP servers commonly send."""
+        string, integer = {"type": "string"}, {"type": "integer"}
+        email = {"type": "object", "properties": {"kind": {"type": "string", "const": "email"}}}
+        sms = {"type": "object", "properties": {"kind": {"type": "string", "const": "sms"}}}
+        string_or_integer = {"type": "array", "items": {"anyOf": [string, integer]}}
+        # Parameter name: (schema, what Gemini gets)
+        parameters = {
+            "bounds": (
+                {"type": "integer", "exclusiveMinimum": 0, "maximum": 9, "examples": [3]},
+                {"type": "integer", "maximum": 9},
+            ),
+            "set": (
+                {"type": "array", "uniqueItems": True, "items": {**string, "contentEncoding": "x"}},
+                {"type": "array", "items": string},
+            ),
+            "number_const": ({"type": "integer", "const": 2}, integer),
+            "const_and_enum": (
+                {"type": "string", "const": "a", "enum": ["a", "b"]},
+                {"type": "string", "enum": ["a"]},
+            ),
+            "one_of_after_any_of": (
+                {"anyOf": [string], "oneOf": [string, integer]},
+                {"anyOf": [string]},
+            ),
+            "tagged_union": (
+                {"oneOf": [email, sms], "discriminator": {"propertyName": "kind"}},
+                {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": {"kind": {"type": "string", "enum": [kind]}},
+                        }
+                        for kind in ("email", "sms")
+                    ]
+                },
+            ),
+            # Gemini takes one item schema per array, so a tuple's types become anyOf.
+            "tuple": (
+                {"type": "array", "prefixItems": [string, integer], "maxItems": 2},
+                {**string_or_integer, "maxItems": 2},
+            ),
+            "closed_tuple": (
+                {"type": "array", "prefixItems": [string, integer], "items": False},
+                string_or_integer,
+            ),
+            "tuple_with_rest": (
+                {"type": "array", "prefixItems": [string], "items": integer},
+                string_or_integer,
+            ),
+            "tuple_with_rest_first": (
+                {"type": "array", "items": integer, "prefixItems": [string]},
+                string_or_integer,
+            ),
+            "draft_7_tuple": ({"type": "array", "items": [string, integer]}, string_or_integer),
+            "any_value": (True, {}),
+            "any_items": ({"type": "array", "items": True}, {"type": "array", "items": {}}),
+            "definitions": ({"type": "object", "defs": {"Pet": string}},) * 2,
+            # The SDK takes its own spelling of a key too.
+            "snake_case": ({"any_of": [{**string, "max_length": 5}]},) * 2,
+            # These are values, so their keys aren't schema keywords.
+            "values": ({"type": "object", "default": {"x-a": 1}, "example": {"const": "a"}},) * 2,
+        }
+        function_def = FunctionSchema(
+            name="notify",
+            description="Notify someone",
+            properties={name: schema for name, (schema, _) in parameters.items()},
+            required=["tuple"],
+        )
+
+        tools = GeminiLLMAdapter().to_provider_tools_format(
+            ToolsSchema(standard_tools=[function_def])
+        )
+
+        adapted = tools[0]["function_declarations"][0]["parameters"]["properties"]
+        assert adapted == {name: expected for name, (_, expected) in parameters.items()}
+        # The SDK validates the schemas and refuses a key it has no field for.
+        GenerateContentConfig(tools=tools)
 
     def test_gemini_adapter_warns_once_per_adapted_tool(self):
         """Test Gemini adapter reporting adapted schemas without repeating itself."""
