@@ -27,10 +27,11 @@ from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
     InputTransportMessageFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     StartFrame,
 )
-from pipecat.processors.frame_processor import FrameProcessorSetup
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.transports.base_input import BaseInputTransport
@@ -38,6 +39,8 @@ from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
 from pipecat.utils.shared import acquires, releases
+
+_RECEIVED_FROM_SESSION_KEY = "_websocket_client_session"
 
 
 class WebsocketClientParams(TransportParams):
@@ -305,6 +308,8 @@ class WebsocketClientInputTransport(BaseInputTransport):
         if not self._params.serializer:
             return
         for frame in await self._params.serializer.deserialize(message):
+            if isinstance(frame, InterruptionFrame):
+                frame.metadata[_RECEIVED_FROM_SESSION_KEY] = self._session
             if isinstance(frame, InputAudioRawFrame) and self._params.audio_in_enabled:
                 await self.push_audio_frame(frame)
             elif isinstance(frame, InputTransportMessageFrame):
@@ -354,6 +359,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         # computed during setup.
         self._send_interval = 0
         self._next_send_time = 0
+        self._interruption_count = 0
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the output transport with the frame processor setup.
@@ -407,6 +413,21 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         await self._session.disconnect()
         await self._transport.cleanup()
 
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Process outgoing frames and forward interruptions to the server.
+
+        Args:
+            frame: The frame to process.
+            direction: The direction of frame flow in the pipeline.
+        """
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, InterruptionFrame):
+            self._interruption_count += 1
+            self._next_send_time = 0
+            if (frame.metadata or {}).get(_RECEIVED_FROM_SESSION_KEY) is not self._session:
+                await self._send_frame_with_timeout(frame)
+
     async def write_frame(self, frame: Frame) -> bool:
         """Write a frame to the WebSocket through the serializer.
 
@@ -458,6 +479,29 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
 
         return True
 
+    async def _send_frame_with_timeout(self, frame: Frame) -> bool:
+        """Write a frame directly with the configured write timeout.
+
+        Mirrors :meth:`BaseOutputTransport.MediaSender._write_frame` for system
+        frames (such as :class:`InterruptionFrame`) that bypass the media
+        sender's write path so a stalled peer cannot block the system-frame
+        consumer.
+        """
+        if not self.is_usable:
+            return False
+
+        timeout = self._params.write_timeout_secs
+        try:
+            return await asyncio.wait_for(self._send_frame(frame), timeout=timeout)
+        except TimeoutError as e:
+            await self.push_error(
+                f"{self} timed out after {timeout}s writing {frame.name} to the "
+                "transport; the peer has stopped reading",
+                exception=e,
+                force_treat_as_permanent=True,
+            )
+            return False
+
     async def _send_frame(self, frame: Frame) -> bool:
         """Write a frame to the WebSocket after serialization.
 
@@ -481,9 +525,12 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         if self._params.audio_out_skip_pacing:
             return
         # Simulate a clock.
+        interruption_count = self._interruption_count
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)
         await asyncio.sleep(sleep_duration)
+        if self._interruption_count != interruption_count:
+            return
         if sleep_duration == 0:
             self._next_send_time = time.monotonic() + self._send_interval
         else:
