@@ -30,6 +30,7 @@ from google.genai.types import (
 )
 from loguru import logger
 
+from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
@@ -546,6 +547,43 @@ async def test_no_warning_when_sync_tools_can_block():
         await _connect_tool_service("models/gemini-3.8-live")
 
     assert "won't pause" not in sink.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "models/gemini-2.0-flash-live-001",
+        "models/gemini-3.8-live",
+        "models/gemini-3.8-live-extended-thinking",
+    ],
+)
+async def test_constructor_tool_with_an_async_handler_is_non_blocking_on_first_connect(model):
+    """A tool passed at construction carries its handler; the first connect already sees it."""
+
+    @tool_options(cancel_on_interruption=False)
+    async def slow_lookup(params):
+        pass
+
+    live = FakeLiveAPI()
+    service = live.service(
+        settings=GeminiLiveLLMService.Settings(model=model),
+        tools=ToolsSchema(
+            standard_tools=[
+                FunctionSchema(
+                    name="slow_lookup",
+                    description="Look up the weather.",
+                    properties={},
+                    required=[],
+                    handler=slow_lookup,
+                )
+            ]
+        ),
+    )
+    async with LivePipeline(service).running():
+        await live.connected()
+
+    assert _behaviors(live.configs[0])["slow_lookup"] == "NON_BLOCKING"
 
 
 # ---------------------------------------------------------------------------
