@@ -448,6 +448,7 @@ class AudioBufferProcessor(FrameProcessor):
         elif isinstance(frame, OutputAudioRawFrame):
             resampled = await self._record_bot_frame(frame)
 
+        await self._end_finished_segments()
         if self._buffer_size > 0:
             await self._maybe_emit_audio()
 
@@ -557,9 +558,11 @@ class AudioBufferProcessor(FrameProcessor):
         self._write_track(self._user_audio_buffer, start - shift, audio)
 
     async def _end_user_segment(self):
-        """End the user segment, so the next one starts with a fresh resampler."""
-        if self._user_segment_open:
-            await self._input_resampler.reset()
+        """End the user segment, keeping the audio the resampler still holds."""
+        if self._user_segment_open and self._user_end is not None:
+            tail = await self._input_resampler.flush()
+            self._write_track(self._user_audio_buffer, self._user_end, tail)
+            self._user_end += len(tail) // 2
         self._user_segment_open = False
 
     async def _bot_frame_position(self, frame: OutputAudioRawFrame) -> int:
@@ -587,10 +590,28 @@ class AudioBufferProcessor(FrameProcessor):
         return resampled
 
     async def _end_bot_segment(self):
-        """End the bot segment, so the next one starts with a fresh resampler."""
-        if self._bot_segment_open:
-            await self._output_resampler.reset()
+        """End the bot segment, keeping the audio the resampler still holds."""
+        if self._bot_segment_open and self._bot_end is not None:
+            tail = await self._output_resampler.flush()
+            self._write_track(self._bot_audio_buffer, self._bot_end, tail)
+            self._bot_end += len(tail) // 2
         self._bot_segment_open = False
+
+    async def _end_finished_segments(self):
+        """End segments whose audio has stopped, so their resampler tails are kept."""
+        now = self._now()
+        if (
+            self._bot_segment_open
+            and self._bot_end is not None
+            and self._bot_end < now - self._samples(_BOT_JOIN_SECS)
+        ):
+            await self._end_bot_segment()
+        if (
+            self._user_segment_open
+            and self._user_end is not None
+            and now - self._user_end > self._samples(_USER_GAP_SECS)
+        ):
+            await self._end_user_segment()
 
     async def _drop_unplayed_bot_audio(self):
         """Leave out bot audio scheduled after now: it never played."""

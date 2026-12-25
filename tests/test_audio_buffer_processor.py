@@ -518,7 +518,7 @@ class TestSavesDuringTheCall(_TimelineTestCase):
 
 
 class TestResamplingAcrossPauses(_TimelineTestCase):
-    """Each run of resampled audio doesn't leak into the next.
+    """Each run of resampled audio keeps all of it, and doesn't leak into the next.
 
     The 24 kHz audio is resampled to the processor's 16 kHz, and the
     resampler's filter holds the last few milliseconds it was given.
@@ -530,9 +530,23 @@ class TestResamplingAcrossPauses(_TimelineTestCase):
         _, bot = await self.stop(EndFrame())
 
         # The 480 stereo frames average to 480 mono samples at 24 kHz.
+        resampler = create_stream_resampler()
         mono_audio = struct.pack("<480h", *([2000] * 480))
-        expected = await create_stream_resampler().resample(mono_audio, 24000, 16000)
-        self.assertEqual(bot, expected)
+        expected = await resampler.resample(mono_audio, 24000, 16000) + await resampler.flush()
+        self.assertEqual(bot[: len(expected)], expected)
+
+    async def test_a_reply_keeps_every_resampled_sample(self):
+        for _ in range(5):
+            self.clock.advance(20)
+            await self.bot(1000, sample_rate=24000)
+        await self.user_frames(range(1, 11))
+        _, bot = await self.stop()
+
+        resampler = create_stream_resampler()
+        reply = _pcm(1000, ms=100, sample_rate=24000)
+        expected = await resampler.resample(reply, 24000, 16000) + await resampler.flush()
+        # A paced transport pushed the first frame after playing it, at 20 ms.
+        self.assertEqual(bot[20 * 32 : 20 * 32 + len(expected)], expected)
 
     async def test_a_reply_doesnt_start_with_the_end_of_the_previous_one(self):
         for _ in range(5):
