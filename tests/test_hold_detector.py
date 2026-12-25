@@ -393,6 +393,22 @@ class TestHoldDetector(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(events, ["started", ("ended", "user_spoke")])
 
+    async def test_user_words_in_the_same_piece_as_the_announcement_stay_theirs(self):
+        # The STT service put the user's "Yes." and the announcement's start
+        # in one transcript.
+        detector, events = _detector()
+        passed = await _run(
+            detector,
+            [
+                _said("Yes. The person"),
+                _said("you are speaking with"),
+                _said("has put your call on hold."),
+                _said("Yes."),
+            ],
+        )
+        self.assertEqual(passed, ["Yes. The person", "you are speaking with", "Yes."])
+        self.assertEqual(events, ["started", ("ended", "user_spoke")])
+
 
 if __name__ == "__main__":
     unittest.main()

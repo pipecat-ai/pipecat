@@ -277,13 +277,14 @@ class HoldDetector(FrameProcessor):
     def _take_split_pieces(self, text: str, now: float):
         """Count as announcement the final transcripts just before its first line.
 
-        Only the pieces a pattern match covers count, once joined to each other
-        and to the line: "The person" and "you are" before "speaking with has
-        put your call on hold." do, and so do "The person" and "you are
-        speaking with" before "has put your call on hold.", since "the person
-        you are speaking with" covers them. A piece can't match on its own, or
-        it would have been dropped, so anything else the user said before the
-        hold stays theirs.
+        Only the words a pattern match covers count, once the pieces are joined
+        to each other and to the line: "The person" and "you are" before
+        "speaking with has put your call on hold." do, and so do "The person"
+        and "you are speaking with" before "has put your call on hold.", since
+        "the person you are speaking with" covers them. A piece can't match on
+        its own, or it would have been dropped, and only the matched words of a
+        piece count, so what the user said before the hold ("Yes.") stays
+        theirs, even in the same piece as the announcement's start.
         """
         pieces = [p for heard_at, p in self._recent if now - heard_at <= _LOOKBACK_SECS]
         pieces = pieces[-_LOOKBACK_PIECES:]
@@ -298,9 +299,14 @@ class HoldDetector(FrameProcessor):
             offset += len(part) + 1
         joined = " ".join(parts)
         matches = [m.span() for p in self._patterns for m in p.finditer(joined)]
-        for piece, (start, end) in zip(pieces, spans):
-            if any(m_start < end and m_end > start for m_start, m_end in matches):
-                self._announcement_words |= _words(piece)
+        for start, end in spans[:-1]:
+            for m_start, m_end in matches:
+                # Only the words inside the match: "Yes. The person" teaches
+                # "the" and "person", not "yes".
+                if m_start < end and m_end > start:
+                    self._announcement_words |= _words(
+                        joined[max(start, m_start) : min(end, m_end)]
+                    )
 
     async def _announcement_over(self, reason: HoldEndReason):
         """The announcement stopped or the user spoke: end the hold, if any."""
