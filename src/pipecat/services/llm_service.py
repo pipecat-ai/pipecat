@@ -66,6 +66,7 @@ from pipecat.frames.frames import (
     PerceptionMetadataFrame,
     ServiceMetadataFrame,
     StartFrame,
+    SystemFrame,
     TTSMetadataFrame,
     UserTurnResponseCancelFrame,
 )
@@ -1192,6 +1193,34 @@ class LLMService(AIService, Generic[TAdapter]):
             self._compose_system_instruction()
 
         return changed
+
+    async def _filter_incoming_frames(self, frame: Frame, direction: FrameDirection) -> list[Frame]:
+        """Filter an incoming frame through the extensions before it is handled.
+
+        The extensions are layers around the service, and a frame goes through
+        them from the outside in: the one "farthest" from the service filters it
+        first. Each extension receives the frames left by the ones outside it,
+        so it can drop or replace them. System frames are never filtered.
+
+        Args:
+            frame: The incoming frame.
+            direction: The direction of frame flow.
+
+        Returns:
+            The frames to process in its place.
+        """
+        if not self._extensions or isinstance(frame, SystemFrame):
+            return [frame]
+
+        frames = [frame]
+        for extension in reversed(self._extensions):
+            filtered: list[Frame] = []
+            for current in frames:
+                filtered.extend(await extension.filter_process_frame(current, direction))
+            frames = filtered
+            if not frames:
+                break
+        return frames
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process a frame.

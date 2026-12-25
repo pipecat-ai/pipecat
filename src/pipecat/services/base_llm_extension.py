@@ -101,8 +101,13 @@ class BaseLLMExtension(BaseObject):
       the application's prompt;
     - adds the tools :meth:`builtin_tools` returns to its built-in tools,
       synced with the registered tools before each inference;
-    - hands it every incoming frame, in :meth:`process_frame`, before the
-      extensions "closer" to the service, and the service, handle the frame;
+    - passes every incoming frame through :meth:`filter_process_frame`, from
+      the extensions "farther" from the service to the ones "closer" to it,
+      which can drop or replace it, before :meth:`process_frame` and the
+      service handle what survives;
+    - hands every surviving incoming frame to :meth:`process_frame`, before the
+      service handles the frame and before :meth:`filter_push_frame` sees
+      anything produced in reaction to it;
     - passes every frame pushed from inside its layer through
       :meth:`filter_push_frame`, which can hold the frame back, drop it, or
       add frames;
@@ -199,13 +204,37 @@ class BaseLLMExtension(BaseObject):
         """
         return []
 
+    async def filter_process_frame(self, frame: Frame, direction: FrameDirection) -> list[Frame]:
+        """Filter an incoming frame before closer extensions and the service handle it.
+
+        The extensions "farther" from the service than this one have already
+        filtered the frame. Returns the frames to handle in its place, in the
+        same direction: ``[frame]`` to pass it on, an empty list to drop it, or
+        replacement frames. The frames returned go on through
+        :meth:`filter_process_frame` of the extensions "closer" to the service
+        than this one, then through every extension's :meth:`process_frame`,
+        then the service handles them. A frame for the other direction is
+        pushed with :meth:`push_frame` or :meth:`broadcast_frame`.
+
+        System frames are never filtered.
+
+        Args:
+            frame: The frame being processed.
+            direction: The direction of frame processing.
+
+        Returns:
+            The frames to handle in its place.
+        """
+        return [frame]
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Watch an incoming frame, before the service handles it.
 
-        The extensions "farther" from the service than this one have seen the
-        frame. The ones "closer" to it handle the frame next, then the service
-        does. Anything they produce in reaction reaches
-        :meth:`filter_push_frame` after this returns.
+        The frame is one that survived :meth:`filter_process_frame`. The
+        extensions "farther" from the service than this one see it first, then
+        the ones "closer" to it, then the service handles it. Anything they
+        produce in reaction reaches :meth:`filter_push_frame` after this
+        returns.
 
         Args:
             frame: The frame.
@@ -292,8 +321,9 @@ class BaseLLMExtension(BaseObject):
     ):
         """Queue a frame for the service to process, as if it came from the pipeline.
 
-        The frame goes through every extension's :meth:`process_frame`, this
-        one's included, then the service handles it.
+        The frame goes through every extension's :meth:`filter_process_frame`
+        and :meth:`process_frame`, this one's included, then the service
+        handles it.
 
         Args:
             frame: The frame to queue.

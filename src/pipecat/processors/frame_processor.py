@@ -846,6 +846,26 @@ class FrameProcessor(BaseObject):
         await self.resume_processing_system_frames()
         await self.resume_processing_frames()
 
+    async def _filter_incoming_frames(self, frame: Frame, direction: FrameDirection) -> list[Frame]:
+        """Filter a frame before this processor handles it.
+
+        Called for every frame dequeued for processing, before
+        :meth:`process_frame`. Returns the frames to process in its place, in
+        the same direction: ``[frame]`` to process it unchanged, an empty list
+        to drop it, or replacement frames. The default processes every frame
+        unchanged. A callback attached to the incoming frame is called once,
+        after the last resulting frame is processed; it is not called when the
+        frame is dropped.
+
+        Args:
+            frame: The incoming frame.
+            direction: The direction of frame flow.
+
+        Returns:
+            The frames to process.
+        """
+        return [frame]
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process a frame.
 
@@ -1340,15 +1360,18 @@ class FrameProcessor(BaseObject):
         self, frame: Frame, direction: FrameDirection, callback: FrameCallback | None
     ):
         try:
-            await self._call_event_handler("on_before_process_frame", frame)
+            frames = await self._filter_incoming_frames(frame, direction)
+            for index, filtered in enumerate(frames):
+                await self._call_event_handler("on_before_process_frame", filtered)
 
-            # Process the frame.
-            await self.process_frame(frame, direction)
-            # If this frame has an associated callback, call it now.
-            if callback:
-                await callback(self, frame, direction)
+                # Process the frame.
+                await self.process_frame(filtered, direction)
+                # If the frame this one came from has an associated callback,
+                # call it once the last resulting frame has been processed.
+                if callback and index == len(frames) - 1:
+                    await callback(self, filtered, direction)
 
-            await self._call_event_handler("on_after_process_frame", frame)
+                await self._call_event_handler("on_after_process_frame", filtered)
         except Exception as e:
             # The frame callback runs inside this block, so the cause of an
             # unexpected failure can't be attributed.
