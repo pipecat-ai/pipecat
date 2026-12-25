@@ -1504,6 +1504,7 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             "Doors open at 12:00.": "Doors open at 12:00.",
             "It ran for 1:30:45": "It ran for 1:30:45",
             "Mix it 3:1 with water": "Mix it 3:1 with water",
+            "Odds of 1,000:1": "Odds of 1,000:1",
             "Step 1: open 2 files": "Step one: open two files",
         }
         for text, expected in cases.items():
@@ -1516,7 +1517,10 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
             "Add 1/2 cup of flour.": "Add 1/2 cup of flour.",
             "We're open 24/7.": "We're open 24/7.",
             "Rated 4/5 stars": "Rated 4/5 stars",
+            "Scored 1,000/1,000.": "Scored 1,000/1,000.",
+            "Row 1/12,345": "Row 1/12,345",
             "Use 2 / 3 of it": "Use two / three of it",
+            "Split 1,234 / 5": "Split one thousand, two hundred and thirty-four / five",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):

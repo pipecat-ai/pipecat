@@ -53,6 +53,7 @@ class _NumberPatterns:
     range: re.Pattern[str]
     missing_zero: re.Pattern[str]
     ordinal_mark: re.Pattern[str]
+    joined_numbers: re.Pattern[str]
 
 
 @cache
@@ -70,6 +71,7 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
         rf"(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
     )
     marks = alternation(m for m in spoken.ordinal_marks if not m.endswith("."))
+    operand = rf"(?:{spoken.grouped_digits})(?:{d}\d+)?"
     return _NumberPatterns(
         # An integer or a decimal, with the language's grouping ("1,000,000", and
         # in English also lakh/crore grouping, "1,00,000").
@@ -84,6 +86,7 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
         # A number before an ordinal mark that doesn't end in a period and ends the word ("3.º",
         # not "2.ºB") is left whole for expand_ordinals; the mark's period can't end a sentence.
         ordinal_mark=re.compile(rf"(?:{marks})(?!\w)"),
+        joined_numbers=re.compile(rf"{operand}(?:[:/]{operand})+"),
     )
 
 
@@ -178,7 +181,11 @@ def expand_numbers(
         text = patterns.missing_zero.sub("0", text)
         text = patterns.range.sub(lambda m: _range(m, spoken), text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
-        left_whole = [m.span() for m in _DATE_RE.finditer(text)] + unread_prices(spoken, text)
+        left_whole = (
+            [m.span() for m in _DATE_RE.finditer(text)]
+            + [m.span() for m in patterns.joined_numbers.finditer(text)]
+            + unread_prices(spoken, text)
+        )
 
         def _say(match: re.Match) -> str:
             is_left = any(start <= match.start() < end for start, end in left_whole)
