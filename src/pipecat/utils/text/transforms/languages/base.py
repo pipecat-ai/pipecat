@@ -737,16 +737,16 @@ class SpokenLanguage:
         subunit = currency.subunit
         if not fraction or not subunit:
             return result
+        if len(fraction.rstrip("0")) > 2:
+            # Cents alone would misstate the price ("$3.999", "$0.0085"), so read the
+            # amount as a decimal.
+            decimal = self.spell_decimal(whole, fraction.rstrip("0"))
+            return self.with_noun(decimal, unit.form(PluralCategory.OTHER))
         cents = int(fraction[:2].ljust(2, "0"))
         if cents > 0:
             spoken_cents = self.count(cents, subunit.gender)
             cent = subunit.form(self.plural_category(cents))
             return " ".join(w for w in (result, self.cents_joiner, spoken_cents, cent) if w)
-        if fraction.strip("0"):
-            # No whole cents but a non-zero fraction ("$0.0085"): "zero dollars" would
-            # misstate the price, so read the amount as a decimal.
-            decimal = self.spell_decimal(whole, fraction.rstrip("0"))
-            return self.with_noun(decimal, unit.form(PluralCategory.OTHER))
         return result
 
     def say_scaled_amount(
