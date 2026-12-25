@@ -216,7 +216,8 @@ class BaseLLMExtension(BaseObject):
         then the service handles them. A frame for the other direction is
         pushed with :meth:`push_frame` or :meth:`broadcast_frame`.
 
-        System frames are never filtered.
+        System frames and terminal frames (:class:`EndFrame`, :class:`StopFrame`)
+        are never filtered.
 
         Args:
             frame: The frame being processed.

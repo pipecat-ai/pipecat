@@ -66,6 +66,7 @@ from pipecat.frames.frames import (
     PerceptionMetadataFrame,
     ServiceMetadataFrame,
     StartFrame,
+    StopFrame,
     SystemFrame,
     TTSMetadataFrame,
     UserTurnResponseCancelFrame,
@@ -1200,7 +1201,8 @@ class LLMService(AIService, Generic[TAdapter]):
         The extensions are layers around the service, and a frame goes through
         them from the outside in: the one "farthest" from the service filters it
         first. Each extension receives the frames left by the ones outside it,
-        so it can drop or replace them. System frames are never filtered.
+        so it can drop or replace them. System frames and terminal frames
+        (:class:`EndFrame`, :class:`StopFrame`) are never filtered.
 
         Args:
             frame: The incoming frame.
@@ -1209,7 +1211,7 @@ class LLMService(AIService, Generic[TAdapter]):
         Returns:
             The frames to process in its place.
         """
-        if not self._extensions or isinstance(frame, SystemFrame):
+        if not self._extensions or isinstance(frame, (SystemFrame, EndFrame, StopFrame)):
             return [frame]
 
         frames = [frame]

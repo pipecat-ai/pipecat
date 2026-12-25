@@ -28,6 +28,7 @@ from pipecat.frames.frames import (
     LLMTextFrame,
     LLMUpdateSettingsFrame,
     StartFrame,
+    StopFrame,
     SystemFrame,
     TextFrame,
     UserTurnInferenceCompletedFrame,
@@ -930,6 +931,48 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(any(isinstance(frame, StartFrame) for frame, _ in extension.processed))
         self.assertTrue(any(isinstance(frame, EndFrame) for frame, _ in extension.processed))
+
+    async def test_incoming_filters_do_not_see_terminal_frames(self):
+        extension = _Recorder(process_filter=lambda _frame: [])
+        service = _MockLLMService(extensions=[extension])
+
+        received_down, _ = await run_test(
+            service,
+            frames_to_send=[LLMTextFrame("drop")],
+            ignore_start=False,
+        )
+
+        self.assertEqual(_texts(received_down), [])
+        self.assertFalse(any(isinstance(frame, EndFrame) for frame in extension.incoming_filtered))
+        self.assertTrue(any(isinstance(frame, EndFrame) for frame, _ in extension.processed))
+
+        stop = StopFrame()
+        self.assertEqual(
+            await service._filter_incoming_frames(stop, FrameDirection.DOWNSTREAM), [stop]
+        )
+        self.assertFalse(any(isinstance(frame, StopFrame) for frame in extension.incoming_filtered))
+
+    async def test_replaced_context_frame_can_be_cancelled_in_progress(self):
+        replacement = LLMContextFrame(LLMContext())
+
+        def replace_context(frame: Frame) -> list[Frame]:
+            return [replacement] if isinstance(frame, LLMContextFrame) else [frame]
+
+        replacer = _Recorder(process_filter=replace_context)
+        service = _SlowInferenceService(extensions=[replacer, _Canceller()])
+
+        received_down, _ = await run_test(
+            service,
+            frames_to_send=[
+                LLMContextFrame(LLMContext()),
+                SleepFrame(sleep=0.1),
+                _CancelInferenceFrame(context_frame=replacement),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+
+        self.assertEqual(_texts(received_down), [])
+        self.assertIn(replacement, [frame for frame, _ in replacer.processed])
 
 
 if __name__ == "__main__":

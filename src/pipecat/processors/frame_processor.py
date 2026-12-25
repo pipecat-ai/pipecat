@@ -734,7 +734,10 @@ class FrameProcessor(BaseObject):
         Args:
             frame: The frame to queue.
             direction: The direction of frame flow.
-            callback: Optional callback to call after processing.
+            callback: Optional callback to call after processing. If
+                :meth:`_filter_incoming_frames` drops the frame, the callback is
+                not called; if it replaces or splits the frame, the callback is
+                called once after the last resulting frame is processed.
         """
         # If we are cancelling we don't want to process any other frame.
         if self._cancelling:
@@ -1361,7 +1364,13 @@ class FrameProcessor(BaseObject):
     ):
         try:
             frames = await self._filter_incoming_frames(frame, direction)
+            in_process_task = (
+                self.__process_frame_task is not None
+                and asyncio.current_task() is self.__process_frame_task
+            )
             for index, filtered in enumerate(frames):
+                if in_process_task:
+                    self.__process_current_frame = filtered
                 await self._call_event_handler("on_before_process_frame", filtered)
 
                 # Process the frame.
