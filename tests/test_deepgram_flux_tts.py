@@ -10,6 +10,7 @@ import asyncio
 import json
 import time
 import unittest
+from contextlib import asynccontextmanager
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -48,7 +49,15 @@ from pipecat.services.deepgram.flux.tts import DeepgramFluxTTSService, DeepgramF
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.workers.runner import WorkerRunner
-from tests.websocket_service_helpers import FakeClock, ModuleAsyncio, wait_until
+from tests.websocket_service_helpers import (
+    ConnectRecorder,
+    FakeClock,
+    LogRecorder,
+    ModuleAsyncio,
+    ServiceRun,
+    WebsocketServer,
+    wait_until,
+)
 
 AUDIO_CHUNK_1 = b"\x00\x01" * 512
 AUDIO_CHUNK_2 = b"\x02\x03" * 512
@@ -379,6 +388,212 @@ async def test_flux_tts_interruption_leaves_no_active_audio_context():
     assert any(m.get("type") == "Interrupt" for m in captured["messages"])
     assert tts_service.get_active_audio_context_id() is None
     assert not tts_service.get_audio_contexts()
+
+
+@asynccontextmanager
+async def _flux_session(**options):
+    """Run Flux with a peer that only sends the messages the test asks it to."""
+    server = WebsocketServer()
+    recorder = ConnectRecorder()
+    with recorder.patching():
+        async with server.serving():
+            tts = DeepgramFluxTTSService(
+                api_key="test-key", url=server.uri, sample_rate=24000, **options
+            )
+            async with ServiceRun(tts).running() as run:
+                yield run, server, recorder
+
+
+async def _deliver(peer, *messages):
+    """Wait for the receiver to read past the last injected message."""
+    with LogRecorder().installed() as logs:
+        for message in messages:
+            await peer.send(message if isinstance(message, bytes) else json.dumps(message))
+        await peer.send(json.dumps({"type": "SessionMetadata", "request_id": "drain-marker"}))
+        await logs.wait_for("drain-marker")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["audio", "metadata", "both"])
+async def test_flux_tts_unspoken_turn_ignores_late_provider_output(late):
+    """After a barge-in a reply without text must stay silent, and the next one must play."""
+    async with _flux_session(max_consecutive_zero_audio_contexts=1) as (run, server, _):
+        peer = await server.connection(0)
+        await run.worker.queue_frame(TTSSpeakFrame("Cut off."))
+        await peer.wait_received(2)
+        await run.worker.queue_frame(InterruptionFrame())
+        await peer.wait_received(3)
+        assert [json.loads(m)["type"] for m in peer.received] == ["Speak", "Flush", "Interrupt"]
+
+        # Flux need not acknowledge the interrupt before the next LLM response starts.
+        await run.send(LLMFullResponseStartFrame())
+        assert run.service.get_active_audio_context_id() is not None
+        messages = []
+        if late != "metadata":
+            messages.append(AUDIO_CHUNK_1)
+        if late != "audio":
+            messages.append({"type": "SpeechMetadata", "speech_id": "cut-off"})
+        await _deliver(peer, *messages)
+        await run.send(LLMFullResponseEndFrame())
+        assert not run.downstream.of_type(TTSAudioRawFrame, TTSStoppedFrame)
+        assert not run.error_messages
+        assert run.service.is_usable
+
+        await run.worker.queue_frame(TTSSpeakFrame("Back again."))
+        await peer.wait_received(5)
+        assert [json.loads(m)["type"] for m in peer.received[3:]] == ["Speak", "Flush"]
+        await _deliver(peer, AUDIO_CHUNK_2, {"type": "SpeechMetadata", "speech_id": "next"})
+        assert await run.worker.flush_pipeline()
+        assert [f.audio for f in run.downstream.of_type(TTSAudioRawFrame)] == [AUDIO_CHUNK_2]
+        assert len(run.downstream.of_type(TTSStoppedFrame)) == 1
+        assert not run.error_messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", [True, False])
+async def test_flux_tts_silent_spoken_turn_still_reports_an_error(reply):
+    """A real request that returns no audio still counts as a silent context."""
+    async with _flux_session(stop_frame_timeout_s=0.5) as (run, server, _):
+        peer = await server.connection(0)
+        await run.worker.queue_frame(TTSSpeakFrame("Hello."))
+        await peer.wait_received(2)
+        if reply:
+            await _deliver(peer, {"type": "SpeechMetadata"})
+        await run.wait_errors(1)
+        assert "completed with no audio" in run.error_messages[0]
+        assert run.service.is_usable
+        assert await run.worker.flush_pipeline()
+        assert not run.downstream.of_type(TTSAudioRawFrame)
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_late_completion_does_not_silence_an_open_spoken_turn():
+    """A completion already in flight can arrive after the next turn's first Speak."""
+    async with _flux_session() as (run, server, _):
+        peer = await server.connection(0)
+        await run.worker.queue_frame(TTSSpeakFrame("Cut off."))
+        await peer.wait_received(2)
+        await run.worker.queue_frame(InterruptionFrame())
+        await peer.wait_received(3)
+        await run.send(LLMFullResponseStartFrame())
+        await run.worker.queue_frame(LLMTextFrame("Back again."))
+        await peer.wait_received(4)
+        assert json.loads(peer.received[-1])["type"] == "Speak"
+
+        await _deliver(peer, {"type": "SpeechMetadata", "speech_id": "previous"})
+        await wait_until(
+            lambda: not run.service.get_audio_contexts(),
+            "the playback queue to drain before the next turn's audio arrives",
+        )
+        await _deliver(peer, {"type": "SpeechStarted", "speech_id": "current"}, AUDIO_CHUNK_2)
+        assert run.service.get_audio_contexts()
+        await run.worker.queue_frame(LLMFullResponseEndFrame())
+        await peer.wait_received(5)
+        assert json.loads(peer.received[-1])["type"] == "Flush"
+        await _deliver(peer, {"type": "SpeechMetadata", "speech_id": "current"})
+        assert await run.worker.flush_pipeline()
+        assert [f.audio for f in run.downstream.of_type(TTSAudioRawFrame)] == [AUDIO_CHUNK_2]
+
+
+@pytest.mark.asyncio
+async def test_flux_tts_accepts_audio_while_speak_send_is_pending():
+    """The receiver can see audio before the first send finishes."""
+    async with _flux_session() as (run, server, recorder):
+        peer = await server.connection(0)
+        socket = recorder.connections[0]
+        send = socket.send
+
+        async def speak(message):
+            await send(message)
+            if json.loads(message)["type"] == "Speak":
+                await _deliver(peer, {"type": "Connected"}, AUDIO_CHUNK_1)
+
+        with patch.object(socket, "send", speak):
+            await run.worker.queue_frame(TTSSpeakFrame("Hello."))
+            await peer.wait_received(2)
+        await _deliver(peer, {"type": "SpeechMetadata"})
+        assert await run.worker.flush_pipeline()
+        assert [f.audio for f in run.downstream.of_type(TTSAudioRawFrame)] == [AUDIO_CHUNK_1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [OSError, asyncio.CancelledError])
+async def test_flux_tts_first_speak_send_failure_disowns_context(error):
+    """A cancelled or failed first send leaves no speech for the provider to finish."""
+    async with _flux_session() as (run, server, recorder):
+        await run.send(LLMFullResponseStartFrame())
+        context_id = run.service.get_active_audio_context_id()
+        with patch.object(recorder.connections[0], "send", side_effect=error("send stopped")):
+            result = run.service.run_tts("Hello", context_id)
+            if error is asyncio.CancelledError:
+                with pytest.raises(asyncio.CancelledError):
+                    await anext(result)
+            else:
+                assert isinstance(await anext(result), ErrorFrame)
+            await result.aclose()
+        peer = await server.connection(0)
+        await _deliver(peer, AUDIO_CHUNK_1, {"type": "SpeechMetadata"})
+        await run.send(LLMFullResponseEndFrame())
+        assert not run.downstream.of_type(TTSAudioRawFrame, TTSStoppedFrame)
+        assert not peer.received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_flux_tts_late_audio_after_playback_timeout(interrupt):
+    """A late chunk can resume a spoken turn, unless the user interrupted it."""
+    async with _flux_session(stop_frame_timeout_s=0.3) as (run, server, recorder):
+        peer = await server.connection(0)
+        await run.send(LLMFullResponseStartFrame())
+        context_id = run.service.get_active_audio_context_id()
+        await run.worker.queue_frame(LLMTextFrame("Hello."))
+        await peer.wait_received(1)
+        await _deliver(peer, AUDIO_CHUNK_1)
+        await wait_until(
+            lambda: (
+                run.downstream.of_type(TTSAudioRawFrame) and not run.service.get_audio_contexts()
+            ),
+            "the first audio context to time out",
+        )
+        assert run.service.get_active_audio_context_id() == context_id
+        if interrupt:
+            await run.send(InterruptionFrame(), LLMFullResponseStartFrame())
+        else:
+            # A failed second send doesn't invalidate the already accepted first one.
+            with patch.object(recorder.connections[0], "send", side_effect=OSError("later")):
+                frames = [f async for f in run.service.run_tts("Later", context_id)]
+                assert isinstance(frames[0], ErrorFrame)
+        await _deliver(peer, AUDIO_CHUNK_2, {"type": "SpeechMetadata"})
+        await run.send(LLMFullResponseEndFrame())
+        audio = run.downstream.of_type(TTSAudioRawFrame)
+        assert [f.audio for f in audio] == (
+            [AUDIO_CHUNK_1] if interrupt else [AUDIO_CHUNK_1, AUDIO_CHUNK_2]
+        )
+        assert all(f.context_id == context_id for f in audio)
+        assert not run.error_messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change_voice", [True, False])
+async def test_flux_tts_new_connection_starts_without_earlier_speech(change_voice):
+    """Both a settings change and automatic reconnection replace the speech session."""
+    async with _flux_session() as (run, server, _):
+        peer = await server.connection(0)
+        await run.send(LLMFullResponseStartFrame())
+        context_id = run.service.get_active_audio_context_id()
+        assert [f async for f in run.service.run_tts("Hello", context_id)] == [None]
+        await peer.wait_received(1)
+        if change_voice:
+            await run.send(
+                TTSUpdateSettingsFrame(delta=DeepgramFluxTTSSettings(voice="flux-ava-en"))
+            )
+        else:
+            await peer.close()
+        replacement = await server.connection(1)
+        await _deliver(replacement, AUDIO_CHUNK_1, {"type": "SpeechMetadata"})
+        await run.send(LLMFullResponseEndFrame())
+        assert not run.downstream.of_type(TTSAudioRawFrame, TTSStoppedFrame)
+        assert not replacement.received
 
 
 @pytest.mark.asyncio

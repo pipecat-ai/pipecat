@@ -211,6 +211,7 @@ class DeepgramFluxTTSService(DeepgramFluxTTSBase, WebsocketService):
 
     async def _disconnect_websocket(self):
         """Close WebSocket connection and reset state."""
+        self._speaking_contexts.clear()
         try:
             await self.stop_all_metrics()
 
