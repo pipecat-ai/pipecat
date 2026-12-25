@@ -48,6 +48,7 @@ from pipecat.services.stt_service import WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.deprecation import warn_deprecated
+from pipecat.utils.security.redaction import redact_secrets
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
@@ -438,7 +439,11 @@ class GladiaSTTService(WebsocketSTTService):
         self._should_interrupt = should_interrupt
 
     def __str__(self):
-        return f"{self.name} [{self._session_id}]"
+        session_id = self._session_id
+        # An ID that is also the token in the session URL is a credential: show only its start.
+        if session_id and session_id in (self._session_url or ""):
+            session_id = session_id[:8]
+        return f"{self.name} [{session_id}]"
 
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate performance metrics.
@@ -639,7 +644,7 @@ class GladiaSTTService(WebsocketSTTService):
             response = await self._setup_gladia(settings)
             self._session_url = response["url"]
             self._session_id = response["id"]
-            logger.info(f"{self} Session URL: {self._session_url}")
+            logger.info(f"{self} Session URL: {redact_secrets(self._session_url)}")
             for warning in response.get("warnings") or []:
                 logger.warning(
                     f"{self} Gladia session warning {warning.get('code')}: {warning.get('message')}"
