@@ -15,6 +15,7 @@ import pytest
 from loguru import logger
 from websockets.asyncio.server import serve
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -268,6 +269,7 @@ async def test_session_opens_with_its_configuration_and_credentials():
     ]
     assert server.headers[0]["Authorization"] == "Bearer test-key"
     assert server.headers[0]["model"] == "transcribe-stream-2"
+    assert server.headers[0].get_all("User-Agent") == [f"pipecat/{pipecat_version()}"]
     assert chunk["data"] == audio().audio
 
 

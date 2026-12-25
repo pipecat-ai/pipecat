@@ -34,6 +34,7 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.fish._user_agent import USER_AGENT
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import FISH_TTFS_P99
 from pipecat.services.stt_service import WebsocketSTTService
@@ -607,7 +608,9 @@ class FishAudioSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService):
             config["turn_detection"] = {"mode": "auto", "eager": self.eager_end_of_turn_enabled}
             config["context"]["history"] = list(self._history)
             message = ormsgpack.packb(config)
-            websocket = await self._websocket_connect(self._url, additional_headers=headers)
+            websocket = await self._websocket_connect(
+                self._url, additional_headers=headers, user_agent_header=USER_AGENT
+            )
             await websocket.send(message)
             # Published only once configured, so no audio is sent ahead of the
             # configuration.
