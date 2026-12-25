@@ -333,6 +333,8 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
         if self._receive_task:
             await self.cancel_task(self._receive_task)
             self._receive_task = None
+        # Audio still held back belongs to the session being closed.
+        self._reset_audio_buffer()
         await self._disconnect_websocket()
 
     async def _connect_websocket(self):

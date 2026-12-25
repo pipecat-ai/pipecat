@@ -134,3 +134,134 @@ async def test_text_is_spoken_after_an_interruption_during_a_reconnect(monkeypat
 
     assert len(clients) == 2
     assert not run.errors
+
+
+class _InterruptibleBidiClient(_FakeBidiClient):
+    """Ends an interrupted turn with a last piece of its audio.
+
+    Every byte of a session's audio is the session's number, from 1. The first
+    session closes, and later ones open, once the test allows it.
+    """
+
+    clients: list["_InterruptibleBidiClient"]
+    finish_close: asyncio.Event
+    finish_open: asyncio.Event
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.clients.append(self)
+        self.number = len(self.clients)
+        self.sent: list[str] = []
+        self.closing = False
+        self.closed = False
+
+    async def start_session(self):
+        # The session counts as active before the endpoint has confirmed it.
+        await super().start_session()
+        if self.number > 1:
+            await asyncio.wait_for(self.finish_open.wait(), 10)
+
+    async def send_json(self, data: dict):
+        self.sent.append(data["type"])
+        if data["type"] == "input_text.commit":
+            self._speak(8000)
+        elif data["type"] == "input_text.done":
+            self._speak(100)
+
+    async def close_session(self):
+        if not self.is_active:
+            return
+        await super().close_session()
+        self.closing = True
+        if self.number == 1:
+            await self.finish_close.wait()
+        self.closed = True
+
+    def _speak(self, samples: int):
+        audio = base64.b64encode(bytes([self.number]) * 2 * samples).decode()
+        self._respond({"type": "conversation.item.speech.data", "audio": audio})
+
+
+@pytest.fixture
+def bidi_client(monkeypatch):
+    """The interruptible client's class, opening and closing sessions at once."""
+
+    class Client(_InterruptibleBidiClient):
+        clients = []
+        finish_close = asyncio.Event()
+        finish_open = asyncio.Event()
+
+    Client.finish_close.set()
+    Client.finish_open.set()
+    monkeypatch.setattr(nvidia_sagemaker_tts, "SageMakerBidiClient", Client)
+    return Client
+
+
+async def _interrupt_speech(run: ServiceRun):
+    """Interrupt a reply that is playing, and wait until the service passes that on."""
+    await run.worker.queue_frame(TTSSpeakFrame("One."))
+    await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "audio")
+    await run.worker.queue_frame(InterruptionFrame())
+    await wait_until(lambda: run.downstream.of_type(InterruptionFrame), "the interruption")
+
+
+def _nvidia_run() -> ServiceRun:
+    return ServiceRun(
+        NvidiaSageMakerTTSService(endpoint_name="endpoint", region="us-west-2", sample_rate=16000)
+    )
+
+
+@pytest.mark.asyncio
+async def test_reply_after_an_interruption_has_no_audio_of_the_interrupted_one(bidi_client):
+    async with _nvidia_run().running() as run:
+        await _interrupt_speech(run)
+        heard = len(run.downstream.of_type(TTSAudioRawFrame))
+        await run.worker.queue_frame(TTSSpeakFrame("Two."))
+        await wait_until(lambda: len(run.downstream.of_type(TTSAudioRawFrame)) > heard, "audio")
+
+        reply = run.downstream.of_type(TTSAudioRawFrame)[heard:]
+        assert {byte for frame in reply for byte in frame.audio} == {2}
+
+
+@pytest.mark.asyncio
+async def test_session_end_while_an_interrupted_session_closes_lets_it_close(bidi_client):
+    bidi_client.finish_close.clear()
+    async with _nvidia_run().running() as run:
+        await _interrupt_speech(run)
+        await wait_until(lambda: bidi_client.clients[0].closing, "the session to start closing")
+        asyncio.get_running_loop().call_later(0.1, bidi_client.finish_close.set)
+        await run.end()
+
+    assert [client.closed for client in bidi_client.clients] == [True]
+
+
+@pytest.mark.asyncio
+async def test_session_end_while_the_next_session_opens_closes_it(bidi_client):
+    bidi_client.finish_open.clear()
+    async with _nvidia_run().running() as run:
+        await _interrupt_speech(run)
+        await wait_until(lambda: len(bidi_client.clients) == 2, "the next session to open")
+        await run.end()
+
+    assert [client.closed for client in bidi_client.clients] == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_interruption_while_the_next_session_opens_leaves_it_alone(bidi_client):
+    bidi_client.finish_open.clear()
+    async with _nvidia_run().running() as run:
+        await _interrupt_speech(run)
+        await wait_until(lambda: len(bidi_client.clients) == 2, "the next session to open")
+        # The transport's report of the interrupted reply can arrive this late.
+        await run.worker.queue_frame(BotStartedSpeakingFrame())
+        await run.worker.queue_frame(InterruptionFrame())
+        await wait_until(
+            lambda: len(run.downstream.of_type(InterruptionFrame)) == 2, "the interruption"
+        )
+        bidi_client.finish_open.set()
+        heard = len(run.downstream.of_type(TTSAudioRawFrame))
+        await run.worker.queue_frame(TTSSpeakFrame("Two."))
+        await wait_until(lambda: len(run.downstream.of_type(TTSAudioRawFrame)) > heard, "audio")
+        assert "input_text.done" not in bidi_client.clients[1].sent
+
+    assert len(bidi_client.clients) == 2
