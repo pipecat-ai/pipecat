@@ -6104,7 +6104,6 @@ dependencies = [
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "onnxruntime" },
     { name = "openai" },
-    { name = "pillow" },
     { name = "pipecat-resampler" },
     { name = "protobuf" },
     { name = "pydantic" },
@@ -6154,6 +6153,7 @@ evals = [
     { name = "jinja2" },
     { name = "kokoro-onnx" },
     { name = "moonshine-voice" },
+    { name = "pillow" },
     { name = "pipecat-ai-context-hub" },
     { name = "questionary" },
     { name = "requests" },
@@ -6164,6 +6164,9 @@ evals = [
 expressivity = [
     { name = "huggingface-hub" },
     { name = "tokenizers" },
+]
+fal = [
+    { name = "pillow" },
 ]
 fish = [
     { name = "ormsgpack" },
@@ -6190,6 +6193,9 @@ heygen = [
 hume = [
     { name = "httpx", extra = ["http2"] },
 ]
+image = [
+    { name = "pillow" },
+]
 jev = [
     { name = "httpx", extra = ["http2"] },
 ]
@@ -6210,6 +6216,7 @@ langchain = [
 ]
 lemonslice = [
     { name = "daily-python" },
+    { name = "pillow" },
 ]
 livekit = [
     { name = "livekit" },
@@ -6240,6 +6247,7 @@ mlx-whisper = [
 moondream = [
     { name = "accelerate" },
     { name = "einops" },
+    { name = "pillow" },
     { name = "pyvips", extra = ["binary"] },
     { name = "timm" },
     { name = "transformers" },
@@ -6448,11 +6456,15 @@ requires-dist = [
     { name = "opentelemetry-sdk", marker = "extra == 'tracing'", specifier = ">=1.33.0,<2" },
     { name = "ormsgpack", marker = "extra == 'fish'", specifier = ">=1.7.0,<2" },
     { name = "pgmq", marker = "extra == 'pgmq'", specifier = ">=1.0.6,<1.1" },
-    { name = "pillow", specifier = ">=11.1.0,<14" },
+    { name = "pillow", marker = "extra == 'image'", specifier = ">=11.1.0,<14" },
     { name = "pipecat-ai", extras = ["cli"], marker = "extra == 'evals'" },
     { name = "pipecat-ai", extras = ["daily"], marker = "extra == 'lemonslice'" },
     { name = "pipecat-ai", extras = ["daily"], marker = "extra == 'tavus'" },
     { name = "pipecat-ai", extras = ["expressivity"], marker = "extra == 'tone'" },
+    { name = "pipecat-ai", extras = ["image"], marker = "extra == 'evals'" },
+    { name = "pipecat-ai", extras = ["image"], marker = "extra == 'fal'" },
+    { name = "pipecat-ai", extras = ["image"], marker = "extra == 'lemonslice'" },
+    { name = "pipecat-ai", extras = ["image"], marker = "extra == 'moondream'" },
     { name = "pipecat-ai", extras = ["kokoro"], marker = "extra == 'evals'" },
     { name = "pipecat-ai", extras = ["mcp"], marker = "extra == 'keenable'" },
     { name = "pipecat-ai", extras = ["moonshine"], marker = "extra == 'evals'" },
@@ -6508,7 +6520,7 @@ requires-dist = [
     { name = "wait-for2", marker = "python_full_version < '3.12'", specifier = ">=0.4.1,<1" },
     { name = "websockets", specifier = ">=13.1" },
 ]
-provides-extras = ["aic", "anthropic", "assemblyai", "asyncai", "aws", "aws-nova-sonic", "azure", "baseten", "bland", "cartesia", "camb", "cerebras", "cloudflare", "crusoe", "daily", "deepgram", "deepseek", "elevenlabs", "evals", "expressivity", "fal", "fireworks", "fish", "funasr", "gladia", "google", "gradium", "grok", "groq", "gstreamer", "heygen", "hume", "inception", "inworld", "jev", "keenable", "koala", "kokoro", "langchain", "lemonslice", "livekit", "local", "local-smart-turn", "mcp", "mem0", "meta", "minimax", "mistral", "mlx-whisper", "modal", "moondream", "moonshine", "moq", "nebius", "neuphonic", "novita", "nvidia", "ollama", "openai", "openclaw", "rnnoise", "openrouter", "perplexity", "pgmq", "piper", "plivo", "pocket-tts", "qwen", "redis", "resampy", "resembleai", "rime", "runner", "sagemaker", "sambanova", "sarvam", "sentry", "silero", "simli", "sip", "smallest", "soniox", "soundfile", "soxr", "speechify", "speechmatics", "strands", "tavus", "together", "tone", "tracing", "typesafe", "ultravox", "vonage-video-connector", "webrtc", "webrtc-video", "websocket", "whisper", "xai", "xtts", "zoom-ai", "cli"]
+provides-extras = ["aic", "anthropic", "assemblyai", "asyncai", "aws", "aws-nova-sonic", "azure", "baseten", "bland", "cartesia", "camb", "cerebras", "cloudflare", "crusoe", "daily", "deepgram", "deepseek", "elevenlabs", "evals", "expressivity", "fal", "fireworks", "fish", "funasr", "gladia", "google", "gradium", "grok", "groq", "gstreamer", "heygen", "hume", "image", "inception", "inworld", "jev", "keenable", "koala", "kokoro", "langchain", "lemonslice", "livekit", "local", "local-smart-turn", "mcp", "mem0", "meta", "minimax", "mistral", "mlx-whisper", "modal", "moondream", "moonshine", "moq", "nebius", "neuphonic", "novita", "nvidia", "ollama", "openai", "openclaw", "rnnoise", "openrouter", "perplexity", "pgmq", "piper", "plivo", "pocket-tts", "qwen", "redis", "resampy", "resembleai", "rime", "runner", "sagemaker", "sambanova", "sarvam", "sentry", "silero", "simli", "sip", "smallest", "soniox", "soundfile", "soxr", "speechify", "speechmatics", "strands", "tavus", "together", "tone", "tracing", "typesafe", "ultravox", "vonage-video-connector", "webrtc", "webrtc-video", "websocket", "whisper", "xai", "xtts", "zoom-ai", "cli"]
 
 [package.metadata.requires-dev]
 dev = [

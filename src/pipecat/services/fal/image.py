@@ -19,14 +19,19 @@ from typing import Any
 
 import aiohttp
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel
 
 from pipecat.frames.frames import ErrorFrame, Frame, URLImageRawFrame
 from pipecat.services.image_service import ImageGenService
 from pipecat.services.settings import ImageGenSettings
 from pipecat.utils.deprecation import deprecated
+from pipecat.utils.image import PILLOW_MISSING_MESSAGE
 from pipecat.utils.types import NOT_GIVEN, NotGiven
+
+try:
+    from PIL import Image
+except ModuleNotFoundError as e:
+    raise ImportError(PILLOW_MISSING_MESSAGE) from e
 
 
 @dataclass

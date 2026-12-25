@@ -16,12 +16,17 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 
 import aiohttp
-from PIL import Image
 
 from pipecat.frames.frames import ErrorFrame, Frame, URLImageRawFrame
 from pipecat.services.image_service import ImageGenService
 from pipecat.services.settings import ImageGenSettings
+from pipecat.utils.image import PILLOW_MISSING_MESSAGE
 from pipecat.utils.types import NOT_GIVEN, NotGiven
+
+try:
+    from PIL import Image
+except ModuleNotFoundError as e:
+    raise ImportError(PILLOW_MISSING_MESSAGE) from e
 
 
 @dataclass

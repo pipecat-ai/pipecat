@@ -16,7 +16,6 @@ from dataclasses import fields as dataclass_fields
 from typing import Any, Self, cast, get_args
 
 from loguru import logger
-from PIL import Image
 from typing_extensions import override
 from websockets.asyncio.client import connect as websocket_connect
 
@@ -66,6 +65,7 @@ from pipecat.services.openai._constants import OPENAI_REALTIME_WHISPER_MODEL, OP
 from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.utils.image import import_pil_image
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_openai_realtime, traced_realtime_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
@@ -1476,6 +1476,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         logger.trace(f"Sending video frame to OpenAI Realtime: {frame}")
 
         # Convert video frame to JPEG format and encode as base64
+        Image = import_pil_image()
         buffer = io.BytesIO()
         assert frame.format is not None
         Image.frombytes(frame.format, frame.size, frame.image).save(buffer, format="JPEG")

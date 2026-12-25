@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel, Field
 
 from pipecat.frames.frames import ErrorFrame, Frame, URLImageRawFrame
@@ -32,7 +31,13 @@ from pipecat.services.google.utils import (
 from pipecat.services.image_service import ImageGenService
 from pipecat.services.settings import ImageGenSettings
 from pipecat.utils.deprecation import deprecated, warn_deprecated
+from pipecat.utils.image import PILLOW_MISSING_MESSAGE
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
+
+try:
+    from PIL import Image
+except ModuleNotFoundError as e:
+    raise ImportError(PILLOW_MISSING_MESSAGE) from e
 
 try:
     import google.genai as genai

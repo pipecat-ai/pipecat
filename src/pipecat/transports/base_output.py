@@ -19,7 +19,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from loguru import logger
-from PIL import Image
 
 from pipecat.audio.dtmf.utils import load_dtmf_audio
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
@@ -61,6 +60,7 @@ from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.frame_queue import FramePriorityQueue, FrameQueue
+from pipecat.utils.image import import_pil_image
 from pipecat.utils.time import nanoseconds_to_seconds
 
 BOT_VAD_STOP_SECS = 0.35
@@ -1387,6 +1387,7 @@ class BaseOutputTransport(FrameProcessor):
                 # which is kind of what happens in P2P connections.
                 # We need to add support for that inside the DailyTransport
                 if frame.size != desired_size:
+                    Image = import_pil_image()
                     image = Image.frombytes(frame.format, frame.size, frame.image)
                     resized_image = image.resize(desired_size)
                     # logger.warning(f"{frame} does not have the expected size {desired_size}, resizing")
