@@ -31,6 +31,7 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     InputAudioRawFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     StartFrame,
     UserMuteStartedFrame,
@@ -62,6 +63,10 @@ _USER_MOVE_MIN_SECS = 0.002
 # A bot frame that arrives this soon after the scheduled bot audio ends
 # continues it; a later one starts a new segment at the clock.
 _BOT_JOIN_SECS = 0.03
+
+# A bot frame placed this close to its arrival time wasn't queued ahead in the
+# transport, so a transport that pushes audio after playing it has played it.
+_BOT_ON_ARRIVAL_SECS = 0.01
 
 # Events superseded by on_user_turn_audio and on_bot_turn_audio.
 _DEPRECATED_TURN_AUDIO_EVENTS = {
@@ -149,7 +154,8 @@ class AudioBufferProcessor(FrameProcessor):
     mute) it starts again at the clock. Bot audio is placed when the caller
     hears it: a transport can push frames before playing them, so each bot
     frame goes at the end of the bot audio already scheduled, or at the clock
-    if that has run out.
+    if that has run out. Bot audio that never played, because an interruption,
+    a ``CancelFrame`` or :meth:`stop_recording` cut it off, is left out.
 
     The processor must come after ``transport.output()``, where bot audio
     leaves the pipeline.
@@ -214,6 +220,8 @@ class AudioBufferProcessor(FrameProcessor):
         # transport already holds when recording starts is placed right.
         self._bot_end: int | None = None
         self._bot_segment_open = False
+        self._bot_last_frame_end = 0
+        self._bot_last_frame_on_arrival = False
 
         self._user_speaking = False
         self._bot_speaking = False
@@ -349,16 +357,23 @@ class AudioBufferProcessor(FrameProcessor):
         then triggers the ``on_recording_stopped`` event. Does nothing when
         recording is not active.
 
-        Stops at once, so bot audio still queued in the pipeline isn't recorded.
-        To stop after queued audio has played, push an
-        ``AudioBufferStopRecordingFrame`` instead.
+        Stops at once, so bot audio still queued in the pipeline or in the
+        transport isn't recorded. To stop after queued audio has played, push
+        an ``AudioBufferStopRecordingFrame`` instead.
         """
-        await self._stop_recording()
+        await self._stop_recording(keep_queued_bot_audio=False)
 
-    async def _stop_recording(self):
-        """Emit the rest of the recording and stop."""
+    async def _stop_recording(self, *, keep_queued_bot_audio: bool):
+        """Emit the rest of the recording and stop.
+
+        Args:
+            keep_queued_bot_audio: Whether to record bot audio that is scheduled
+                but hasn't played yet.
+        """
         if not self._recording:
             return
+        if not keep_queued_bot_audio:
+            await self._drop_unplayed_bot_audio()
         await self._end_user_segment()
         await self._end_bot_segment()
         end = max(self._track_start, self._user_end or 0, self._bot_end or 0)
@@ -397,7 +412,10 @@ class AudioBufferProcessor(FrameProcessor):
         if isinstance(frame, AudioBufferStartRecordingFrame):
             await self.start_recording()
         elif isinstance(frame, AudioBufferStopRecordingFrame):
-            await self._stop_recording()
+            await self._stop_recording(keep_queued_bot_audio=True)
+
+        if isinstance(frame, (InterruptionFrame, CancelFrame)):
+            await self._drop_unplayed_bot_audio()
 
         if self._recording:
             await self._process_recording(frame)
@@ -405,7 +423,8 @@ class AudioBufferProcessor(FrameProcessor):
             await self._schedule_bot_frame(frame)
 
         if isinstance(frame, (CancelFrame, EndFrame)):
-            await self._stop_recording()
+            # A CancelFrame has already dropped the bot audio that hasn't played.
+            await self._stop_recording(keep_queued_bot_audio=True)
 
         await self.push_frame(frame, direction)
 
@@ -549,6 +568,8 @@ class AudioBufferProcessor(FrameProcessor):
         if self._bot_end is None or self._bot_end < now - self._samples(_BOT_JOIN_SECS):
             await self._end_bot_segment()
             self._bot_end = max(now, self._bot_end or 0)
+        self._bot_last_frame_on_arrival = self._bot_end - now <= self._samples(_BOT_ON_ARRIVAL_SECS)
+        self._bot_last_frame_end = self._bot_end + self._frame_samples(frame)
         return self._bot_end
 
     async def _schedule_bot_frame(self, frame: OutputAudioRawFrame):
@@ -570,6 +591,23 @@ class AudioBufferProcessor(FrameProcessor):
         if self._bot_segment_open:
             await self._output_resampler.reset()
         self._bot_segment_open = False
+
+    async def _drop_unplayed_bot_audio(self):
+        """Leave out bot audio scheduled after now: it never played."""
+        if self._bot_end is None:
+            return
+        now = self._now()
+        if self._bot_last_frame_on_arrival:
+            # The transport pushes audio after playing it, so the last frame played.
+            now = max(now, self._bot_last_frame_end)
+        if self._bot_end > now:
+            if self._recording:
+                self._clear_track(self._bot_audio_buffer, now, self._bot_end)
+            self._bot_end = now
+            await self._output_resampler.reset()
+            self._bot_segment_open = False
+        elif self._recording:
+            await self._end_bot_segment()
 
     async def _process_turn_recording(self, frame: Frame, resampled_audio: bytes | None = None):
         """Process frames for turn-based audio recording."""

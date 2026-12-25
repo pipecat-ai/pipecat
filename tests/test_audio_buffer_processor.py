@@ -20,8 +20,10 @@ from pipecat.frames.frames import (
     AudioBufferStopRecordingFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    CancelFrame,
     EndFrame,
     InputAudioRawFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     StartFrame,
     UserMuteStartedFrame,
@@ -411,6 +413,61 @@ class TestBotAudioPlacement(_TimelineTestCase):
         # The 1 s queued before the start plays first, so the new frame plays at
         # 1.0 s on the clock: 0.8 s into the recording.
         self.assertEqual(self.ms_of(bot, -51), 800)
+
+
+class TestUnplayedBotAudio(_TimelineTestCase):
+    """Bot audio cut off before it played is left out of the recording."""
+
+    async def _push_reply(self):
+        """Push a 1 s reply at once, then let 300 ms of it play."""
+        for k in range(1, 51):
+            await self.bot(-k)
+        await self.user_frames(range(1, 16))
+
+    async def test_an_interruption_leaves_out_what_didnt_play(self):
+        await self._push_reply()
+        await self.send(InterruptionFrame())
+        await self.user_frames(range(16, 51))
+        _, bot = await self.stop()
+
+        self.assertEqual(self.ms_with(bot, -15), 20)
+        self.assertEqual(self.ms_with(bot, -16), 0)
+        self.assertEqual(bot[300 * 32 :], bytes(len(bot) - 300 * 32))
+
+    async def test_a_cancel_leaves_out_what_didnt_play(self):
+        await self._push_reply()
+        user, bot = await self.stop(CancelFrame())
+
+        self.assertEqual(len(bot), 300 * 32)
+        self.assertEqual(len(user), len(bot))
+
+    async def test_stop_recording_leaves_out_what_didnt_play(self):
+        await self._push_reply()
+        _, bot = await self.stop()
+
+        self.assertEqual(len(bot), 300 * 32)
+
+    async def test_an_end_frame_keeps_what_is_still_to_play(self):
+        await self._push_reply()
+        _, bot = await self.stop(EndFrame())
+
+        self.assertEqual(self.ms_of(bot, -50), 980)
+        self.assertEqual(len(bot), 1000 * 32)
+
+    async def test_a_stop_recording_frame_keeps_what_is_still_to_play(self):
+        await self._push_reply()
+        _, bot = await self.stop(AudioBufferStopRecordingFrame())
+
+        self.assertEqual(len(bot), 1000 * 32)
+
+    async def test_an_interruption_keeps_the_frame_a_paced_transport_just_played(self):
+        """A transport that pushes audio after playing it has played its last frame."""
+        await self.bot_frames_after_playing(range(-1, -11, -1))
+        await self.send(InterruptionFrame())
+        await self.user_frames(range(1, 21))
+        _, bot = await self.stop()
+
+        self.assertEqual(self.ms_with(bot, -10), 20)
 
 
 class TestSavesDuringTheCall(_TimelineTestCase):
