@@ -834,6 +834,141 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_audio_at_another_rate_is_resampled(self):
+        """Audio arriving at a second rate reaches the transport too.
+
+        A bot can send audio at more than one rate, such as a 16 kHz sound file
+        and then a 24 kHz speech-to-speech reply. Each rate gets its own
+        resampler, and the first one's held audio still plays.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            sender = transport._media_senders[None]
+            sound = OutputAudioRawFrame(
+                audio=(8000).to_bytes(2, "little", signed=True) * 16000,
+                sample_rate=16000,
+                num_channels=1,
+            )
+            speech = TTSAudioRawFrame(
+                audio=(-8000).to_bytes(2, "little", signed=True) * 24000,
+                sample_rate=24000,
+                num_channels=1,
+                context_id="ctx1",
+            )
+
+            await transport.process_frame(sound, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(speech, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.2)
+
+            # One second of each, at the output rate.
+            samples = np.frombuffer(self._written(transport), dtype=np.int16)
+            self.assertGreaterEqual(int((samples > 4000).sum()), self.OUT_RATE)
+            self.assertGreaterEqual(int((samples < -4000).sum()), self.OUT_RATE)
+            self.assertLessEqual(len(samples), 2 * self.OUT_RATE + sender.audio_chunk_size // 2)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_resampled_tail_plays_before_native_rate_audio(self):
+        """Audio already at the output rate plays after the resampled audio before it.
+
+        That audio skips the resampler, so the tail its filter still holds from
+        the earlier audio (here a 16 kHz sound) has to go out first, not at the
+        end of the next speech run.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            sound = OutputAudioRawFrame(
+                audio=(8000).to_bytes(2, "little", signed=True) * 3200,
+                sample_rate=16000,
+                num_channels=1,
+            )
+            speech = TTSAudioRawFrame(
+                audio=(-8000).to_bytes(2, "little", signed=True) * 1600,
+                sample_rate=self.OUT_RATE,
+                num_channels=1,
+                context_id="ctx1",
+            )
+
+            await transport.process_frame(sound, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(speech, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.2)
+
+            # 0.2 s of each, and none of the sound once the speech has started.
+            samples = np.frombuffer(self._written(transport), dtype=np.int16)
+            positive = np.flatnonzero(samples > 2000)
+            negative = np.flatnonzero(samples < -2000)
+            self.assertGreaterEqual(len(positive), self.OUT_RATE // 5)
+            self.assertGreaterEqual(len(negative), self.OUT_RATE // 5)
+            self.assertLess(positive[-1], negative[0])
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def _write_around_interruption(self, *, interruptible: bool, next_rate: int):
+        """Play a +8000 sound at 16 kHz, interrupt, play -8000 at another rate.
+
+        The sound is a plain `OutputAudioRawFrame`, which never marks the bot as
+        speaking. Returns the samples written after the interruption.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            sound = OutputAudioRawFrame(
+                audio=(8000).to_bytes(2, "little", signed=True) * 3200,
+                sample_rate=16000,
+                num_channels=1,
+            )
+            sound.interruptible = interruptible
+            await transport.process_frame(sound, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+            already_written = len(self._written(transport))
+
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            speech = TTSAudioRawFrame(
+                audio=(-8000).to_bytes(2, "little", signed=True) * (next_rate // 5),
+                sample_rate=next_rate,
+                num_channels=1,
+                context_id="ctx1",
+            )
+            await transport.process_frame(speech, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.2)
+            return np.frombuffer(self._written(transport)[already_written:], dtype=np.int16)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_interrupted_tail_does_not_play_at_a_rate_change(self):
+        """An interruption drops the tail of the audio it cut short.
+
+        Otherwise the tail would come out where the rate changes, ahead of the
+        audio that follows the interruption.
+        """
+        for next_rate in (24000, self.OUT_RATE):
+            with self.subTest(next_rate=next_rate):
+                samples = await self._write_around_interruption(
+                    interruptible=True, next_rate=next_rate
+                )
+                self.assertGreaterEqual(int((samples < -4000).sum()), self.OUT_RATE // 5)
+                self.assertEqual(int((samples > 2000).sum()), 0)
+
+    async def test_uninterruptible_tail_plays_after_an_interruption(self):
+        """An interruption keeps the tail of uninterruptible audio, which still plays first."""
+        for next_rate in (24000, self.OUT_RATE):
+            with self.subTest(next_rate=next_rate):
+                samples = await self._write_around_interruption(
+                    interruptible=False, next_rate=next_rate
+                )
+                positive = np.flatnonzero(samples > 2000)
+                negative = np.flatnonzero(samples < -2000)
+                self.assertGreater(len(positive), 0)
+                self.assertLess(positive[-1], negative[0])
+
     async def test_resampling_is_logged_once(self):
         """The resample log line shows up once, never for a match."""
         sink = io.StringIO()
