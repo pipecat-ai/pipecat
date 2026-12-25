@@ -270,46 +270,36 @@ class HoldDetector(FrameProcessor):
         self._on_hold = True
         self._hold_started_at = now
         logger.info(f"{self}: hold announcement heard, the call is on hold")
-        if self._max_hold_secs:
+        if self._max_hold_secs is not None:
             self._timeout_task = self.create_task(self._time_out_after(self._max_hold_secs))
         await self._call_event_handler("on_hold_started")
 
     def _take_split_pieces(self, text: str, now: float):
         """Count as announcement the final transcripts just before its first line.
 
-        Only the pieces a pattern match joins to the line count: "The person"
-        and "you are" before "speaking with has put your call on hold." do,
-        since "the person you are speaking with" spans them. Anything else the
-        user said before the hold doesn't.
+        Only the pieces a pattern match covers count, once joined to each other
+        and to the line: "The person" and "you are" before "speaking with has
+        put your call on hold." do, and so do "The person" and "you are
+        speaking with" before "has put your call on hold.", since "the person
+        you are speaking with" covers them. A piece can't match on its own, or
+        it would have been dropped, so anything else the user said before the
+        hold stays theirs.
         """
         pieces = [p for heard_at, p in self._recent if now - heard_at <= _LOOKBACK_SECS]
         pieces = pieces[-_LOOKBACK_PIECES:]
         if not pieces:
             return
-        # Where each piece starts in the joined text; the line starts last.
+        # Where each part starts and ends in the joined text; the line is last.
         parts = [_strip_end_punctuation(p) for p in pieces] + [text]
-        starts = []
+        spans = []
         offset = 0
         for part in parts:
-            starts.append(offset)
+            spans.append((offset, offset + len(part)))
             offset += len(part) + 1
         joined = " ".join(parts)
-        boundary = starts[-1]
-        # The earliest start of a match that runs from the pieces into the line.
-        first = min(
-            (
-                m.start()
-                for p in self._patterns
-                for m in p.finditer(joined)
-                if m.start() < boundary - 1 and m.end() > boundary
-            ),
-            default=None,
-        )
-        if first is None:
-            return
-        for piece, next_start in zip(pieces, starts[1:]):
-            # The piece ends just before the next part starts.
-            if next_start - 1 > first:
+        matches = [m.span() for p in self._patterns for m in p.finditer(joined)]
+        for piece, (start, end) in zip(pieces, spans):
+            if any(m_start < end and m_end > start for m_start, m_end in matches):
                 self._announcement_words |= _words(piece)
 
     async def _announcement_over(self, reason: HoldEndReason):
@@ -334,6 +324,7 @@ class HoldDetector(FrameProcessor):
         # that runs during the cancellation can lose it.
         old, self._quiet_task = self._quiet_task, self.create_task(self._end_after_quiet())
         if old:
+            old.cancel()
             await self.cancel_task(old)
 
     async def _end_after_quiet(self):
@@ -352,10 +343,16 @@ class HoldDetector(FrameProcessor):
         await self._call_event_handler("on_hold_timeout")
 
     def _take_timers(self) -> list[asyncio.Task]:
-        """Clear both timer handles before anything awaits, and return them."""
+        """Clear both timer handles and request both cancellations, before anything awaits.
+
+        A timer that is due can't run while this runs, and once cancelled it
+        never does, so a timeout can't follow the hold's end.
+        """
         tasks = [t for t in (self._quiet_task, self._timeout_task) if t]
         self._quiet_task = None
         self._timeout_task = None
+        for task in tasks:
+            task.cancel()
         return tasks
 
     async def _cancel(self, tasks: list[asyncio.Task]):

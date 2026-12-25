@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import unittest
 
 import numpy as np
@@ -351,6 +352,46 @@ class TestHoldDetector(unittest.IsolatedAsyncioTestCase):
         await _run(detector, [_said(ANNOUNCEMENT), SleepFrame(0.4), _said(ANNOUNCEMENT)])
         self.assertEqual(events, ["started", ("ended", "announcement_stopped"), "started"])
         self.assertTrue(detector.on_hold)
+
+    async def test_a_zero_max_hold_times_out_at_once(self):
+        detector, events = _detector(max_hold_secs=0)
+        await _run(detector, [_said(ANNOUNCEMENT)])
+        self.assertEqual(events, ["started", "timeout"])
+
+    async def test_a_split_matched_inside_the_pieces_does_not_end_the_hold(self):
+        # "the person you are speaking with" is all in the first two pieces.
+        detector, events = _detector()
+        loop = [
+            _said("The person"),
+            _said("you are speaking with"),
+            _said("has put your call on hold."),
+        ]
+        passed = await _run(detector, loop + loop)
+        self.assertEqual(passed, ["The person", "you are speaking with"])
+        self.assertEqual(events, ["started"])
+        self.assertTrue(detector.on_hold)
+
+    async def test_a_timeout_due_as_the_hold_ends_never_fires(self):
+        detector, events = _detector(max_hold_secs=0.3)
+        cancel_task = detector.cancel_task
+
+        async def slow_cancel_task(task, timeout=1.0):
+            # Keep each cancellation open past the moment the timeout is due.
+            await asyncio.sleep(0.2)
+            await cancel_task(task, timeout)
+
+        detector.cancel_task = slow_cancel_task
+        await run_test(
+            detector,
+            frames_to_send=[
+                _said(ANNOUNCEMENT),
+                SleepFrame(0.15),
+                _said("Hi, I'm back."),
+                SleepFrame(0.6),
+            ],
+            start_timeout=5.0,
+        )
+        self.assertEqual(events, ["started", ("ended", "user_spoke")])
 
 
 if __name__ == "__main__":
