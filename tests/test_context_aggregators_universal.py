@@ -64,6 +64,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     TranslationFrame,
     TTSStartedFrame,
+    TTSStoppedFrame,
     TTSTextFrame,
     UserBackchannelFrame,
     UserFileRawFrame,
@@ -179,6 +180,15 @@ class _LoggedExternalStop(ExternalUserTurnStopStrategy):
 
 def _transcription(text: str = "Hello") -> TranscriptionFrame:
     return TranscriptionFrame(text=text, user_id="", timestamp="now")
+
+
+def _uninterruptible(frame: Frame) -> Frame:
+    frame.interruptible = False
+    return frame
+
+
+def _uninterruptible_word(text: str, context_id: str) -> Frame:
+    return _uninterruptible(TTSTextFrame(text, text_type=TextType.WORD, context_id=context_id))
 
 
 async def _run_user_turns(
@@ -3434,6 +3444,60 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             {"role": "assistant", "content": "Let me check on"},
         )
 
+    async def test_tts_speak_uninterruptible_speech_talked_over_is_recorded_whole(self):
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+
+        stop_messages = []
+
+        @aggregator.event_handler("on_assistant_turn_stopped")
+        async def on_assistant_turn_stopped(aggregator, message: AssistantTurnStoppedMessage):
+            stop_messages.append(message)
+
+        frames_to_send = [
+            _uninterruptible(TTSStartedFrame(context_id="disclosure")),
+            _uninterruptible_word("This", "disclosure"),
+            _uninterruptible_word("call", "disclosure"),
+            SleepFrame(),
+            InterruptionFrame(),
+            SleepFrame(),
+            _uninterruptible_word("is", "disclosure"),
+            _uninterruptible_word("recorded.", "disclosure"),
+            _uninterruptible(LLMAssistantPushAggregationFrame()),
+            _uninterruptible(TTSStoppedFrame(context_id="disclosure")),
+            LLMFullResponseStartFrame(),
+            TTSTextFrame("How", text_type=TextType.WORD),
+            TTSTextFrame("can I help?", text_type=TextType.WORD),
+            LLMFullResponseEndFrame(),
+        ]
+        expected_down_frames = [
+            TTSStartedFrame,
+            InterruptionFrame,
+            LLMContextFrame,
+            LLMContextAssistantTimestampFrame,
+            LLMContextAssistantTurnFrame,
+            TTSStoppedFrame,
+            LLMContextFrame,
+            LLMContextAssistantTimestampFrame,
+            LLMContextAssistantTurnFrame,
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=expected_down_frames,
+        )
+        self.assertEqual(
+            context.messages,
+            [
+                {"role": "assistant", "content": "This call is recorded."},
+                {"role": "assistant", "content": "How can I help?"},
+            ],
+        )
+        self.assertEqual(
+            [(m.content, m.interrupted) for m in stop_messages],
+            [("This call is recorded.", True), ("How can I help?", False)],
+        )
+
     async def test_tts_started_append_to_context_false_does_not_open_turn(self):
         """A TTSStartedFrame(append_to_context=False) utterance must not open a turn.
 
@@ -5076,3 +5140,87 @@ class TestLLMAssistantAggregatorDeferredClose(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self._contents(), ["Hello"])
         self.assertEqual([m.interrupted for m in self.stop_messages], [False])
+
+    async def test_uninterruptible_speech_holds_the_interrupted_turn_until_it_stops(self):
+        await self._process(
+            LLMFullResponseStartFrame(),
+            _uninterruptible(TTSStartedFrame(context_id="filler")),
+            _uninterruptible_word("One moment,", "filler"),
+            InterruptionFrame(),
+        )
+        await self._process(self._closing_frame())
+        await self._settle()
+
+        self.assertEqual(self._contents(), [])
+        self.assertEqual(self.stop_messages, [])
+
+        await self._process(
+            _uninterruptible_word("please.", "filler"),
+            _uninterruptible(TTSStoppedFrame(context_id="filler")),
+        )
+        await self._settle()
+
+        self.assertEqual(self._contents(), ["One moment, please."])
+        self.assertEqual([m.interrupted for m in self.stop_messages], [True])
+
+        await self._process(
+            LLMFullResponseStartFrame(),
+            TTSTextFrame("How", text_type=TextType.WORD),
+            LLMFullResponseEndFrame(),
+        )
+        await self._settle()
+
+        self.assertEqual(self._contents(), ["One moment, please.", "How"])
+        self.assertEqual([m.interrupted for m in self.stop_messages], [True, False])
+
+    async def test_uninterruptible_speech_the_interruption_overtook_holds_the_turn(self):
+        await self._process(
+            LLMFullResponseStartFrame(),
+            TTSTextFrame("Sure.", text_type=TextType.WORD),
+            InterruptionFrame(),
+        )
+        closing = self._closing_frame()
+        await self._process(
+            _uninterruptible(TTSStartedFrame(context_id="filler")),
+            _uninterruptible_word("One moment.", "filler"),
+            closing,
+        )
+        await self._settle()
+
+        self.assertEqual(self._contents(), [])
+
+        await self._process(_uninterruptible(TTSStoppedFrame(context_id="filler")))
+        await self._settle()
+
+        self.assertEqual(self._contents(), ["Sure. One moment."])
+        self.assertEqual([m.interrupted for m in self.stop_messages], [True])
+
+    async def test_uninterruptible_speech_that_already_stopped_does_not_hold_the_turn(self):
+        await self._process(
+            LLMFullResponseStartFrame(),
+            _uninterruptible(TTSStartedFrame(context_id="filler")),
+            _uninterruptible_word("One moment.", "filler"),
+            _uninterruptible(TTSStoppedFrame(context_id="filler")),
+            TTSTextFrame("Your", text_type=TextType.WORD),
+            InterruptionFrame(),
+        )
+
+        await self._process(self._closing_frame())
+        await self._settle()
+
+        self.assertEqual(self._contents(), ["One moment. Your"])
+        self.assertEqual([m.interrupted for m in self.stop_messages], [True])
+
+    async def test_uninterruptible_speech_left_out_of_the_context_does_not_hold_the_turn(self):
+        await self._process(
+            LLMFullResponseStartFrame(),
+            TTSTextFrame("Hello", text_type=TextType.WORD),
+            _uninterruptible(TTSStartedFrame(context_id="chime", append_to_context=False)),
+            InterruptionFrame(),
+        )
+
+        await self._process(self._closing_frame())
+        await self._settle()
+
+        self.assertEqual(self._contents(), ["Hello"])
+        self.assertEqual([m.interrupted for m in self.stop_messages], [True])
