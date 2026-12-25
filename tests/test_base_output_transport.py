@@ -523,6 +523,25 @@ class TestBaseOutputTransportChunkFrameMetadata(unittest.IsolatedAsyncioTestCase
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_speaking_respects_volume_in_mixed_chunk(self):
+        transport = await _make_transport(
+            mixer=None, audio_out_sample_rate=16000, audio_out_volume=0.0
+        )
+        try:
+            half = transport.audio_chunk_size // 2
+            non_silent = b"\x00\x10" * (half // 2)
+            for frame in (
+                SpeechOutputAudioRawFrame(audio=non_silent, sample_rate=16000, num_channels=1),
+                OutputAudioRawFrame(audio=bytes(half), sample_rate=16000, num_channels=1),
+            ):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            # Volume scaling zeroes the speech audio, so speaking must not start.
+            self.assertNotIn(BotStartedSpeakingFrame, [type(frame) for frame in _pushed(transport)])
+        finally:
+            await transport.cancel(CancelFrame())
+
     async def test_speaking_ignores_non_speech_audio_when_speech_is_silent(self):
         transport = await _make_transport(mixer=None, audio_out_sample_rate=16000)
         try:

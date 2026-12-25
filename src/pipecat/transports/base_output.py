@@ -1267,6 +1267,9 @@ class BaseOutputTransport(FrameProcessor):
             volume = self._volume * self._volume_gain
             if volume != 1.0 and isinstance(frame, OutputAudioRawFrame):
                 frame.audio = scale_audio(frame.audio, volume)
+                speech_audio = getattr(frame, "_speech_audio", None)
+                if speech_audio is not None:
+                    frame._speech_audio = scale_audio(speech_audio, volume)
 
         def _next_frame(self) -> AsyncGenerator[Frame, None]:
             """Generate the next frame for audio processing.
