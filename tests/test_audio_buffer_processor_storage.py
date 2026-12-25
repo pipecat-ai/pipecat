@@ -86,12 +86,6 @@ def _user_audio(seconds: float) -> tuple[list[InputAudioRawFrame], bytes]:
 
 
 class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        # The processor fills wall-clock gaps between audio frames with silence;
-        # a still clock keeps a slow event loop from adding silence to the audio sent.
-        clock = self.enterContext(patch("pipecat.processors.audio.audio_buffer_processor.time"))
-        clock.monotonic.return_value = 0.0
-
     async def test_stores_recording_in_thirty_second_chunks(self):
         storage = FakeStorage()
         processor = _make_processor(storage, auto_start_recording=True)
@@ -101,8 +95,10 @@ class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(storage.calls[0], ("start", SAMPLE_RATE, 1))
         self.assertEqual(storage.names()[-1], "finish")
+        # The audio arrives at once, faster than it was said, so only the first
+        # write is a second old before the pipeline ends; the last holds the rest.
         writes = [call[1] for call in storage.calls if call[0] == "write"]
-        self.assertEqual([len(w) for w in writes], [THIRTY_SECONDS] * 2 + [ONE_SECOND])
+        self.assertEqual([len(w) for w in writes], [THIRTY_SECONDS, THIRTY_SECONDS + ONE_SECOND])
         self.assertEqual(storage.written(), audio)
 
     async def test_slow_storage_keeps_order_and_stop_does_not_wait(self):
@@ -158,7 +154,12 @@ class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
         processor = _make_processor(storage, buffer_size=640, auto_start_recording=True)
         frames, _ = _user_audio(0.2)
 
-        await run_test(processor, frames_to_send=frames, expected_up_frames=[ErrorFrame])
+        # Audio is handed to storage once it is a second old.
+        await run_test(
+            processor,
+            frames_to_send=[*frames[:10], SleepFrame(sleep=1.1), *frames[10:]],
+            expected_up_frames=[ErrorFrame],
+        )
 
         self.assertEqual(storage.names(), ["start", "write", "abort"])
 
