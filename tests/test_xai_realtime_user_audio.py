@@ -13,7 +13,12 @@ from unittest.mock import patch
 
 import pytest
 
-from pipecat.frames.frames import Frame, InputAudioRawFrame, InterruptionFrame
+from pipecat.frames.frames import (
+    Frame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+    UserStoppedSpeakingFrame,
+)
 from pipecat.services.xai.realtime.events import (
     AudioConfiguration,
     AudioOutput,
@@ -194,3 +199,47 @@ async def test_force_message_sends_force_message_item():
     item = server.sent[0]["item"]
     assert item["type"] == "force_message"
     assert item["content"][0]["text"] == "This call is being recorded."
+
+
+@pytest.mark.asyncio
+async def test_client_controlled_stop_speaking_skips_duplicate_response_create():
+    service = _make_service(server_vad=False)
+    server = FakeRealtimeServer(
+        XAI_REALTIME,
+        greeting=[SESSION_CREATED, CONVERSATION_CREATED],
+        answers={
+            "session.update": [
+                {
+                    "type": "session.updated",
+                    "session": {"turn_detection": {"type": "client_controlled"}},
+                }
+            ]
+        },
+    )
+
+    await _run(service, server, _audio_frame(), UserStoppedSpeakingFrame())
+
+    # Audio flows (session became ready) and stop-speaking commits without duplicate response.create.
+    assert server.sent_types() == ["session.update", APPEND, "input_audio_buffer.commit"]
+
+    # After disconnect/reconnect without client_controlled, response.create is sent again.
+    reconnected_server = _server(ready=False)
+    await _run(service, reconnected_server, UserStoppedSpeakingFrame())
+
+    assert reconnected_server.sent_types("input_audio_buffer.commit", "response.create") == [
+        "input_audio_buffer.commit",
+        "response.create",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_manual_turn_without_client_controlled_still_sends_response_create():
+    service = _make_service(server_vad=False)
+    server = _server()
+
+    await _run(service, server, UserStoppedSpeakingFrame())
+
+    assert server.sent_types("input_audio_buffer.commit", "response.create") == [
+        "input_audio_buffer.commit",
+        "response.create",
+    ]
