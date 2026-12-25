@@ -18,7 +18,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 try:
-    from langchain_core.messages import AIMessageChunk
+    from langchain_core.messages import AIMessage
     from langchain_core.runnables import Runnable
 except ModuleNotFoundError as e:
     logger.error('In order to use Langchain, you need to `uv add "pipecat-ai[langchain]"`. ')
@@ -85,7 +85,7 @@ class LangchainProcessor(FrameProcessor):
             await self.push_frame(frame, direction)
 
     @staticmethod
-    def __get_token_value(text: str | AIMessageChunk) -> str:
+    def __get_token_value(text: str | AIMessage) -> str:
         """Extract token value from various text types.
 
         Args:
@@ -97,7 +97,7 @@ class LangchainProcessor(FrameProcessor):
         match text:
             case str():
                 return text
-            case AIMessageChunk():
+            case AIMessage():
                 return text.text
             case _:
                 return ""
