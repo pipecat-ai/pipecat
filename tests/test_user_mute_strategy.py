@@ -156,9 +156,7 @@ class TestFunctionCallUserMuteStrategy(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await strategy.process_frame(InterruptionFrame()))
 
     async def test_repeated_result_frame_stays_unmuted(self):
-        """A tool call id can be reported as finished more than once, e.g. an
-        async tool emitting an intermediate update and then its final result.
-        """
+        """A repeated delivery of a final result leaves the user unmuted."""
         strategy = FunctionCallUserMuteStrategy()
 
         self.assertTrue(
