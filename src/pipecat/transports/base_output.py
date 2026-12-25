@@ -645,11 +645,14 @@ class BaseOutputTransport(FrameProcessor):
             self._executor = ThreadPoolExecutor(max_workers=1)
 
             # Incoming audio waiting to be cut into chunks, as runs of audio that
-            # came from frames with the same ``interruptible`` flag, so a chunk
-            # keeps the flag of the audio it holds, along with the type and
-            # channel count of the frames it was built from (so a flushed
-            # partial chunk can be reconstructed as the same kind of frame).
-            self._audio_runs: deque[tuple[bytearray, bool]] = deque()
+            # came from frames with the same ``interruptible`` flag, frame type
+            # and channel count, so a chunk keeps those of the audio it holds
+            # (so it can be reconstructed as the same kind of frame).
+            self._audio_runs: deque[tuple[bytearray, bool, type[OutputAudioRawFrame], int]] = (
+                deque()
+            )
+            # Type and channel count of the most recent incoming frame, used for
+            # resampler tail audio when no buffered run is left.
             self._audio_buffer_cls: type[OutputAudioRawFrame] = OutputAudioRawFrame
             self._audio_buffer_channels = params.audio_out_channels
 
@@ -804,7 +807,7 @@ class BaseOutputTransport(FrameProcessor):
             # clear the playout buffer on interruptions).
             self._audio_queue.reset()
             # The same goes for the audio still waiting to fill a chunk.
-            self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
+            self._audio_runs = deque(run for run in self._audio_runs if run[1])
 
             # Likewise, keep the clock task running but drain its interruptible
             # frames, and cancel it if it's waiting to push one.
@@ -850,13 +853,15 @@ class BaseOutputTransport(FrameProcessor):
             cls = type(frame)
             self._audio_buffer_cls = cls
             self._audio_buffer_channels = frame.num_channels
-            self._buffer_audio(resampled, uninterruptible=not frame.interruptible)
+            self._buffer_audio(
+                resampled,
+                uninterruptible=not frame.interruptible,
+                cls=cls,
+                num_channels=frame.num_channels,
+            )
             while self._buffered_audio_bytes >= self._audio_chunk_size:
-                audio, uninterruptible = self._take_audio_chunk()
-                chunk = cls(audio, sample_rate=self._sample_rate, num_channels=frame.num_channels)
-                chunk.transport_destination = self._destination
-                chunk.interruptible = not uninterruptible
-                await self._audio_queue.put(chunk)
+                audio, uninterruptible, chunk_cls, chunk_channels = self._take_audio_chunk()
+                await self._enqueue_audio_chunk(audio, uninterruptible, chunk_cls, chunk_channels)
 
         async def handle_image_frame(self, frame: OutputImageRawFrame | SpriteFrame):
             """Handle incoming image frames for video output.
@@ -953,7 +958,12 @@ class BaseOutputTransport(FrameProcessor):
             # belongs at the end of this speech run, with the last run's flag.
             tail = await self._resampler.flush() if self._resampler else b""
             last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
-            self._buffer_audio(tail, uninterruptible=last_uninterruptible)
+            self._buffer_audio(
+                tail,
+                uninterruptible=last_uninterruptible,
+                cls=self._audio_buffer_cls,
+                num_channels=self._audio_buffer_channels,
+            )
 
             if not self._audio_runs:
                 return
@@ -961,13 +971,13 @@ class BaseOutputTransport(FrameProcessor):
             # The flushed tail can be longer than a chunk, so send whole chunks
             # first and pad only what's left over.
             while self._buffered_audio_bytes >= self._audio_chunk_size:
-                audio, uninterruptible = self._take_audio_chunk()
-                await self._enqueue_audio_chunk(audio, uninterruptible)
+                audio, uninterruptible, cls, channels = self._take_audio_chunk()
+                await self._enqueue_audio_chunk(audio, uninterruptible, cls, channels)
 
             if self._audio_runs:
-                audio, uninterruptible = self._take_audio_chunk()
+                audio, uninterruptible, cls, channels = self._take_audio_chunk()
                 padding = bytes(self._audio_chunk_size - len(audio))
-                await self._enqueue_audio_chunk(audio + padding, uninterruptible)
+                await self._enqueue_audio_chunk(audio + padding, uninterruptible, cls, channels)
 
         async def _resample(self, frame: OutputAudioRawFrame) -> bytes:
             """Resample the frame's audio to the output sample rate."""
@@ -982,23 +992,45 @@ class BaseOutputTransport(FrameProcessor):
 
         @property
         def _buffered_audio_bytes(self) -> int:
-            return sum(len(audio) for audio, _ in self._audio_runs)
+            return sum(len(run[0]) for run in self._audio_runs)
 
-        def _buffer_audio(self, audio: bytes, *, uninterruptible: bool):
-            """Add output-rate audio to the buffer, noting whether it came from uninterruptible frames."""
+        def _buffer_audio(
+            self,
+            audio: bytes,
+            *,
+            uninterruptible: bool,
+            cls: type[OutputAudioRawFrame],
+            num_channels: int,
+        ):
+            """Add output-rate audio to the buffer, grouped by its playback properties."""
             if not audio:
                 return
-            if self._audio_runs and self._audio_runs[-1][1] == uninterruptible:
+            if (
+                self._audio_runs
+                and self._audio_runs[-1][1] == uninterruptible
+                and self._audio_runs[-1][2] is cls
+                and self._audio_runs[-1][3] == num_channels
+            ):
                 self._audio_runs[-1][0].extend(audio)
             else:
-                self._audio_runs.append((bytearray(audio), uninterruptible))
+                self._audio_runs.append((bytearray(audio), uninterruptible, cls, num_channels))
 
-        def _take_audio_chunk(self) -> tuple[bytes, bool]:
-            """Cut up to a chunk from the front of the buffer, and whether any of it is uninterruptible."""
+        def _take_audio_chunk(self) -> tuple[bytes, bool, type[OutputAudioRawFrame], int]:
+            """Cut up to a chunk from the front of the buffer.
+
+            Returns:
+                The chunk, whether any of it is uninterruptible, and the frame
+                type and channel count of the audio at the front of the buffer.
+            """
             chunk = bytearray()
             uninterruptible = False
+            cls = self._audio_buffer_cls
+            channels = self._audio_buffer_channels
             while len(chunk) < self._audio_chunk_size and self._audio_runs:
-                audio, run_uninterruptible = self._audio_runs[0]
+                audio, run_uninterruptible, run_cls, run_channels = self._audio_runs[0]
+                if not chunk:
+                    cls = run_cls
+                    channels = run_channels
                 uninterruptible = uninterruptible or run_uninterruptible
                 needed = self._audio_chunk_size - len(chunk)
                 if len(audio) <= needed:
@@ -1007,17 +1039,23 @@ class BaseOutputTransport(FrameProcessor):
                 else:
                     chunk.extend(audio[:needed])
                     del audio[:needed]
-            return bytes(chunk), uninterruptible
+            return bytes(chunk), uninterruptible, cls, channels
 
         def _clear_audio_buffer(self):
             self._audio_runs.clear()
 
-        async def _enqueue_audio_chunk(self, audio: bytes, uninterruptible: bool):
+        async def _enqueue_audio_chunk(
+            self,
+            audio: bytes,
+            uninterruptible: bool,
+            cls: type[OutputAudioRawFrame],
+            num_channels: int,
+        ):
             """Queue one full chunk of output-rate audio for playback."""
-            frame = self._audio_buffer_cls(
+            frame = cls(
                 audio,
                 sample_rate=self._sample_rate,
-                num_channels=self._audio_buffer_channels,
+                num_channels=num_channels,
             )
             frame.transport_destination = self._destination
             frame.interruptible = not uninterruptible
