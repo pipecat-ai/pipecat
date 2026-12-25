@@ -167,7 +167,7 @@ class AWSNovaSonicLLMAdapter(BaseLLMAdapter[AWSNovaSonicLLMInvocationParams]):
             if isinstance(content, str):
                 system_instruction = content
             elif isinstance(content, list):
-                system_instruction = standard_message_text(system)
+                system_instruction = standard_message_text(cast(LLMContextMessage, system))
             if system_instruction:
                 self._system_instruction = system_instruction
 
