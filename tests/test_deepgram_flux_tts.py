@@ -467,6 +467,35 @@ async def test_flux_tts_silent_spoken_turn_still_reports_an_error(reply):
 
 
 @pytest.mark.asyncio
+async def test_flux_tts_late_completion_does_not_silence_an_open_spoken_turn():
+    """A completion already in flight can arrive after the next turn's first Speak."""
+    async with _flux_session() as (run, server, _):
+        peer = await server.connection(0)
+        await run.worker.queue_frame(TTSSpeakFrame("Cut off."))
+        await peer.wait_received(2)
+        await run.worker.queue_frame(InterruptionFrame())
+        await peer.wait_received(3)
+        await run.send(LLMFullResponseStartFrame())
+        await run.worker.queue_frame(LLMTextFrame("Back again."))
+        await peer.wait_received(4)
+        assert json.loads(peer.received[-1])["type"] == "Speak"
+
+        await _deliver(peer, {"type": "SpeechMetadata", "speech_id": "previous"})
+        await wait_until(
+            lambda: not run.service.get_audio_contexts(),
+            "the playback queue to drain before the next turn's audio arrives",
+        )
+        await _deliver(peer, {"type": "SpeechStarted", "speech_id": "current"}, AUDIO_CHUNK_2)
+        assert run.service.get_audio_contexts()
+        await run.worker.queue_frame(LLMFullResponseEndFrame())
+        await peer.wait_received(5)
+        assert json.loads(peer.received[-1])["type"] == "Flush"
+        await _deliver(peer, {"type": "SpeechMetadata", "speech_id": "current"})
+        assert await run.worker.flush_pipeline()
+        assert [f.audio for f in run.downstream.of_type(TTSAudioRawFrame)] == [AUDIO_CHUNK_2]
+
+
+@pytest.mark.asyncio
 async def test_flux_tts_accepts_audio_while_speak_send_is_pending():
     """The receiver can see audio before the first send finishes."""
     async with _flux_session() as (run, server, recorder):

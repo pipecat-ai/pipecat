@@ -657,7 +657,10 @@ class DeepgramFluxTTSBase(TTSService):
             ctx_id = self.get_active_audio_context_id()
             if ctx_id is None or ctx_id not in self._speaking_contexts:
                 return
-            self._speaking_contexts.discard(ctx_id)
+            # A previous turn's completion can still be in flight. An open spoken
+            # turn can resume audio after its playback queue drains.
+            if ctx_id != self._turn_context_id:
+                self._speaking_contexts.discard(ctx_id)
             await self.append_to_audio_context(ctx_id, TTSStoppedFrame(context_id=ctx_id))
             await self.remove_audio_context(ctx_id)
         elif msg_type == "SpeechInterrupted":
