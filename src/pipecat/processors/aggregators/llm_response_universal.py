@@ -82,6 +82,7 @@ from pipecat.frames.frames import (
     TranscriptionSpeaker,
     TranslationFrame,
     TTSStartedFrame,
+    TTSStoppedFrame,
     TTSTextFrame,
     UserBackchannelFrame,
     UserFileRawFrame,
@@ -2124,6 +2125,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._assistant_turn_start_timestamp = ""
         # Set when an interruption cuts the open turn short, until the turn closes.
         self._assistant_turn_interrupted = False
+        self._playing_uninterruptible_context_ids: set[str | None] = set()
 
         self._thought_append_to_context = False
         self._thought_llm: str = ""
@@ -2235,6 +2237,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
             await self._handle_assistant_turn_interrupted(frame)
         elif isinstance(frame, TTSStartedFrame):
             await self._handle_tts_started(frame)
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, TTSStoppedFrame):
+            await self._handle_tts_stopped(frame)
             await self.push_frame(frame, direction)
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._context_push_owed = False
@@ -2530,6 +2535,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
         await self.queue_frame(_AssistantTurnInterruptedFrame())
 
     async def _handle_assistant_turn_interrupted(self, frame: _AssistantTurnInterruptedFrame):
+        if self._playing_uninterruptible_context_ids:
+            return
+        await self._close_interrupted_turn()
+
+    async def _close_interrupted_turn(self):
         # The turn's own end frame may have been waiting in the queue too, and
         # already closed it.
         if not self._assistant_turn_interrupted:
@@ -2945,6 +2955,15 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # turn boundaries, while rightly deferring to any earlier LLM-driven turn start.
         if frame.append_to_context and not self._assistant_turn_start_timestamp:
             await self._trigger_assistant_turn_started()
+        if frame.append_to_context and not frame.interruptible:
+            self._playing_uninterruptible_context_ids.add(frame.context_id)
+
+    async def _handle_tts_stopped(self, frame: TTSStoppedFrame):
+        if frame.context_id not in self._playing_uninterruptible_context_ids:
+            return
+        self._playing_uninterruptible_context_ids.discard(frame.context_id)
+        if not self._playing_uninterruptible_context_ids:
+            await self._close_interrupted_turn()
 
     async def _handle_push_aggregation(self):
         # LLMAssistantPushAggregationFrame is emitted at the end of
@@ -3187,6 +3206,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # reported as interrupted.
         interrupted = interrupted or self._assistant_turn_interrupted
         self._assistant_turn_interrupted = False
+        self._playing_uninterruptible_context_ids.clear()
 
         aggregation = await self.push_aggregation()
         if aggregation:
