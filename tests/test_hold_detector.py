@@ -6,8 +6,23 @@
 
 import unittest
 
+import numpy as np
+
+from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams, VADState
 from pipecat.extensions.hold.hold_detector import DEFAULT_HOLD_PATTERNS, HoldDetector
-from pipecat.frames.frames import InterimTranscriptionFrame, TranscriptionFrame
+from pipecat.frames.frames import (
+    InputAudioRawFrame,
+    InterimTranscriptionFrame,
+    TranscriptionFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMUserAggregator,
+    LLMUserAggregatorParams,
+)
 from pipecat.tests.utils import SleepFrame, run_test
 
 ANNOUNCEMENT = "The person you are speaking with has put your call on hold."
@@ -22,6 +37,43 @@ def _said(text: str) -> TranscriptionFrame:
 
 def _partial(text: str) -> InterimTranscriptionFrame:
     return InterimTranscriptionFrame(text=text, user_id="", timestamp="")
+
+
+SAMPLE_RATE = 16000
+FRAME_MS = 20
+FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
+
+
+def _audio(seconds: float, loud: bool) -> list:
+    """Audio at the rate a transport delivers it: one 20 ms frame, then a pause."""
+    rng = np.random.default_rng(0)
+    frames: list = []
+    for _ in range(int(seconds * 1000 / FRAME_MS)):
+        pcm = (
+            rng.integers(-9000, 9000, FRAME_SAMPLES, dtype=np.int16).tobytes()
+            if loud
+            else bytes(FRAME_SAMPLES * 2)
+        )
+        frames += [
+            InputAudioRawFrame(audio=pcm, sample_rate=SAMPLE_RATE, num_channels=1),
+            SleepFrame(FRAME_MS / 1000),
+        ]
+    return frames
+
+
+class _EnergyVAD(VADAnalyzer):
+    """VAD driven by frame energy, so loud noise counts as speech."""
+
+    async def analyze_audio(self, buffer: bytes) -> VADState:
+        return self._run_analyzer(buffer)
+
+    def num_frames_required(self) -> int:
+        return FRAME_SAMPLES
+
+    def voice_confidence(self, buffer: bytes) -> float:
+        samples = np.frombuffer(buffer, dtype=np.int16).astype(np.float32)
+        rms = float(np.sqrt(np.mean(samples**2))) / 32768.0 if samples.size else 0.0
+        return 1.0 if rms > 0.05 else 0.0
 
 
 def _texts(frames) -> list[str]:
@@ -148,6 +200,102 @@ class TestHoldDetector(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(passed, ["हाँ जी, मैं वापस आ गया।"])
         self.assertEqual(events, ["started", ("ended", "user_spoke")])
+
+    async def test_announcement_audio_is_dropped_while_on_hold(self):
+        detector, events = _detector()
+        before = InputAudioRawFrame(audio=bytes(640), sample_rate=SAMPLE_RATE, num_channels=1)
+        during = InputAudioRawFrame(audio=bytes(640), sample_rate=SAMPLE_RATE, num_channels=1)
+        after = InputAudioRawFrame(audio=bytes(640), sample_rate=SAMPLE_RATE, num_channels=1)
+        frames = [
+            before,
+            _said(ANNOUNCEMENT),
+            during,
+            VADUserStartedSpeakingFrame(),
+            VADUserStoppedSpeakingFrame(),
+            _said("Hi, I'm back."),
+            after,
+        ]
+        paced = []
+        for frame in frames:
+            paced += [frame, SleepFrame(SETTLE)]
+        down, _ = await run_test(detector, frames_to_send=paced, start_timeout=5.0)
+        audio = [f for f in down if isinstance(f, InputAudioRawFrame)]
+        self.assertEqual([f.id for f in audio], [before.id, after.id])
+        self.assertFalse(any(isinstance(f, VADUserStartedSpeakingFrame) for f in down))
+        # A stop still passes, so speech that started before the hold can end.
+        self.assertTrue(any(isinstance(f, VADUserStoppedSpeakingFrame) for f in down))
+        self.assertEqual(events, ["started", ("ended", "user_spoke")])
+
+    async def _user_turns(self, frames: list) -> int:
+        """User turns the aggregator's VAD starts behind a hold detector."""
+        detector, _ = _detector()
+        aggregator = LLMUserAggregator(
+            LLMContext(),
+            params=LLMUserAggregatorParams(
+                vad_analyzer=_EnergyVAD(
+                    params=VADParams(confidence=0.7, start_secs=0.1, stop_secs=0.2, min_volume=0.0)
+                )
+            ),
+        )
+        turns = 0
+
+        @aggregator.event_handler("on_user_turn_started")
+        async def _on_turn_started(_aggregator, _strategy):
+            nonlocal turns
+            turns += 1
+
+        await run_test(Pipeline([detector, aggregator]), frames_to_send=frames, start_timeout=5.0)
+        return turns
+
+    async def test_announcement_audio_does_not_start_user_turns(self):
+        announcement = [_said(ANNOUNCEMENT), SleepFrame(SETTLE)]
+        turns = await self._user_turns(
+            announcement + _audio(0.6, loud=True) + _audio(0.4, loud=False)
+        )
+        self.assertEqual(turns, 0)
+
+    async def test_without_a_hold_the_same_audio_starts_a_user_turn(self):
+        turns = await self._user_turns(_audio(0.6, loud=True) + _audio(0.4, loud=False))
+        self.assertGreaterEqual(turns, 1)
+
+    async def test_what_the_user_said_before_the_hold_is_not_announcement(self):
+        detector, events = _detector()
+        passed = await _run(
+            detector, [_said("Yes."), _said(ANNOUNCEMENT), _said(STAY), _said("Yes.")]
+        )
+        self.assertEqual(passed, ["Yes.", "Yes."])
+        self.assertEqual(events, ["started", ("ended", "user_spoke")])
+
+    async def test_announcement_pieces_stay_dropped_after_the_timeout(self):
+        detector, events = _detector(max_hold_secs=0.3)
+        passed = await _run(
+            detector,
+            [
+                _said("The person you are"),
+                _said("speaking with has put your call on hold."),
+                SleepFrame(0.4),
+                _said("The person you are"),
+                _said("speaking with has put your call on hold."),
+                _said(STAY),
+            ],
+        )
+        self.assertEqual(passed, ["The person you are"])
+        self.assertEqual(events, ["started", "timeout"])
+
+    async def test_after_the_timeout_user_speech_passes_with_no_event(self):
+        detector, events = _detector(max_hold_secs=0.3)
+        passed = await _run(
+            detector, [_said(ANNOUNCEMENT), SleepFrame(0.4), _said("Hello? Are you there?")]
+        )
+        self.assertEqual(passed, ["Hello? Are you there?"])
+        self.assertEqual(events, ["started", "timeout"])
+        self.assertFalse(detector.on_hold)
+
+    async def test_a_new_hold_can_start_after_one_ends(self):
+        detector, events = _detector(hold_ended_secs=0.2)
+        await _run(detector, [_said(ANNOUNCEMENT), SleepFrame(0.4), _said(ANNOUNCEMENT)])
+        self.assertEqual(events, ["started", ("ended", "announcement_stopped"), "started"])
+        self.assertTrue(detector.on_hold)
 
 
 if __name__ == "__main__":

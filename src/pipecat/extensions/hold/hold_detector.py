@@ -27,7 +27,14 @@ from typing import Literal
 
 from loguru import logger
 
-from pipecat.frames.frames import Frame, InterimTranscriptionFrame, TranscriptionFrame
+from pipecat.frames.frames import (
+    Frame,
+    InputAudioRawFrame,
+    InterimTranscriptionFrame,
+    TranscriptionFrame,
+    UserSpeakingFrame,
+    VADUserStartedSpeakingFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 #: Phrases of common English hold announcements. Each one alone marks a
@@ -42,12 +49,17 @@ DEFAULT_HOLD_PATTERNS: tuple[str, ...] = (
     r"\bstay on the line\b",
 )
 
-#: Seconds of transcripts before a hold starts whose words count as part of the
-#: announcement. The STT service splits an announcement into pieces, and the
-#: first piece ("The person you are") often reaches the conversation before a
-#: later piece matches a pattern; this keeps that piece from ending the hold
-#: when the loop repeats it.
+#: How far back, in seconds, the final transcripts before the first
+#: announcement line can be pieces of it. The STT service splits an
+#: announcement into pieces, and the first piece ("The person you are") often
+#: reaches the conversation before a later piece matches a pattern.
 _LOOKBACK_SECS = 8.0
+
+#: Frames dropped while the announcement plays: its audio, and voice activity
+#: from a VAD upstream. Either would start a user turn in the user aggregator.
+#: ``VADUserStoppedSpeakingFrame`` still passes, so speech that started before
+#: the hold can end.
+_ANNOUNCEMENT_AUDIO = (InputAudioRawFrame, VADUserStartedSpeakingFrame, UserSpeakingFrame)
 
 HoldEndReason = Literal["user_spoke", "announcement_stopped"]
 
@@ -55,8 +67,8 @@ HoldEndReason = Literal["user_spoke", "announcement_stopped"]
 def _words(text: str) -> set[str]:
     """The words of a transcript, lowercased, without punctuation.
 
-    Splits on whitespace rather than on regex word characters, so that words in scripts with
-    combining vowel signs, such as Devanagari, stay whole.
+    Splits on whitespace rather than on regex word characters, so that words in
+    scripts with combining vowel signs, such as Devanagari, stay whole.
     """
     words = set()
     for token in text.lower().split():
@@ -64,6 +76,13 @@ def _words(text: str) -> set[str]:
         if word:
             words.add(word)
     return words
+
+
+def _strip_end_punctuation(text: str) -> str:
+    text = text.rstrip()
+    while text and unicodedata.category(text[-1]).startswith("P"):
+        text = text[:-1].rstrip()
+    return text
 
 
 class HoldDetector(FrameProcessor):
@@ -75,9 +94,12 @@ class HoldDetector(FrameProcessor):
 
     - drops every transcript that matches one of ``patterns``, so the
       announcement never starts a user turn or reaches the LLM;
-    - while on hold, also drops interim transcripts and final ones made only
-      of words the announcement used, so only new words count as the user
-      being back;
+    - while the announcement plays, also drops its audio, so the user
+      aggregator's VAD doesn't start a user turn or interrupt the bot. User
+      audio before and after the hold passes untouched;
+    - while on hold, drops interim transcripts and final ones made only of
+      words the announcement used, so only new words count as the user being
+      back;
     - fires events the bot uses to stay quiet on hold, check that the user is
       back when the announcement stops, and end the call if the hold lasts too
       long.
@@ -115,8 +137,9 @@ class HoldDetector(FrameProcessor):
       ``"user_spoke"`` (their transcript goes on to the user aggregator) or
       ``"announcement_stopped"`` (no announcement for ``hold_ended_secs``,
       nobody has spoken yet).
-    - on_hold_timeout: The call has been on hold for ``max_hold_secs``. Later
-      announcements are still dropped, but never start another hold.
+    - on_hold_timeout: The call has been on hold for ``max_hold_secs``. The
+      announcement and its audio are still dropped while it plays, with no
+      further events, and a later announcement never starts another hold.
     """
 
     def __init__(
@@ -145,18 +168,22 @@ class HoldDetector(FrameProcessor):
         self._hold_ended_secs = hold_ended_secs
         self._max_hold_secs = max_hold_secs
 
+        # On hold: between on_hold_started and on_hold_ended or on_hold_timeout.
         self._on_hold = False
-        # Set once a hold timed out: later announcements are still dropped,
-        # but never start a new hold.
-        self._closed = False
+        # The announcement is playing: an announcement line was heard less than
+        # hold_ended_secs ago. True whenever on hold, and also after a timeout
+        # while the announcement goes on.
+        self._playing = False
+        # Set once a hold timed out: a later announcement never starts a hold.
+        self._timed_out = False
         self._hold_started_at = 0.0
         self._lines_dropped = 0
-        # Words the current hold's announcement used, and recent final
-        # transcripts that may be its first piece.
+        # Words the playing announcement used, and recent final transcripts
+        # that may turn out to be its first piece.
         self._announcement_words: set[str] = set()
         self._recent: deque[tuple[float, str]] = deque(maxlen=20)
 
-        self._ended_task: asyncio.Task | None = None
+        self._quiet_task: asyncio.Task | None = None
         self._timeout_task: asyncio.Task | None = None
 
         self._register_event_handler("on_hold_started")
@@ -171,10 +198,10 @@ class HoldDetector(FrameProcessor):
     async def cleanup(self):
         """Clean up the processor."""
         await super().cleanup()
-        await self._cancel_timers()
+        await self._cancel(self._take_timers())
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
-        """Drop the announcement's transcripts and track the hold.
+        """Drop the announcement's transcripts and audio, and track the hold.
 
         Args:
             frame: The frame to process.
@@ -182,10 +209,11 @@ class HoldDetector(FrameProcessor):
         """
         await super().process_frame(frame, direction)
 
-        if direction == FrameDirection.DOWNSTREAM and isinstance(
-            frame, (TranscriptionFrame, InterimTranscriptionFrame)
-        ):
-            if await self._drop_transcription(frame):
+        if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame)):
+                if await self._drop_transcription(frame):
+                    return
+            elif self._playing and isinstance(frame, _ANNOUNCEMENT_AUDIO):
                 return
 
         await self.push_frame(frame, direction)
@@ -202,12 +230,13 @@ class HoldDetector(FrameProcessor):
             await self._announcement_heard(text, now, final)
             return True
 
-        if not self._on_hold:
+        if not self._playing:
             if final:
                 self._recent.append((now, text))
             return False
 
-        # On hold: wait for a final transcript before deciding the user is back.
+        # The announcement is playing: wait for a final transcript before
+        # deciding the user is back.
         if not final:
             return True
         words = _words(text)
@@ -217,7 +246,7 @@ class HoldDetector(FrameProcessor):
             # Another piece of the announcement.
             await self._announcement_heard(text, now, final)
             return True
-        await self._end_hold("user_spoke")
+        await self._announcement_over("user_spoke")
         return False
 
     async def _announcement_heard(self, text: str, now: float, final: bool):
@@ -226,64 +255,96 @@ class HoldDetector(FrameProcessor):
         if final:
             # Interim transcripts end in half words, so only final ones count.
             self._announcement_words |= _words(text)
-        if self._closed:
-            return
-        if not self._on_hold:
-            self._on_hold = True
-            self._hold_started_at = now
-            # The announcement's first piece may have passed already.
-            for heard_at, recent_text in self._recent:
-                if now - heard_at <= _LOOKBACK_SECS:
-                    self._announcement_words |= _words(recent_text)
-            self._recent.clear()
-            logger.info(f"{self}: hold announcement heard, the call is on hold")
-            if self._max_hold_secs:
-                self._timeout_task = self.create_task(self._time_out_after(self._max_hold_secs))
-            await self._restart_ended_timer()
-            await self._call_event_handler("on_hold_started")
-        else:
+
+        if self._playing:
             logger.debug(f"{self}: dropped hold announcement {text!r}")
-            await self._restart_ended_timer()
+            await self._restart_quiet_timer()
+            return
 
-    async def _end_hold(self, reason: HoldEndReason):
-        """Leave the hold and tell the bot why."""
-        logger.info(
-            f"{self}: off hold ({reason}) after {time.monotonic() - self._hold_started_at:.0f}s, "
-            f"{self._lines_dropped} announcement lines dropped"
-        )
-        self._reset_hold()
-        await self._cancel_timers()
-        await self._call_event_handler("on_hold_ended", reason)
+        self._playing = True
+        self._take_split_pieces(text, now)
+        self._recent.clear()
+        await self._restart_quiet_timer()
+        if self._timed_out:
+            return
+        self._on_hold = True
+        self._hold_started_at = now
+        logger.info(f"{self}: hold announcement heard, the call is on hold")
+        if self._max_hold_secs:
+            self._timeout_task = self.create_task(self._time_out_after(self._max_hold_secs))
+        await self._call_event_handler("on_hold_started")
 
-    def _reset_hold(self):
+    def _take_split_pieces(self, text: str, now: float):
+        """Count as announcement the final transcripts just before its first line.
+
+        Only pieces a pattern joins to the line count: "The person you are"
+        before "speaking with has put your call on hold." does, since "the
+        person you are speaking with" spans the two. Anything else the user
+        said before the hold doesn't.
+        """
+        tail = text
+        for heard_at, piece in reversed(self._recent):
+            if now - heard_at > _LOOKBACK_SECS:
+                break
+            head = _strip_end_punctuation(piece)
+            joined = f"{head} {tail}"
+            boundary = len(head)
+            spans = any(
+                m.start() < boundary and m.end() > boundary + 1
+                for p in self._patterns
+                for m in p.finditer(joined)
+            )
+            if not spans:
+                break
+            self._announcement_words |= _words(piece)
+            tail = joined
+
+    async def _announcement_over(self, reason: HoldEndReason):
+        """The announcement stopped or the user spoke: end the hold, if any."""
+        was_on_hold = self._on_hold
+        held = time.monotonic() - self._hold_started_at
+        lines = self._lines_dropped
         self._on_hold = False
+        self._playing = False
         self._lines_dropped = 0
         self._announcement_words = set()
+        tasks = self._take_timers()
+        if was_on_hold:
+            logger.info(
+                f"{self}: off hold ({reason}) after {held:.0f}s, {lines} announcement lines dropped"
+            )
+            await self._call_event_handler("on_hold_ended", reason)
+        await self._cancel(tasks)
 
-    async def _restart_ended_timer(self):
-        if self._ended_task:
-            await self.cancel_task(self._ended_task)
-        self._ended_task = self.create_task(self._end_after_quiet())
+    async def _restart_quiet_timer(self):
+        # The new timer is in place before the old one is awaited, so nothing
+        # that runs during the cancellation can lose it.
+        old, self._quiet_task = self._quiet_task, self.create_task(self._end_after_quiet())
+        if old:
+            await self.cancel_task(old)
 
     async def _end_after_quiet(self):
         await asyncio.sleep(self._hold_ended_secs)
-        # This task is ending: keep _end_hold from cancelling it.
-        self._ended_task = None
-        await self._end_hold("announcement_stopped")
+        # This task is ending: keep _announcement_over from cancelling it.
+        self._quiet_task = None
+        await self._announcement_over("announcement_stopped")
 
     async def _time_out_after(self, secs: float):
         await asyncio.sleep(secs)
-        logger.info(f"{self}: on hold for {secs:.0f}s, timing out")
         self._timeout_task = None
-        self._closed = True
-        self._reset_hold()
-        await self._cancel_timers()
+        logger.info(f"{self}: on hold for {secs:.0f}s, timing out")
+        self._timed_out = True
+        self._on_hold = False
+        # The announcement may go on: it stays dropped until it stops.
         await self._call_event_handler("on_hold_timeout")
 
-    async def _cancel_timers(self):
-        if self._ended_task:
-            await self.cancel_task(self._ended_task)
-            self._ended_task = None
-        if self._timeout_task:
-            await self.cancel_task(self._timeout_task)
-            self._timeout_task = None
+    def _take_timers(self) -> list[asyncio.Task]:
+        """Clear both timer handles before anything awaits, and return them."""
+        tasks = [t for t in (self._quiet_task, self._timeout_task) if t]
+        self._quiet_task = None
+        self._timeout_task = None
+        return tasks
+
+    async def _cancel(self, tasks: list[asyncio.Task]):
+        for task in tasks:
+            await self.cancel_task(task)
