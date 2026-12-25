@@ -890,11 +890,13 @@ async def test_assistant_turn_is_not_sent_when_disabled_or_unsupported(soniox, s
     assert soniox.connection.sent[1:] == []
 
 
-def _agent_text_service(lead_ms=0) -> SonioxSTTService:
+def _agent_text_service(lead_ms=0, *, enable_reconnect=False) -> SonioxSTTService:
     """A service observing the bot's speech, as echo cancellation sets it up."""
     return _service(
         settings=SonioxSTTService.Settings(
-            enable_echo_cancellation=True, agent_text_lead_ms=lead_ms
+            enable_echo_cancellation=True,
+            agent_text_lead_ms=lead_ms,
+            enable_reconnect=enable_reconnect,
         )
     )
 
@@ -1086,6 +1088,36 @@ async def test_agent_text_drops_even_uninterruptible_words_on_a_reconnect(soniox
         await _reconnect(run)
         await _say(run, _word("Again"))
         await _sent_count(soniox.connection, 1)
+
+    first, second = soniox.connections
+    assert first.agent_text == []
+    assert second.agent_words == ["Again"]
+
+
+@pytest.mark.parametrize("enable_reconnect", [False, True])
+@pytest.mark.parametrize("interruptible", [False, True])
+@pytest.mark.asyncio
+async def test_agent_text_drops_a_word_already_waiting_on_the_clock(
+    soniox, monkeypatch, enable_reconnect, interruptible
+):
+    waiting = asyncio.Event()
+    service = _agent_text_service(enable_reconnect=enable_reconnect)
+    async with _running(service) as run:
+
+        def get_time():
+            # The sender reads the clock only after taking a word off the queue.
+            if asyncio.current_task() in run.tasks("soniox-agent-text"):
+                waiting.set()
+            return 0
+
+        with monkeypatch.context() as patch:
+            patch.setattr(service.get_clock(), "get_time", get_time)
+            await _say(run, _word("Old", pts=FAR, interruptible=interruptible))
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            await _say(run, _word("Queued", pts=FAR, interruptible=False))
+            await _reconnect(run)
+            await _say(run, _word("Again"))
+            await _sent_count(soniox.connection, 1)
 
     first, second = soniox.connections
     assert first.agent_text == []
