@@ -21,6 +21,7 @@ from websockets.frames import Close
 from websockets.http11 import Response
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
@@ -291,9 +292,11 @@ class FakeFish:
         self.refusals = refusals
         self.sessions: list[FakeSession] = []
         self.attempts = 0
+        self.user_agent: str | None = None
 
     async def connect(self, url: str, **kwargs) -> FakeSession:
         self.attempts += 1
+        self.user_agent = kwargs.get("user_agent_header")
         refusal = self.refusals.pop(0) if self.refusals else None
         if isinstance(refusal, Exception):
             raise refusal
@@ -517,6 +520,12 @@ def start_call(monkeypatch):
             await task
 
     return start
+
+
+@pytest.mark.asyncio
+async def test_connection_names_pipecat_in_its_user_agent(start_call):
+    async with start_call() as call:
+        assert call.fish.user_agent == f"pipecat/{pipecat_version()}"
 
 
 # Turns

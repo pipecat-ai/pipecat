@@ -47,6 +47,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.aggregators.llm_context import LLMContextMessage
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.fish._user_agent import USER_AGENT
 from pipecat.services.settings import STTSettings, TTSSettings
 from pipecat.services.stt_service import STTService, WebsocketSTTService
 from pipecat.services.tts_service import TextAggregationMode, TTSContext, TTSService
@@ -459,7 +460,9 @@ class FishAudioConverseSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTSer
         try:
             logger.debug(f"{self}: connecting to Fish Audio")
             headers = {"Authorization": f"Bearer {self._api_key}"}
-            websocket = await self._websocket_connect(self._url, additional_headers=headers)
+            websocket = await self._websocket_connect(
+                self._url, additional_headers=headers, user_agent_header=USER_AGENT
+            )
             try:
                 await self._start_session(websocket)
             except BaseException:
