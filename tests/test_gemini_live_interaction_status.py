@@ -155,16 +155,16 @@ async def _reconnect(live: FakeLiveAPI, times: int):
         ("models/gemini-2.5-flash-native-audio-preview-12-2025", True),
         ("models/gemini-3-pro-preview", False),
         ("models/gemini-3.8-live", True),
-        ("models/gemini-3.8-live-extended-thinking", True),
+        ("models/gemini-3.8-live-extended-thinking", False),
         ("models/gemini-4-live", True),
         ("models/gemini-2.0-flash-live-001", True),
     ],
 )
-def test_non_blocking_tool_support_by_model(model, expected):
-    """Gemini 3.x models before 3.8 lack NON_BLOCKING; everything else has it.
+def test_intermediate_result_support_by_model(model, expected):
+    """Intermediate results need a NON_BLOCKING call that takes a scheduling hint.
 
-    Intermediate function call results need NON_BLOCKING calls, so the service
-    accepts them exactly where the model supports NON_BLOCKING.
+    Gemini 3.x models before 3.8 lack NON_BLOCKING, and Live thinking models
+    take no scheduling hint, so the service accepts them everywhere else.
     """
     service = _service(FakeLiveAPI(), model)
     assert service.accepts_intermediate_function_call_results is expected
