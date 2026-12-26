@@ -445,7 +445,7 @@ class LLMContextSummarizationUtil:
     def _get_earliest_function_call_not_resolved_in_range(
         messages: list[LLMContextMessage], start_idx: int, summary_end: int
     ) -> int:
-        """Find the earliest message index with incomplete function calls.
+        """Find the start of the last group of overlapping calls if it is incomplete.
 
         Scans messages from ``start_idx`` up to (but not including)
         ``summary_end`` to identify tool calls whose responses either don't
@@ -466,11 +466,10 @@ class LLMContextSummarizationUtil:
                 leaving the call "in progress".
 
         Returns:
-            Index of first message with function call in progress, or -1 if all
-            function calls are complete within the scanned range.
+            Index of the first call to keep, or -1 if all calls are complete.
         """
-        # Track tool call IDs mapped to their message index
-        pending_tool_calls: dict[str, int] = {}
+        pending_tool_calls: set[str] = set()
+        group_start = -1
 
         for i in range(start_idx, summary_end):
             msg = messages[i]
@@ -490,7 +489,11 @@ class LLMContextSummarizationUtil:
                         if isinstance(tool_call, dict):
                             tool_call_id = tool_call.get("id")
                             if tool_call_id:
-                                pending_tool_calls[tool_call_id] = i
+                                # If A finishes after B starts, cutting at B would
+                                # separate A from its result. Keep both together.
+                                if not pending_tool_calls:
+                                    group_start = i
+                                pending_tool_calls.add(tool_call_id)
 
             # A tool result resolves its call, unless it is still the
             # placeholder of a call in progress, which must not be summarized
@@ -498,18 +501,14 @@ class LLMContextSummarizationUtil:
             if role == "tool" and not async_tool_messages.is_pending_tool_message(msg):
                 tool_call_id = msg.get("tool_call_id")
                 if tool_call_id:
-                    pending_tool_calls.pop(tool_call_id, None)
+                    pending_tool_calls.discard(tool_call_id)
 
             # An async call's final message resolves it.
             payload = async_tool_messages.parse_message(msg)
             if payload is not None and payload.kind == "final":
-                pending_tool_calls.pop(payload.tool_call_id, None)
+                pending_tool_calls.discard(payload.tool_call_id)
 
-        # If we have pending tool calls, return the earliest index
-        if pending_tool_calls:
-            return min(pending_tool_calls.values())
-
-        return -1
+        return group_start if pending_tool_calls else -1
 
     @staticmethod
     def get_messages_to_summarize(
@@ -564,7 +563,7 @@ class LLMContextSummarizationUtil:
         if function_call_start >= 0 and function_call_start < summary_end:
             # Stop summarization before the function call
             logger.debug(
-                f"ContextSummarization: Found function call in progress at index {function_call_start}, "
+                f"ContextSummarization: Keeping function calls from index {function_call_start}, "
                 f"stopping summary before it (was going to summarize up to {summary_end})"
             )
             # Count how many messages we're skipping
