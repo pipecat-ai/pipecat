@@ -28,6 +28,7 @@ from pipecat.frames.frames import (  # noqa: E402
     TTSSpeakFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.services.nvidia.sagemaker.tts import NvidiaSageMakerTTSService  # noqa: E402
 from pipecat.tests.utils import SleepFrame, run_test  # noqa: E402
@@ -134,3 +135,41 @@ async def test_text_is_spoken_after_an_interruption_during_a_reconnect(monkeypat
 
     assert len(clients) == 2
     assert not run.errors
+
+
+@pytest.mark.asyncio
+async def test_settings_queued_behind_an_interrupted_reply_reach_the_next_session(monkeypatch):
+    """The voice is sent only when a session opens, so the update applies before that."""
+    voices = []
+
+    class RecordsVoice(_FakeBidiClient):
+        """Records each session's voice, and takes a moment to close."""
+
+        async def send_json(self, data: dict):
+            await super().send_json(data)
+            if data["type"] == "synthesize_session.update":
+                voices.append(data["session"]["input_text_synthesis"]["voice_name"])
+            elif data["type"] == "input_text.done":
+                self._respond({"type": "conversation.item.speech.completed"})
+
+        async def close_session(self):
+            await super().close_session()
+            await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(nvidia_sagemaker_tts, "SageMakerBidiClient", RecordsVoice)
+    service = NvidiaSageMakerTTSService(
+        endpoint_name="endpoint", region="us-west-2", sample_rate=16000
+    )
+    async with ServiceRun(service).running() as run:
+        await run.worker.queue_frame(TTSSpeakFrame("One."))
+        await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "audio")
+        # The service holds these back until the reply has played.
+        await run.worker.queue_frame(TTSSpeakFrame("Dropped."))
+        await run.worker.queue_frame(
+            TTSUpdateSettingsFrame(delta=NvidiaSageMakerTTSService.Settings(voice="Sofia"))
+        )
+        await asyncio.sleep(0.05)
+        await run.worker.queue_frame(InterruptionFrame())
+        await wait_until(lambda: len(voices) == 2, "the next session to open")
+
+    assert voices[-1] == "Sofia"

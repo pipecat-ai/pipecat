@@ -2840,7 +2840,8 @@ class InterruptibleTTSService(WebsocketTTSService):
     """Websocket-based TTS service that handles interruptions without word timestamps.
 
     Designed for TTS services that don't support word timestamps. Handles interruptions
-    by reconnecting the websocket when the bot is speaking and gets interrupted.
+    by reconnecting the websocket when the bot is speaking and gets interrupted, once
+    the interruption has been passed on.
     """
 
     def __init__(self, **kwargs):
@@ -2861,6 +2862,9 @@ class InterruptibleTTSService(WebsocketTTSService):
         # _bot_speaking so this early, unconfirmed marker never makes a turn
         # that produces no audio look like one that played.
         self._tts_started: bool = False
+        # True from an interruption that has to reconnect until the old connection
+        # is closed. Audio it still delivers belongs to no context.
+        self._reconnect_after_interruption: bool = False
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         # If the bot is not speaking we don't need to reconnect when the user
@@ -2876,10 +2880,21 @@ class InterruptibleTTSService(WebsocketTTSService):
         keep_connection = bool(contexts) and all(not c.interruptible for c in contexts)
         self._bot_speaking = False
         self._tts_started = False
+        self._reconnect_after_interruption = (
+            should_reconnect and not keep_connection and self._connection_settled()
+        )
         await super()._handle_interruption(frame, direction)
-        if should_reconnect and not keep_connection and self._connection_settled():
-            await self._disconnect()
-            await self._connect()
+
+    def get_active_audio_context_id(self) -> str | None:
+        """Get the audio context that incoming audio belongs to.
+
+        Returns:
+            The active context ID, or None if there is none or the connection
+            still delivers the audio of an interrupted turn.
+        """
+        if self._reconnect_after_interruption:
+            return None
+        return super().get_active_audio_context_id()
 
     def _connection_settled(self) -> bool:
         """Whether the connection is open and not being reconnected.
@@ -2911,6 +2926,20 @@ class InterruptibleTTSService(WebsocketTTSService):
             frame: The frame to process.
             direction: The direction of frame processing.
         """
+        if isinstance(frame, InterruptionFrame):
+            try:
+                await super().process_frame(frame, direction)
+                # The output transport plays the interrupted turn until the
+                # interruption reaches it, so reconnecting comes after passing it
+                # on. Frames that arrive meanwhile wait for this call to return.
+                if self._reconnect_after_interruption and self._connection_settled():
+                    await self._disconnect()
+                    self._reconnect_after_interruption = False
+                    await self._connect()
+            finally:
+                self._reconnect_after_interruption = False
+            return
+
         await super().process_frame(frame, direction)
 
         if isinstance(frame, BotStartedSpeakingFrame):
