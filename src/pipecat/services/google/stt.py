@@ -697,8 +697,6 @@ class GoogleSTTService(STTService):
 
         # Used for keep-alive logic
         self._stream_start_time = 0
-        self._last_audio_input = []
-        self._audio_input = []
         self._result_end_time = 0
         self._is_final_end_time = 0
         self._final_request_end_time = 0
@@ -1065,14 +1063,11 @@ class GoogleSTTService(STTService):
                 if (int(time.time() * 1000) - self._stream_start_time) > self.STREAMING_LIMIT:
                     logger.debug("Streaming limit reached, initiating graceful reconnection")
                     # Instead of immediate reconnection, we'll break and let the stream close naturally
-                    self._last_audio_input = self._audio_input
-                    self._audio_input = []
                     self._restart_counter += 1
                     # Put the current audio chunk back in the queue
                     await self._request_queue.put(audio_data)
                     break
 
-                self._audio_input.append(audio_data)
                 yield cloud_speech.StreamingRecognizeRequest(audio=audio_data)
 
         except Exception as e:
