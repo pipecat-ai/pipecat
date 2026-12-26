@@ -243,14 +243,13 @@ async def test_anthropic_run_inference_reports_usage_with_gross_total():
 
 @pytest.mark.asyncio
 async def test_anthropic_run_inference_without_cache_fields():
-    """Cache fields left unset by the provider count as zero."""
+    """Cache fields left unset count as zero, and SDKs without output details still report."""
     service = _anthropic_service(
         SimpleNamespace(
             input_tokens=20,
             output_tokens=30,
             cache_creation_input_tokens=None,
             cache_read_input_tokens=None,
-            output_tokens_details=None,
         )
     )
     reported = _record_usage(service)

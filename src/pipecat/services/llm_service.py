@@ -307,8 +307,10 @@ class LLMService(AIService, Generic[TAdapter]):
       cancelled.
     - on_inference_usage: Called with the token usage of each
       :meth:`run_inference` call, whether or not the service is in a running
-      pipeline. Runs before ``run_inference`` returns. When the service is in a
-      pipeline with usage metrics enabled, the usage is also pushed as an
+      pipeline. Runs before ``run_inference`` returns, so keep handlers fast
+      (record the usage, hand slow work to a task): the caller, and any timeout
+      around the call, waits for them. When the service is in a pipeline with
+      usage metrics enabled, the usage is also pushed as an
       ``LLMUsageMetricsData`` metric.
 
     Example::

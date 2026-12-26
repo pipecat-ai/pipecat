@@ -863,7 +863,8 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
         """Pipecat's token usage for a non-streaming response's usage, if any."""
         if not usage:
             return None
-        details = usage.output_tokens_details
+        # Older SDK versions have no output_tokens_details.
+        details = getattr(usage, "output_tokens_details", None)
         return self._token_usage(
             prompt_tokens=usage.input_tokens or 0,
             completion_tokens=usage.output_tokens or 0,
