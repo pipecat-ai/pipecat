@@ -477,6 +477,28 @@ class TestHttpStreamErrorEvents:
         assert run.function_calls == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments", ['{"city": "NY', "{}"])
+    async def test_incomplete_output_item_does_not_run_a_tool(self, arguments):
+        """The item's final status takes precedence over an arguments.done event."""
+        call = ResponseFunctionToolCall(
+            id="fc_1", type="function_call", name="get_time", call_id="call_1", arguments=""
+        )
+        added = MagicMock(spec=ResponseOutputItemAddedEvent)
+        added.item = call
+        args_done = MagicMock(spec=ResponseFunctionCallArgumentsDoneEvent)
+        args_done.item_id = call.id
+        args_done.arguments = arguments
+        done = MagicMock(spec=ResponseOutputItemDoneEvent)
+        done.item = call.model_copy(update={"status": "incomplete", "arguments": arguments})
+
+        run = await _run(
+            [added, args_done, done, _incomplete_event(SimpleNamespace(reason="max_output_tokens"))]
+        )
+
+        assert run.function_calls == []
+        assert "max_output_tokens" in run.errors[0]
+
+    @pytest.mark.asyncio
     async def test_terminal_error_still_runs_completed_function_calls(self):
         """Parallel tool calls: a call whose arguments finished streaming before
         the terminal error (e.g. a later item truncated by max_output_tokens)
@@ -499,6 +521,7 @@ class TestHttpStreamErrorEvents:
         done_item.id = "item_1"
         done_item.name = "get_weather"
         done_item.call_id = "call_1"
+        done_item.status = "completed"
         done_item.arguments = '{"city": "SF"}'
         item_done = MagicMock(spec=ResponseOutputItemDoneEvent)
         item_done.item = done_item
