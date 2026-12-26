@@ -622,11 +622,13 @@ class ConversationItemInputAudioTranscriptionCompleted(ServerEvent):
         type: Event type, always "conversation.item.input_audio_transcription.completed".
         item_id: ID of the conversation item that was transcribed.
         transcript: Complete transcription text.
+        provider_data: Inworld-specific metadata returned with the transcription.
     """
 
     type: Literal["conversation.item.input_audio_transcription.completed"]
     item_id: str
     transcript: str
+    provider_data: dict[str, Any] | None = Field(default=None, alias="providerData")
 
 
 class ConversationItemInputAudioTranscriptionDelta(ServerEvent):
@@ -637,12 +639,14 @@ class ConversationItemInputAudioTranscriptionDelta(ServerEvent):
         item_id: ID of the conversation item being transcribed.
         content_index: Index of the content part.
         delta: Incremental transcription text.
+        provider_data: Inworld-specific metadata returned with the transcription.
     """
 
     type: Literal["conversation.item.input_audio_transcription.delta"]
     item_id: str
     content_index: int | None = None
     delta: str
+    provider_data: dict[str, Any] | None = Field(default=None, alias="providerData")
 
 
 class InputAudioBufferSpeechStarted(ServerEvent):
