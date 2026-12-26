@@ -689,7 +689,7 @@ class UserBotLatencyObserver(BaseObserver):
         elif isinstance(data.frame, InterruptionFrame):
             # Discard stale metrics from cancelled LLM/TTS cycles
             self._reset_accumulators()
-        elif isinstance(data.frame, FunctionCallInProgressFrame):
+        elif isinstance(data.frame, FunctionCallInProgressFrame) and self._measuring:
             self._function_call_starts[data.frame.tool_call_id] = (
                 data.frame.function_name,
                 self._now(),
