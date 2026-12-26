@@ -426,6 +426,7 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
 
         self._receive_task = None
         self._session_ready = False
+        self._session_update_pending = False
 
         # Server-side VAD is disabled by default (turn_detection=False).
         # Set to None or a dict to enable server-side VAD.
@@ -505,8 +506,11 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         for field_name, previous_value in self._omit_unsupported_prompt(self._settings).items():
             changed.setdefault(field_name, previous_value)
 
-        if changed and self._session_ready:
-            await self._send_session_update()
+        if changed:
+            if self._session_ready:
+                await self._send_session_update()
+            else:
+                self._session_update_pending = True
 
         return changed
 
@@ -657,6 +661,9 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
 
     async def _send_session_update(self):
         """Send ``session.update`` to configure the transcription session."""
+        # This message includes all settings so far. Changes during the send
+        # must still be picked up when the first session.updated arrives.
+        self._session_update_pending = False
         transcription: dict = {"model": self._settings.model}
 
         # Technically `_settings.language` could be a raw string, but Language
@@ -792,6 +799,8 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         """
         logger.debug("Transcription session configured and ready")
         self._session_ready = True
+        if self._session_update_pending:
+            await self._send_session_update()
 
     async def _handle_transcription_delta(self, evt: dict):
         """Handle incremental transcription text.
