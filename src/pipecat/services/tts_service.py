@@ -39,6 +39,7 @@ from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
     Frame,
+    HeartbeatFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMAssistantPushAggregationFrame,
@@ -457,6 +458,7 @@ class TTSService(AIService):
         # FunctionCallResultFrame) that must not be lost mid-flight.
         self._audio_context_manager = AudioContextManager()
         self._audio_context_task: asyncio.Task | None = None
+        self._pending_heartbeats: list[HeartbeatFrame] = []
 
         self._register_event_handler("on_connected")
         self._register_event_handler("on_disconnected")
@@ -1284,6 +1286,15 @@ class TTSService(AIService):
             await self._handle_tts_speak(frame)
         elif isinstance(frame, TTSUpdateSettingsFrame):
             await self._handle_update_settings(frame, direction)
+        elif (
+            isinstance(frame, HeartbeatFrame)
+            and frame.interruptible
+            and direction == FrameDirection.DOWNSTREAM
+            and self.get_audio_contexts()
+        ):
+            # Wait for playback progress, not the whole reply. Forwarding immediately
+            # would report a healthy pipeline even if audio stopped arriving.
+            self._pending_heartbeats.append(frame)
         else:
             if direction == FrameDirection.DOWNSTREAM and not isinstance(frame, SystemFrame):
                 # Queue non-system downstream frames behind the audio contexts so they
@@ -1681,6 +1692,7 @@ class TTSService(AIService):
             self._word_timestamp_tracker.last_end_pts = 0
 
         self._audio_context_manager.reset()
+        self._pending_heartbeats = []
         self._aggregated_frame_sequencer.clear(keep_contexts=preserved)
 
         for context_id in self.get_audio_contexts():
@@ -2441,8 +2453,16 @@ class TTSService(AIService):
         item = await self._next_audio_context_item(context_id)
         while item is not None:
             await self._push_audio_context_item(context_id, item, playback)
+            if isinstance(item, TTSAudioRawFrame) and item.audio and self._pending_heartbeats:
+                pending, self._pending_heartbeats = self._pending_heartbeats, []
+                await self._push_heartbeats(pending)
             item = await self._next_audio_context_item(context_id)
         await self._end_audio_context(context_id, playback)
+
+    async def _push_heartbeats(self, heartbeats: list[HeartbeatFrame]):
+        """Push the heartbeats released by a single playback event."""
+        for heartbeat in heartbeats:
+            await self.push_frame(heartbeat)
 
     async def _next_audio_context_item(self, context_id: str) -> Frame | WordTimestamp | None:
         """Wait for the context's next item, or None once it ends or goes quiet."""
@@ -2558,6 +2578,9 @@ class TTSService(AIService):
         # If audio resumes after a timeout, the context is recreated without
         # the partial sample held here.
         self._audio_context_manager.remove(context_id)
+        # The completion hook may yield while heartbeats arrive for another context.
+        pending = self._pending_heartbeats
+        completed_count = len(pending)
         # A failing hook must not end the playback task, or no more audio is played.
         try:
             await self.on_audio_context_completed(context_id=context_id)
@@ -2565,6 +2588,11 @@ class TTSService(AIService):
             logger.warning(f"{self} on_audio_context_completed failed for {context_id}: {e}")
         self.reset_active_audio_context()
         await self._release_frames_if_audio_contexts_ended()
+        # An interruption replaces the list and drops probes from before it.
+        if completed_count and pending is self._pending_heartbeats:
+            completed_heartbeats = pending[:completed_count]
+            del pending[:completed_count]
+            await self._push_heartbeats(completed_heartbeats)
 
     async def _record_context_audio_outcome(self, context_id: str, received_audio: bool):
         """Track whether contexts are producing audio, and act when they stop.

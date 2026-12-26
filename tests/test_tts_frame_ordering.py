@@ -48,6 +48,7 @@ from pipecat.frames.frames import (
     DataFrame,
     ErrorFrame,
     Frame,
+    HeartbeatFrame,
     InterruptionFrame,
     LLMAssistantPushAggregationFrame,
     LLMFullResponseEndFrame,
@@ -65,7 +66,7 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.services.tts_service import TextAggregationMode, TTSService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.utils.context.word_timestamp_tracker import WordTime
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 from pipecat.utils.text.base_text_aggregator import TextType
@@ -619,6 +620,136 @@ async def test_websocket_tts_no_pause_frame_ordering():
     tts = MockWebSocketTTSService()
     frames_received = await run_test(tts, frames_to_send=_make_frames_no_sleep())
     _assert_group_ordering(frames_received[0], _GROUPS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_audio", [True, False])
+async def test_streaming_heartbeat_waits_for_audio_progress_or_context_end(send_audio):
+    """Only a heartbeat can pass queued frames when streaming audio makes progress."""
+    heartbeat = HeartbeatFrame(timestamp=0)
+    marker = FooFrame()
+
+    class StreamingTTS(MockWebSocketTTSService):
+        async def run_tts(self, text, context_id):
+            self.context_id = context_id
+            yield None
+
+        async def process_frame(self, frame, direction):
+            await super().process_frame(frame, direction)
+            if frame is heartbeat:
+                # Deliver the provider's response only after the heartbeat has arrived.
+                if send_audio:
+                    await self.append_to_audio_context(
+                        self.context_id,
+                        TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1, context_id=self.context_id),
+                    )
+                await self.append_to_audio_context(
+                    self.context_id, TTSStoppedFrame(context_id=self.context_id)
+                )
+                await self.remove_audio_context(self.context_id)
+
+    down, _ = await run_test(
+        StreamingTTS(), frames_to_send=[TTSSpeakFrame("Hello."), marker, heartbeat]
+    )
+    assert down.count(heartbeat) == 1
+    stop = next(i for i, f in enumerate(down) if isinstance(f, TTSStoppedFrame))
+    assert stop < down.index(marker)
+    if send_audio:
+        audio = next(i for i, f in enumerate(down) if isinstance(f, TTSAudioRawFrame))
+        assert audio < down.index(heartbeat) < stop
+    else:
+        assert stop < down.index(heartbeat)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_during_completion_hook_waits_for_next_context():
+    """The completed context cannot release a heartbeat waiting for its successor."""
+    heartbeat = HeartbeatFrame(timestamp=0)
+    finishing_first = asyncio.Event()
+    heartbeat_received = asyncio.Event()
+
+    class StreamingTTS(MockWebSocketTTSService):
+        async def run_tts(self, text, context_id):
+            if text == "First.":
+                self.first_context_id = context_id
+                yield TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1, context_id=context_id)
+            else:
+                self.next_context_id = context_id
+                yield None
+
+        async def on_audio_context_completed(self, context_id):
+            if context_id == self.first_context_id:
+                finishing_first.set()
+                await heartbeat_received.wait()
+
+        async def process_frame(self, frame, direction):
+            if frame is heartbeat:
+                await finishing_first.wait()
+            await super().process_frame(frame, direction)
+            if frame is heartbeat:
+                context_id = self.next_context_id
+                await self.append_to_audio_context(
+                    context_id,
+                    TTSAudioRawFrame(_FAKE_AUDIO, _SAMPLE_RATE, 1, context_id=context_id),
+                )
+                await self.remove_audio_context(context_id)
+                heartbeat_received.set()
+
+    tts = StreamingTTS()
+    down, _ = await asyncio.wait_for(
+        run_test(
+            tts,
+            frames_to_send=[
+                TTSSpeakFrame("First.", append_to_context=False),
+                TTSSpeakFrame("Second.", append_to_context=False),
+                heartbeat,
+            ],
+        ),
+        timeout=10,
+    )
+    next_audio = next(
+        i
+        for i, frame in enumerate(down)
+        if isinstance(frame, TTSAudioRawFrame) and frame.context_id == tts.next_context_id
+    )
+    assert down.count(heartbeat) == 1
+    assert next_audio < down.index(heartbeat)
+
+
+@pytest.mark.asyncio
+async def test_interruption_during_completion_hook_discards_pending_heartbeat():
+    """An interruption discards the heartbeat even if the audio task survives."""
+    heartbeat = HeartbeatFrame(timestamp=0)
+    interruption = InterruptionFrame()
+    interruption_processed = asyncio.Event()
+    speak = TTSSpeakFrame("Hello.", append_to_context=False)
+    speak.interruptible = False
+
+    class StreamingTTS(MockWebSocketTTSService):
+        async def run_tts(self, text, context_id):
+            self.context_id = context_id
+            yield None
+
+        async def on_audio_context_completed(self, context_id):
+            await self.queue_frame(interruption)
+            await interruption_processed.wait()
+
+        async def process_frame(self, frame, direction):
+            await super().process_frame(frame, direction)
+            if frame is heartbeat:
+                await self.remove_audio_context(self.context_id)
+            elif frame is interruption:
+                interruption_processed.set()
+
+    down, _ = await asyncio.wait_for(
+        run_test(
+            StreamingTTS(),
+            frames_to_send=[speak, heartbeat, WaitUntilFrame(interruption_processed.is_set)],
+        ),
+        timeout=10,
+    )
+    assert interruption in down
+    assert heartbeat not in down
 
 
 @pytest.mark.asyncio
@@ -2026,12 +2157,16 @@ async def test_serialization_queue_preserves_uninterruptible_frames_on_interrupt
     the new audio context task then pushes downstream.
     """
     tts = MockBlockingWebSocketTTSService()
+    protected = HeartbeatFrame(timestamp=1)
+    protected.interruptible = False
 
     frames_to_send = [
         TTSSpeakFrame(text="hello", append_to_context=False),
         SleepFrame(sleep=0.05),  # let audio context task start blocking
         FooFrame(label="will_be_dropped"),
         UninterruptibleMarkerFrame(label="must_survive"),
+        HeartbeatFrame(timestamp=0),
+        protected,
         SleepFrame(sleep=0.05),  # let frames enter the serialization queue
         InterruptionFrame(),
         SleepFrame(sleep=0.1),  # let interruption handling and new task run
@@ -2055,6 +2190,7 @@ async def test_serialization_queue_preserves_uninterruptible_frames_on_interrupt
         f"but {len(uninterruptible_frames)} arrived downstream"
     )
     assert uninterruptible_frames[0].label == "must_survive"
+    assert [f for f in down if isinstance(f, HeartbeatFrame)] == [protected]
 
 
 # ---------------------------------------------------------------------------
