@@ -621,7 +621,7 @@ class MCPClient(BaseObject):
 
         results, error_msg = await self._run_tool(function_name, arguments)
         text = self._results_text(function_name, results)
-        return self._tool_output(function_name, text, error_msg)
+        return self._tool_output(function_name, results, text, error_msg)
 
     async def _run_tool(self, function_name, arguments):
         """Call the tool, returning its results and the error message of a failed call."""
@@ -668,14 +668,15 @@ class MCPClient(BaseObject):
                 logger.error(f"Error getting content from {function_name} results.")
         return text
 
-    def _tool_output(self, function_name, text, error_msg):
+    def _tool_output(self, function_name, results, text, error_msg):
         """Pick what the model reads: the error, the filter's output, or the text.
 
-        A filter owns the output of a successful call, whatever its type.
+        A filter owns the output of a successful call, whatever its type. A result
+        the tool marked as an error says why it failed, so it skips the filter.
         """
         if error_msg is not None:
             output = error_msg
-        elif function_name in self._tools_output_filters:
+        elif function_name in self._tools_output_filters and not results.is_error:
             output = self._filtered(function_name, text)
         elif text:
             output = text
