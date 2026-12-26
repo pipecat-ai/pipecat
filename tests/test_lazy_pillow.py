@@ -20,6 +20,8 @@ AUDIO_ONLY_MODULES = [
     "pipecat.processors.aggregators.llm_context",
     "pipecat.classifiers.base_classifier",
     "pipecat.utils.image",
+    "pipecat.evals.serializer",
+    "pipecat.services.google.llm",
     "pipecat.services.google.gemini_live.llm",
     "pipecat.services.openai.realtime.llm",
 ]
