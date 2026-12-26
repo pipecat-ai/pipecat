@@ -29,7 +29,7 @@ AUDIO_ONLY_MODULES = [
 
 @pytest.mark.parametrize("module", AUDIO_ONLY_MODULES)
 def test_module_imports_without_pillow(module):
-    pytest.importorskip(module)
+    pytest.importorskip(module, exc_type=ImportError)
     code = textwrap.dedent(
         f"""
         import importlib
