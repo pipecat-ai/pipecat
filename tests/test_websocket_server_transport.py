@@ -1083,6 +1083,62 @@ class TestSetClientConnectionUnit(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(close_finished.wait(), 1)
         old_ws.close.assert_awaited_once()
 
+    async def test_stale_disconnect_during_broadcast_does_not_clear_new_incumbent(self):
+        input_transport = self.transport.input()
+        old_ws = AsyncMock()
+        new_ws = AsyncMock()
+
+        await self.output.set_client_connection(old_ws)
+
+        # Simulate a successor replacing old_ws while ClientDisconnectedFrame
+        # broadcast is suspended.
+        async def hijack_broadcast(*args, **kwargs):
+            self.output._websocket = new_ws
+
+        input_transport.broadcast_frame = AsyncMock(side_effect=hijack_broadcast)
+
+        await self.transport._on_client_disconnected(old_ws)
+
+        input_transport.broadcast_frame.assert_awaited_once()
+        self.assertIs(self.output._websocket, new_ws)
+        self.assertEqual(self.disconnected, [])
+
+    async def test_displaced_gated_handler_skips_on_client_connected_callback(self):
+        input_transport = self.transport.input()
+        input_transport._task_manager = TaskManager()
+        input_transport._params.adoption_gate = AsyncMock(return_value=True)
+        ws_a = AsyncMock(remote_address=("127.0.0.1", 1001))
+        ws_b = AsyncMock(remote_address=("127.0.0.1", 1002))
+        ws_c = AsyncMock(remote_address=("127.0.0.1", 1003))
+
+        async def messages():
+            yield "hello"
+
+        ws_b.__aiter__ = lambda self=None: messages()
+        input_transport._websocket = ws_a
+
+        connected_calls = []
+        input_transport._callbacks.on_client_disconnected = AsyncMock()
+        input_transport._callbacks.on_client_connected = AsyncMock(
+            side_effect=connected_calls.append
+        )
+
+        # While ws_b awaits cancelling ws_a's monitor, ws_c displaces ws_b.
+        async def displace_with_c(ws):
+            input_transport._websocket = ws_c
+
+        input_transport._cancel_monitor_for = AsyncMock(side_effect=displace_with_c)
+        input_transport._start_monitor = AsyncMock()
+        input_transport._process_message = AsyncMock()
+
+        await input_transport._client_handler_gated(ws_b)
+
+        input_transport._cancel_monitor_for.assert_awaited_once_with(ws_a)
+        self.assertEqual(connected_calls, [])
+        input_transport._start_monitor.assert_not_awaited()
+        input_transport._process_message.assert_not_awaited()
+        self.assertIs(input_transport._websocket, ws_c)
+
 
 if __name__ == "__main__":
     unittest.main()

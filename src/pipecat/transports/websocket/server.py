@@ -498,10 +498,13 @@ class SingleClientWebsocketServerInputTransport(BaseInputTransport):
                     self.create_task(displaced.close(), name="close_displaced_client")
 
                 # Every await above may have let a newer adoption displace
-                # this socket. The callbacks guard themselves against that
-                # (see `_on_client_connected` and `_start_monitor`); recheck
-                # here before delivering anything into what may now be the
-                # successor's session.
+                # this socket. Check identity before invoking the connected
+                # callback so subclass side effects (e.g., EvalTransport
+                # mutating serializer flags before calling super()) never run
+                # for a stale socket; keep the post-await recheck as well.
+                if self._websocket is not websocket:
+                    break
+
                 await self._callbacks.on_client_connected(websocket)
                 await self._start_monitor(websocket)
 
@@ -942,6 +945,12 @@ class SingleClientWebsocketServerTransport(BaseTransport):
                 # of a replacement client's messages.
                 if self._input:
                     await self._input.broadcast_frame(ClientDisconnectedFrame)
+                if self._output._websocket is not websocket:
+                    logger.debug(
+                        "Ignoring stale client disconnect after broadcast: "
+                        "output already holds a different client"
+                    )
+                    return
                 await self._output.set_client_connection(None)
                 await self._emit_client_disconnected(websocket)
             else:
