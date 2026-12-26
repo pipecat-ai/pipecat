@@ -8,7 +8,7 @@
 
 The service module is imported with ``pytest.importorskip`` so the suite is
 skipped when the kokoro extra is not installed. ``requests.get`` is replaced
-with a stand-in so nothing is downloaded.
+with a stand-in so nothing is downloaded, and the model is a mock.
 """
 
 from unittest.mock import MagicMock, patch
@@ -17,7 +17,7 @@ import pytest
 
 pytest.importorskip("pipecat.services.kokoro.tts", exc_type=ImportError)
 
-from pipecat.services.kokoro.tts import _download_file, _ensure_model_files  # noqa: E402
+from pipecat.services.kokoro.tts import KokoroTTSService  # noqa: E402
 
 
 def _response(chunks):
@@ -31,27 +31,41 @@ def _interrupted_chunks():
     raise ConnectionError("connection dropped")
 
 
+def _build(model, voices):
+    with patch("pipecat.services.kokoro.tts.Kokoro") as mock_kokoro:
+        mock_kokoro.return_value = MagicMock(voices={"af_heart": object()})
+        return KokoroTTSService(
+            model_path=str(model),
+            voices_path=str(voices),
+            settings=KokoroTTSService.Settings(voice="af_heart"),
+        )
+
+
 def test_a_complete_download_is_written_to_the_destination(tmp_path):
-    dest = tmp_path / "kokoro-v1.0.onnx"
+    model = tmp_path / "kokoro-v1.0.onnx"
+    voices = tmp_path / "voices-v1.0.bin"
+    voices.write_bytes(b"voices")
 
     with patch("pipecat.services.kokoro.tts.requests.get", return_value=_response([b"a", b"b"])):
-        _download_file("https://example.com/model", dest)
+        _build(model, voices)
 
-    assert dest.read_bytes() == b"ab"
-    assert list(tmp_path.iterdir()) == [dest]
+    assert model.read_bytes() == b"ab"
+    assert sorted(tmp_path.iterdir()) == [model, voices]
 
 
 def test_an_interrupted_download_leaves_no_file_behind(tmp_path):
-    dest = tmp_path / "kokoro-v1.0.onnx"
+    model = tmp_path / "kokoro-v1.0.onnx"
+    voices = tmp_path / "voices-v1.0.bin"
+    voices.write_bytes(b"voices")
 
     with patch(
         "pipecat.services.kokoro.tts.requests.get",
         return_value=_response(_interrupted_chunks()),
     ):
         with pytest.raises(ConnectionError):
-            _download_file("https://example.com/model", dest)
+            _build(model, voices)
 
-    assert list(tmp_path.iterdir()) == []
+    assert list(tmp_path.iterdir()) == [voices]
 
 
 def test_the_next_run_downloads_again_after_an_interrupted_download(tmp_path):
@@ -64,12 +78,12 @@ def test_the_next_run_downloads_again_after_an_interrupted_download(tmp_path):
         return_value=_response(_interrupted_chunks()),
     ):
         with pytest.raises(ConnectionError):
-            _ensure_model_files(model, voices)
+            _build(model, voices)
 
     with patch(
         "pipecat.services.kokoro.tts.requests.get", return_value=_response([b"model"])
     ) as get:
-        _ensure_model_files(model, voices)
+        _build(model, voices)
 
     get.assert_called_once()
     assert model.read_bytes() == b"model"

@@ -12,7 +12,7 @@ from rimelabs_sdk import realtime as r
 
 from pipecat.adapters.llm.base_llm_adapter import BaseLLMAdapter
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_context import LLMContext, LLMStandardMessage
 from pipecat.utils.types import is_given
 
 
@@ -29,6 +29,11 @@ def _text(value: Any) -> str:
 
 def history_items(messages: list) -> list[r.HistoryItem]:
     """Validate a complete history, including completed, ordered tool pairs."""
+    return [item for _, item in message_history_items(messages)]
+
+
+def message_history_items(messages: list) -> list[tuple[LLMStandardMessage, r.HistoryItem]]:
+    """Convert a complete history, pairing each item with the message it comes from."""
     result = []
     calls: set[str] = set()
     pending: set[str] = set()
@@ -42,7 +47,9 @@ def history_items(messages: list) -> list[r.HistoryItem]:
             if message.get("content") is not None and (
                 message.get("content") or not message.get("tool_calls")
             ):
-                result.append(r.HistoryMessage(role=role, text=_text(message["content"])))
+                result.append(
+                    (message, r.HistoryMessage(role=role, text=_text(message["content"])))
+                )
             elif not message.get("tool_calls"):
                 raise ValueError("Prism history messages require text")
             for call in message.get("tool_calls", []):
@@ -59,7 +66,10 @@ def history_items(messages: list) -> list[r.HistoryItem]:
                 for value in (call_id, name, arguments):
                     value.encode("utf-8")
                 result.append(
-                    r.HistoryFunctionCall(call_id=call_id, name=name, arguments=arguments)
+                    (
+                        message,
+                        r.HistoryFunctionCall(call_id=call_id, name=name, arguments=arguments),
+                    )
                 )
                 calls.add(call_id)
                 pending.add(call_id)
@@ -68,9 +78,12 @@ def history_items(messages: list) -> list[r.HistoryItem]:
                 raise ValueError("Imported results must follow their calls exactly once")
             pending.remove(message["tool_call_id"])
             result.append(
-                r.HistoryFunctionResult(
-                    call_id=message["tool_call_id"],
-                    output=_text(message["content"]),
+                (
+                    message,
+                    r.HistoryFunctionResult(
+                        call_id=message["tool_call_id"],
+                        output=_text(message["content"]),
+                    ),
                 )
             )
         else:
@@ -91,6 +104,18 @@ class RimeRealtimeLLMAdapter(BaseLLMAdapter):
     def get_messages_for_logging(self, context: LLMContext) -> list:
         """Return text history with large values shortened."""
         return self.get_messages(context, truncate_large_values=True)
+
+    def warn_if_history_opens_with_system_message(self, messages: list):
+        """Warn once that a system message at the start of the context is deprecated.
+
+        Prism takes it as a system item of its history. Its instructions come
+        from ``system_instruction`` on the service.
+
+        Args:
+            messages: The history a conversation opens with.
+        """
+        if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+            self._warn_context_system_message()
 
     async def get_llm_invocation_params(self, context: LLMContext, **kwargs) -> dict:
         """Return validated history and the advertised tools."""

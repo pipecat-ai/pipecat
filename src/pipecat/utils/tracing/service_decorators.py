@@ -321,15 +321,16 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
             except Exception as e:
                 logging.warning(f"Error closing TTS span: {e}")
 
-        def apply_text_attributes(span, texts):
+        def apply_text_attributes(service, span, texts):
             """Set the accumulated text attributes on a TTS span.
 
             One audio context (and thus one span) typically receives
             several ``run_tts`` calls — one per aggregated sentence — so
             the attributes always reflect the full accumulated text, not
-            just the latest call.
+            just the latest call. Streamed tokens carry their own spacing.
             """
-            span.set_attribute("text", " ".join(texts))
+            separator = "" if service._is_streaming_tokens else " "
+            span.set_attribute("text", separator.join(texts))
             span.set_attribute("metrics.character_count", sum(len(t) for t in texts))
 
         def install_audio_context_patches(service):
@@ -404,7 +405,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                         # run_tts, after the text-attach hook has run.
                         texts = service._tts_texts.get(context_id)
                         if texts:
-                            apply_text_attributes(span, texts)
+                            apply_text_attributes(service, span, texts)
                     except Exception as e:
                         logging.warning(f"Error opening TTS span: {e}")
                 return await orig_create(context_id)
@@ -510,7 +511,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                 texts.append(text)
                 entry = getattr(service, "_tts_spans", {}).get(context_id)
                 if entry:
-                    apply_text_attributes(entry["span"], texts)
+                    apply_text_attributes(service, entry["span"], texts)
             except Exception as e:
                 logging.warning(f"Error attaching TTS text to span: {e}")
 
