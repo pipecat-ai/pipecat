@@ -79,6 +79,7 @@ class _FakeServer:
         self.call_errors = []
         self.empty_results = False
         self.non_text_results = False
+        self.text_results = None
         self.on_connect = None
         self.on_call_once = None
         self.on_exit_once = None
@@ -141,6 +142,10 @@ class _FakeSession:
             # response must still leave alone. No SDK block carries text outside
             # TextContent, so the result stands in for a future one that does.
             return SimpleNamespace(content=[SimpleNamespace(text=f"{name}-IMAGE")])
+        if server.text_results is not None:
+            return CallToolResult(
+                content=[TextContent(type="text", text=text) for text in server.text_results]
+            )
         return CallToolResult(content=[TextContent(type="text", text=f"{name}-RESULT")])
 
 
@@ -428,6 +433,15 @@ class TestTools(MCPClientTestBase):
         await schema.handler(params)
         self.assertEqual(server.calls, [("tool_a", {"x": "hello"})])
         params.result_callback.assert_awaited_once_with("tool_a-RESULT")
+        await client.close()
+
+    async def test_handler_keeps_text_blocks_apart(self):
+        # A server that returns a list sends one text block per item.
+        client, server = self._make_client([_tool("tool_a")])
+        server.text_results = ["London", "Paris", "Rome"]
+        tools_schema = await client.tools()
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with("London\nParis\nRome")
         await client.close()
 
     async def test_handler_applies_output_filter(self):
