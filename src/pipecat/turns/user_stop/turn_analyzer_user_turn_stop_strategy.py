@@ -99,6 +99,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._interim_pending: bool = False
         self._timeout_task: asyncio.Task | None = None
         self._timeout_expired: bool = False
+        self._hold_expired: bool = False
 
     @property
     def requires_vad(self) -> bool:
@@ -158,6 +159,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._transcript_finalized = False
         self._interim_pending = False
         self._timeout_expired = False
+        self._hold_expired = False
         self._vad_stopped = False
         if self._timeout_task:
             await self.task_manager.cancel_task(self._timeout_task)
@@ -292,6 +294,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         if self._timeout_task:
             await self.task_manager.cancel_task(self._timeout_task)
         self._timeout_expired = False
+        self._hold_expired = False
         self._timeout_task = self.task_manager.create_task(
             self._timeout_handler(timeout), f"{self}::_timeout_handler"
         )
@@ -335,6 +338,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
             # Without VAD/turn analyzer data, assume turn is complete
             self._turn_complete = True
             self._timeout_expired = False
+            self._hold_expired = False
             timeout = max(0, self._stt_timeout - self._stop_secs)
             self._timeout_task = self.task_manager.create_task(
                 self._timeout_handler(timeout), f"{self}::_timeout_handler"
@@ -370,7 +374,6 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
             # re-arm it, so a never-resolving interim cannot starve the turn.
             if (
                 self._wait_for_transcript
-                and self._turn_complete
                 and self._text
                 and not self._transcript_finalized
                 and self._interim_pending
@@ -382,6 +385,7 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
                 )
                 await asyncio.sleep(self._stt_timeout)
                 self._interim_pending = False
+                self._hold_expired = True
         except asyncio.CancelledError:
             return
         finally:
@@ -431,7 +435,8 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
             await self.report_user_turn_stopped()
             return
 
-        # For non-finalized, only trigger if the safety-net timeout has
-        # expired and no interim is still waiting on its transcript.
-        if self._timeout_expired and not self._interim_pending:
+        # For non-finalized, trigger if the safety-net timeout has expired
+        # and either no interim is pending or the bounded interim hold has
+        # already expired (terminal for this timeout window).
+        if self._timeout_expired and (self._hold_expired or not self._interim_pending):
             await self.report_user_turn_stopped()

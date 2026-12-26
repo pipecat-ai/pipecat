@@ -1400,6 +1400,30 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
 
         await strategy.cleanup()
 
+    async def test_interim_hold_expires_when_incomplete_at_expiry(self):
+        """The bounded hold expires even if the turn is still INCOMPLETE at expiry."""
+        strategy, released = await self._make_interim_pending_strategy()
+        # Simulate analyzer returning INCOMPLETE at VAD stop.
+        strategy._turn_complete = False
+
+        # Wait past STT timeout (0.4s) + grace window (0.6s) = 1.0s.
+        await asyncio.sleep(1.15)
+        self.assertTrue(strategy._timeout_expired)
+        self.assertTrue(strategy._hold_expired)
+        self.assertFalse(released.is_set())
+
+        # An interim arriving after the bound must not re-block a later COMPLETE.
+        await strategy.process_frame(
+            InterimTranscriptionFrame(user_id="", text="still going", timestamp="now")
+        )
+        self.assertTrue(strategy._interim_pending)
+
+        strategy._turn_complete = True
+        await strategy._maybe_report_user_turn_stopped()
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
     async def test_interim_pending_duplicate_vad_stop_releases_exactly_once(self):
         """A second VAD stop supersedes the first timer instead of doubling it."""
         strategy, released = self._make_turn_analyzer_strategy(inference_secs=0.0)
