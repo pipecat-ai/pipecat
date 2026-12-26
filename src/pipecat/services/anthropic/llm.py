@@ -530,6 +530,7 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
         # LLM completion
         response = await self._client.beta.messages.create(**params)
         self._handle_stop_reason(response)
+        await self._report_inference_usage(lambda: self._response_token_usage(response.usage))
 
         return next((block.text for block in response.content if hasattr(block, "text")), None)
 
@@ -815,26 +816,60 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
         cache_read_input_tokens: int,
         reasoning_tokens: int | None = None,
     ):
-        if (
+        tokens = self._token_usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+            reasoning_tokens=reasoning_tokens,
+        )
+        if tokens:
+            await self.start_llm_usage_metrics(tokens)
+
+    def _token_usage(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cache_creation_input_tokens: int,
+        cache_read_input_tokens: int,
+        reasoning_tokens: int | None = None,
+    ) -> LLMTokenUsage | None:
+        """Pipecat's token usage for Anthropic's counts, or None when all are zero."""
+        if not (
             prompt_tokens
             or completion_tokens
             or cache_creation_input_tokens
             or cache_read_input_tokens
         ):
-            tokens = LLMTokenUsage(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                cache_creation_input_tokens=cache_creation_input_tokens,
-                cache_read_input_tokens=cache_read_input_tokens,
-                reasoning_tokens=reasoning_tokens,
-                # Anthropic reports input_tokens net of the cache, so the cached
-                # tokens are added back to keep the total comparable with services
-                # whose provider supplies it already gross.
-                total_tokens=(
-                    prompt_tokens
-                    + cache_creation_input_tokens
-                    + cache_read_input_tokens
-                    + completion_tokens
-                ),
-            )
-            await self.start_llm_usage_metrics(tokens)
+            return None
+        return LLMTokenUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cache_creation_input_tokens=cache_creation_input_tokens,
+            cache_read_input_tokens=cache_read_input_tokens,
+            reasoning_tokens=reasoning_tokens,
+            # Anthropic reports input_tokens net of the cache, so the cached
+            # tokens are added back to keep the total comparable with services
+            # whose provider supplies it already gross.
+            total_tokens=(
+                prompt_tokens
+                + cache_creation_input_tokens
+                + cache_read_input_tokens
+                + completion_tokens
+            ),
+        )
+
+    def _response_token_usage(self, usage: Any) -> LLMTokenUsage | None:
+        """Pipecat's token usage for a non-streaming response's usage, if any."""
+        if not usage:
+            return None
+        # Older SDK versions have no output_tokens_details.
+        details = getattr(usage, "output_tokens_details", None)
+        return self._token_usage(
+            prompt_tokens=usage.input_tokens or 0,
+            completion_tokens=usage.output_tokens or 0,
+            cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
+            cache_read_input_tokens=usage.cache_read_input_tokens or 0,
+            # Thinking tokens are part of output_tokens.
+            reasoning_tokens=details.thinking_tokens if details else None,
+        )
