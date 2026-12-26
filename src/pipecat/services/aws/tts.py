@@ -10,46 +10,53 @@ This module provides integration with Amazon Polly for text-to-speech synthesis,
 supporting multiple languages, voices, and SSML features.
 """
 
-import os
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
-from typing import AsyncGenerator, List, Optional
+from xml.sax.saxutils import escape
 
 from loguru import logger
 from pydantic import BaseModel
 
-from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     TTSAudioRawFrame,
 )
-from pipecat.services.settings import NOT_GIVEN, TTSSettings, _NotGiven
+from pipecat.services.aws.utils import resolve_credentials
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.deprecation import deprecated
 from pipecat.utils.tracing.service_decorators import traced_tts
+from pipecat.utils.types import NOT_GIVEN, NotGiven
 
 try:
-    import aioboto3
+    import aiobotocore.session
     from botocore.exceptions import BotoCoreError, ClientError
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
-    logger.error("In order to use AWS services, you need to `pip install pipecat-ai[aws]`.")
-    raise Exception(f"Missing module: {e}")
+    logger.error('In order to use AWS services, you need to `uv add "pipecat-ai[aws]"`.')
+    raise ImportError(f"Missing module: {e}") from e
 
 
-def language_to_aws_language(language: Language) -> Optional[str]:
+def language_to_aws_language(language: Language) -> str:
     """Convert a Language enum to AWS Polly language code.
 
     Args:
         language: The Language enum value to convert.
 
     Returns:
-        The corresponding AWS Polly language code, or None if not supported.
+        The corresponding service language code. If ``language`` is not in
+        the verified mapping, falls back to the full language code string and
+        logs a warning (via ``resolve_language(..., use_base_code=False)``).
     """
     LANGUAGE_MAP = {
         # Arabic
         Language.AR: "arb",
         Language.AR_AE: "ar-AE",
+        # Basque
+        Language.EU: "eu-ES",
+        Language.EU_ES: "eu-ES",
         # Catalan
         Language.CA: "ca-ES",
         # Chinese
@@ -67,8 +74,10 @@ def language_to_aws_language(language: Language) -> Optional[str]:
         Language.EN: "en-US",  # Default to US English
         Language.EN_AU: "en-AU",
         Language.EN_GB: "en-GB",
+        Language.EN_IE: "en-IE",
         Language.EN_IN: "en-IN",
         Language.EN_NZ: "en-NZ",
+        Language.EN_SG: "en-SG",
         Language.EN_US: "en-US",
         Language.EN_ZA: "en-ZA",
         # Finnish
@@ -77,12 +86,18 @@ def language_to_aws_language(language: Language) -> Optional[str]:
         Language.FR: "fr-FR",
         Language.FR_BE: "fr-BE",
         Language.FR_CA: "fr-CA",
+        # Galician
+        Language.GL: "gl-ES",
+        Language.GL_ES: "gl-ES",
         # German
         Language.DE: "de-DE",
         Language.DE_AT: "de-AT",
         Language.DE_CH: "de-CH",
         # Hindi
         Language.HI: "hi-IN",
+        # Hungarian
+        Language.HU: "hu-HU",
+        Language.HU_HU: "hu-HU",
         # Icelandic
         Language.IS: "is-IS",
         # Italian
@@ -105,6 +120,9 @@ def language_to_aws_language(language: Language) -> Optional[str]:
         Language.RO: "ro-RO",
         # Russian
         Language.RU: "ru-RU",
+        # Slovak
+        Language.SK: "sk-SK",
+        Language.SK_SK: "sk-SK",
         # Spanish
         Language.ES: "es-ES",
         Language.ES_MX: "es-MX",
@@ -131,13 +149,20 @@ class AWSPollyTTSSettings(TTSSettings):
         rate: Speech rate adjustment.
         volume: Voice volume adjustment.
         lexicon_names: List of pronunciation lexicons to apply.
+
+            Another way to guide pronunciation is to pass
+            :func:`~pipecat.utils.text.transforms.replace_text` find-and-replace rules
+            through the ``text_transforms`` parameter. Pipecat applies them before the
+            text reaches the provider, so the same rules can work across TTS services
+            and depend less on what each provider supports. They're worth trying if this
+            setting isn't giving you the results you want.
     """
 
-    engine: str | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    pitch: str | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    rate: str | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    volume: str | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    lexicon_names: List[str] | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    engine: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    pitch: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    rate: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    volume: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    lexicon_names: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class AWSPollyTTSService(TTSService):
@@ -151,11 +176,16 @@ class AWSPollyTTSService(TTSService):
     Settings = AWSPollyTTSSettings
     _settings: Settings
 
+    @deprecated(
+        "`AWSPollyTTSService.InputParams` is deprecated since 0.0.105 and will be removed in "
+        "2.0.0. Use `AWSPollyTTSService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for AWS Polly TTS configuration.
 
         .. deprecated:: 0.0.105
             Use ``AWSPollyTTSService.Settings`` directly via the ``settings`` parameter instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             engine: TTS engine to use ('standard', 'neural', etc.).
@@ -166,43 +196,48 @@ class AWSPollyTTSService(TTSService):
             lexicon_names: List of pronunciation lexicons to apply.
         """
 
-        engine: Optional[str] = None
-        language: Optional[Language] = Language.EN
-        pitch: Optional[str] = None
-        rate: Optional[str] = None
-        volume: Optional[str] = None
-        lexicon_names: Optional[List[str]] = None
+        engine: str | None = None
+        language: Language | None = Language.EN
+        pitch: str | None = None
+        rate: str | None = None
+        volume: str | None = None
+        lexicon_names: list[str] | None = None
 
     def __init__(
         self,
         *,
-        api_key: Optional[str] = None,
-        aws_access_key_id: Optional[str] = None,
-        aws_session_token: Optional[str] = None,
-        region: Optional[str] = None,
-        voice_id: Optional[str] = None,
-        sample_rate: Optional[int] = None,
-        params: Optional[InputParams] = None,
-        settings: Optional[Settings] = None,
+        api_key: str | None = None,
+        aws_access_key_id: str | None = None,
+        aws_session_token: str | None = None,
+        region: str | None = None,
+        voice_id: str | None = None,
+        sample_rate: int | None = None,
+        params: InputParams | None = None,
+        settings: Settings | None = None,
         **kwargs,
     ):
         """Initializes the AWS Polly TTS service.
 
         Args:
-            api_key: AWS secret access key. If None, uses AWS_SECRET_ACCESS_KEY environment variable.
-            aws_access_key_id: AWS access key ID. If None, uses AWS_ACCESS_KEY_ID environment variable.
+            api_key: AWS secret access key. If None, falls back to environment
+                variables and the default botocore credential chain (instance
+                profiles, IRSA, ECS task roles, SSO, etc.).
+            aws_access_key_id: AWS access key ID. Same fallback behaviour as
+                ``api_key``.
             aws_session_token: AWS session token for temporary credentials.
             region: AWS region for Polly service. Defaults to 'us-east-1'.
             voice_id: Voice ID to use for synthesis. Defaults to 'Joanna'.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=AWSPollyTTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
             sample_rate: Audio sample rate. If None, uses service default.
             params: Additional input parameters for voice customization.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=AWSPollyTTSService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -230,11 +265,7 @@ class AWSPollyTTSService(TTSService):
             self._warn_init_param_moved_to_settings("params")
             if not settings:
                 default_settings.engine = params.engine
-                default_settings.language = (
-                    self.language_to_service_language(params.language)
-                    if params.language
-                    else "en-US"
-                )
+                default_settings.language = params.language if params.language else "en-US"
                 default_settings.pitch = params.pitch
                 default_settings.rate = params.rate
                 default_settings.volume = params.volume
@@ -252,17 +283,16 @@ class AWSPollyTTSService(TTSService):
             **kwargs,
         )
 
-        # Get credentials from environment variables if not provided
-        self._aws_params = {
-            "aws_access_key_id": aws_access_key_id or os.getenv("AWS_ACCESS_KEY_ID"),
-            "aws_secret_access_key": api_key or os.getenv("AWS_SECRET_ACCESS_KEY"),
-            "aws_session_token": aws_session_token or os.getenv("AWS_SESSION_TOKEN"),
-            "region_name": region or os.getenv("AWS_REGION", "us-east-1"),
-        }
+        # Explicit or environment keys. Without them, each client takes its
+        # credentials from the session's default chain, which renews them.
+        self._aws_params = resolve_credentials(
+            aws_access_key_id=aws_access_key_id,
+            aws_secret_access_key=api_key,
+            aws_session_token=aws_session_token,
+            region=region,
+        ).to_boto_kwargs()
 
-        self._aws_session = aioboto3.Session()
-
-        self._resampler = create_stream_resampler()
+        self._aws_session = aiobotocore.session.get_session()
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -272,7 +302,7 @@ class AWSPollyTTSService(TTSService):
         """
         return True
 
-    def language_to_service_language(self, language: Language) -> Optional[str]:
+    def language_to_service_language(self, language: Language) -> str | None:
         """Convert a Language enum to AWS Polly language format.
 
         Args:
@@ -303,7 +333,9 @@ class AWSPollyTTSService(TTSService):
         if prosody_attrs:
             ssml += f"<prosody {' '.join(prosody_attrs)}>"
 
-        ssml += text
+        # Escape XML-reserved characters so arbitrary text can't break the
+        # SSML document (Polly rejects it with InvalidSsmlException).
+        ssml += escape(text)
 
         if prosody_attrs:
             ssml += "</prosody>"
@@ -327,11 +359,11 @@ class AWSPollyTTSService(TTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech.
         """
-        logger.debug(f"{self}: Generating TTS [{text}]")
-
         try:
             # Construct the parameters dictionary
             ssml = self._construct_ssml(text)
+            # AWS only supports 8000 and 16000 for PCM.
+            sample_rate = 8000 if self.sample_rate == 8000 else 16000
 
             params = {
                 "Text": ssml,
@@ -339,25 +371,25 @@ class AWSPollyTTSService(TTSService):
                 "OutputFormat": "pcm",
                 "VoiceId": self._settings.voice,
                 "Engine": self._settings.engine,
-                # AWS only supports 8000 and 16000 for PCM. We select 16000.
-                "SampleRate": "16000",
+                "SampleRate": str(sample_rate),
                 "LexiconNames": self._settings.lexicon_names,
             }
 
             # Filter out None values
             filtered_params = {k: v for k, v in params.items() if v is not None}
 
-            async with self._aws_session.client("polly", **self._aws_params) as polly:
-                response = await polly.synthesize_speech(**filtered_params)
+            async with self._aws_session.create_client(  # pyright: ignore[reportGeneralTypeIssues]
+                "polly",
+                **self._aws_params,  # pyright: ignore[reportArgumentType]
+            ) as polly:
+                response = await polly.synthesize_speech(**filtered_params)  # pyright: ignore[reportGeneralTypeIssues]
                 if "AudioStream" in response:
                     # Get the streaming body and read it
                     stream = response["AudioStream"]
                     audio_data = await stream.read()
                 else:
                     logger.error(f"{self} No audio stream in response")
-                    audio_data = None
-
-                audio_data = await self._resampler.resample(audio_data, 16000, self.sample_rate)
+                    return
 
                 await self.start_tts_usage_metrics(text)
 
@@ -367,37 +399,9 @@ class AWSPollyTTSService(TTSService):
                     chunk = audio_data[i : i + CHUNK_SIZE]
                     if len(chunk) > 0:
                         await self.stop_ttfb_metrics()
-                        frame = TTSAudioRawFrame(chunk, self.sample_rate, 1, context_id=context_id)
+                        frame = TTSAudioRawFrame(chunk, sample_rate, 1, context_id=context_id)
                         yield frame
 
         except (BotoCoreError, ClientError) as error:
             error_message = f"AWS Polly TTS error: {str(error)}"
             yield ErrorFrame(error=error_message)
-
-
-class PollyTTSService(AWSPollyTTSService):
-    """Deprecated alias for AWSPollyTTSService.
-
-    .. deprecated:: 0.0.67
-        `PollyTTSService` is deprecated, use `AWSPollyTTSService` instead.
-
-    """
-
-    Settings = AWSPollyTTSSettings
-
-    def __init__(self, **kwargs):
-        """Initialize the deprecated PollyTTSService.
-
-        Args:
-            **kwargs: All arguments passed to AWSPollyTTSService.
-        """
-        super().__init__(**kwargs)
-
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "'PollyTTSService' is deprecated, use 'AWSPollyTTSService' instead.",
-                DeprecationWarning,
-            )

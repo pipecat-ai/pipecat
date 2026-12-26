@@ -10,10 +10,12 @@ This module defines Pydantic models for handling AssemblyAI's real-time
 transcription WebSocket messages and connection configuration.
 """
 
-from typing import List, Literal, Optional
+from typing import Any, Literal
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from pipecat.utils.deprecation import deprecated
 
 
 class Word(BaseModel):
@@ -25,6 +27,8 @@ class Word(BaseModel):
         text: The transcribed word text.
         confidence: Confidence score for the word (0.0 to 1.0).
         word_is_final: Whether this word is finalized and won't change.
+        speaker: Speaker label for the word (e.g., "A"), or "PENDING" while it is not
+            yet assigned. Only present on final words when speaker_labels is enabled.
     """
 
     start: int
@@ -32,6 +36,7 @@ class Word(BaseModel):
     text: str
     confidence: float
     word_is_final: bool = Field(..., alias="word_is_final")
+    speaker: str | None = None
 
 
 class BaseMessage(BaseModel):
@@ -73,8 +78,9 @@ class TurnMessage(BaseMessage):
             complete utterances or when end_of_turn is True.
         language_confidence: Confidence score (0-1) for language detection. Only present
             with complete utterances or when end_of_turn is True.
-        speaker: Speaker label (e.g., "A", "B"). Only present when speaker_labels is
-            enabled and end_of_turn is True. Maps to 'speaker_label' in JSON response.
+        speaker: Speaker label (e.g., "A", "B"), or "PENDING" while the speaker is
+            not yet assigned. Only present when speaker_labels is enabled and
+            end_of_turn is True. Maps to 'speaker_label' in JSON response.
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -85,10 +91,10 @@ class TurnMessage(BaseMessage):
     end_of_turn: bool
     transcript: str
     end_of_turn_confidence: float
-    words: List[Word]
-    language_code: Optional[str] = None
-    language_confidence: Optional[float] = None
-    speaker: Optional[str] = Field(default=None, alias="speaker_label")
+    words: list[Word]
+    language_code: str | None = None
+    language_confidence: float | None = None
+    speaker: str | None = Field(default=None, alias="speaker_label")
 
 
 class SpeechStartedMessage(BaseMessage):
@@ -117,15 +123,56 @@ class TerminationMessage(BaseMessage):
     session_duration_seconds: float
 
 
+class SpeakerRevisionMessage(BaseMessage):
+    """Message correcting the speaker labels of turns already sent.
+
+    Sent with speaker diarization enabled, at the end of the session and, when
+    configured, periodically during it.
+
+    Parameters:
+        type: Always "SpeakerRevision" for this message type.
+        revisions: The revised turns, each with its ``turn_order``, new
+            ``speaker_label`` and words.
+    """
+
+    type: Literal["SpeakerRevision"] = "SpeakerRevision"
+    revisions: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ErrorMessage(BaseMessage):
+    """Message sent by AssemblyAI when a server error occurs before session closure.
+
+    Parameters:
+        type: Always "Error" for this message type.
+        error_code: Error code identifier (e.g., 1008, 3005).
+        error: Descriptive error message from AssemblyAI.
+    """
+
+    type: Literal["Error"] = "Error"
+    error_code: int | None = None
+    error: str = ""
+
+
 # Union type for all possible message types
-AnyMessage = BeginMessage | TurnMessage | SpeechStartedMessage | TerminationMessage
+AnyMessage = (
+    BeginMessage
+    | TurnMessage
+    | SpeechStartedMessage
+    | TerminationMessage
+    | SpeakerRevisionMessage
+    | ErrorMessage
+)
 
 
+@deprecated(
+    "`AssemblyAIConnectionParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
+    "Use `AssemblyAISTTService.Settings` instead."
+)
 class AssemblyAIConnectionParams(BaseModel):
     """Configuration parameters for AssemblyAI WebSocket connection.
 
     .. deprecated:: 0.0.105
-        Use ``settings=AssemblyAISTTService.Settings(foo=...)`` instead.
+        Use ``settings=AssemblyAISTTService.Settings(foo=...)`` instead. Will be removed in 2.0.0.
 
     Parameters:
         sample_rate: Audio sample rate in Hz. Defaults to 16000.
@@ -135,8 +182,8 @@ class AssemblyAIConnectionParams(BaseModel):
         min_end_of_turn_silence_when_confident: DEPRECATED. Use min_turn_silence instead.
         max_turn_silence: Maximum silence duration before forcing end-of-turn.
         keyterms_prompt: List of key terms to guide transcription. Will be JSON serialized before sending.
-        prompt: Optional text prompt to guide the transcription. Only used when speech_model is "u3-rt-pro".
-        speech_model: Select between English, multilingual, and u3-rt-pro models. Defaults to "u3-rt-pro".
+        prompt: Optional text prompt to guide the transcription. Only used with a Universal-3 Pro model ("universal-3-5-pro", "universal-3-6-pro", or "assemblyai-stt-3-7-realtime-agent").
+        speech_model: Select between English, multilingual, and Universal-3 Pro ("universal-3-5-pro", "universal-3-6-pro", "assemblyai-stt-3-7-realtime-agent") models. Defaults to "assemblyai-stt-3-7-realtime-agent".
         language_detection: Enable automatic language detection. Only applicable to
             universal-streaming-multilingual. When enabled, Turn messages include
             language_code and language_confidence fields. Defaults to None (not sent).
@@ -158,19 +205,25 @@ class AssemblyAIConnectionParams(BaseModel):
 
     sample_rate: int = 16000
     encoding: Literal["pcm_s16le", "pcm_mulaw"] = "pcm_s16le"
-    end_of_turn_confidence_threshold: Optional[float] = None
-    min_turn_silence: Optional[int] = None
-    min_end_of_turn_silence_when_confident: Optional[int] = None  # Deprecated
-    max_turn_silence: Optional[int] = None
-    keyterms_prompt: Optional[List[str]] = None
-    prompt: Optional[str] = None
+    end_of_turn_confidence_threshold: float | None = None
+    min_turn_silence: int | None = None
+    min_end_of_turn_silence_when_confident: int | None = None  # Deprecated
+    max_turn_silence: int | None = None
+    keyterms_prompt: list[str] | None = None
+    prompt: str | None = None
     speech_model: Literal[
-        "universal-streaming-english", "universal-streaming-multilingual", "u3-rt-pro"
-    ] = "u3-rt-pro"
-    language_detection: Optional[bool] = None
+        "universal-streaming-english",
+        "universal-streaming-multilingual",
+        "u3-rt-pro",
+        "u3-rt-pro-beta-1",
+        "universal-3-5-pro",
+        "universal-3-6-pro",
+        "assemblyai-stt-3-7-realtime-agent",
+    ] = "assemblyai-stt-3-7-realtime-agent"
+    language_detection: bool | None = None
     format_turns: bool = True
-    speaker_labels: Optional[bool] = None
-    vad_threshold: Optional[float] = None
+    speaker_labels: bool | None = None
+    vad_threshold: float | None = None
 
     @model_validator(mode="after")
     def handle_deprecated_param(self):
@@ -178,7 +231,7 @@ class AssemblyAIConnectionParams(BaseModel):
         if self.min_end_of_turn_silence_when_confident is not None:
             logger.warning(
                 "The 'min_end_of_turn_silence_when_confident' parameter is deprecated and will be "
-                "removed in a future version. Please use 'min_turn_silence' instead."
+                "removed in 2.0.0. Please use 'min_turn_silence' instead."
             )
             # If min_turn_silence is not set, use the deprecated value
             if self.min_turn_silence is None:

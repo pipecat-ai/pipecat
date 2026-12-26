@@ -6,11 +6,23 @@
 
 """Configuration for the Gladia STT service."""
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
-from pipecat.transcriptions.language import Language
+from pipecat.utils.deprecation import deprecated, warn_deprecated
+
+
+def _warn_ignored_fields(model: str, data: Any, fields: tuple[str, ...]) -> None:
+    if not isinstance(data, dict):
+        return
+    for name in fields:
+        if data.get(name) is not None:
+            warn_deprecated(
+                f"`{model}.{name}` is deprecated since 1.19.0 and will be removed in 2.0.0. "
+                "No replacement.",
+                stacklevel=4,
+            )
 
 
 class LanguageConfig(BaseModel):
@@ -21,8 +33,8 @@ class LanguageConfig(BaseModel):
         code_switching: Whether to auto-detect language changes during transcription
     """
 
-    languages: Optional[List[str]] = None
-    code_switching: Optional[bool] = None
+    languages: list[str] | None = None
+    code_switching: bool | None = None
 
 
 class PreProcessingConfig(BaseModel):
@@ -30,11 +42,12 @@ class PreProcessingConfig(BaseModel):
 
     Parameters:
         audio_enhancer: Apply pre-processing to the audio stream to enhance quality
-        speech_threshold: Sensitivity for speech detection (0-1)
+        speech_threshold: Sensitivity for speech detection (0-1), or ``"auto"`` to
+            let solaria-3 pick it
     """
 
-    audio_enhancer: Optional[bool] = None
-    speech_threshold: Optional[float] = None
+    audio_enhancer: bool | None = None
+    speech_threshold: float | Literal["auto"] | None = None
 
 
 class CustomVocabularyItem(BaseModel):
@@ -45,12 +58,21 @@ class CustomVocabularyItem(BaseModel):
         intensity: The bias intensity for this vocabulary item (0-1)
         pronunciations: The pronunciations used in the transcription.
         language: Specify the language in which it will be pronounced when sound comparison occurs. Default to transcription language.
+
+            .. deprecated:: 1.19.0
+                No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.
     """
 
     value: str
     intensity: float
-    pronunciations: Optional[List[str]] = None
-    language: Optional[str] = None
+    pronunciations: list[str] | None = None
+    language: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_deprecated_fields(cls, data: Any) -> Any:
+        _warn_ignored_fields("CustomVocabularyItem", data, ("language",))
+        return data
 
 
 class CustomVocabularyConfig(BaseModel):
@@ -61,8 +83,8 @@ class CustomVocabularyConfig(BaseModel):
         default_intensity: Default intensity for simple string vocabulary items
     """
 
-    vocabulary: Optional[List[Union[str, CustomVocabularyItem]]] = None
-    default_intensity: Optional[float] = None
+    vocabulary: list[str | CustomVocabularyItem] | None = None
+    default_intensity: float | None = None
 
 
 class CustomSpellingConfig(BaseModel):
@@ -72,7 +94,7 @@ class CustomSpellingConfig(BaseModel):
         spelling_dictionary: Mapping of correct spellings to phonetic variations
     """
 
-    spelling_dictionary: Optional[Dict[str, List[str]]] = None
+    spelling_dictionary: dict[str, list[str]] | None = None
 
 
 class TranslationConfig(BaseModel):
@@ -80,21 +102,37 @@ class TranslationConfig(BaseModel):
 
     Parameters:
         target_languages: List of target language codes for translation
-        model: Translation model to use ("base" or "enhanced")
+        model: Translation model to use ("base", "batch" or "enhanced").
+        mode: Translation mode ("auto", "direct" or "cascade").
         match_original_utterances: Whether to align translations with original utterances
+
+            .. deprecated:: 1.19.0
+                No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.
+
         lipsync: Whether to enable lip-sync optimization for translations
+
+            .. deprecated:: 1.19.0
+                No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.
+
         context_adaptation: Whether to enable context-aware translation adaptation
         context: Additional context to help with translation accuracy
         informal: Force informal language forms when available
     """
 
-    target_languages: Optional[List[str]] = None
-    model: Optional[str] = None
-    match_original_utterances: Optional[bool] = None
-    lipsync: Optional[bool] = None
-    context_adaptation: Optional[bool] = None
-    context: Optional[str] = None
-    informal: Optional[bool] = None
+    target_languages: list[str] | None = None
+    model: str | None = None
+    mode: str | None = None
+    match_original_utterances: bool | None = None
+    lipsync: bool | None = None
+    context_adaptation: bool | None = None
+    context: str | None = None
+    informal: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_deprecated_fields(cls, data: Any) -> Any:
+        _warn_ignored_fields("TranslationConfig", data, ("match_original_utterances", "lipsync"))
+        return data
 
 
 class RealtimeProcessingConfig(BaseModel):
@@ -102,6 +140,10 @@ class RealtimeProcessingConfig(BaseModel):
 
     Parameters:
         words_accurate_timestamps: Whether to provide per-word timestamps
+
+            .. deprecated:: 1.19.0
+                No replacement. Gladia Connect ignores it. Will be removed in 2.0.0.
+
         custom_vocabulary: Whether to enable custom vocabulary
         custom_vocabulary_config: Custom vocabulary configuration
         custom_spelling: Whether to enable custom spelling
@@ -110,17 +152,26 @@ class RealtimeProcessingConfig(BaseModel):
         translation_config: Translation configuration
         named_entity_recognition: Whether to enable named entity recognition
         sentiment_analysis: Whether to enable sentiment analysis
+        keyterms_prompt: Terms to favor in the transcription (up to 100 terms of up
+            to 6 words each), for terms custom vocabulary misses
     """
 
-    words_accurate_timestamps: Optional[bool] = None
-    custom_vocabulary: Optional[bool] = None
-    custom_vocabulary_config: Optional[CustomVocabularyConfig] = None
-    custom_spelling: Optional[bool] = None
-    custom_spelling_config: Optional[CustomSpellingConfig] = None
-    translation: Optional[bool] = None
-    translation_config: Optional[TranslationConfig] = None
-    named_entity_recognition: Optional[bool] = None
-    sentiment_analysis: Optional[bool] = None
+    words_accurate_timestamps: bool | None = None
+    custom_vocabulary: bool | None = None
+    custom_vocabulary_config: CustomVocabularyConfig | None = None
+    custom_spelling: bool | None = None
+    custom_spelling_config: CustomSpellingConfig | None = None
+    translation: bool | None = None
+    translation_config: TranslationConfig | None = None
+    named_entity_recognition: bool | None = None
+    sentiment_analysis: bool | None = None
+    keyterms_prompt: list[str] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_deprecated_fields(cls, data: Any) -> Any:
+        _warn_ignored_fields("RealtimeProcessingConfig", data, ("words_accurate_timestamps",))
+        return data
 
 
 class MessagesConfig(BaseModel):
@@ -128,6 +179,8 @@ class MessagesConfig(BaseModel):
 
     Parameters:
         receive_partial_transcripts: Whether to receive intermediate transcription results
+        receive_committed_text: Whether partial transcripts carry the text that can
+            no longer change
         receive_final_transcripts: Whether to receive final transcription results
         receive_speech_events: Whether to receive speech begin/end events
         receive_pre_processing_events: Whether to receive pre-processing events
@@ -138,23 +191,43 @@ class MessagesConfig(BaseModel):
         receive_lifecycle_events: Whether to receive lifecycle events
     """
 
-    receive_partial_transcripts: Optional[bool] = None
-    receive_final_transcripts: Optional[bool] = None
-    receive_speech_events: Optional[bool] = None
-    receive_pre_processing_events: Optional[bool] = None
-    receive_realtime_processing_events: Optional[bool] = None
-    receive_post_processing_events: Optional[bool] = None
-    receive_acknowledgments: Optional[bool] = None
-    receive_errors: Optional[bool] = None
-    receive_lifecycle_events: Optional[bool] = None
+    receive_partial_transcripts: bool | None = None
+    receive_committed_text: bool | None = None
+    receive_final_transcripts: bool | None = None
+    receive_speech_events: bool | None = None
+    receive_pre_processing_events: bool | None = None
+    receive_realtime_processing_events: bool | None = None
+    receive_post_processing_events: bool | None = None
+    receive_acknowledgments: bool | None = None
+    receive_errors: bool | None = None
+    receive_lifecycle_events: bool | None = None
 
 
+class DiarizationConfig(BaseModel):
+    """Configuration for speaker diarization.
+
+    Parameters:
+        number_of_speakers: Exact number of speakers, when known
+        max_speakers: Upper bound on the number of speakers
+        speaker_sensitivity: How readily a new speaker is detected (-5 to 5)
+    """
+
+    number_of_speakers: int | None = None
+    max_speakers: int | None = None
+    speaker_sensitivity: float | None = None
+
+
+@deprecated(
+    "`GladiaInputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. Use "
+    "`GladiaSTTService.Settings` instead."
+)
 class GladiaInputParams(BaseModel):
     """Configuration parameters for the Gladia STT service.
 
     .. deprecated:: 0.0.105
         Use ``settings=GladiaSTTService.Settings(...)`` for runtime-updatable
         fields and direct init parameters for encoding/bit_depth/channels.
+        Will be removed in 2.0.0.
 
     Parameters:
         encoding: Audio encoding format
@@ -163,12 +236,6 @@ class GladiaInputParams(BaseModel):
         custom_metadata: Additional metadata to include with requests
         endpointing: Silence duration in seconds to mark end of speech
         maximum_duration_without_endpointing: Maximum utterance duration without silence
-        language: Language code for transcription
-
-            .. deprecated:: 0.0.62
-                The 'language' parameter is deprecated and will be removed in a future version.
-                Use 'language_config' instead.
-
         language_config: Detailed language configuration
         pre_processing: Audio pre-processing options
         realtime_processing: Real-time processing features
@@ -178,15 +245,14 @@ class GladiaInputParams(BaseModel):
             and stopped frames. Defaults to False.
     """
 
-    encoding: Optional[str] = "wav/pcm"
-    bit_depth: Optional[int] = 16
-    channels: Optional[int] = 1
-    custom_metadata: Optional[Dict[str, Any]] = None
-    endpointing: Optional[float] = None
-    maximum_duration_without_endpointing: Optional[int] = 5
-    language: Optional[Language] = None  # Deprecated
-    language_config: Optional[LanguageConfig] = None
-    pre_processing: Optional[PreProcessingConfig] = None
-    realtime_processing: Optional[RealtimeProcessingConfig] = None
-    messages_config: Optional[MessagesConfig] = None
+    encoding: str | None = "wav/pcm"
+    bit_depth: int | None = 16
+    channels: int | None = 1
+    custom_metadata: dict[str, Any] | None = None
+    endpointing: float | None = None
+    maximum_duration_without_endpointing: int | None = 5
+    language_config: LanguageConfig | None = None
+    pre_processing: PreProcessingConfig | None = None
+    realtime_processing: RealtimeProcessingConfig | None = None
+    messages_config: MessagesConfig | None = None
     enable_vad: bool = False

@@ -8,31 +8,30 @@
 
 import base64
 import json
-from typing import Optional
+from typing import Any
 
 from loguru import logger
+from pydantic import model_validator
 
 from pipecat.audio.dtmf.types import KeypadEntry
-from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
-    AudioRawFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
-    StartFrame,
 )
 from pipecat.serializers.base_serializer import FrameSerializer
+from pipecat.utils.deprecation import warn_deprecated
 
 
 class ExotelFrameSerializer(FrameSerializer):
     """Serializer for Exotel Media Streams WebSocket protocol.
 
     This serializer handles converting between Pipecat frames and Exotel's WebSocket
-    media streams protocol. It supports audio conversion, DTMF events, and automatic
-    call termination.
+    media streams protocol. It supports audio conversion and DTMF events.
 
     Note: Ref docs for events:
         https://support.exotel.com/support/solutions/articles/3000108630-working-with-the-stream-and-voicebot-applet
@@ -42,16 +41,53 @@ class ExotelFrameSerializer(FrameSerializer):
         """Configuration parameters for ExotelFrameSerializer.
 
         Parameters:
-            exotel_sample_rate: Sample rate used by Exotel, defaults to 8000 Hz.
-            sample_rate: Optional override for pipeline input sample rate.
+            audio_in_sample_rate: Sample rate of the audio Exotel sends, defaults to 8000 Hz.
+            audio_out_sample_rate: Sample rate of the audio sent to Exotel, defaults to 8000 Hz.
+            exotel_sample_rate: Sample rate used by Exotel.
+
+                .. deprecated:: 1.16.0
+                    Use ``audio_in_sample_rate`` and ``audio_out_sample_rate`` instead.
+                    Will be removed in 2.0.0.
+
+            sample_rate: Has no effect: incoming audio is converted to the pipeline's input rate.
+
+                .. deprecated:: 1.16.0
+                    Use :attr:`~pipecat.pipeline.worker.PipelineParams.audio_in_sample_rate`
+                    instead. Will be removed in 2.0.0.
+
             ignore_rtvi_messages: Inherited from base FrameSerializer, defaults to True.
         """
 
-        exotel_sample_rate: int = 8000
-        sample_rate: Optional[int] = None
+        audio_in_sample_rate: int = 8000
+        audio_out_sample_rate: int = 8000
+        exotel_sample_rate: int | None = None
+        sample_rate: int | None = None
+
+        @model_validator(mode="before")
+        @classmethod
+        def _carry_deprecated_rates(cls, data: Any) -> Any:
+            if not isinstance(data, dict):
+                return data
+            if data.get("exotel_sample_rate") is not None:
+                warn_deprecated(
+                    "`ExotelFrameSerializer.InputParams.exotel_sample_rate` is deprecated since "
+                    "1.16.0 and will be removed in 2.0.0. Use `audio_in_sample_rate` and "
+                    "`audio_out_sample_rate` instead.",
+                    stacklevel=3,
+                )
+                data.setdefault("audio_in_sample_rate", data["exotel_sample_rate"])
+                data.setdefault("audio_out_sample_rate", data["exotel_sample_rate"])
+            if data.get("sample_rate") is not None:
+                warn_deprecated(
+                    "`ExotelFrameSerializer.InputParams.sample_rate` is deprecated since 1.16.0 "
+                    "and will be removed in 2.0.0. Use `PipelineParams.audio_in_sample_rate` "
+                    "instead.",
+                    stacklevel=3,
+                )
+            return data
 
     def __init__(
-        self, stream_sid: str, call_sid: Optional[str] = None, params: Optional[InputParams] = None
+        self, stream_sid: str, call_sid: str | None = None, params: InputParams | None = None
     ):
         """Initialize the ExotelFrameSerializer.
 
@@ -60,26 +96,14 @@ class ExotelFrameSerializer(FrameSerializer):
             call_sid: The associated Exotel Call SID (optional, not used in this implementation).
             params: Configuration parameters.
         """
-        super().__init__(params or ExotelFrameSerializer.InputParams())
+        params = params or ExotelFrameSerializer.InputParams()
+        super().__init__(params)
+        self._params: ExotelFrameSerializer.InputParams = params
 
         self._stream_sid = stream_sid
         self._call_sid = call_sid
 
-        self._exotel_sample_rate = self._params.exotel_sample_rate
-        self._sample_rate = 0  # Pipeline input rate
-
-        self._input_resampler = create_stream_resampler()
-        self._output_resampler = create_stream_resampler()
-
-    async def setup(self, frame: StartFrame):
-        """Sets up the serializer with pipeline configuration.
-
-        Args:
-            frame: The StartFrame containing pipeline configuration.
-        """
-        self._sample_rate = self._params.sample_rate or frame.audio_in_sample_rate
-
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Exotel WebSocket format.
 
         Handles conversion of various frame types to Exotel WebSocket messages.
@@ -88,39 +112,34 @@ class ExotelFrameSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Serialized data as string or bytes, or None if the frame isn't handled.
+            The payloads to send, or an empty list if the frame isn't handled.
         """
         if isinstance(frame, InterruptionFrame):
-            answer = {"event": "clear", "streamSid": self._stream_sid}
-            return json.dumps(answer)
-        elif isinstance(frame, AudioRawFrame):
-            data = frame.audio
+            await self._reset_audio_out()
+            answer = {"event": "clear", "stream_sid": self._stream_sid}
+            return [json.dumps(answer)]
+        elif isinstance(frame, OutputAudioRawFrame):
+            data = await self._resample_audio_out(frame)
+            if not data:
+                return []
 
-            # Output: Exotel outputs PCM audio, but we need to resample to match requested sample_rate
-            serialized_data = await self._output_resampler.resample(
-                data, frame.sample_rate, self._exotel_sample_rate
-            )
-            if serialized_data is None or len(serialized_data) == 0:
-                # Ignoring in case we don't have audio
-                return None
-
-            payload = base64.b64encode(serialized_data).decode("ascii")
+            payload = base64.b64encode(data).decode("ascii")
 
             answer = {
                 "event": "media",
-                "streamSid": self._stream_sid,
+                "stream_sid": self._stream_sid,
                 "media": {"payload": payload},
             }
 
-            return json.dumps(answer)
+            return [json.dumps(answer)]
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
-            return json.dumps(frame.message)
+                return []
+            return [json.dumps(frame.message)]
 
-        return None
+        return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Exotel WebSocket data to Pipecat frames.
 
         Handles conversion of Exotel media events to appropriate Pipecat frames.
@@ -129,38 +148,42 @@ class ExotelFrameSerializer(FrameSerializer):
             data: The raw WebSocket data from Exotel.
 
         Returns:
-            A Pipecat frame corresponding to the Exotel event, or None if unhandled.
+            The Pipecat frame for the Exotel event, or an empty list if unhandled.
         """
-        message = json.loads(data)
+        try:
+            message = json.loads(data)
+        except json.JSONDecodeError:
+            logger.warning(f"Failed to parse JSON message: {data}")
+            return []
 
-        if message["event"] == "media":
-            payload_base64 = message["media"]["payload"]
-            payload = base64.b64decode(payload_base64)
+        if not isinstance(message, dict):
+            logger.warning(f"Ignoring non-object JSON message: got {type(message).__name__}")
+            return []
 
-            deserialized_data = await self._input_resampler.resample(
-                payload,
-                self._exotel_sample_rate,
-                self._sample_rate,
-            )
-            if deserialized_data is None or len(deserialized_data) == 0:
-                # Ignoring in case we don't have audio
-                return None
+        if message.get("event") == "media":
+            payload_base64 = message.get("media", {}).get("payload")
+            if not payload_base64:
+                return []
 
-            # Input: Exotel takes PCM data, so just resample to match sample_rate
-            audio_frame = InputAudioRawFrame(
-                audio=deserialized_data,
-                num_channels=1,  # Assuming mono audio from Exotel
-                sample_rate=self._sample_rate,  # Use the configured pipeline input rate
-            )
-            return audio_frame
-        elif message["event"] == "dtmf":
+            audio = await self._resample_audio_in(base64.b64decode(payload_base64))
+            if not audio:
+                return []
+
+            return [
+                InputAudioRawFrame(
+                    audio=audio,
+                    num_channels=1,  # Assuming mono audio from Exotel
+                    sample_rate=self._sample_rate,
+                )
+            ]
+        elif message.get("event") == "dtmf":
             digit = message.get("dtmf", {}).get("digit")
 
             try:
-                return InputDTMFFrame(KeypadEntry(digit))
+                return [InputDTMFFrame(KeypadEntry(digit))]
             except ValueError:
                 # Handle case where string doesn't match any enum value
                 logger.info(f"Invalid DTMF digit: {digit}")
-                return None
+                return []
 
-        return None
+        return []

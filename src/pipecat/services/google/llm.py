@@ -10,706 +10,111 @@ This module provides Google Gemini integration for the Pipecat framework,
 including LLM services, context management, and message aggregation.
 """
 
-import base64
 import io
-import json
 import os
+import re
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Union
+from typing import Any, Literal, Optional, Union, cast
 
 from loguru import logger
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from pipecat.adapters.services.gemini_adapter import GeminiLLMAdapter, GeminiLLMInvocationParams
+from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
+from pipecat.adapters.llm.services.gemini_adapter import (
+    GeminiLLMAdapter,
+    gemini_thought_signature_message,
+)
 from pipecat.frames.frames import (
     AssistantImageRawFrame,
-    AudioRawFrame,
     Frame,
-    FunctionCallCancelFrame,
-    FunctionCallInProgressFrame,
-    FunctionCallResultFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
-    LLMMessagesFrame,
     LLMThoughtEndFrame,
     LLMThoughtStartFrame,
     LLMThoughtTextFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response import (
-    LLMAssistantAggregatorParams,
-    LLMUserAggregatorParams,
-)
-from pipecat.processors.aggregators.openai_llm_context import (
-    OpenAILLMContext,
-    OpenAILLMContextFrame,
-)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.google.frames import LLMSearchResponseFrame
-from pipecat.services.google.utils import update_google_client_http_options
+from pipecat.services.google.utils import (
+    _MODELS_SUPPORTING_THINKING_LEVEL,
+    _model_name,
+    _thinking_default,
+    gemini_api_http_options,
+    stream_with_retry,
+    update_google_client_http_options,
+)
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
-from pipecat.services.openai.llm import (
-    OpenAIAssistantContextAggregator,
-    OpenAIUserContextAggregator,
-)
-from pipecat.services.settings import (
-    NOT_GIVEN,
-    LLMSettings,
-    _NotGiven,
-    is_given,
-)
+from pipecat.services.settings import LLMSettings
+from pipecat.utils.deprecation import deprecated
+from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.tracing.service_decorators import traced_llm
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 # Suppress gRPC fork warnings
 os.environ["GRPC_ENABLE_FORK_SUPPORT"] = "false"
 
 try:
-    from google import genai
+    import google.genai as genai
     from google.api_core.exceptions import DeadlineExceeded
+    from google.genai.errors import ClientError
     from google.genai.types import (
-        Blob,
-        Content,
-        FunctionCall,
-        FunctionResponse,
+        FinishReason,
         GenerateContentConfig,
         GenerateContentResponse,
         HttpOptions,
-        Part,
+        SafetySetting,
     )
 
     # Temporary hack to be able to process Nano Banana returned images.
-    genai._api_client.READ_BUFFER_SIZE = 5 * 1024 * 1024
+    genai._api_client.READ_BUFFER_SIZE = 5 * 1024 * 1024  # pyright: ignore[reportAttributeAccessIssue]
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
-    logger.error("In order to use Google AI, you need to `pip install pipecat-ai[google]`.")
-    raise Exception(f"Missing module: {e}")
-
-
-class GoogleUserContextAggregator(OpenAIUserContextAggregator):
-    """Google-specific user context aggregator.
-
-    Extends OpenAI user context aggregator to handle Google AI's specific
-    Content and Part message format for user messages.
-
-    .. deprecated:: 0.0.99
-        `OpenAIUserContextAggregator` is deprecated and will be removed in a future version.
-        Use the universal `LLMContext` and `LLMContextAggregatorPair` instead.
-        See `OpenAILLMContext` docstring for migration guide.
-    """
-
-    # Super handles deprecation warning
-
-    async def handle_aggregation(self, aggregation: str):
-        """Add the aggregated user text to the context as a Google Content message.
-
-        Args:
-            aggregation: The aggregated user text to add as a user message.
-        """
-        self._context.add_message(Content(role="user", parts=[Part(text=aggregation)]))
-
-
-class GoogleAssistantContextAggregator(OpenAIAssistantContextAggregator):
-    """Google-specific assistant context aggregator.
-
-    Extends OpenAI assistant context aggregator to handle Google AI's specific
-    Content and Part message format for assistant responses and function calls.
-
-    .. deprecated:: 0.0.99
-        `GoogleAssistantContextAggregator` is deprecated and will be removed in a future version.
-        Use the universal `LLMContext` and `LLMContextAggregatorPair` instead.
-        See `OpenAILLMContext` docstring for migration guide.
-    """
-
-    # Super handles deprecation warning
-
-    async def handle_aggregation(self, aggregation: str):
-        """Handle aggregated assistant text response.
-
-        Args:
-            aggregation: The aggregated text response from the assistant.
-        """
-        self._context.add_message(Content(role="model", parts=[Part(text=aggregation)]))
-
-    async def handle_function_call_in_progress(self, frame: FunctionCallInProgressFrame):
-        """Handle function call in progress frame.
-
-        Args:
-            frame: Frame containing function call details.
-        """
-        self._context.add_message(
-            Content(
-                role="model",
-                parts=[
-                    Part(
-                        function_call=FunctionCall(
-                            id=frame.tool_call_id, name=frame.function_name, args=frame.arguments
-                        )
-                    )
-                ],
-            )
-        )
-        self._context.add_message(
-            Content(
-                role="user",
-                parts=[
-                    Part(
-                        function_response=FunctionResponse(
-                            id=frame.tool_call_id,
-                            name=frame.function_name,
-                            response={"response": "IN_PROGRESS"},
-                        )
-                    )
-                ],
-            )
-        )
-
-    async def handle_function_call_result(self, frame: FunctionCallResultFrame):
-        """Handle function call result frame.
-
-        Args:
-            frame: Frame containing function call result.
-        """
-        if frame.result:
-            await self._update_function_call_result(
-                frame.function_name, frame.tool_call_id, frame.result
-            )
-        else:
-            await self._update_function_call_result(
-                frame.function_name, frame.tool_call_id, "COMPLETED"
-            )
-
-    async def handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
-        """Handle function call cancellation frame.
-
-        Args:
-            frame: Frame containing function call cancellation details.
-        """
-        await self._update_function_call_result(
-            frame.function_name, frame.tool_call_id, "CANCELLED"
-        )
-
-    async def _update_function_call_result(
-        self, function_name: str, tool_call_id: str, result: Any
-    ):
-        for message in self._context.messages:
-            if message.role == "user":
-                for part in message.parts:
-                    if part.function_response and part.function_response.id == tool_call_id:
-                        part.function_response.response = {
-                            "value": json.dumps(result, ensure_ascii=False)
-                        }
-
-
-@dataclass
-class GoogleContextAggregatorPair:
-    """Pair of Google context aggregators for user and assistant messages.
-
-    .. deprecated:: 0.0.99
-        `GoogleContextAggregatorPair` is deprecated and will be removed in a future version.
-        Use the universal `LLMContext` and `LLMContextAggregatorPair` instead.
-        See `OpenAILLMContext` docstring for migration guide.
-
-    Parameters:
-        _user: User context aggregator for handling user messages.
-        _assistant: Assistant context aggregator for handling assistant responses.
-    """
-
-    # Aggregators handle deprecation warnings
-    _user: GoogleUserContextAggregator
-    _assistant: GoogleAssistantContextAggregator
-
-    def user(self) -> GoogleUserContextAggregator:
-        """Get the user context aggregator.
-
-        Returns:
-            The user context aggregator instance.
-        """
-        return self._user
-
-    def assistant(self) -> GoogleAssistantContextAggregator:
-        """Get the assistant context aggregator.
-
-        Returns:
-            The assistant context aggregator instance.
-        """
-        return self._assistant
-
-
-class GoogleLLMContext(OpenAILLMContext):
-    """Google AI LLM context that extends OpenAI context for Google-specific formatting.
-
-    This class handles conversion between OpenAI-style messages and Google AI's
-    Content/Part format, including system messages, function calls, and media.
-
-    .. deprecated:: 0.0.99
-        `GoogleLLMContext` is deprecated and will be removed in a future version.
-        Use the universal `LLMContext` and `LLMContextAggregatorPair` instead.
-        See `OpenAILLMContext` docstring for migration guide.
-    """
-
-    def __init__(
-        self,
-        messages: Optional[List[dict]] = None,
-        tools: Optional[List[dict]] = None,
-        tool_choice: Optional[dict] = None,
-    ):
-        """Initialize GoogleLLMContext.
-
-        Args:
-            messages: Initial messages in OpenAI format.
-            tools: Available tools/functions for the model.
-            tool_choice: Tool choice configuration.
-        """
-        # Super handles deprecation warning
-        super().__init__(messages=messages, tools=tools, tool_choice=tool_choice)
-        self.system_message = None
-
-    @staticmethod
-    def upgrade_to_google(obj: OpenAILLMContext) -> "GoogleLLMContext":
-        """Upgrade an OpenAI context to a Google context.
-
-        Args:
-            obj: OpenAI LLM context to upgrade.
-
-        Returns:
-            GoogleLLMContext instance with converted messages.
-        """
-        if isinstance(obj, OpenAILLMContext) and not isinstance(obj, GoogleLLMContext):
-            logger.debug(f"Upgrading to Google: {obj}")
-            obj.__class__ = GoogleLLMContext
-            obj._restructure_from_openai_messages()
-        return obj
-
-    def set_messages(self, messages: List):
-        """Set messages and restructure them for Google format.
-
-        Args:
-            messages: List of messages to set.
-        """
-        self._messages[:] = messages
-        self._restructure_from_openai_messages()
-
-    def add_messages(self, messages: List):
-        """Add messages to the context, converting to Google format as needed.
-
-        Args:
-            messages: List of messages to add (can be mixed formats).
-        """
-        # Convert each message individually
-        converted_messages = []
-        for msg in messages:
-            if isinstance(msg, Content):
-                # Already in Gemini format
-                converted_messages.append(msg)
-            else:
-                # Convert from standard format to Gemini format
-                converted = self.from_standard_message(msg)
-                if converted is not None:
-                    converted_messages.append(converted)
-
-        # Add the converted messages to our existing messages
-        self._messages.extend(converted_messages)
-
-    def get_messages_for_logging(self) -> List[Dict[str, Any]]:
-        """Get messages formatted for logging with sensitive data redacted.
-
-        Returns:
-            List of messages in a format ready for logging.
-        """
-        msgs = []
-        for message in self.messages:
-            obj = message.to_json_dict()
-            try:
-                if "parts" in obj:
-                    for part in obj["parts"]:
-                        if "inline_data" in part:
-                            part["inline_data"]["data"] = "..."
-            except Exception as e:
-                logger.debug(f"Error: {e}")
-            msgs.append(obj)
-        return msgs
-
-    def add_image_frame_message(
-        self, *, format: str, size: tuple[int, int], image: bytes, text: str = None
-    ):
-        """Add an image message to the context.
-
-        Args:
-            format: Image format (e.g., 'RGB', 'RGBA').
-            size: Image dimensions as (width, height).
-            image: Raw image bytes.
-            text: Optional text to accompany the image.
-        """
-        buffer = io.BytesIO()
-        Image.frombytes(format, size, image).save(buffer, format="JPEG")
-
-        parts = []
-        if text:
-            parts.append(Part(text=text))
-        parts.append(Part(inline_data=Blob(mime_type="image/jpeg", data=buffer.getvalue())))
-
-        self.add_message(Content(role="user", parts=parts))
-
-    def add_audio_frames_message(
-        self, *, audio_frames: list[AudioRawFrame], text: str = "Audio follows"
-    ):
-        """Add audio frames as a message to the context.
-
-        Args:
-            audio_frames: List of audio frames to add.
-            text: Text description of the audio content.
-        """
-        if not audio_frames:
-            return
-
-        sample_rate = audio_frames[0].sample_rate
-        num_channels = audio_frames[0].num_channels
-
-        parts = []
-        data = b"".join(frame.audio for frame in audio_frames)
-        # NOTE(aleix): According to the docs only text or inline_data should be needed.
-        # (see https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/inference)
-        parts.append(Part(text=text))
-        parts.append(
-            Part(
-                inline_data=Blob(
-                    mime_type="audio/wav",
-                    data=(
-                        bytes(
-                            self.create_wav_header(sample_rate, num_channels, 16, len(data)) + data
-                        )
-                    ),
-                )
-            ),
-        )
-        self.add_message(Content(role="user", parts=parts))
-        # message = {"mime_type": "audio/mp3", "data": bytes(data + create_wav_header(sample_rate, num_channels, 16, len(data)))}
-        # self.add_message(message)
-
-    def from_standard_message(self, message):
-        """Convert standard format message to Google Content object.
-
-        Handles conversion of text, images, and function calls to Google's format.
-        System messages are stored separately and return None.
-
-        Args:
-            message: Message in standard format.
-
-        Returns:
-            Content object with role and parts, or None for system messages.
-
-        Examples:
-            Standard text message::
-
-                {
-                    "role": "user",
-                    "content": "Hello there"
-                }
-
-            Converts to Google Content with::
-
-                Content(
-                    role="user",
-                    parts=[Part(text="Hello there")]
-                )
-
-            Standard function call message::
-
-                {
-                    "role": "assistant",
-                    "tool_calls": [
-                        {
-                            "function": {
-                                "name": "search",
-                                "arguments": '{"query": "test"}'
-                            }
-                        }
-                    ]
-                }
-
-            Converts to Google Content with::
-
-                Content(
-                    role="model",
-                    parts=[Part(function_call=FunctionCall(name="search", args={"query": "test"}))]
-                )
-
-            System message returns None and stores content in self.system_message.
-        """
-        role = message["role"]
-        content = message.get("content", [])
-        if role == "system":
-            # System instructions are returned as plain text
-            if isinstance(content, str):
-                self.system_message = content
-            elif isinstance(content, list):
-                # If content is a list, we assume it's a list of text parts, per the standard
-                self.system_message = " ".join(
-                    part["text"] for part in content if part.get("type") == "text"
-                )
-            return None
-        elif role == "assistant":
-            role = "model"
-
-        parts = []
-        if message.get("tool_calls"):
-            for tc in message["tool_calls"]:
-                parts.append(
-                    Part(
-                        function_call=FunctionCall(
-                            name=tc["function"]["name"],
-                            args=json.loads(tc["function"]["arguments"]),
-                        )
-                    )
-                )
-        elif role == "tool":
-            role = "model"
-            try:
-                response = json.loads(message["content"])
-                if isinstance(response, dict):
-                    response_dict = response
-                else:
-                    response_dict = {"value": response}
-            except Exception as e:
-                # Response might not be JSON-deserializable (e.g. plain text).
-                response_dict = {"value": message["content"]}
-            parts.append(
-                Part(
-                    function_response=FunctionResponse(
-                        name="tool_call_result",  # seems to work to hard-code the same name every time
-                        response=response_dict,
-                    )
-                )
-            )
-        elif isinstance(content, str):
-            parts.append(Part(text=content))
-        elif isinstance(content, list):
-            for c in content:
-                if c["type"] == "text":
-                    parts.append(Part(text=c["text"]))
-                elif c["type"] == "image_url":
-                    # Extract MIME type from data URL (format: "data:image/jpeg;base64,...")
-                    url = c["image_url"]["url"]
-                    mime_type = (
-                        url.split(":")[1].split(";")[0] if url.startswith("data:") else "image/jpeg"
-                    )
-                    parts.append(
-                        Part(
-                            inline_data=Blob(
-                                mime_type=mime_type,
-                                data=base64.b64decode(url.split(",")[1]),
-                            )
-                        )
-                    )
-
-        message = Content(role=role, parts=parts)
-        return message
-
-    def to_standard_messages(self, obj) -> list:
-        """Convert Google Content object to standard structured format.
-
-        Handles text, images, and function calls from Google's Content/Part objects.
-
-        Args:
-            obj: Google Content object with role and parts.
-
-        Returns:
-            List containing a single message in standard format.
-
-        Examples:
-            Google Content with text::
-
-                Content(
-                    role="user",
-                    parts=[Part(text="Hello")]
-                )
-
-            Converts to::
-
-                [
-                    {
-                        "role": "user",
-                        "content": [{"type": "text", "text": "Hello"}]
-                    }
-                ]
-
-            Google Content with function call::
-
-                Content(
-                    role="model",
-                    parts=[Part(function_call=FunctionCall(name="search", args={"q": "test"}))]
-                )
-
-            Converts to::
-
-                [
-                    {
-                        "role": "assistant",
-                        "tool_calls": [
-                            {
-                                "id": "search",
-                                "type": "function",
-                                "function": {
-                                    "name": "search",
-                                    "arguments": '{"q": "test"}'
-                                }
-                            }
-                        ]
-                    }
-                ]
-
-            Google Content with image::
-
-                Content(
-                    role="user",
-                    parts=[Part(inline_data=Blob(mime_type="image/jpeg", data=bytes_data))]
-                )
-
-            Converts to::
-
-                [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": "data:image/jpeg;base64,<encoded_data>"}
-                            }
-                        ]
-                    }
-                ]
-        """
-        msg = {"role": obj.role, "content": []}
-        if msg["role"] == "model":
-            msg["role"] = "assistant"
-
-        for part in obj.parts:
-            if part.text:
-                msg["content"].append({"type": "text", "text": part.text})
-            elif part.inline_data:
-                encoded = base64.b64encode(part.inline_data.data).decode("utf-8")
-                msg["content"].append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{part.inline_data.mime_type};base64,{encoded}"},
-                    }
-                )
-            elif part.function_call:
-                args = part.function_call.args if hasattr(part.function_call, "args") else {}
-                msg["tool_calls"] = [
-                    {
-                        "id": part.function_call.name,
-                        "type": "function",
-                        "function": {
-                            "name": part.function_call.name,
-                            "arguments": json.dumps(args),
-                        },
-                    }
-                ]
-
-            elif part.function_response:
-                msg["role"] = "tool"
-                resp = (
-                    part.function_response.response
-                    if hasattr(part.function_response, "response")
-                    else {}
-                )
-                msg["tool_call_id"] = part.function_response.name
-                msg["content"] = json.dumps(resp)
-
-        # there might be no content parts for tool_calls messages
-        if not msg["content"]:
-            del msg["content"]
-        return [msg]
-
-    def _restructure_from_openai_messages(self):
-        """Restructures messages to ensure proper Google format and message ordering.
-
-        This method handles conversion of OpenAI-formatted messages to Google format,
-        with special handling for function calls, function responses, and system messages.
-        System messages are added back to the context as user messages when needed.
-
-        The final message order is preserved as:
-        1. Function calls (from model)
-        2. Function responses (from user)
-        3. Text messages (converted from system messages)
-
-        Note:
-            System messages are only added back when there are no regular text
-            messages in the context, ensuring proper conversation continuity
-            after function calls.
-        """
-        self.system_message = None
-        converted_messages = []
-
-        # Process each message, preserving Google-formatted messages and converting others
-        for message in self._messages:
-            if isinstance(message, Content):
-                # Keep existing Google-formatted messages (e.g., function calls/responses)
-                converted_messages.append(message)
-                continue
-
-            # Convert OpenAI format to Google format, system messages return None
-            converted = self.from_standard_message(message)
-            if converted is not None:
-                converted_messages.append(converted)
-
-        # Update message list
-        self._messages[:] = converted_messages
-
-        # Check if we only have function-related messages (no regular text)
-        has_regular_messages = any(
-            len(msg.parts) == 1
-            and getattr(msg.parts[0], "text", None)
-            and not getattr(msg.parts[0], "function_call", None)
-            and not getattr(msg.parts[0], "function_response", None)
-            for msg in self._messages
-        )
-
-        # Add system message back as a user message if we only have function messages
-        if self.system_message and not has_regular_messages:
-            self._messages.append(Content(role="user", parts=[Part(text=self.system_message)]))
-
-        # Remove any empty messages
-        self._messages = [m for m in self._messages if m.parts]
+    logger.error('In order to use Google AI, you need to `uv add "pipecat-ai[google]"`.')
+    raise ImportError(f"Missing module: {e}") from e
 
 
 class GoogleThinkingConfig(BaseModel):
     """Configuration for controlling the model's internal "thinking" process used before generating a response.
 
-    Gemini 2.5 and 3 series models have this thinking process.
+    Gemini 2.5 and 3 series models have this thinking process. Set either
+    ``thinking_level`` or ``thinking_budget``, never both.
 
     Parameters:
-        thinking_level: Thinking level for Gemini 3 models.
-            For Gemini 3 Pro, this can be "low" or "high".
-            For Gemini 3 Flash, this can be "minimal", "low", "medium", or "high".
-            If not provided, Gemini 3 models default to "high".
-            Note: Gemini 2.5 series must use thinking_budget instead.
-        thinking_budget: Token budget for thinking, for Gemini 2.5 series.
+        thinking_level: Thinking level, for Gemini 3 models.
+            Gemini 3 Flash accepts "minimal", "low", "medium", and "high",
+            except Gemini 3.7 Flash and Gemini 3.8 Flash, which accept only
+            "low", "medium", and "high". Gemini 3 Pro accepts "low" and "high".
+            If not provided, the flash models default to "medium" and Pro
+            defaults to "high".
+            gemini-2.5-flash and gemini-2.5-pro, which Google serves with
+            Gemini 3.5 Flash-Lite and Gemini 3.8 Flash, take a level too.
+            Note: the other Gemini 2.5 models must use thinking_budget instead.
+        thinking_budget: Token budget for thinking, for the Gemini 2.5 series.
             -1 for dynamic thinking (model decides), 0 to disable thinking,
-            or a specific token count (e.g., 128-32768 for 2.5 Pro).
+            or a specific token count within the model's range.
             If not provided, most models today default to dynamic thinking.
-            See https://ai.google.dev/gemini-api/docs/thinking#set-budget
+            See https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking#gemini-2-5-and-earlier-models
             for default values and allowed ranges.
             Note: Gemini 3 models must use thinking_level instead.
         include_thoughts: Whether to include thought summaries in the response.
             Today's models default to not including thoughts (False).
     """
 
-    thinking_budget: Optional[int] = Field(default=None)
+    thinking_budget: int | None = Field(default=None)
 
     # Why `| str` here? To not break compatibility in case Google adds more
     # levels in the future.
-    thinking_level: Optional[Literal["low", "high", "medium", "minimal"] | str] = Field(
-        default=None
-    )
+    thinking_level: Literal["low", "high", "medium", "minimal"] | str | None = Field(default=None)
 
-    include_thoughts: Optional[bool] = Field(default=None)
+    include_thoughts: bool | None = Field(default=None)
 
 
 @dataclass
@@ -717,32 +122,49 @@ class GoogleLLMSettings(LLMSettings):
     """Settings for GoogleLLMService.
 
     Parameters:
-        thinking: Thinking configuration.
+        thinking: Thinking configuration. If this is not provided, Pipecat
+            sends the lowest thinking setting Google documents for the model,
+            for the fastest responses, and logs what it sent. Models Pipecat
+            doesn't list, and any model when ``use_provider_thinking_default`` is
+            set, run at Google's default.
+        safety_settings: Content safety filters, as a list of
+            :class:`~google.genai.types.SafetySetting`. Each entry pairs a harm
+            category with the threshold at which content is blocked. Categories
+            left unspecified keep the Gemini API defaults.
     """
 
-    thinking: Union["GoogleLLMService.ThinkingConfig", _NotGiven] = field(
+    thinking: Union["GoogleLLMService.ThinkingConfig", None, NotGiven] = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    safety_settings: list[SafetySetting] | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
 
     @classmethod
     def from_mapping(cls, settings):
-        """Convert a plain dict to settings, coercing thinking dicts.
+        """Convert a plain dict to settings, coercing thinking and safety dicts.
 
-        For backward compatibility, a ``thinking`` value that is a plain dict
-        is converted to a :class:`GoogleLLMService.ThinkingConfig`.
+        For backward compatibility, a ``thinking`` value that is a plain dict is
+        converted to a :class:`GoogleLLMService.ThinkingConfig`, and any
+        ``safety_settings`` entry that is a plain dict is converted to a
+        :class:`~google.genai.types.SafetySetting`.
         """
         instance = super().from_mapping(settings)
         if is_given(instance.thinking) and isinstance(instance.thinking, dict):
             instance.thinking = GoogleLLMService.ThinkingConfig(**instance.thinking)
+        if is_given(instance.safety_settings) and instance.safety_settings:
+            instance.safety_settings = [
+                SafetySetting(**entry) if isinstance(entry, dict) else entry
+                for entry in instance.safety_settings
+            ]
         return instance
 
 
-class GoogleLLMService(LLMService):
+class GoogleLLMService(LLMService[GeminiLLMAdapter]):
     """Google AI (Gemini) LLM service implementation.
 
     This class implements inference with Google's AI models, translating internally
-    from an OpenAILLMContext or a universal LLMContext to the messages format
-    expected by the Google AI model.
+    from an LLMContext to the messages format expected by the Google AI model.
     """
 
     Settings = GoogleLLMSettings
@@ -751,14 +173,21 @@ class GoogleLLMService(LLMService):
     # Overriding the default adapter to use the Gemini one.
     adapter_class = GeminiLLMAdapter
 
+    supports_response_schema: bool = True
+
     # Backward compatibility: ThinkingConfig used to be defined inline here.
     ThinkingConfig = GoogleThinkingConfig
 
+    @deprecated(
+        "`GoogleLLMService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
+        "Use `GoogleLLMService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for Google AI models.
 
         .. deprecated:: 0.0.105
             Use ``settings=GoogleLLMService.Settings(...)`` instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             max_tokens: Maximum number of tokens to generate.
@@ -767,31 +196,36 @@ class GoogleLLMService(LLMService):
             top_p: Top-p sampling parameter between 0.0 and 1.0.
             thinking: Thinking configuration with thinking_budget, thinking_level, and include_thoughts.
                 Used to control the model's internal "thinking" process used before generating a response.
-                Gemini 2.5 series models use thinking_budget; Gemini 3 models use thinking_level.
-                If this is not provided, Pipecat disables thinking for all
-                models where that's possible (the 2.5 series, except 2.5 Pro),
-                to reduce latency.
+                Gemini 2.5 series models use thinking_budget; Gemini 3 models, and the
+                gemini-2.5-flash and gemini-2.5-pro names Google serves with them, use
+                thinking_level.
+                If this is not provided, Pipecat sends the lowest thinking setting Google
+                documents for the model, for the fastest responses, and logs what it sent.
+                Models Pipecat doesn't list run at Google's default.
             extra: Additional parameters as a dictionary.
         """
 
-        max_tokens: Optional[int] = Field(default=4096, ge=1)
-        temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
-        top_k: Optional[int] = Field(default=None, ge=0)
-        top_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+        max_tokens: int | None = Field(default=4096, ge=1)
+        temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+        top_k: int | None = Field(default=None, ge=0)
+        top_p: float | None = Field(default=None, ge=0.0, le=1.0)
         thinking: Optional["GoogleLLMService.ThinkingConfig"] = Field(default=None)
-        extra: Optional[Dict[str, Any]] = Field(default_factory=dict)
+        extra: dict[str, Any] | None = Field(default_factory=dict)
 
     def __init__(
         self,
         *,
         api_key: str,
-        model: Optional[str] = None,
-        params: Optional[InputParams] = None,
-        settings: Optional[Settings] = None,
-        system_instruction: Optional[str] = None,
-        tools: Optional[List[Dict[str, Any]]] = None,
-        tool_config: Optional[Dict[str, Any]] = None,
-        http_options: Optional[HttpOptions] = None,
+        model: str | None = None,
+        params: InputParams | None = None,
+        settings: Settings | None = None,
+        system_instruction: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        tool_config: dict[str, Any] | None = None,
+        http_options: HttpOptions | None = None,
+        stream_idle_timeout_secs: float | None = 20.0,
+        retry_timeout_secs: float | None = 5.0,
+        retry_on_timeout: bool | None = False,
         **kwargs,
     ):
         """Initialize the Google LLM service.
@@ -802,11 +236,13 @@ class GoogleLLMService(LLMService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GoogleLLMService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             params: Optional model parameters for inference.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GoogleLLMService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings for this service.  When both
                 deprecated parameters and *settings* are provided, *settings*
@@ -815,14 +251,33 @@ class GoogleLLMService(LLMService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GoogleLLMService.Settings(system_instruction=...)`` instead.
+                    Will be removed in 2.0.0.
+
             tools: List of available tools/functions.
             tool_config: Configuration for tool usage.
             http_options: HTTP options for the client.
+            stream_idle_timeout_secs: How long to wait for the next chunk of a streamed
+                response before giving up on it. Bounds the wait when the API accepts a
+                request and then stops producing without closing the stream. This is a
+                gap between chunks, not a limit on how long a response may take overall.
+                The first chunk is the slowest, since its wait spans the whole round trip
+                including any thinking the model does before it emits anything; raise this
+                for models configured to think at length. Set to ``None`` to wait
+                indefinitely.
+            retry_timeout_secs: How long to wait for the first chunk before giving up
+                on the request and re-issuing it, when ``retry_on_timeout`` is set.
+                Like the first-chunk wait above, this window spans the whole round
+                trip including any thinking, so it is only a good fit for models that
+                start emitting quickly.
+            retry_on_timeout: Whether to re-issue the request once if the first chunk
+                doesn't arrive within ``retry_timeout_secs``. Only the first chunk is
+                retried: once a chunk has been pushed downstream, re-issuing would
+                duplicate the response.
             **kwargs: Additional arguments passed to parent class.
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="gemini-2.5-flash",
+            model="gemini-3.6-flash",
             system_instruction=None,
             max_tokens=4096,
             temperature=None,
@@ -834,6 +289,7 @@ class GoogleLLMService(LLMService):
             filter_incomplete_user_turns=False,
             user_turn_completion_config=None,
             thinking=None,
+            safety_settings=None,
             extra={},
         )
 
@@ -867,9 +323,14 @@ class GoogleLLMService(LLMService):
         self._http_options = update_google_client_http_options(http_options)
         self._tools = tools
         self._tool_config = tool_config
+        self._stream_idle_timeout_secs = stream_idle_timeout_secs
+        self._retry_timeout_secs = retry_timeout_secs
+        self._retry_on_timeout = retry_on_timeout
 
         # Initialize the API client. Subclasses can override this if needed.
         self.create_client()
+
+        self._warn_if_thinking_budget_ignored()
 
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate usage metrics.
@@ -881,14 +342,32 @@ class GoogleLLMService(LLMService):
 
     def create_client(self):
         """Create the Gemini client instance. Subclasses can override this."""
-        self._client = genai.Client(api_key=self._api_key, http_options=self._http_options)
+        self._client = genai.Client(
+            api_key=self._api_key, http_options=gemini_api_http_options(self._http_options)
+        )
+
+    @staticmethod
+    def model_supports_response_schema(model: str) -> bool:
+        """Whether a model can enforce a response schema.
+
+        Gemini takes a JSON schema from the 2.5 models on. A model id without
+        a version is assumed to support it.
+
+        Args:
+            model: The model name.
+        """
+        match = re.search(r"gemini(?:-[a-z]+)*-(\d+)(?:\.(\d+))?", model)
+        if not match:
+            return True
+        return (int(match.group(1)), int(match.group(2) or 0)) >= (2, 5)
 
     async def run_inference(
         self,
-        context: LLMContext | OpenAILLMContext,
-        max_tokens: Optional[int] = None,
-        system_instruction: Optional[str] = None,
-    ) -> Optional[str]:
+        context: LLMContext,
+        max_tokens: int | None = None,
+        system_instruction: str | None = None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> str | None:
         """Run a one-shot, out-of-band (i.e. out-of-pipeline) inference with the given LLM context.
 
         Args:
@@ -897,6 +376,9 @@ class GoogleLLMService(LLMService):
                 overrides the service's default max_tokens setting.
             system_instruction: Optional system instruction to use for this inference.
                 If provided, overrides any system instruction in the context.
+            response_schema: Optional JSON schema the reply must follow. The
+                service asks the provider to enforce it, so the reply is JSON
+                text matching the schema.
 
         Returns:
             The LLM's response as a string, or None if no response is generated.
@@ -904,64 +386,67 @@ class GoogleLLMService(LLMService):
         messages = []
         system = []
         tools = []
-        tool_config = None
-        if isinstance(context, LLMContext):
-            adapter = self.get_llm_adapter()
-            params: GeminiLLMInvocationParams = adapter.get_llm_invocation_params(context)
-            messages = params["messages"]
-            system = params["system_instruction"]
-            tools = params["tools"]
-            tool_config = params.get("tool_config")
-        else:
-            context = GoogleLLMContext.upgrade_to_google(context)
-            messages = context.messages
-            system = getattr(context, "system_message", None)
-            tools = context.tools or []
-
-        if tool_config is None:
-            tool_config = self._tool_config
-
-        # Override system instruction if provided
-        if system_instruction is not None:
-            if system:
-                logger.warning(
-                    f"{self}: Both system_instruction and a system message in context are set."
-                    " Using system_instruction."
-                )
-            system = system_instruction
+        effective_instruction = system_instruction or assert_given(
+            self._settings.system_instruction
+        )
+        adapter = self.get_llm_adapter()
+        params = await adapter.get_llm_invocation_params(
+            context,
+            system_instruction=effective_instruction,
+            ensure_last_message_is_user=self._should_inject_trailing_user_message(),
+        )
+        messages = params["messages"]
+        system = params["system_instruction"]
+        tools = params["tools"]
 
         # Build generation config using the same method as streaming
         generation_params = self._build_generation_params(
-            system_instruction=system, tools=tools if tools else None, tool_config=tool_config
+            system_instruction=system, tools=tools if tools else None
         )
 
         # Override max_output_tokens if provided
         if max_tokens is not None:
             generation_params["max_output_tokens"] = max_tokens
 
+        response_schema = self._check_response_schema(response_schema)
+        if response_schema is not None:
+            generation_params["response_mime_type"] = "application/json"
+            generation_params["response_json_schema"] = response_schema
+
         generation_config = GenerateContentConfig(**generation_params)
 
         # Use the new google-genai client's async method
+        assert self._client is not None
+
+        model = assert_given(self._settings.model)
+        assert model is not None
+
         response = await self._client.aio.models.generate_content(
-            model=self._settings.model,
-            contents=messages,
+            model=model,
+            contents=cast(Any, messages),
             config=generation_config,
         )
 
-        # Extract text from response
-        if response.candidates and response.candidates[0].content:
-            for part in response.candidates[0].content.parts:
-                if part.text:
-                    return part.text
+        if response.candidates and response.candidates[0].finish_reason:
+            self._handle_finish_reason(response.candidates[0].finish_reason)
 
-        return None
+        # Extract the answer text, leaving out thought summaries, which come
+        # back as parts with `thought` set when `include_thoughts` is on.
+        text = ""
+        if response.candidates and response.candidates[0].content:
+            text = "".join(
+                part.text
+                for part in response.candidates[0].content.parts or []
+                if part.text and not part.thought
+            )
+        return text or None
 
     def _build_generation_params(
         self,
-        system_instruction: Optional[str] = None,
-        tools: Optional[List] = None,
-        tool_config: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+        system_instruction: str | None = None,
+        tools: list | None = None,
+        tool_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Build generation parameters for Google AI API.
 
         Args:
@@ -970,7 +455,8 @@ class GoogleLLMService(LLMService):
             tool_config: Optional tool configuration.
 
         Returns:
-            Dictionary of generation parameters with None values filtered out.
+            Dictionary of generation parameters with None values filtered out,
+            carrying the low-latency thinking default when none is configured.
         """
         # Filter out None values and create GenerationContentConfig
         generation_params = {
@@ -981,6 +467,8 @@ class GoogleLLMService(LLMService):
                 "top_p": self._settings.top_p,
                 "top_k": self._settings.top_k,
                 "max_output_tokens": self._settings.max_tokens,
+                "seed": self._settings.seed,
+                "safety_settings": assert_given(self._settings.safety_settings),
                 "tools": tools,
                 "tool_config": tool_config,
             }.items()
@@ -988,55 +476,130 @@ class GoogleLLMService(LLMService):
         }
 
         # Add thinking parameters if configured
-        if self._settings.thinking:
-            generation_params["thinking_config"] = self._settings.thinking.model_dump(
-                exclude_unset=True
-            )
+        thinking = assert_given(self._settings.thinking)
+        if thinking:
+            generation_params["thinking_config"] = thinking.model_dump(exclude_unset=True)
 
         if self._settings.extra:
             generation_params.update(self._settings.extra)
 
+        # Applied last, so an explicit thinking config from the settings or from
+        # extra wins over the low-latency default.
+        self._maybe_apply_thinking_default(generation_params)
+
         return generation_params
 
-    def _maybe_unset_thinking_budget(self, generation_params: Dict[str, Any]):
-        try:
-            # There's no way to introspect on model capabilities, so
-            # to check for models that we know default to thinkin on
-            # and can be configured to turn it off.
-            if not self._settings.model.startswith("gemini-2.5-flash"):
-                return
-            # If we have an image model, we don't use a budget either.
-            if "image" in self._settings.model:
-                return
-            # If thinking_config is already set, don't override it.
-            if "thinking_config" in generation_params:
-                return
-            generation_params.setdefault("thinking_config", {})["thinking_budget"] = 0
-        except Exception as e:
-            logger.error(f"Failed to unset thinking budget: {e}")
+    async def _update_settings(self, delta: GoogleLLMSettings) -> dict[str, Any]:
+        """Apply a settings delta, re-checking the thinking configuration.
 
-    async def _stream_content(
-        self, params_from_context: GeminiLLMInvocationParams
-    ) -> AsyncIterator[GenerateContentResponse]:
-        messages = params_from_context["messages"]
+        Args:
+            delta: An LLM settings delta.
 
-        # Constructor/settings system instruction takes priority over context.
-        if self._settings.system_instruction and params_from_context["system_instruction"]:
-            logger.warning(
-                f"{self}: Both system_instruction and a system message in context are"
-                " set. Using system_instruction."
-            )
-        system_instruction = (
-            self._settings.system_instruction or params_from_context["system_instruction"]
+        Returns:
+            Dict mapping changed field names to their previous values.
+        """
+        changed = await super()._update_settings(delta)
+
+        if "model" in changed or "thinking" in changed:
+            self._warn_if_thinking_budget_ignored()
+
+        return changed
+
+    def _warn_if_thinking_budget_ignored(self):
+        """Warn when a thinking budget is set on a model that takes a level instead.
+
+        Gemini 3 models control thinking through ``thinking_level``. Whether a
+        budget set alongside one is honored, quietly ignored, or rejected varies
+        by model and by backend, and the rejection names no field, so this
+        warning is the only signal the caller gets in the cases that don't work.
+        """
+        thinking = assert_given(self._settings.thinking)
+        if not thinking or thinking.thinking_budget is None:
+            return
+
+        model = assert_given(self._settings.model)
+        if not model or not _model_name(model).startswith(_MODELS_SUPPORTING_THINKING_LEVEL):
+            return
+
+        logger.warning(
+            f"{self}: thinking_budget is the pre-Gemini 3 thinking control, and {model} may "
+            "ignore it or reject the request outright. Use thinking_level instead."
         )
 
+    def _maybe_apply_thinking_default(self, generation_params: dict[str, Any]):
+        """Send the model's lowest thinking setting when none is configured.
+
+        Applies the model's entry in ``_THINKING_DEFAULTS``, if it has one.
+        Generation params that already set ``thinking_config``, from the
+        settings or from ``extra``, are left as they are, and so are all
+        generation params when ``use_provider_thinking_default`` is set. The first
+        request for each model logs the setting sent, or that the model runs at
+        Google's default, warning for an unlisted model that can think.
+
+        Args:
+            generation_params: The generation params dict (modified in place).
+        """
+        if "thinking_config" in generation_params:
+            return
+        model = assert_given(self._settings.model) or ""
+        thinking, can_think = _thinking_default(model)
+        self._apply_thinking_default(
+            generation_params,
+            model,
+            {"thinking_config": thinking} if thinking is not None else None,
+            can_think=can_think,
+            provider="Google",
+            settings_fields="`thinking`",
+        )
+
+    # Models known to accept a request whose contents end with a model turn,
+    # continuing that turn as the start of the response. Newer models reject
+    # such requests, so this is a frozen legacy set: any model NOT matching is
+    # assumed to reject them and gets a trailing user message injected when
+    # needed. gemini-3.5-flash accepts them but shares a prefix with
+    # gemini-3.5-flash-lite, which doesn't, so it's left out. Models are matched
+    # by the name ``_model_name`` resolves, so a name Google reroutes is matched
+    # as the model serving it.
+    _PREFILL_SUPPORTED_PATTERNS = (
+        "gemini-2.",
+        "gemini-3-",
+        "gemini-3.1-",
+        "gemini-pro-latest",
+    )
+
+    def _should_inject_trailing_user_message(self) -> bool:
+        """Whether to fix up requests whose contents end with a model turn.
+
+        Models without support for continuing a trailing model turn reject such
+        requests, so injection is on for every model not known to support it.
+        Subclasses with other model naming can override
+        ``_PREFILL_SUPPORTED_PATTERNS``.
+        """
+        model = _model_name(self._settings.model or "")
+        return not any(model.startswith(p) for p in self._PREFILL_SUPPORTED_PATTERNS)
+
+    async def _stream_content(self, context: LLMContext) -> AsyncIterator[GenerateContentResponse]:
+        adapter = self.get_llm_adapter()
+        params = await adapter.get_llm_invocation_params(
+            context,
+            system_instruction=assert_given(self._settings.system_instruction),
+            ensure_last_message_is_user=self._should_inject_trailing_user_message(),
+        )
+
+        self._log_llm_response(context)
+
+        messages = params["messages"]
+
+        # The adapter already resolved system_instruction vs context system message.
+        system_instruction = params["system_instruction"]
+
         tools = []
-        if params_from_context["tools"]:
-            tools = params_from_context["tools"]
+        if params["tools"]:
+            tools = params["tools"]
         elif self._tools:
             tools = self._tools
-        tool_config = params_from_context.get("tool_config")
-        if tool_config is None:
+        tool_config = None
+        if self._tool_config:
             tool_config = self._tool_config
 
         # Build generation parameters
@@ -1046,48 +609,62 @@ class GoogleLLMService(LLMService):
             tool_config=tool_config,
         )
 
-        # possibly modify generation_params (in place) to set thinking to off by default
-        self._maybe_unset_thinking_budget(generation_params)
-
         generation_config = GenerateContentConfig(**generation_params)
 
-        await self.start_ttfb_metrics()
+        assert self._client is not None
+
+        model = assert_given(self._settings.model)
+        assert model is not None
+
         return await self._client.aio.models.generate_content_stream(
-            model=self._settings.model,
-            contents=messages,
+            model=model,
+            contents=cast(Any, messages),
             config=generation_config,
         )
 
-    async def _stream_content_specific_context(
-        self, context: OpenAILLMContext
-    ) -> AsyncIterator[GenerateContentResponse]:
-        logger.debug(
-            f"{self}: Generating chat from LLM-specific context [{context.system_message}] | {context.get_messages_for_logging()}"
-        )
+    async def _stream_response(self, context: LLMContext) -> AsyncIterator[GenerateContentResponse]:
+        """Yield the model's streamed chunks, re-issuing the request once if it stalls.
 
-        params = GeminiLLMInvocationParams(
-            messages=context.messages,
-            system_instruction=context.system_message,
-            tools=context.tools,
-            tool_config=None,
-        )
+        The API client sends the request lazily, when the first chunk is pulled, so
+        a stalled request shows up as a first chunk that never arrives.
 
-        return await self._stream_content(params)
+        Args:
+            context: The context to generate a response for.
 
-    async def _stream_content_universal_context(
-        self, context: LLMContext
-    ) -> AsyncIterator[GenerateContentResponse]:
-        adapter = self.get_llm_adapter()
-        params: GeminiLLMInvocationParams = adapter.get_llm_invocation_params(context)
+        Yields:
+            Each chunk of the streamed response.
 
-        logger.debug(
-            f"{self}: Generating chat from universal context [{params['system_instruction']}] | {adapter.get_messages_for_logging(context)}"
-        )
+        Raises:
+            TimeoutError: If the stream stalls past the timeout it is bounded by.
+        """
+        async with aclosing(
+            stream_with_retry(
+                lambda: self._stream_content(context),
+                idle_timeout=self._stream_idle_timeout_secs,
+                retry_timeout=self._retry_timeout_secs,
+                retry_on_timeout=bool(self._retry_on_timeout),
+                timeout_errors=(TimeoutError, DeadlineExceeded),
+                label=str(self),
+            )
+        ) as stream:
+            async for chunk in stream:
+                yield chunk
 
-        return await self._stream_content(params)
+    def _handle_finish_reason(self, finish_reason: FinishReason):
+        """Log why Gemini stopped generating, when it stopped for a notable reason.
+
+        Anything other than a normal stop leaves the turn short of what the model
+        would otherwise have said: the response was withheld (safety, recitation,
+        prohibited content), a tool call was rejected, or the output hit the token
+        limit. Whatever text did arrive is still passed on.
+        """
+        if finish_reason in (FinishReason.STOP, FinishReason.FINISH_REASON_UNSPECIFIED):
+            return
+
+        logger.warning(f"{self}: response incomplete, the model stopped for {finish_reason.name}")
 
     @traced_llm
-    async def _process_context(self, context: OpenAILLMContext | LLMContext):
+    async def _process_context(self, context: LLMContext):
         await self.push_frame(LLMFullResponseStartFrame())
 
         prompt_tokens = 0
@@ -1100,17 +677,10 @@ class GoogleLLMService(LLMService):
         accumulated_text = ""
 
         try:
-            # Generate content using either OpenAILLMContext or universal LLMContext
-            response = await (
-                self._stream_content_specific_context(context)
-                if isinstance(context, OpenAILLMContext)
-                else self._stream_content_universal_context(context)
-            )
+            await self.start_ttfb_metrics()
 
             function_calls = []
-            async for chunk in response:
-                # Stop TTFB metrics after the first chunk
-                await self.stop_ttfb_metrics()
+            async for chunk in self._stream_response(context):
                 # Gemini may send usage_metadata in multiple chunks with varying behavior:
                 # - Sometimes a single chunk, sometimes multiple chunks
                 # - Token counts may be cumulative (growing) or may change between chunks
@@ -1118,14 +688,25 @@ class GoogleLLMService(LLMService):
                 # We use assignment (not accumulation) because the final chunk always contains
                 # the authoritative, billable token usage for the entire response.
                 if chunk.usage_metadata:
-                    prompt_tokens = chunk.usage_metadata.prompt_token_count or 0
-                    completion_tokens = chunk.usage_metadata.candidates_token_count or 0
-                    total_tokens = chunk.usage_metadata.total_token_count or 0
-                    cache_read_input_tokens = chunk.usage_metadata.cached_content_token_count or 0
                     reasoning_tokens = chunk.usage_metadata.thoughts_token_count or 0
+                    # Gemini counts tool results fed back to the model apart from the
+                    # prompt, and thinking tokens apart from the candidates, but they
+                    # are input and output too.
+                    prompt_tokens = (chunk.usage_metadata.prompt_token_count or 0) + (
+                        chunk.usage_metadata.tool_use_prompt_token_count or 0
+                    )
+                    completion_tokens = (
+                        chunk.usage_metadata.candidates_token_count or 0
+                    ) + reasoning_tokens
+                    total_tokens = prompt_tokens + completion_tokens
+                    cache_read_input_tokens = chunk.usage_metadata.cached_content_token_count or 0
 
                 if not chunk.candidates:
                     continue
+
+                # A leading chunk can carry usage metadata and no candidates, so
+                # TTFB ends at the first chunk that holds model output.
+                await self.stop_ttfb_metrics()
 
                 for candidate in chunk.candidates:
                     if candidate.content and candidate.content.parts:
@@ -1143,6 +724,10 @@ class GoogleLLMService(LLMService):
                                     accumulated_text += part.text
                                     await self._push_llm_text(part.text)
                             elif part.function_call:
+                                # A turn that only calls tools produces no answer
+                                # text, so the call itself is what the caller gets
+                                # and TTFAT ends here rather than going unmeasured.
+                                await self.stop_ttfat_metrics()
                                 function_call = part.function_call
                                 function_call_id = function_call.id or str(uuid.uuid4())
                                 logger.debug(
@@ -1152,7 +737,7 @@ class GoogleLLMService(LLMService):
                                     FunctionCallFromLLM(
                                         context=context,
                                         tool_call_id=function_call_id,
-                                        function_name=function_call.name,
+                                        function_name=function_call.name or "",
                                         arguments=function_call.args or {},
                                     )
                                 )
@@ -1206,11 +791,9 @@ class GoogleLLMService(LLMService):
                                         LLMMessagesAppendFrame(
                                             [
                                                 self.get_llm_adapter().create_llm_specific_message(
-                                                    {
-                                                        "type": "thought_signature",
-                                                        "signature": part.thought_signature,
-                                                        "bookmark": bookmark,
-                                                    }
+                                                    gemini_thought_signature_message(
+                                                        part.thought_signature, bookmark
+                                                    )
                                                 )
                                             ]
                                         )
@@ -1255,11 +838,42 @@ class GoogleLLMService(LLMService):
                             "origins": origins,
                         }
 
+                    if candidate.finish_reason:
+                        self._handle_finish_reason(candidate.finish_reason)
+
             await self.run_function_calls(function_calls)
-        except DeadlineExceeded:
+        except (TimeoutError, DeadlineExceeded) as e:
             await self._call_event_handler("on_completion_timeout")
+            await self.push_error(error_msg="LLM completion timeout", exception=e)
+        except LLMContextConversionError as e:
+            await self.push_error(error_msg=str(e), exception=e)
+            # A conversion failure (e.g. corrupt base64 data) can't reach the
+            # API at all, but is just as much evidence of an invalid file as a
+            # rejection from Gemini itself, so it gets the same best-effort
+            # cleanup.
+            context.remove_invalid_file_message()
         except Exception as e:
-            await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
+            # Gemini doesn't say which field was invalid, but ClientError.status
+            # carries the gRPC-style code, and INVALID_ARGUMENT (unsupported MIME
+            # type, corrupt bytes, etc.) is grounds to remove a pending file
+            # message on a best-effort basis. The rest of the 4xx range —
+            # UNAUTHENTICATED, PERMISSION_DENIED, NOT_FOUND, RESOURCE_EXHAUSTED —
+            # says nothing about whether our request (or its file) was bad, and
+            # removing the file there would discard it for no benefit. When a
+            # message is removed as a result of this error, the fault lay in
+            # application-supplied content and the context is repaired, so the
+            # error is pushed as APPLICATION instead of letting the rejection
+            # classify as permanent and cost the service its usability.
+            removed = (
+                isinstance(e, ClientError)
+                and e.status == "INVALID_ARGUMENT"
+                and context.remove_invalid_file_message()
+            )
+            await self.push_error(
+                error_msg=f"Unknown error occurred: {e}",
+                exception=e,
+                category=ErrorCategory.APPLICATION if removed else None,
+            )
         finally:
             if grounding_metadata and isinstance(grounding_metadata, dict):
                 llm_search_frame = LLMSearchResponseFrame(
@@ -1289,22 +903,10 @@ class GoogleLLMService(LLMService):
         """
         await super().process_frame(frame, direction)
 
-        context = None
-
-        if isinstance(frame, OpenAILLMContextFrame):
-            context = GoogleLLMContext.upgrade_to_google(frame.context)
-        elif isinstance(frame, LLMContextFrame):
-            # Handle universal (LLM-agnostic) LLM context frames
-            context = frame.context
-        elif isinstance(frame, LLMMessagesFrame):
-            # NOTE: LLMMessagesFrame is deprecated, so we don't support the newer universal
-            # LLMContext with it
-            context = GoogleLLMContext(frame.messages)
+        if isinstance(frame, LLMContextFrame):
+            await self._process_context(frame.context)
         else:
             await self.push_frame(frame, direction)
-
-        if context:
-            await self._process_context(context)
 
     async def stop(self, frame):
         """Override stop to gracefully close the client."""
@@ -1316,47 +918,18 @@ class GoogleLLMService(LLMService):
         await super().cancel(frame)
         await self._close_client()
 
+    async def cleanup(self):
+        """Release resources held by the service."""
+        await super().cleanup()
+        await self._close_client()
+
     async def _close_client(self):
+        if not self._client:
+            return
         try:
             await self._client.aio.aclose()
         except Exception:
             # Do nothing - we're shutting down anyway
             pass
-
-    def create_context_aggregator(
-        self,
-        context: OpenAILLMContext,
-        *,
-        user_params: LLMUserAggregatorParams = LLMUserAggregatorParams(),
-        assistant_params: LLMAssistantAggregatorParams = LLMAssistantAggregatorParams(),
-    ) -> GoogleContextAggregatorPair:
-        """Create Google-specific context aggregators.
-
-        Creates a pair of context aggregators optimized for Google's message format,
-        including support for function calls, tool usage, and image handling.
-
-        Args:
-            context: The LLM context to create aggregators for.
-            user_params: Parameters for user message aggregation.
-            assistant_params: Parameters for assistant message aggregation.
-
-        Returns:
-            GoogleContextAggregatorPair: A pair of context aggregators, one for
-            the user and one for the assistant, encapsulated in an
-            GoogleContextAggregatorPair.
-
-        .. deprecated:: 0.0.99
-            `create_context_aggregator()` is deprecated and will be removed in a future version.
-            Use the universal `LLMContext` and `LLMContextAggregatorPair` instead.
-            See `OpenAILLMContext` docstring for migration guide.
-        """
-        context.set_llm_adapter(self.get_llm_adapter())
-
-        if isinstance(context, OpenAILLMContext):
-            context = GoogleLLMContext.upgrade_to_google(context)
-
-        # Aggregators handle deprecation warnings
-        user = GoogleUserContextAggregator(context, params=user_params)
-        assistant = GoogleAssistantContextAggregator(context, params=assistant_params)
-
-        return GoogleContextAggregatorPair(_user=user, _assistant=assistant)
+        finally:
+            self._client = None

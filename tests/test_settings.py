@@ -6,23 +6,53 @@
 
 """Tests for the typed settings infrastructure in pipecat.services.settings."""
 
-from unittest.mock import patch
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qsl, urlsplit
 
-from pipecat.services.deepgram.stt import DeepgramSTTService, DeepgramSTTSettings
-from pipecat.services.deepgram.stt_sagemaker import DeepgramSageMakerSTTSettings
-from pipecat.services.grok.realtime import events as grok_events
-from pipecat.services.grok.realtime.llm import GrokRealtimeLLMSettings
-from pipecat.services.openai.realtime import events
-from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMSettings
-from pipecat.services.settings import (
-    NOT_GIVEN,
-    LLMSettings,
-    ServiceSettings,
-    STTSettings,
-    TTSSettings,
-    _NotGiven,
-    is_given,
+import pytest
+from websockets.asyncio.server import serve
+
+from pipecat.frames.frames import STTUpdateSettingsFrame
+from pipecat.services.deepgram.sagemaker.stt import (
+    DeepgramSageMakerSTTService,
+    DeepgramSageMakerSTTSettings,
 )
+from pipecat.services.deepgram.stt import DeepgramSTTService, DeepgramSTTSettings
+from pipecat.services.inworld.realtime import events as inworld_events
+from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMSettings
+from pipecat.services.openai.realtime import events
+from pipecat.services.openai.realtime.llm import (
+    OpenAIRealtimeLLMService,
+    OpenAIRealtimeLLMSettings,
+)
+from pipecat.services.settings import LLMSettings, ServiceSettings, STTSettings, TTSSettings
+from pipecat.services.xai.realtime import events as grok_events
+from pipecat.services.xai.realtime.llm import GrokRealtimeLLMSettings
+from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.transcriptions.language import Language
+from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
+
+
+async def _deepgram_connects(frames=(), **kwargs) -> list[dict]:
+    """Run a Deepgram STT service and return the query parameters of each connection."""
+    queries: list[dict] = []
+
+    def record(connection, request):
+        queries.append(dict(parse_qsl(urlsplit(request.path).query)))
+
+    async def handle(websocket):
+        async for _ in websocket:
+            pass
+
+    async with serve(handle, "127.0.0.1", 0, process_request=record) as server:
+        port = server.sockets[0].getsockname()[1]
+        svc = DeepgramSTTService(
+            api_key="test-key", sample_rate=16000, base_url=f"ws://127.0.0.1:{port}", **kwargs
+        )
+        await run_test(svc, frames_to_send=list(frames))
+    return queries
+
 
 # ---------------------------------------------------------------------------
 # NOT_GIVEN sentinel
@@ -32,8 +62,8 @@ from pipecat.services.settings import (
 class TestNotGiven:
     def test_singleton(self):
         """NOT_GIVEN is a singleton — every reference is the same object."""
-        assert _NotGiven() is _NotGiven()
-        assert NOT_GIVEN is _NotGiven()
+        assert NotGiven() is NotGiven()
+        assert NOT_GIVEN is NotGiven()
 
     def test_repr(self):
         assert repr(NOT_GIVEN) == "NOT_GIVEN"
@@ -260,9 +290,6 @@ class TestTTSSettings:
         for name in ("model", "voice", "language"):
             assert not is_given(getattr(s, name)), f"{name} should be NOT_GIVEN"
 
-    def test_aliases_class_var(self):
-        assert TTSSettings._aliases == {"voice_id": "voice"}
-
     def test_given_fields(self):
         s = TTSSettings(voice="alice")
         assert s.given_fields() == {"voice": "alice"}
@@ -293,7 +320,7 @@ class TestRoundtrip:
     def test_from_mapping_then_apply_update(self):
         """Simulate the real flow: dict arrives via frame, gets converted, applied."""
         # Simulating current service state
-        current = TTSSettings(model="eleven_turbo_v2_5", voice="alice", language="en")
+        current = TTSSettings(model="eleven_flash_v2_5", voice="alice", language="en")
         current.extra = {"stability": 0.5, "speed": 1.0}
 
         # Incoming dict-based update
@@ -334,7 +361,6 @@ class TestDeepgramSTTSettingsApplyUpdate:
             smart_format=False,
             punctuate=True,
             profanity_filter=True,
-            vad_events=False,
         )
         defaults.update(kwargs)
         return DeepgramSTTSettings(**defaults)
@@ -430,7 +456,6 @@ class TestDeepgramSTTSettingsFromMapping:
             interim_results=True,
             punctuate=True,
             profanity_filter=True,
-            vad_events=False,
         )
 
         raw = {"punctuate": False, "diarize": True}
@@ -487,8 +512,7 @@ class TestDeepgramSTTSettingsExtraSync:
     """Test that settings.extra values are synced to declared fields at init time."""
 
     def _make_service(self, **kwargs):
-        with patch("pipecat.services.deepgram.stt.AsyncDeepgramClient"):
-            return DeepgramSTTService(api_key="test-key", sample_rate=16000, **kwargs)
+        return DeepgramSTTService(api_key="test-key", sample_rate=16000, **kwargs)
 
     def test_extra_synced_to_declared_field_at_init(self):
         """LiveOptions params that match declared fields are synced at init."""
@@ -500,8 +524,8 @@ class TestDeepgramSTTSettingsExtraSync:
 
         # 'numerals' is a declared DeepgramSTTSettings field,
         # so it should be promoted from extra to the declared field
-        assert svc._settings.numerals is True
-        assert "numerals" not in svc._settings.extra
+        assert svc.settings.numerals is True
+        assert "numerals" not in svc.settings.extra
 
     def test_declared_field_from_live_options(self):
         """LiveOptions fields that match DeepgramSTTSettings fields are applied."""
@@ -515,8 +539,8 @@ class TestDeepgramSTTSettingsExtraSync:
         svc = self._make_service(live_options=live_options)
 
         # These should be in the declared fields
-        assert svc._settings.punctuate is False
-        assert svc._settings.diarize is True
+        assert svc.settings.punctuate is False
+        assert svc.settings.diarize is True
 
     def test_sync_after_from_mapping_with_extra(self):
         """If we use from_mapping with keys matching declared fields, they sync."""
@@ -535,35 +559,26 @@ class TestDeepgramSTTSettingsExtraSync:
         # Unknown stays in extra
         assert delta.extra["custom_param"] == "value"
 
-        # Now simulate syncing (though from_mapping already routes correctly)
-        delta._sync_extra_to_fields()
-
-        # Still the same - from_mapping already put them in the right place
-        assert delta.diarize is True
-        assert delta.punctuate is False
-        assert delta.extra["custom_param"] == "value"
-
     def test_sync_promotes_extra_to_field_when_not_given(self):
-        """_sync_extra_to_fields promotes extra dict entries to declared fields."""
+        """Extra entries matching declared fields are promoted to those fields."""
         settings = DeepgramSTTSettings()
-        # Manually populate extra with a key matching a declared field
+        # Populate extra with keys matching declared fields
         settings.extra = {"diarize": True, "punctuate": False, "unknown": "value"}
 
-        # Before sync, fields are NOT_GIVEN
+        # Before the service syncs them, the fields are NOT_GIVEN
         assert not is_given(settings.diarize)
         assert not is_given(settings.punctuate)
 
-        # Sync it
-        settings._sync_extra_to_fields()
+        svc = self._make_service(settings=settings)
 
         # Now the matching fields should be promoted
-        assert settings.diarize is True
-        assert settings.punctuate is False
+        assert svc.settings.diarize is True
+        assert svc.settings.punctuate is False
         # And removed from extra
-        assert "diarize" not in settings.extra
-        assert "punctuate" not in settings.extra
+        assert "diarize" not in svc.settings.extra
+        assert "punctuate" not in svc.settings.extra
         # Unknown stays
-        assert settings.extra["unknown"] == "value"
+        assert svc.settings.extra["unknown"] == "value"
 
     def test_sync_doesnt_overwrite_already_set_field(self):
         """If a field is already set, extra shouldn't overwrite it."""
@@ -571,16 +586,16 @@ class TestDeepgramSTTSettingsExtraSync:
         # Try to put a different value in extra
         settings.extra = {"punctuate": False}
 
-        # Sync
-        settings._sync_extra_to_fields()
+        svc = self._make_service(settings=settings)
 
         # The already-set field should win
-        assert settings.punctuate is True
+        assert svc.settings.punctuate is True
         # extra entry should still be removed to avoid confusion
-        assert "punctuate" not in settings.extra
+        assert "punctuate" not in svc.settings.extra
 
-    def test_build_connect_kwargs_after_sync(self):
-        """After syncing, _build_connect_kwargs should use the right values."""
+    @pytest.mark.asyncio
+    async def test_connect_uses_synced_settings(self):
+        """The connection uses the values synced from LiveOptions."""
         from pipecat.services.deepgram.stt import LiveOptions
 
         live_options = LiveOptions(
@@ -590,16 +605,43 @@ class TestDeepgramSTTSettingsExtraSync:
             diarize=False,
         )
 
-        svc = self._make_service(live_options=live_options)
-        kwargs = svc._build_connect_kwargs()
+        [query] = await _deepgram_connects(live_options=live_options)
 
-        # All should appear in connect kwargs
-        assert kwargs["model"] == "nova-2"
-        assert kwargs["language"] == "es"
-        assert kwargs["punctuate"] == "true"
-        assert kwargs["diarize"] == "false"
+        # All should appear in query parameters
+        assert query["model"] == "nova-2"
+        assert query["language"] == "es"
+        assert query["punctuate"] == "true"
+        assert query["diarize"] == "false"
 
-    def test_unknown_params_stay_in_extra_and_appear_in_kwargs(self):
+    @pytest.mark.asyncio
+    async def test_connect_serializes_language_enum_to_value(self):
+        """A Language member serializes to its code, not its enum name."""
+        [query] = await _deepgram_connects(
+            settings=DeepgramSTTService.Settings(language=Language.EN)
+        )
+
+        assert query["language"] == "en"
+
+    @pytest.mark.asyncio
+    async def test_connect_serializes_regional_language_enum(self):
+        """Regional members keep the exact code, which differs from the member name."""
+        [query] = await _deepgram_connects(
+            settings=DeepgramSTTService.Settings(language=Language.ES_MX)
+        )
+
+        assert query["language"] == "es-MX"
+
+    @pytest.mark.asyncio
+    async def test_connect_passes_through_unrecognized_language(self):
+        """A language code with no matching Language member is forwarded as given."""
+        [query] = await _deepgram_connects(
+            settings=DeepgramSTTService.Settings(language="en-XX-custom")
+        )
+
+        assert query["language"] == "en-XX-custom"
+
+    @pytest.mark.asyncio
+    async def test_unknown_params_stay_in_extra_and_appear_in_query(self):
         """Unknown params (not matching fields) stay in extra and get forwarded."""
         from pipecat.services.deepgram.stt import LiveOptions
 
@@ -609,14 +651,89 @@ class TestDeepgramSTTSettingsExtraSync:
         svc = self._make_service(live_options=live_options)
 
         # 'numerals' is a declared field, so it should be promoted
-        assert svc._settings.numerals is True
+        assert svc.settings.numerals is True
         # 'custom_param' is unknown, so it stays in extra
-        assert svc._settings.extra["custom_param"] == "test"
+        assert svc.settings.extra["custom_param"] == "test"
 
-        # Both forwarded to kwargs
-        kwargs = svc._build_connect_kwargs()
-        assert kwargs["numerals"] == "true"
-        assert kwargs["custom_param"] == "test"
+        # Both forwarded as query parameters
+        [query] = await _deepgram_connects(live_options=live_options)
+        assert query["numerals"] == "true"
+        assert query["custom_param"] == "test"
+
+
+# ---------------------------------------------------------------------------
+# DeepgramSTTSettings.version: pinning a model version
+# ---------------------------------------------------------------------------
+
+
+class TestDeepgramVersionSetting:
+    """Test that `version` reaches Deepgram as a request parameter."""
+
+    async def _sagemaker_query_string(self, **kwargs) -> str:
+        """Run a SageMaker service and return the query string it connects with."""
+        client = MagicMock(is_active=False, start_session=AsyncMock())
+        with patch(
+            "pipecat.services.deepgram.sagemaker.stt.SageMakerBidiClient", return_value=client
+        ) as client_cls:
+            svc = DeepgramSageMakerSTTService(
+                endpoint_name="test-endpoint", region="us-east-1", sample_rate=16000, **kwargs
+            )
+            await run_test(svc, frames_to_send=[SleepFrame(0.05)])
+        return client_cls.call_args.kwargs["model_query_string"]
+
+    @pytest.mark.asyncio
+    async def test_version_omitted_by_default(self):
+        """Without a version, the parameter is left off so Deepgram picks the default."""
+        [query] = await _deepgram_connects()
+        assert "version" not in query
+
+    @pytest.mark.asyncio
+    async def test_version_forwarded_when_set(self):
+        [query] = await _deepgram_connects(
+            settings=DeepgramSTTService.Settings(version="2021-03-17.0")
+        )
+
+        assert query["version"] == "2021-03-17.0"
+
+    @pytest.mark.asyncio
+    async def test_version_forwarded_from_extra(self):
+        """A version passed through `extra` is promoted to the declared field."""
+        [query] = await _deepgram_connects(
+            settings=DeepgramSTTService.Settings(extra={"version": "2021-03-17.0"})
+        )
+
+        assert query["version"] == "2021-03-17.0"
+
+    @pytest.mark.asyncio
+    async def test_version_updated_by_delta(self):
+        """A settings delta repins the version without disturbing other fields."""
+        connects = await _deepgram_connects(
+            [STTUpdateSettingsFrame(delta=DeepgramSTTSettings(version="2024-01-09.0"))],
+            settings=DeepgramSTTService.Settings(version="2021-03-17.0"),
+        )
+
+        assert connects[-1]["version"] == "2024-01-09.0"
+        assert connects[-1]["model"] == "nova-3-general"
+
+    @pytest.mark.asyncio
+    async def test_version_updated_from_extra_at_runtime(self):
+        """A runtime update passing version through `extra` still repins it."""
+        delta = DeepgramSTTSettings(extra={"version": "2024-01-09.0"})
+        connects = await _deepgram_connects([STTUpdateSettingsFrame(delta=delta)])
+
+        assert connects[-1]["version"] == "2024-01-09.0"
+
+    @pytest.mark.asyncio
+    async def test_sagemaker_version_omitted_by_default(self):
+        assert "version" not in await self._sagemaker_query_string()
+
+    @pytest.mark.asyncio
+    async def test_sagemaker_version_forwarded_when_set(self):
+        query_string = await self._sagemaker_query_string(
+            settings=DeepgramSageMakerSTTSettings(version="2021-03-17.0")
+        )
+
+        assert "version=2021-03-17.0" in query_string
 
 
 # ---------------------------------------------------------------------------
@@ -745,6 +862,33 @@ class TestOpenAIRealtimeSettingsApplyUpdate:
         # SP should be untouched (same object)
         assert store.session_properties is original_sp
         assert store.session_properties.instructions == "Keep me."
+
+
+class TestOpenAIRealtimeSessionProperties:
+    def _transcription(self, transcription: events.InputAudioTranscription):
+        """The input transcription a service built with *transcription* keeps."""
+        session_properties = events.SessionProperties(
+            audio=events.AudioConfiguration(input=events.AudioInput(transcription=transcription))
+        )
+        svc = OpenAIRealtimeLLMService(
+            api_key="test",
+            settings=OpenAIRealtimeLLMService.Settings(session_properties=session_properties),
+        )
+        return svc.settings.session_properties.audio.input.transcription
+
+    def test_realtime_whisper_prompt_is_omitted(self):
+        """gpt-realtime-whisper, the default model, does not support a prompt."""
+        transcription = events.InputAudioTranscription(prompt="Keywords: metoprolol")
+
+        assert self._transcription(transcription).prompt is None
+
+    def test_supported_transcription_model_keeps_prompt(self):
+        """Other input transcription models can keep prompt settings."""
+        transcription = events.InputAudioTranscription(
+            model="gpt-4o-transcribe", prompt="Keywords: metoprolol"
+        )
+
+        assert self._transcription(transcription).prompt == "Keywords: metoprolol"
 
 
 # ---------------------------------------------------------------------------
@@ -980,4 +1124,201 @@ class TestGrokRealtimeSettingsFromMapping:
         assert "session_properties" in changed
         assert store.session_properties.instructions == "Be concise."
         assert store.session_properties.voice == "Eve"
+        assert store.system_instruction == "Be concise."
+
+
+# ---------------------------------------------------------------------------
+# InworldRealtimeLLMSettings: apply_update with bidirectional sync
+# ---------------------------------------------------------------------------
+
+
+class TestInworldRealtimeSettingsApplyUpdate:
+    def _make_store(self, **kwargs) -> InworldRealtimeLLMSettings:
+        """Helper to build a store-mode InworldRealtimeLLMSettings."""
+        defaults = dict(
+            model="openai/gpt-4.1-nano",
+            system_instruction=None,
+            temperature=None,
+            max_tokens=None,
+            top_p=None,
+            top_k=None,
+            frequency_penalty=None,
+            presence_penalty=None,
+            seed=None,
+            filter_incomplete_user_turns=False,
+            user_turn_completion_config=None,
+            session_properties=inworld_events.SessionProperties(),
+        )
+        defaults.update(kwargs)
+        return InworldRealtimeLLMSettings(**defaults)
+
+    def test_top_level_model_syncs_to_sp(self):
+        """Updating top-level model should propagate to session_properties.model."""
+        store = self._make_store()
+        delta = InworldRealtimeLLMSettings(model="openai/gpt-4.1")
+        changed = store.apply_update(delta)
+
+        assert "model" in changed
+        assert store.model == "openai/gpt-4.1"
+        assert store.session_properties.model == "openai/gpt-4.1"
+
+    def test_top_level_system_instruction_syncs_to_sp(self):
+        """Updating top-level system_instruction should propagate to session_properties.instructions."""
+        store = self._make_store()
+        delta = InworldRealtimeLLMSettings(system_instruction="Be helpful.")
+        changed = store.apply_update(delta)
+
+        assert "system_instruction" in changed
+        assert store.system_instruction == "Be helpful."
+        assert store.session_properties.instructions == "Be helpful."
+
+    def test_sp_replaces_wholesale(self):
+        """session_properties in delta replaces the entire stored SP."""
+        store = self._make_store(
+            session_properties=inworld_events.SessionProperties(
+                output_modalities=["audio", "text"],
+                instructions="Old instructions.",
+            ),
+            system_instruction="Old instructions.",
+        )
+
+        new_sp = inworld_events.SessionProperties(output_modalities=["text"])
+        delta = InworldRealtimeLLMSettings(session_properties=new_sp)
+        changed = store.apply_update(delta)
+
+        assert "session_properties" in changed
+        assert store.session_properties.output_modalities == ["text"]
+        # model is synced from top-level
+        assert store.session_properties.model == "openai/gpt-4.1-nano"
+
+    def test_sp_model_syncs_to_top_level(self):
+        """session_properties.model should sync to top-level model."""
+        store = self._make_store()
+        new_sp = inworld_events.SessionProperties(model="openai/gpt-4.1")
+        delta = InworldRealtimeLLMSettings(session_properties=new_sp)
+        changed = store.apply_update(delta)
+
+        assert "model" in changed
+        assert store.model == "openai/gpt-4.1"
+        assert store.session_properties.model == "openai/gpt-4.1"
+
+    def test_sp_instructions_syncs_to_top_level(self):
+        """session_properties.instructions should sync to top-level system_instruction."""
+        store = self._make_store()
+        new_sp = inworld_events.SessionProperties(instructions="New instructions.")
+        delta = InworldRealtimeLLMSettings(session_properties=new_sp)
+        changed = store.apply_update(delta)
+
+        assert "system_instruction" in changed
+        assert store.system_instruction == "New instructions."
+        assert store.session_properties.instructions == "New instructions."
+
+    def test_top_level_model_takes_precedence_over_sp_model(self):
+        """When both model and session_properties.model are in the delta, top-level wins."""
+        store = self._make_store()
+        new_sp = inworld_events.SessionProperties(model="sp-model")
+        delta = InworldRealtimeLLMSettings(model="top-model", session_properties=new_sp)
+        store.apply_update(delta)
+
+        assert store.model == "top-model"
+        assert store.session_properties.model == "top-model"
+
+    def test_top_level_si_takes_precedence_over_sp_instructions(self):
+        """When both system_instruction and SP.instructions are in delta, top-level wins."""
+        store = self._make_store()
+        new_sp = inworld_events.SessionProperties(instructions="sp instructions")
+        delta = InworldRealtimeLLMSettings(
+            system_instruction="top instructions",
+            session_properties=new_sp,
+        )
+        store.apply_update(delta)
+
+        assert store.system_instruction == "top instructions"
+        assert store.session_properties.instructions == "top instructions"
+
+    def test_non_synced_field_update_does_not_affect_sp(self):
+        """Updating a non-synced field like temperature shouldn't touch session_properties."""
+        store = self._make_store(
+            session_properties=inworld_events.SessionProperties(instructions="Keep me."),
+            system_instruction="Keep me.",
+        )
+        original_sp = store.session_properties
+
+        delta = InworldRealtimeLLMSettings(temperature=0.5)
+        changed = store.apply_update(delta)
+
+        assert "temperature" in changed
+        assert store.temperature == 0.5
+        # SP should be untouched (same object)
+        assert store.session_properties is original_sp
+        assert store.session_properties.instructions == "Keep me."
+
+
+# ---------------------------------------------------------------------------
+# InworldRealtimeLLMSettings: from_mapping
+# ---------------------------------------------------------------------------
+
+
+class TestInworldRealtimeSettingsFromMapping:
+    def test_sp_keys_route_to_session_properties(self):
+        """SessionProperties fields (instructions, output_modalities) route into nested SP."""
+        delta = InworldRealtimeLLMSettings.from_mapping(
+            {"instructions": "Be concise.", "output_modalities": ["text"]}
+        )
+        assert is_given(delta.session_properties)
+        assert delta.session_properties.instructions == "Be concise."
+        assert delta.session_properties.output_modalities == ["text"]
+
+    def test_model_routes_to_top_level(self):
+        """model should go to the top-level field, not session_properties."""
+        delta = InworldRealtimeLLMSettings.from_mapping({"model": "openai/gpt-4.1"})
+        assert delta.model == "openai/gpt-4.1"
+        # No session_properties should be created since no SP keys were present
+        assert not is_given(delta.session_properties)
+
+    def test_unknown_keys_go_to_extra(self):
+        """Unrecognized keys should land in extra."""
+        delta = InworldRealtimeLLMSettings.from_mapping({"unknown_param": 42})
+        assert not is_given(delta.model)
+        assert not is_given(delta.session_properties)
+        assert delta.extra == {"unknown_param": 42}
+
+    def test_mixed_keys(self):
+        """model + SP keys + unknown keys are routed correctly."""
+        delta = InworldRealtimeLLMSettings.from_mapping(
+            {
+                "model": "openai/gpt-4.1",
+                "instructions": "Be helpful.",
+                "unknown": "val",
+            }
+        )
+        assert delta.model == "openai/gpt-4.1"
+        assert is_given(delta.session_properties)
+        assert delta.session_properties.instructions == "Be helpful."
+        assert delta.extra == {"unknown": "val"}
+
+    def test_roundtrip_from_mapping_apply_update(self):
+        """Simulate dict-style update: from_mapping -> apply_update."""
+        store = InworldRealtimeLLMSettings(
+            model="openai/gpt-4.1-nano",
+            system_instruction=None,
+            temperature=None,
+            max_tokens=None,
+            top_p=None,
+            top_k=None,
+            frequency_penalty=None,
+            presence_penalty=None,
+            seed=None,
+            filter_incomplete_user_turns=False,
+            user_turn_completion_config=None,
+            session_properties=inworld_events.SessionProperties(),
+        )
+
+        raw = {"instructions": "Be concise.", "output_modalities": ["text"]}
+        delta = InworldRealtimeLLMSettings.from_mapping(raw)
+        changed = store.apply_update(delta)
+
+        assert "session_properties" in changed
+        assert store.session_properties.instructions == "Be concise."
+        assert store.session_properties.output_modalities == ["text"]
         assert store.system_instruction == "Be concise."

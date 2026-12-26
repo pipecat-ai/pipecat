@@ -7,8 +7,8 @@
 """Testing utilities for Pipecat pipeline components."""
 
 import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Awaitable, Callable, List, Optional, Sequence, Tuple
 
 from pipecat.frames.frames import (
     EndFrame,
@@ -19,9 +19,9 @@ from pipecat.frames.frames import (
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.runner import PipelineRunner
-from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.workers.runner import WorkerRunner
 
 
 @dataclass
@@ -37,6 +37,23 @@ class SleepFrame(SystemFrame):
     """
 
     sleep: float = 0.2
+
+
+@dataclass
+class WaitUntilFrame(SystemFrame):
+    """A system frame that holds the test pipeline until a condition holds.
+
+    Like :class:`SleepFrame`, but the next frame is sent as soon as the
+    condition is true instead of after a fixed delay, so a test waiting for an
+    asynchronous result doesn't depend on how fast the machine is.
+
+    Parameters:
+        condition: Called until it returns a true value.
+        timeout: Seconds to wait before failing the test.
+    """
+
+    condition: Callable[[], object]
+    timeout: float = 5.0
 
 
 class HeartbeatsObserver(BaseObserver):
@@ -124,14 +141,16 @@ async def run_test(
     processor: FrameProcessor,
     *,
     enable_rtvi: bool = False,
-    expected_down_frames: Optional[Sequence[type]] = None,
-    expected_up_frames: Optional[Sequence[type]] = None,
+    expected_down_frames: Sequence[type] | None = None,
+    expected_up_frames: Sequence[type] | None = None,
     frames_to_send: Sequence[Frame],
+    frames_to_send_direction: FrameDirection = FrameDirection.DOWNSTREAM,
     ignore_start: bool = True,
-    observers: Optional[List[BaseObserver]] = None,
-    pipeline_params: Optional[PipelineParams] = None,
+    observers: list[BaseObserver] | None = None,
+    pipeline_params: PipelineParams | None = None,
     send_end_frame: bool = True,
-) -> Tuple[Sequence[Frame], Sequence[Frame]]:
+    start_timeout: float = 5.0,
+) -> tuple[Sequence[Frame], Sequence[Frame]]:
     """Run a test pipeline with the specified processor and validate frame flow.
 
     This function creates a test pipeline with the given processor, sends the
@@ -143,20 +162,34 @@ async def run_test(
         enable_rtvi: Whether RTVI should be enabled in this test.
         expected_down_frames: Expected frame types flowing downstream (optional).
         expected_up_frames: Expected frame types flowing upstream (optional).
-        frames_to_send: Sequence of frames to send through the processor.
+        frames_to_send: Sequence of frames to send through the processor. A
+            :class:`SleepFrame` or :class:`WaitUntilFrame` among them holds
+            back the frames after it.
+        frames_to_send_direction: Direction to send frames_to_send. Downstream
+            frames are pushed from the beginning of the pipeline, upstream frames
+            from the end. Defaults to DOWNSTREAM.
         ignore_start: Whether to ignore StartFrames in frame validation.
         observers: Optional list of observers to attach to the pipeline.
-        pipeline_params: Optional pipeline parameters.
+        pipeline_params: Optional pipeline parameters. Defaults to metrics and usage metrics off.
         send_end_frame: Whether to send an EndFrame at the end of the test.
+        start_timeout: How long to wait, in seconds, for the pipeline to start
+            before giving up. Defaults to 5 s, enough for a slow start on a
+            busy machine.
 
     Returns:
         Tuple containing (downstream_frames, upstream_frames) that were received.
 
     Raises:
         AssertionError: If the received frames don't match the expected frame types.
+        TimeoutError: If the pipeline doesn't start within ``start_timeout``,
+            or a :class:`WaitUntilFrame`'s condition doesn't hold within its
+            timeout.
     """
     observers = observers or []
-    pipeline_params = pipeline_params or PipelineParams()
+    # Metrics frames would land among the frames a test checks.
+    pipeline_params = pipeline_params or PipelineParams(
+        enable_metrics=False, enable_usage_metrics=False
+    )
 
     received_up = asyncio.Queue()
     received_down = asyncio.Queue()
@@ -173,7 +206,7 @@ async def run_test(
 
     pipeline = Pipeline([source, processor, sink])
 
-    task = PipelineTask(
+    worker = PipelineWorker(
         pipeline,
         cancel_on_idle_timeout=False,
         enable_rtvi=enable_rtvi,
@@ -181,20 +214,42 @@ async def run_test(
         params=pipeline_params,
     )
 
+    pipeline_started = asyncio.Event()
+
+    @worker.event_handler("on_pipeline_started")
+    async def _on_pipeline_started(worker, frame):
+        pipeline_started.set()
+
     async def push_frames():
-        # Just give a little head start to the runner.
-        await asyncio.sleep(0.01)
-        for frame in frames_to_send:
-            if isinstance(frame, SleepFrame):
-                await asyncio.sleep(frame.sleep)
-            else:
-                await task.queue_frame(frame)
+        try:
+            # Processors drop frames that arrive before StartFrame, and upstream
+            # frames enter at the sink, which StartFrame reaches last.
+            await asyncio.wait_for(pipeline_started.wait(), timeout=start_timeout)
+            for frame in frames_to_send:
+                if isinstance(frame, SleepFrame):
+                    await asyncio.sleep(frame.sleep)
+                elif isinstance(frame, WaitUntilFrame):
+                    async with asyncio.timeout(frame.timeout):
+                        while not frame.condition():
+                            await asyncio.sleep(0.01)
+                else:
+                    await worker.queue_frame(frame, frames_to_send_direction)
 
-        if send_end_frame:
-            await task.queue_frame(EndFrame())
+            if send_end_frame:
+                await worker.queue_frame(EndFrame())
+        except Exception:
+            # A runner still going when the test fails is cancelled along with
+            # every other task when the event loop closes, and a worker
+            # cancelled that way never finishes.
+            await runner.cancel()
+            raise
 
-    runner = PipelineRunner()
-    await asyncio.gather(runner.run(task), push_frames())
+    runner = WorkerRunner()
+    await runner.add_workers(worker)
+    # Both finish before an error is raised, so the runner never outlives the test.
+    for result in await asyncio.gather(push_frames(), runner.run(), return_exceptions=True):
+        if isinstance(result, BaseException):
+            raise result
 
     #
     # Down frames

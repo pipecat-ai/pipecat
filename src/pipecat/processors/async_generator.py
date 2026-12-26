@@ -7,7 +7,8 @@
 """Async generator processor for frame serialization and streaming."""
 
 import asyncio
-from typing import Any, AsyncGenerator
+from collections.abc import AsyncGenerator
+from typing import Any
 
 from pipecat.frames.frames import (
     CancelFrame,
@@ -52,9 +53,8 @@ class AsyncGeneratorProcessor(FrameProcessor):
         if isinstance(frame, (CancelFrame, EndFrame)):
             await self._data_queue.put(None)
         else:
-            data = await self._serializer.serialize(frame)
-            if data:
-                await self._data_queue.put(data)
+            for payload in await self._serializer.serialize(frame):
+                await self._data_queue.put(payload)
 
     async def generator(self) -> AsyncGenerator[Any, None]:
         """Generate serialized frame data asynchronously.

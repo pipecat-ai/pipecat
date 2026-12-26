@@ -7,7 +7,6 @@
 """Groq speech-to-text service implementation using Whisper models."""
 
 from dataclasses import dataclass
-from typing import Optional
 
 from pipecat.services.stt_latency import GROQ_TTFS_P99
 from pipecat.services.whisper.base_stt import (
@@ -31,24 +30,24 @@ class GroqSTTSettings(BaseWhisperSTTService.Settings):
 class GroqSTTService(BaseWhisperSTTService):
     """Groq Whisper speech-to-text service.
 
-    Uses Groq's Whisper API to convert audio to text. Requires a Groq API key
-    set via the api_key parameter or GROQ_API_KEY environment variable.
+    Uses Groq's Whisper API to convert audio to text.
     """
 
     Settings = GroqSTTSettings
     _settings: Settings
+    _requires_api_key = True
 
     def __init__(
         self,
         *,
-        model: Optional[str] = None,
-        api_key: Optional[str] = None,
+        model: str | None = None,
+        api_key: str,
         base_url: str = "https://api.groq.com/openai/v1",
-        language: Optional[Language] = None,
-        prompt: Optional[str] = None,
-        temperature: Optional[float] = None,
-        settings: Optional[Settings] = None,
-        ttfs_p99_latency: Optional[float] = GROQ_TTFS_P99,
+        language: Language | None = None,
+        prompt: str | None = None,
+        temperature: float | None = None,
+        settings: Settings | None = None,
+        ttfs_p99_latency: float | None = GROQ_TTFS_P99,
         **kwargs,
     ):
         """Initialize Groq STT service.
@@ -58,23 +57,27 @@ class GroqSTTService(BaseWhisperSTTService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GroqSTTService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
-            api_key: Groq API key. Defaults to None.
+            api_key: Groq API key.
             base_url: API base URL. Defaults to "https://api.groq.com/openai/v1".
             language: Language of the audio input.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GroqSTTService.Settings(language=...)`` instead.
+                    Will be removed in 2.0.0.
 
             prompt: Optional text to guide the model's style or continue a previous segment.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GroqSTTService.Settings(prompt=...)`` instead.
+                    Will be removed in 2.0.0.
 
             temperature: Optional sampling temperature between 0 and 1.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GroqSTTService.Settings(temperature=...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -85,7 +88,7 @@ class GroqSTTService(BaseWhisperSTTService):
         # --- 1. Hardcoded defaults ---
         default_settings = self.Settings(
             model="whisper-large-v3-turbo",
-            language=self.language_to_service_language(Language.EN),
+            language=Language.EN,
             prompt=None,
             temperature=None,
         )
@@ -96,7 +99,7 @@ class GroqSTTService(BaseWhisperSTTService):
             default_settings.model = model
         if language is not None:
             self._warn_init_param_moved_to_settings("language", "language")
-            default_settings.language = self.language_to_service_language(language)
+            default_settings.language = language
         if prompt is not None:
             self._warn_init_param_moved_to_settings("prompt", "prompt")
             default_settings.prompt = prompt
@@ -119,16 +122,17 @@ class GroqSTTService(BaseWhisperSTTService):
         )
 
     async def _transcribe(self, audio: bytes) -> Transcription:
-        assert self._settings.language is not None
-
         # Build kwargs dict with only set parameters
         kwargs = {
             "file": ("audio.wav", audio, "audio/wav"),
             "model": self._settings.model,
             # Use verbose_json to get probability metrics
             "response_format": "verbose_json" if self._include_prob_metrics else "json",
-            "language": self._settings.language,
         }
+
+        # With no language, the API detects it from the audio.
+        if self._settings.language:
+            kwargs["language"] = self._settings.language
 
         if self._settings.prompt is not None:
             kwargs["prompt"] = self._settings.prompt

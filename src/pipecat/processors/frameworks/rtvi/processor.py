@@ -8,7 +8,8 @@
 
 import asyncio
 import base64
-from typing import Any, Dict, Mapping, Optional
+from collections.abc import Mapping
+from typing import Any
 
 from loguru import logger
 from pydantic import BaseModel, ValidationError
@@ -17,44 +18,38 @@ import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     CancelFrame,
+    ClientDisconnectedFrame,
+    ClientFunctionCallResultFrame,
     EndFrame,
-    EndTaskFrame,
+    EndWorkerFrame,
     ErrorFrame,
     Frame,
-    FunctionCallResultFrame,
     InputAudioRawFrame,
+    InputDTMFFrame,
     InputTransportMessageFrame,
+    InputTransportStartAudioStreamingFrame,
     LLMConfigureOutputFrame,
     LLMMessagesAppendFrame,
     OutputTransportMessageUrgentFrame,
     StartFrame,
     SystemFrame,
+    UserFileRawFrame,
+    UserImageRawFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.processors.frameworks.rtvi.frames import RTVIActionFrame, RTVIClientMessageFrame
-from pipecat.processors.frameworks.rtvi.models_deprecated import (
-    RTVIAction,
-    RTVIActionResponse,
-    RTVIActionResponseData,
-    RTVIActionRun,
-    RTVIBotReadyDataDeprecated,
-    RTVIConfig,
-    RTVIConfigResponse,
-    RTVIDescribeActions,
-    RTVIDescribeActionsData,
-    RTVIDescribeConfig,
-    RTVIDescribeConfigData,
-    RTVIService,
-    RTVIServiceConfig,
-    RTVIServiceOptionConfig,
-    RTVIUpdateConfig,
+from pipecat.processors.frameworks.rtvi.frames import (
+    RTVIClientMessageFrame,
+    RTVISendTextFrame,
+    RTVIUICancelJobGroupFrame,
+    RTVIUIEventFrame,
+    RTVIUISnapshotFrame,
 )
 from pipecat.processors.frameworks.rtvi.observer import RTVIObserver, RTVIObserverParams
 from pipecat.services.llm_service import (
     FunctionCallParams,  # TODO(aleix): we shouldn't import `services` from `processors`
 )
-from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_transport import BaseTransport
+from pipecat.utils.deprecation import warn_deprecated
 
 
 class RTVIProcessor(FrameProcessor):
@@ -68,85 +63,67 @@ class RTVIProcessor(FrameProcessor):
     def __init__(
         self,
         *,
-        config: Optional[RTVIConfig] = None,
-        transport: Optional[BaseTransport] = None,
+        transport: BaseTransport | None = None,
         **kwargs,
     ):
         """Initialize the RTVI processor.
 
         Args:
-            config: Initial RTVI configuration.
-            transport: Transport layer for communication.
+            transport: Deprecated and ignored.
+
+                .. deprecated:: 1.4.0
+                    No replacement; the parameter is ignored. Will be removed in 2.0.0.
+                    The processor no longer needs a transport reference — audio input and
+                    audio-streaming start are driven by frames
+                    (:class:`InputAudioRawFrame` and
+                    :class:`InputTransportStartAudioStreamingFrame`) pushed
+                    downstream. For client-ready audio gating, set
+                    ``audio_in_stream_on_start=False`` on the transport params.
             **kwargs: Additional arguments passed to parent class.
         """
         super().__init__(**kwargs)
-        self._config = config or RTVIConfig(config=[])
 
         self._bot_ready = False
         self._client_ready = False
         self._client_ready_id = ""
-        # Default to 0.3.0 which is the last version before actually having a
-        # "client-version".
-        self._client_version = [0, 3, 0]
+        # The participant that sent client-ready, on transports that tag senders.
+        self._client_id: str | None = None
+        # Default to 0.0.0 to indicate unknown version.
+        self._client_version = [0, 0, 0]
         self._llm_skip_tts: bool = False  # Keep in sync with llm_service.py's configuration.
 
-        self._registered_actions: Dict[str, RTVIAction] = {}
-        self._registered_services: Dict[str, RTVIService] = {}
-
-        # A task to process incoming action frames.
-        self._action_task: Optional[asyncio.Task] = None
-
         # A task to process incoming transport messages.
-        self._message_task: Optional[asyncio.Task] = None
+        self._message_task: asyncio.Task | None = None
+
+        if transport is not None:
+            warn_deprecated(
+                "`RTVIProcessor(transport=...)` is deprecated since 1.4.0 and will be removed "
+                "in 2.0.0. No replacement. The argument is ignored: audio input and "
+                "audio-streaming start are driven by frames. For client-ready audio gating, "
+                "set `audio_in_stream_on_start=False` on the transport.",
+                stacklevel=2,
+            )
 
         self._register_event_handler("on_bot_started")
         self._register_event_handler("on_client_ready")
         self._register_event_handler("on_client_message")
+        self._register_event_handler("on_ui_message")
 
-        self._input_transport = None
-        self._transport = transport
-        if self._transport:
-            input_transport = self._transport.input()
-            if isinstance(input_transport, BaseInputTransport):
-                self._input_transport = input_transport
-                self._input_transport.enable_audio_in_stream_on_start(False)
+    @property
+    def client_version(self) -> list[int]:
+        """The negotiated client protocol version as [major, minor, patch].
 
-    def register_action(self, action: RTVIAction):
-        """Register an action that can be executed via RTVI.
-
-        Args:
-            action: The action to register.
+        Defaults to [0, 0, 0] until the client sends a ``client-ready`` message, and
+        returns to it when that client disconnects.
         """
-        import warnings
+        return self._client_version
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "The actions API is deprecated, use server and client messages instead.",
-                DeprecationWarning,
-            )
+    @property
+    def client_ready(self) -> bool:
+        """Whether the client has sent its ``client-ready`` message."""
+        return self._client_ready
 
-        id = self._action_id(action.service, action.action)
-        self._registered_actions[id] = action
-
-    def register_service(self, service: RTVIService):
-        """Register a service that can be configured via RTVI.
-
-        Args:
-            service: The service to register.
-        """
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "The actions API is deprecated, use server and client messages instead.",
-                DeprecationWarning,
-            )
-
-        self._registered_services[service.name] = service
-
-    def create_rtvi_observer(self, *, params: Optional[RTVIObserverParams] = None, **kwargs):
+    def create_rtvi_observer(self, *, params: RTVIObserverParams | None = None, **kwargs):
         """Creates a new RTVI Observer.
 
         Args:
@@ -160,10 +137,11 @@ class RTVIProcessor(FrameProcessor):
 
     async def set_client_ready(self):
         """Mark the client as ready and trigger the ready event."""
+        logger.debug(f"{self}: client is ready")
         self._client_ready = True
         await self._call_event_handler("on_client_ready")
 
-    async def set_bot_ready(self, about: Mapping[str, Any] = None):
+    async def set_bot_ready(self, about: Mapping[str, Any] | None = None):
         """Mark the bot as ready and send the bot-ready message.
 
         Args:
@@ -171,15 +149,10 @@ class RTVIProcessor(FrameProcessor):
                    If left as None, the Pipecat library and version will be used.
         """
         self._bot_ready = True
-        # Only call the (deprecated) _update_config method if the we're using a
-        # config (which is deprecated). Otherwise we'd always print an
-        # unnecessary deprecation warning.
-        if self._config.config:
-            await self._update_config(self._config, False)
         await self._send_bot_ready(about=about)
 
     async def interrupt_bot(self):
-        """Send a bot interruption frame upstream."""
+        """Interrupt the bot, as :meth:`broadcast_interruption` does."""
         await self.broadcast_interruption()
 
     async def send_server_message(self, data: Any):
@@ -213,13 +186,14 @@ class RTVIProcessor(FrameProcessor):
         )
         await self.push_frame(frame)
 
-    async def handle_message(self, message: RTVI.Message):
+    async def handle_message(self, message: RTVI.Message, user_id: str | None = None):
         """Handle an incoming RTVI message.
 
         Args:
             message: The RTVI message to handle.
+            user_id: Identifier for the user who sent it, if known.
         """
-        await self._message_queue.put(message)
+        await self._message_queue.put((message, user_id))
 
     async def handle_function_call(self, params: FunctionCallParams):
         """Handle a function call from the LLM.
@@ -229,15 +203,14 @@ class RTVIProcessor(FrameProcessor):
 
         .. deprecated:: 0.0.102
             This method is deprecated. Function call events are now automatically
-            sent by ``RTVIObserver`` using the ``llm-function-call-in-progress`` event.
+            sent by :class:`RTVIObserver` using the ``llm-function-call-in-progress`` event.
             Configure reporting level via ``RTVIObserverParams.function_call_report_level``.
+            Will be removed in 2.0.0.
         """
-        import warnings
-
-        warnings.warn(
-            "handle_function_call is deprecated. Function call events are now "
-            "automatically sent by RTVIObserver using llm-function-call-in-progress.",
-            DeprecationWarning,
+        warn_deprecated(
+            "`RTVIProcessor.handle_function_call` is deprecated since 0.0.102 and will be "
+            "removed in 2.0.0. Use `RTVIObserver` instead. It sends function call events as "
+            "`llm-function-call-in-progress`.",
             stacklevel=2,
         )
         fn = RTVI.LLMFunctionCallMessageData(
@@ -271,6 +244,9 @@ class RTVIProcessor(FrameProcessor):
             await self.push_frame(frame, direction)
         elif isinstance(frame, InputTransportMessageFrame):
             await self._handle_transport_message(frame)
+        elif isinstance(frame, ClientDisconnectedFrame):
+            await self._handle_client_disconnected(frame)
+            await self.push_frame(frame, direction)
         # All other system frames
         elif isinstance(frame, SystemFrame):
             await self.push_frame(frame, direction)
@@ -281,8 +257,6 @@ class RTVIProcessor(FrameProcessor):
             await self.push_frame(frame, direction)
             await self._stop(frame)
         # Data frames
-        elif isinstance(frame, RTVIActionFrame):
-            await self._action_queue.put(frame)
         elif isinstance(frame, LLMConfigureOutputFrame):
             self._llm_skip_tts = frame.skip_tts
             await self.push_frame(frame, direction)
@@ -290,13 +264,17 @@ class RTVIProcessor(FrameProcessor):
         else:
             await self.push_frame(frame, direction)
 
+    async def cleanup(self):
+        """Release resources held by the processor."""
+        await super().cleanup()
+        await self._cancel_tasks()
+
     async def _start(self, frame: StartFrame):
         """Start the RTVI processor tasks."""
-        if not self._action_task:
-            self._action_queue = asyncio.Queue()
-            self._action_task = self.create_task(self._action_task_handler())
         if not self._message_task:
-            self._message_queue = asyncio.Queue()
+            self._message_queue: asyncio.Queue[
+                tuple[RTVI.Message | ClientDisconnectedFrame, str | None]
+            ] = asyncio.Queue()
             self._message_task = self.create_task(self._message_task_handler())
         await self._call_event_handler("on_bot_started")
 
@@ -310,89 +288,144 @@ class RTVIProcessor(FrameProcessor):
 
     async def _cancel_tasks(self):
         """Cancel all running tasks."""
-        if self._action_task:
-            await self.cancel_task(self._action_task)
-            self._action_task = None
-
         if self._message_task:
             await self.cancel_task(self._message_task)
             self._message_task = None
 
-    async def _action_task_handler(self):
-        """Handle incoming action frames."""
-        while True:
-            frame = await self._action_queue.get()
-            await self._handle_action(frame.message_id, frame.rtvi_action_run)
-            self._action_queue.task_done()
-
     async def _message_task_handler(self):
         """Handle incoming transport messages."""
         while True:
-            message = await self._message_queue.get()
-            await self._handle_message(message)
+            message, user_id = await self._message_queue.get()
+            if isinstance(message, ClientDisconnectedFrame):
+                self._reset_client(message.client_id)
+            else:
+                await self._handle_message(message, user_id)
             self._message_queue.task_done()
+
+    async def _handle_client_disconnected(self, frame: ClientDisconnectedFrame):
+        """Clear the negotiated client once the messages it already sent are handled."""
+        if self._message_task:
+            await self._message_queue.put((frame, None))
+        else:
+            self._reset_client(frame.client_id)
+
+    def _reset_client(self, client_id: str | None):
+        """Forget the negotiated client if ``client_id`` is the one that sent ``client-ready``.
+
+        Another participant leaving keeps the negotiated client. When either
+        side has no id, the transport has a single client, so it resets.
+        """
+        if client_id is not None and self._client_id is not None and client_id != self._client_id:
+            return
+        self._client_ready = False
+        self._client_ready_id = ""
+        self._client_id = None
+        self._client_version = [0, 0, 0]
 
     async def _handle_transport_message(self, frame: InputTransportMessageFrame):
         """Handle an incoming transport message frame."""
         try:
             transport_message = frame.message
-            if transport_message.get("label") != RTVI.MESSAGE_LABEL:
+            if (
+                not isinstance(transport_message, dict)
+                or transport_message.get("label") != RTVI.MESSAGE_LABEL
+            ):
                 logger.warning(f"Ignoring not RTVI message: {transport_message}")
                 return
             message = RTVI.Message.model_validate(transport_message)
-            await self._message_queue.put(message)
+            # Transports that know the sender, such as Daily and LiveKit, set it
+            # as ``participant_id`` on their subclass of the frame.
+            user_id = getattr(frame, "participant_id", None)
+            await self._message_queue.put((message, user_id))
         except ValidationError as e:
             await self.send_error(f"Invalid RTVI transport message: {e}")
             logger.warning(f"Invalid RTVI transport message: {e}")
 
-    async def _handle_message(self, message: RTVI.Message):
+    async def _handle_message(self, message: RTVI.Message, user_id: str | None = None):
         """Handle a parsed RTVI message."""
         try:
             match message.type:
                 case "client-ready":
                     data = None
-                    try:
-                        data = RTVI.ClientReadyData.model_validate(message.data)
-                    except ValidationError:
-                        # Not all clients have been updated to RTVI 1.0.0.
-                        # For now, that's okay, we just log their info as unknown.
-                        data = None
-                        pass
-                    await self._handle_client_ready(message.id, data)
-                case "describe-actions":
-                    await self._handle_describe_actions(message.id)
-                case "describe-config":
-                    await self._handle_describe_config(message.id)
-                case "get-config":
-                    await self._handle_get_config(message.id)
-                case "update-config":
-                    update_config = RTVIUpdateConfig.model_validate(message.data)
-                    await self._handle_update_config(message.id, update_config)
+                    raw = message.data or {}
+                    version = raw.get("version")
+                    if isinstance(version, str):
+                        about = RTVI.AboutClientData(library="unknown")
+                        about_raw = raw.get("about")
+                        if about_raw is not None:
+                            try:
+                                about = RTVI.AboutClientData.model_validate(about_raw)
+                            except ValidationError:
+                                logger.warning(
+                                    "Invalid 'about' data in client-ready message, ignoring."
+                                )
+                        data = RTVI.ClientReadyData(version=version, about=about)
+                    await self._handle_client_ready(message.id, data, user_id)
                 case "disconnect-bot":
-                    await self.push_frame(EndTaskFrame(), FrameDirection.UPSTREAM)
+                    await self.push_frame(EndWorkerFrame())
                 case "client-message":
                     data = RTVI.RawClientMessageData.model_validate(message.data)
                     await self._handle_client_message(message.id, data)
-                case "action":
-                    action = RTVIActionRun.model_validate(message.data)
-                    action_frame = RTVIActionFrame(message_id=message.id, rtvi_action_run=action)
-                    await self._action_queue.put(action_frame)
+                case "ui-event":
+                    event_data = RTVI.UIEventData.model_validate(message.data or {})
+                    await self.push_frame(
+                        RTVIUIEventFrame(
+                            msg_id=message.id,
+                            event=event_data.event,
+                            payload=event_data.payload,
+                        )
+                    )
+                    await self._call_event_handler(
+                        "on_ui_message",
+                        RTVI.UIEventMessage(id=message.id, data=event_data),
+                    )
+                case "ui-snapshot":
+                    snapshot_data = RTVI.UISnapshotData.model_validate(message.data or {})
+                    await self.push_frame(
+                        RTVIUISnapshotFrame(msg_id=message.id, tree=snapshot_data.tree)
+                    )
+                    await self._call_event_handler(
+                        "on_ui_message",
+                        RTVI.UISnapshotMessage(id=message.id, data=snapshot_data),
+                    )
+                case "ui-cancel-job-group":
+                    cancel_data = RTVI.UICancelJobGroupData.model_validate(message.data or {})
+                    await self.push_frame(
+                        RTVIUICancelJobGroupFrame(
+                            msg_id=message.id,
+                            job_id=cancel_data.job_id,
+                            reason=cancel_data.reason,
+                        )
+                    )
+                    await self._call_event_handler(
+                        "on_ui_message",
+                        RTVI.UICancelJobGroupMessage(id=message.id, data=cancel_data),
+                    )
                 case "llm-function-call-result":
                     data = RTVI.LLMFunctionCallResultData.model_validate(message.data)
                     await self._handle_function_call_result(data)
                 case "send-text":
                     data = RTVI.SendTextData.model_validate(message.data)
-                    await self._handle_send_text(data)
-                case "append-to-context":
-                    logger.warning(
-                        f"The append-to-context message is deprecated, use send-text instead."
+                    await self._handle_send_text(data, message.id, user_id)
+                case "send-file":
+                    data = RTVI.SendFileData.model_validate(message.data)
+                    await self._handle_send_file(data, message.id)
+                case "raw-audio":
+                    data = RTVI.RawAudioData.model_validate(message.data)
+                    await self._handle_audio_buffer(
+                        [data.base64Audio], data.sampleRate, data.numChannels
                     )
-                    data = RTVI.AppendToContextData.model_validate(message.data)
-                    await self._handle_update_context(data)
-                case "raw-audio" | "raw-audio-batch":
-                    await self._handle_audio_buffer(message.data)
+                case "raw-audio-batch":
+                    data = RTVI.RawAudioBatchData.model_validate(message.data)
+                    await self._handle_audio_buffer(
+                        data.base64AudioBatch, data.sampleRate, data.numChannels
+                    )
+                case "dtmf":
+                    data = RTVI.DTMFInputData.model_validate(message.data)
+                    await self._handle_dtmf(data)
 
                 case _:
+                    logger.warning(f"Unsupported RTVI message type: {message.type}")
                     await self._send_error_response(message.id, f"Unsupported type {message.type}")
 
         except ValidationError as e:
@@ -402,144 +435,105 @@ class RTVIProcessor(FrameProcessor):
             await self._send_error_response(message.id, f"Exception processing message: {e}")
             logger.warning(f"Exception processing message: {e}")
 
-    async def _handle_client_ready(self, request_id: str, data: RTVI.ClientReadyData | None):
+    async def _handle_client_ready(
+        self, request_id: str, data: RTVI.ClientReadyData | None, user_id: str | None = None
+    ):
         """Handle the client-ready message from the client."""
         version = data.version if data else None
         logger.debug(f"Received client-ready: version {version}")
+        version_error = None
         if version:
             try:
-                self._client_version = [int(v) for v in version.split(".")]
+                parts = [int(v) for v in version.split(".")]
+                if len(parts) != 3:
+                    raise ValueError
+                self._client_version = parts
+                server_major = int(RTVI.PROTOCOL_VERSION.split(".")[0])
+                client_major = self._client_version[0]
+                if client_major == server_major:
+                    pass  # fully compatible
+                elif client_major == RTVI.LEGACY_SUPPORTED_MAJOR:
+                    # Any 1.x client is deprecated but still served with the v1 bot-output format.
+                    # TODO: enable this once RTVI 2.0.0 is supported by all our client SDKs.
+                    # 1.x.x is deprecated but still served with the v1 bot-output format.
+                    # legacy_warning = (
+                    #     f"RTVI client version {version} is deprecated. "
+                    #     f"Please upgrade to protocol {RTVI.PROTOCOL_VERSION}. "
+                    #     "The bot-output event format has changed in 2.0.0."
+                    # )
+                    # logger.warning(legacy_warning)
+                    # await self._send_error_response(request_id, legacy_warning)
+                    # version_error intentionally left as None — connection proceeds.
+                    pass
+                else:
+                    version_error = f"RTVI version {version} is not compatible with server protocol {RTVI.PROTOCOL_VERSION}."
             except ValueError:
-                logger.warning(f"Invalid client version format: {version}")
+                version_error = f"Invalid client version format ({version})."
+        else:
+            version_error = "Client version unknown."
         about = data.about if data else {"library": "unknown"}
+        if version_error:
+            version_error += " Compatibility issues may occur."
+            logger.warning(version_error)
+            await self._send_error_response(request_id, version_error)
+
         logger.debug(f"Client Details: {about}")
-        if self._input_transport:
-            await self._input_transport.start_audio_in_streaming()
+        # Ask the input transport to start streaming audio now that the client
+        # is ready.
+        await self.push_frame(InputTransportStartAudioStreamingFrame())
 
         self._client_ready_id = request_id
+        self._client_id = user_id
         await self.set_client_ready()
 
-    async def _handle_audio_buffer(self, data):
-        """Handle incoming audio buffer data."""
-        if not self._input_transport:
-            return
+    async def _handle_audio_buffer(self, chunks: list[str], sample_rate: int, num_channels: int):
+        """Handle chunks of the user's audio from a ``raw-audio`` or ``raw-audio-batch`` message.
 
-        # Extract audio batch ensuring it's a list
-        audio_list = data.get("base64AudioBatch") or [data.get("base64Audio")]
+        The RTVIProcessor is prepended to the very top of the pipeline, so
+        pushing ``InputAudioRawFrame`` downstream reaches the input transport,
+        which feeds it through its VAD/processing path. Frame-based so we don't
+        hold a transport reference.
 
-        try:
-            for base64_audio in filter(None, audio_list):  # Filter out None values
-                pcm_bytes = base64.b64decode(base64_audio)
-                frame = InputAudioRawFrame(
-                    audio=pcm_bytes,
-                    sample_rate=data["sampleRate"],
-                    num_channels=data["numChannels"],
-                )
-                await self._input_transport.push_audio_frame(frame)
-
-        except (KeyError, TypeError, ValueError) as e:
-            # Handle missing keys, decoding errors, and invalid types
-            logger.error(f"Error processing audio buffer: {e}")
-
-    async def _handle_describe_config(self, request_id: str):
-        """Handle a describe-config request."""
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "Configuration helpers are deprecated. If your application needs this behavior, use custom server and client messages.",
-                DeprecationWarning,
+        Args:
+            chunks: Chunks of 16-bit PCM audio, each base64-encoded, in order.
+            sample_rate: The audio's sample rate, in Hz.
+            num_channels: The audio's number of channels.
+        """
+        # Decode every chunk first, so a bad one pushes none of the batch.
+        audio = [base64.b64decode(chunk, validate=True) for chunk in chunks]
+        for pcm_bytes in audio:
+            frame = InputAudioRawFrame(
+                audio=pcm_bytes, sample_rate=sample_rate, num_channels=num_channels
             )
+            await self.push_frame(frame)
 
-        services = list(self._registered_services.values())
-        message = RTVIDescribeConfig(id=request_id, data=RTVIDescribeConfigData(config=services))
-        await self.push_transport_message(message)
+    async def _handle_dtmf(self, data: RTVI.DTMFInputData):
+        """Handle DTMF keypresses from the client.
 
-    async def _handle_describe_actions(self, request_id: str):
-        """Handle a describe-actions request."""
-        import warnings
+        Like ``_handle_audio_buffer``, the RTVIProcessor sits at the top of the
+        pipeline, so pushing ``InputDTMFFrame`` downstream reaches the input
+        transport and the bot's DTMF handling exactly as a telephony transport's
+        keypresses would. A multi-key sequence is pushed as one frame per key,
+        in order.
+        """
+        for button in data.buttons:
+            await self.push_frame(InputDTMFFrame(button=button))
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "The Actions API is deprecated, use custom server and client messages instead.",
-                DeprecationWarning,
-            )
-
-        actions = list(self._registered_actions.values())
-        message = RTVIDescribeActions(id=request_id, data=RTVIDescribeActionsData(actions=actions))
-        await self.push_transport_message(message)
-
-    async def _handle_get_config(self, request_id: str):
-        """Handle a get-config request."""
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "Configuration helpers are deprecated. If your application needs this behavior, use custom server and client messages.",
-                DeprecationWarning,
-            )
-
-        message = RTVIConfigResponse(id=request_id, data=self._config)
-        await self.push_transport_message(message)
-
-    def _update_config_option(self, service: str, config: RTVIServiceOptionConfig):
-        """Update a specific configuration option."""
-        for service_config in self._config.config:
-            if service_config.service == service:
-                for option_config in service_config.options:
-                    if option_config.name == config.name:
-                        option_config.value = config.value
-                        return
-                # If we couldn't find a value for this config, we simply need to
-                # add it.
-                service_config.options.append(config)
-
-    async def _update_service_config(self, config: RTVIServiceConfig):
-        """Update configuration for a specific service."""
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "Configuration helpers are deprecated. If your application needs this behavior, use custom server and client messages.",
-                DeprecationWarning,
-            )
-
-        service = self._registered_services[config.service]
-        for option in config.options:
-            handler = service._options_dict[option.name].handler
-            await handler(self, service.name, option)
-            self._update_config_option(service.name, option)
-
-    async def _update_config(self, data: RTVIConfig, interrupt: bool):
-        """Update the RTVI configuration."""
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "Configuration helpers are deprecated. If your application needs this behavior, use custom server and client messages.",
-                DeprecationWarning,
-            )
-
-        if interrupt:
-            await self.interrupt_bot()
-        for service_config in data.config:
-            await self._update_service_config(service_config)
-
-    async def _handle_update_config(self, request_id: str, data: RTVIUpdateConfig):
-        """Handle an update-config request."""
-        await self._update_config(RTVIConfig(config=data.config), data.interrupt)
-        await self._handle_get_config(request_id)
-
-    async def _handle_send_text(self, data: RTVI.SendTextData):
+    async def _handle_send_text(
+        self, data: RTVI.SendTextData, message_id: str, user_id: str | None = None
+    ):
         """Handle a send-text message from the client."""
         opts = data.options if data.options is not None else RTVI.SendTextOptions()
         if opts.run_immediately:
             await self.interrupt_bot()
+            # Drain the pipeline before appending the new message. The
+            # interruption commits the in-progress assistant response into the
+            # context; flushing guarantees that lands *before* we append (and
+            # run) the new user message, so the context stays correctly ordered
+            # (otherwise the append can overtake the commit and the model
+            # continues the interrupted turn). This runs in the message task, so
+            # awaiting here doesn't block the frame loop that forwards the probe.
+            await self.pipeline_worker.flush_pipeline()
         cur_llm_skip_tts = self._llm_skip_tts
         should_skip_tts = not opts.audio_response
         toggle_skip_tts = cur_llm_skip_tts != should_skip_tts
@@ -551,18 +545,86 @@ class RTVIProcessor(FrameProcessor):
             run_llm=opts.run_immediately,
         )
         await self.push_frame(text_frame)
+        await self.push_frame(
+            RTVISendTextFrame(msg_id=message_id, text=data.content, user_id=user_id)
+        )
         if toggle_skip_tts:
             output_frame = LLMConfigureOutputFrame(skip_tts=cur_llm_skip_tts)
             await self.push_frame(output_frame)
 
-    async def _handle_update_context(self, data: RTVI.AppendToContextData):
-        if data.run_immediately:
+    async def _handle_send_file(self, data: RTVI.SendFileData, message_id: str):
+        """Handle a send-file message from the client.
+
+        Validation and framing only: a URL source is passed through unresolved,
+        and whether the LLM provider fetches it itself or the LLM service's
+        :class:`~pipecat.utils.file_resolver.FileResolver` downloads it is
+        decided at completion time.
+        """
+        file = data.file
+        opts = data.options if data.options is not None else RTVI.SendFileOptions()
+
+        logger.debug(f"Handling file from RTVI: format={file.format}, type={file.source.type}")
+
+        source: str
+        source_type: RTVI.RTVIFileSourceType
+        match file.source:
+            case RTVI.FileBytes() as fs:
+                # `bytes` is raw base64, but tolerate clients that send a full data URL.
+                if fs.bytes.startswith("data:"):
+                    source = fs.bytes
+                else:
+                    source = f"data:{file.format};base64,{fs.bytes}"
+                source_type = "bytes"
+            case RTVI.FileUrl() as fs:
+                source = fs.url
+                source_type = "url"
+            case _:
+                logger.warning(f"Unsupported file source type: {file.source.type}")
+                await self._send_error_response(
+                    message_id, f"Unsupported file source type: {file.source.type}"
+                )
+                return
+
+        if file.format.startswith("image/") and source_type == "bytes":
+            size = (
+                (file.source.width or 0, file.source.height or 0)
+                if isinstance(file.source, RTVI.FileBytes)
+                else (0, 0)
+            )
+            image_bytes = await asyncio.to_thread(base64.b64decode, source.split("base64,", 1)[1])
+            file_frame = UserImageRawFrame(
+                text=data.content,
+                image=image_bytes,
+                size=size,
+                format=file.format,
+                append_to_context=True,
+                run_llm=opts.run_immediately,
+            )
+        else:
+            file_frame = UserFileRawFrame(
+                text=data.content,
+                file=source,
+                type=source_type,
+                filename=file.name,
+                format=file.format,
+                custom_options=opts.custom_options,
+                append_to_context=True,
+                run_llm=opts.run_immediately,
+            )
+
+        if opts.run_immediately:
             await self.interrupt_bot()
-        frame = LLMMessagesAppendFrame(
-            messages=[{"role": data.role, "content": data.content}],
-            run_llm=data.run_immediately,
-        )
-        await self.push_frame(frame)
+
+        cur_llm_skip_tts = self._llm_skip_tts
+        should_skip_tts = not opts.audio_response
+        toggle_skip_tts = cur_llm_skip_tts != should_skip_tts
+        if toggle_skip_tts:
+            output_frame = LLMConfigureOutputFrame(skip_tts=should_skip_tts)
+            await self.push_frame(output_frame)
+        await self.push_frame(file_frame)
+        if toggle_skip_tts:
+            output_frame = LLMConfigureOutputFrame(skip_tts=cur_llm_skip_tts)
+            await self.push_frame(output_frame)
 
     async def _handle_client_message(self, msg_id: str, data: RTVI.RawClientMessageData):
         """Handle a client message frame."""
@@ -579,34 +641,15 @@ class RTVIProcessor(FrameProcessor):
         )
 
     async def _handle_function_call_result(self, data):
-        """Handle a function call result from the client."""
-        frame = FunctionCallResultFrame(
-            function_name=data.function_name,
-            tool_call_id=data.tool_call_id,
-            arguments=data.arguments,
-            result=data.result,
-        )
+        """Handle a function call result from the client.
+
+        The LLM service accepts it only for a call to a function registered
+        with ``register_client_function()``.
+        """
+        frame = ClientFunctionCallResultFrame(tool_call_id=data.tool_call_id, result=data.result)
         await self.push_frame(frame)
 
-    async def _handle_action(self, request_id: Optional[str], data: RTVIActionRun):
-        """Handle an action execution request."""
-        action_id = self._action_id(data.service, data.action)
-        if action_id not in self._registered_actions:
-            await self._send_error_response(request_id, f"Action {action_id} not registered")
-            return
-        action = self._registered_actions[action_id]
-        arguments = {}
-        if data.arguments:
-            for arg in data.arguments:
-                arguments[arg.name] = arg.value
-        result = await action.handler(self, action.service, arguments)
-        # Only send a response if request_id is present. Things that don't care about
-        # action responses (such as webhooks) don't set a request_id
-        if request_id:
-            message = RTVIActionResponse(id=request_id, data=RTVIActionResponseData(result=result))
-            await self.push_transport_message(message)
-
-    async def _send_bot_ready(self, about: Mapping[str, Any] = None):
+    async def _send_bot_ready(self, about: Mapping[str, Any] | None = None):
         """Send the bot-ready message to the client.
 
         Args:
@@ -615,19 +658,25 @@ class RTVIProcessor(FrameProcessor):
         """
         if not about:
             about = {"library": "pipecat-ai", "library_version": f"{pipecat_version()}"}
-        if self._client_version and self._client_version[0] < 1:
-            config = self._config.config
-            message = RTVI.BotReady(
-                id=self._client_ready_id,
-                data=RTVIBotReadyDataDeprecated(
-                    version=RTVI.PROTOCOL_VERSION, about=about, config=config
-                ),
-            )
+        # Negotiate the protocol version we advertise back to the client.
+        # The server observer serves v1-formatted bot-output events to
+        # 1.x clients (see `_is_legacy_client`), so advertising the
+        # server's own 2.0.0 PROTOCOL_VERSION here would push the client's
+        # aggregator onto its v2 path (server-side speech progress) while
+        # the wire actually carries v1 events, and the two would collide.
+        # For legacy clients, echo their declared version back.
+        if self._client_version[0] == RTVI.LEGACY_SUPPORTED_MAJOR:
+            version = ".".join(str(v) for v in self._client_version)
         else:
-            message = RTVI.BotReady(
-                id=self._client_ready_id,
-                data=RTVI.BotReadyData(version=RTVI.PROTOCOL_VERSION, about=about),
-            )
+            version = RTVI.PROTOCOL_VERSION
+        message = RTVI.BotReady(
+            id=self._client_ready_id,
+            data=RTVI.BotReadyData(
+                version=version,
+                about=about,
+                capabilities=self.pipeline_worker.capabilities,
+            ),
+        )
         await self.push_transport_message(message)
 
     async def _send_server_message(self, message: RTVI.ServerMessage | RTVI.ServerResponse):
@@ -643,7 +692,3 @@ class RTVIProcessor(FrameProcessor):
         """Send an error response message."""
         message = RTVI.ErrorResponse(id=id, data=RTVI.ErrorResponseData(error=error))
         await self.push_transport_message(message)
-
-    def _action_id(self, service: str, action: str) -> str:
-        """Generate an action ID from service and action names."""
-        return f"{service}:{action}"

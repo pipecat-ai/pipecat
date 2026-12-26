@@ -12,16 +12,15 @@ frame serialization, and connection management.
 """
 
 import asyncio
-import io
 import time
-import wave
-from typing import Awaitable, Callable, Optional
+from collections.abc import Awaitable, Callable
 
 import websockets
 from loguru import logger
 from pydantic.main import BaseModel
 from websockets.asyncio.client import connect as websocket_connect
 
+from pipecat.audio.utils import pcm_to_wav
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
@@ -29,8 +28,6 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InputTransportMessageFrame,
     OutputAudioRawFrame,
-    OutputTransportMessageFrame,
-    OutputTransportMessageUrgentFrame,
     StartFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
@@ -40,6 +37,7 @@ from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
+from pipecat.utils.shared import acquires, releases
 
 
 class WebsocketClientParams(TransportParams):
@@ -51,8 +49,8 @@ class WebsocketClientParams(TransportParams):
     """
 
     add_wav_header: bool = True
-    additional_headers: Optional[dict[str, str]] = None
-    serializer: Optional[FrameSerializer] = None
+    additional_headers: dict[str, str] | None = None
+    serializer: FrameSerializer | None = None
 
 
 class WebsocketClientCallbacks(BaseModel):
@@ -64,9 +62,18 @@ class WebsocketClientCallbacks(BaseModel):
         on_message: Called when a message is received from the WebSocket.
     """
 
-    on_connected: Callable[[websockets.WebSocketClientProtocol], Awaitable[None]]
-    on_disconnected: Callable[[websockets.WebSocketClientProtocol], Awaitable[None]]
-    on_message: Callable[[websockets.WebSocketClientProtocol, websockets.Data], Awaitable[None]]
+    on_connected: Callable[
+        [websockets.WebSocketClientProtocol],  # pyright: ignore[reportAttributeAccessIssue]
+        Awaitable[None],
+    ]
+    on_disconnected: Callable[
+        [websockets.WebSocketClientProtocol],  # pyright: ignore[reportAttributeAccessIssue]
+        Awaitable[None],
+    ]
+    on_message: Callable[
+        [websockets.WebSocketClientProtocol, websockets.Data],  # pyright: ignore[reportAttributeAccessIssue]
+        Awaitable[None],
+    ]
 
 
 class WebsocketClientSession:
@@ -96,9 +103,8 @@ class WebsocketClientSession:
         self._callbacks = callbacks
         self._transport_name = transport_name
 
-        self._leave_counter = 0
-        self._task_manager: Optional[BaseTaskManager] = None
-        self._websocket: Optional[websockets.WebSocketClientProtocol] = None
+        self._task_manager: BaseTaskManager | None = None
+        self._websocket: websockets.WebSocketClientProtocol | None = None  # pyright: ignore[reportAttributeAccessIssue]
 
     @property
     def task_manager(self) -> BaseTaskManager:
@@ -122,15 +128,16 @@ class WebsocketClientSession:
         Args:
             task_manager: The task manager to use for session tasks.
         """
-        self._leave_counter += 1
         if not self._task_manager:
             self._task_manager = task_manager
 
+    @acquires("connection")
     async def connect(self):
-        """Connect to the WebSocket server."""
-        if self._websocket:
-            return
+        """Connect to the WebSocket server.
 
+        An input and an output transport share this session and both connect
+        while they are set up, concurrently, so only the first of them dials.
+        """
         try:
             self._websocket = await websocket_connect(
                 uri=self._uri,
@@ -145,10 +152,14 @@ class WebsocketClientSession:
         except TimeoutError:
             logger.error(f"Timeout connecting to {self._uri}")
 
+    @releases("connection")
     async def disconnect(self):
-        """Disconnect from the WebSocket server."""
-        self._leave_counter -= 1
-        if not self._websocket or self._leave_counter > 0:
+        """Disconnect from the WebSocket server.
+
+        Runs once the last of the transports sharing this session has let go,
+        so neither is left sending over a closed socket.
+        """
+        if not self._websocket:
             return
 
         await self.task_manager.cancel_task(self._client_task)
@@ -169,8 +180,7 @@ class WebsocketClientSession:
                 result = True
         except Exception as e:
             logger.error(f"{self} exception sending data: {e.__class__.__name__} ({e})")
-        finally:
-            return result
+        return result
 
     @property
     def is_connected(self) -> bool:
@@ -192,6 +202,10 @@ class WebsocketClientSession:
 
     async def _client_task_handler(self):
         """Handle incoming messages from the WebSocket connection."""
+        # `connect()` only starts this task after `_websocket` is assigned, and
+        # `disconnect()` cancels the task before clearing `_websocket`, so this
+        # invariant should always hold when this method runs.
+        assert self._websocket is not None
         try:
             # Handle incoming messages
             async for message in self._websocket:
@@ -232,9 +246,6 @@ class WebsocketClientInputTransport(BaseInputTransport):
         self._session = session
         self._params = params
 
-        # Whether we have seen a StartFrame already.
-        self._initialized = False
-
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the input transport with the frame processor setup.
 
@@ -242,7 +253,19 @@ class WebsocketClientInputTransport(BaseInputTransport):
             setup: The frame processor setup configuration.
         """
         await super().setup(setup)
+
         await self._session.setup(setup.task_manager)
+
+        if self._params.serializer:
+            await self._params.serializer.setup(setup)
+
+        await self._session.connect()
+
+    async def cleanup(self):
+        """Clean up the input transport resources."""
+        await super().cleanup()
+        await self._session.disconnect()
+        await self._transport.cleanup()
 
     async def start(self, frame: StartFrame):
         """Start the input transport and initialize the WebSocket connection.
@@ -252,14 +275,6 @@ class WebsocketClientInputTransport(BaseInputTransport):
         """
         await super().start(frame)
 
-        if self._initialized:
-            return
-
-        self._initialized = True
-
-        if self._params.serializer:
-            await self._params.serializer.setup(frame)
-        await self._session.connect()
         await self.set_transport_ready(frame)
 
     async def stop(self, frame: EndFrame):
@@ -280,11 +295,6 @@ class WebsocketClientInputTransport(BaseInputTransport):
         await super().cancel(frame)
         await self._session.disconnect()
 
-    async def cleanup(self):
-        """Clean up the input transport resources."""
-        await super().cleanup()
-        await self._transport.cleanup()
-
     async def on_message(self, websocket, message):
         """Handle incoming WebSocket messages.
 
@@ -294,15 +304,21 @@ class WebsocketClientInputTransport(BaseInputTransport):
         """
         if not self._params.serializer:
             return
-        frame = await self._params.serializer.deserialize(message)
-        if not frame:
-            return
-        if isinstance(frame, InputAudioRawFrame) and self._params.audio_in_enabled:
-            await self.push_audio_frame(frame)
-        elif isinstance(frame, InputTransportMessageFrame):
-            await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
-        else:
-            await self.push_frame(frame)
+        for frame in await self._params.serializer.deserialize(message):
+            if isinstance(frame, InputAudioRawFrame) and self._params.audio_in_enabled:
+                await self.push_audio_frame(frame)
+            elif isinstance(frame, InputTransportMessageFrame):
+                await self._push_transport_message(frame)
+            else:
+                await self.push_frame(frame)
+
+    async def _push_transport_message(self, frame: InputTransportMessageFrame):
+        """Hand a message from the server to the pipeline, in both directions.
+
+        Args:
+            frame: The message, as the serializer deserialized it.
+        """
+        await self.broadcast_frame(InputTransportMessageFrame, message=frame.message)
 
 
 class WebsocketClientOutputTransport(BaseOutputTransport):
@@ -331,16 +347,13 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         self._session = session
         self._params = params
 
-        # write_audio_frame() is called quickly, as soon as we get audio
+        # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
         # would be sending it to quickly. Instead, we want to block to emulate
         # an audio device, this is what the send interval is. It will be
-        # computed on StartFrame.
+        # computed during setup.
         self._send_interval = 0
         self._next_send_time = 0
-
-        # Whether we have seen a StartFrame already.
-        self._initialized = False
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the output transport with the frame processor setup.
@@ -349,7 +362,16 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
             setup: The frame processor setup configuration.
         """
         await super().setup(setup)
+
+        bytes_per_second = self.sample_rate * self._params.audio_out_channels * 2
+        self._send_interval = self.audio_chunk_size / bytes_per_second
+
         await self._session.setup(setup.task_manager)
+
+        if self._params.serializer:
+            await self._params.serializer.setup(setup)
+
+        await self._session.connect()
 
     async def start(self, frame: StartFrame):
         """Start the output transport and initialize the WebSocket connection.
@@ -359,15 +381,6 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         """
         await super().start(frame)
 
-        if self._initialized:
-            return
-
-        self._initialized = True
-
-        self._send_interval = (self.audio_chunk_size / self.sample_rate) / 2
-        if self._params.serializer:
-            await self._params.serializer.setup(frame)
-        await self._session.connect()
         await self.set_transport_ready(frame)
 
     async def stop(self, frame: EndFrame):
@@ -391,19 +404,28 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
     async def cleanup(self):
         """Clean up the output transport resources."""
         await super().cleanup()
+        await self._session.disconnect()
         await self._transport.cleanup()
 
-    async def send_message(
-        self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
-    ):
-        """Send a transport message through the WebSocket.
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write a frame to the WebSocket through the serializer.
+
+        Audio is paced as if played by an audio device; any other frame is
+        handed to the serializer as it arrives.
 
         Args:
-            frame: The transport message frame to send.
-        """
-        await self._write_frame(frame)
+            frame: The frame to write.
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+        Returns:
+            Whether the transport took the frame.
+        """
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        else:
+            written = await self._send_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with optional WAV header.
 
         Args:
@@ -422,40 +444,42 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         )
 
         if self._params.add_wav_header:
-            with io.BytesIO() as buffer:
-                with wave.open(buffer, "wb") as wf:
-                    wf.setsampwidth(2)
-                    wf.setnchannels(frame.num_channels)
-                    wf.setframerate(frame.sample_rate)
-                    wf.writeframes(frame.audio)
-                wav_frame = OutputAudioRawFrame(
-                    buffer.getvalue(),
-                    sample_rate=frame.sample_rate,
-                    num_channels=frame.num_channels,
-                )
-                frame = wav_frame
+            frame = OutputAudioRawFrame(
+                pcm_to_wav(frame.audio, frame.sample_rate, frame.num_channels),
+                sample_rate=frame.sample_rate,
+                num_channels=frame.num_channels,
+            )
 
-        await self._write_frame(frame)
+        if not await self._send_frame(frame):
+            return False
 
         # Simulate audio playback with a sleep.
         await self._write_audio_sleep()
 
         return True
 
-    async def _write_frame(self, frame: Frame):
-        """Write a frame to the WebSocket after serialization."""
+    async def _send_frame(self, frame: Frame) -> bool:
+        """Write a frame to the WebSocket after serialization.
+
+        Returns:
+            Whether the transport took the frame. A serializer that emits no
+            payload has still taken it; see :meth:`FrameSerializer.serialize`.
+        """
         if self._session.is_closing or not self._session.is_connected:
-            return
+            return False
 
         if not self._params.serializer:
-            return
+            return False
 
-        payload = await self._params.serializer.serialize(frame)
-        if payload:
+        for payload in await self._params.serializer.serialize(frame):
             await self._session.send(payload)
+
+        return True
 
     async def _write_audio_sleep(self):
         """Simulate audio playback timing with sleep delays."""
+        if self._params.audio_out_skip_pacing:
+            return
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)
@@ -487,7 +511,7 @@ class WebsocketClientTransport(BaseTransport):
     def __init__(
         self,
         uri: str,
-        params: Optional[WebsocketClientParams] = None,
+        params: WebsocketClientParams | None = None,
     ):
         """Initialize the WebSocket client transport.
 
@@ -507,8 +531,8 @@ class WebsocketClientTransport(BaseTransport):
         )
 
         self._session = WebsocketClientSession(uri, self._params, callbacks, self.name)
-        self._input: Optional[WebsocketClientInputTransport] = None
-        self._output: Optional[WebsocketClientOutputTransport] = None
+        self._input: WebsocketClientInputTransport | None = None
+        self._output: WebsocketClientOutputTransport | None = None
 
         # Register supported handlers. The user will only be able to register
         # these handlers.

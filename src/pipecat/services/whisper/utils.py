@@ -7,12 +7,11 @@
 """Utility functions for extracting probability metrics from STT services."""
 
 import math
-from typing import Optional
 
 from pipecat.frames.frames import TranscriptionFrame
 
 
-def extract_whisper_probability(frame: TranscriptionFrame) -> Optional[float]:
+def extract_whisper_probability(frame: TranscriptionFrame) -> float | None:
     """Extract probability from Whisper-based TranscriptionFrame result.
 
     Works with Groq, OpenAI Whisper, or other Whisper-based services that use
@@ -29,10 +28,12 @@ def extract_whisper_probability(frame: TranscriptionFrame) -> Optional[float]:
 
     Example::
 
+        import os
+
         from pipecat.services.groq.stt import GroqSTTService
         from pipecat.services.whisper.utils import extract_whisper_probability
 
-        stt = GroqSTTService(include_prob_metrics=True)
+        stt = GroqSTTService(api_key=os.getenv("GROQ_API_KEY"), include_prob_metrics=True)
         # ... use stt in pipeline ...
         # In your frame processor:
         if isinstance(frame, TranscriptionFrame):
@@ -53,12 +54,12 @@ def extract_whisper_probability(frame: TranscriptionFrame) -> Optional[float]:
     return None
 
 
-def extract_openai_gpt4o_probability(frame: TranscriptionFrame) -> Optional[float]:
+def extract_openai_gpt4o_probability(frame: TranscriptionFrame) -> float | None:
     """Extract probability from OpenAI GPT-4o-transcribe TranscriptionFrame result.
 
     Args:
         frame: TranscriptionFrame with result from OpenAISTTService
-            using GPT-4o-transcribe model (when include_prob_metrics=True).
+            using a GPT transcription model (when include_prob_metrics=True).
 
     Returns:
         Probability (0-1) if available, None otherwise.
@@ -68,7 +69,7 @@ def extract_openai_gpt4o_probability(frame: TranscriptionFrame) -> Optional[floa
         from pipecat.services.openai.stt import OpenAISTTService
         from pipecat.services.whisper.utils import extract_openai_gpt4o_probability
 
-        stt = OpenAISTTService(model="gpt-4o-transcribe", include_prob_metrics=True)
+        stt = OpenAISTTService(include_prob_metrics=True)
         # ... use stt in pipeline ...
         # In your frame processor:
         if isinstance(frame, TranscriptionFrame):
@@ -79,7 +80,7 @@ def extract_openai_gpt4o_probability(frame: TranscriptionFrame) -> Optional[floa
     if not frame.result:
         return None
 
-    # OpenAI GPT-4o-transcribe format: response.logprobs
+    # OpenAI GPT transcription format: response.logprobs
     if hasattr(frame.result, "logprobs"):
         logprobs = frame.result.logprobs
         if logprobs:
@@ -90,11 +91,12 @@ def extract_openai_gpt4o_probability(frame: TranscriptionFrame) -> Optional[floa
     return None
 
 
-def extract_deepgram_probability(frame: TranscriptionFrame) -> Optional[float]:
+def extract_deepgram_probability(frame: TranscriptionFrame) -> float | None:
     """Extract probability from Deepgram TranscriptionFrame result.
 
     Args:
-        frame: TranscriptionFrame with result from DeepgramSTTService.
+        frame: TranscriptionFrame from a Deepgram STT service, whose result is
+            Deepgram's JSON response as a dict.
 
     Returns:
         Probability (0-1) if available, None otherwise.
@@ -114,22 +116,28 @@ def extract_deepgram_probability(frame: TranscriptionFrame) -> Optional[float]:
             if prob:
                 print(f"Transcription confidence: {prob:.2%}")
     """
-    if not frame.result:
+    if not isinstance(frame.result, dict):
         return None
 
     result = frame.result
-    if hasattr(result, "channel") and result.channel:
-        if hasattr(result.channel, "alternatives") and result.channel.alternatives:
-            alt = result.channel.alternatives[0]
-            conf = getattr(alt, "confidence", None)
-            if conf is not None:
-                return float(conf)
+    if result.get("type") == "TurnInfo":
+        # A Flux turn has no alternatives: its words carry the confidences.
+        alternative = result
+    else:
+        if "results" in result:  # pre-recorded response
+            channel = next(iter(result["results"].get("channels") or []), {})
+        else:  # live result
+            channel = result.get("channel") or {}
+        alternative = next(iter(channel.get("alternatives") or []), {})
 
-            words = getattr(alt, "words", None)
-            if words:
-                word_confs = [getattr(w, "confidence", None) for w in words]
-                word_confs = [c for c in word_confs if c is not None]
-                if word_confs:
-                    return float(sum(word_confs) / len(word_confs))
+    conf = alternative.get("confidence")
+    if conf is not None:
+        return float(conf)
+
+    word_confs = [
+        w["confidence"] for w in alternative.get("words") or [] if w.get("confidence") is not None
+    ]
+    if word_confs:
+        return float(sum(word_confs) / len(word_confs))
 
     return None

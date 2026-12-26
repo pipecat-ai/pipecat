@@ -11,33 +11,41 @@ for streaming text-to-speech synthesis.
 """
 
 import json
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Mapping, Optional, Self
+from typing import Any, Self
 
 import aiohttp
 from loguru import logger
 from pydantic import BaseModel
 
+from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
+from pipecat.adapters.tts.services.minimax_adapter import MiniMaxExpressionAdapter
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
     StartFrame,
     TTSAudioRawFrame,
 )
-from pipecat.services.settings import NOT_GIVEN, TTSSettings, _NotGiven
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language, resolve_language
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.tracing.service_decorators import traced_tts
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 
-def language_to_minimax_language(language: Language) -> Optional[str]:
+def language_to_minimax_language(language: Language) -> str:
     """Convert a Language enum to MiniMax language format.
 
     Args:
         language: The Language enum value to convert.
 
     Returns:
-        The corresponding MiniMax language name, or None if not supported.
+        The corresponding MiniMax language name. If ``language`` is not in
+        the verified mapping, falls back to its base language's name (``pt-BR``
+        becomes ``Portuguese``) and logs a warning (via
+        ``resolve_language(..., use_base_code=True)``).
     """
     LANGUAGE_MAP = {
         Language.AF: "Afrikaans",
@@ -82,7 +90,7 @@ def language_to_minimax_language(language: Language) -> Optional[str]:
         Language.ZH: "Chinese",
     }
 
-    return resolve_language(language, LANGUAGE_MAP, use_base_code=False)
+    return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
 
 
 @dataclass
@@ -94,19 +102,43 @@ class MiniMaxTTSSettings(TTSSettings):
         volume: Speech volume (range: 0 to 10).
         pitch: Pitch adjustment (range: -12 to 12).
         emotion: Emotional tone (options: "happy", "sad", "angry", "fearful",
-            "disgusted", "surprised", "calm", "fluent").
+            "disgusted", "surprised", "calm", "fluent", "whisper"). "fluent" and
+            "whisper" need a speech-2.6 model.
         text_normalization: Enable text normalization (Chinese/English).
+
+            .. deprecated:: 1.16.0
+                Use ``text_normalization_mode="basic"`` instead. Will be removed
+                in 2.0.0.
+
+        text_normalization_mode: Normalization mode, "basic" (rule-based) or "quality".
+            Takes precedence over ``text_normalization``. "quality" applies to
+            non-streaming requests on the speech-2.6 and speech-2.8 models, and is
+            treated as "basic" elsewhere.
         latex_read: Enable LaTeX formula reading.
         language_boost: Language boost string for multilingual support.
+        pronunciation_dict: Pronunciation replacements, each an
+            ``"original/replacement"`` string. The replacement is plain text
+            (``"omg/oh my god"``), IPA in parentheses (``"Pipecat/(ˈpaɪpkæt)"``),
+            pinyin with tone numbers in parentheses (``"处理/(chu3)(li3)"``), or
+            Japanese kana. Sent as the request's ``pronunciation_dict.tone`` list.
+
+            Another way to guide pronunciation is to pass
+            :func:`~pipecat.utils.text.transforms.replace_text` find-and-replace rules
+            through the ``text_transforms`` parameter. Pipecat applies them before the
+            text reaches the provider, so the same rules can work across TTS services
+            and depend less on what each provider supports. They're worth trying if this
+            setting isn't giving you the results you want.
     """
 
-    speed: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    volume: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    pitch: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    emotion: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    text_normalization: bool | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    latex_read: bool | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    language_boost: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    volume: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    pitch: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    emotion: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    text_normalization: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    text_normalization_mode: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    latex_read: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    language_boost: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    pronunciation_dict: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
     @classmethod
     def from_mapping(cls, settings: Mapping[str, Any]) -> Self:
@@ -137,17 +169,22 @@ class MiniMaxHttpTTSService(TTSService):
     Supports real-time audio streaming with configurable voice parameters.
 
     Platform documentation:
-    https://www.minimax.io/platform/document/T2A%20V2?key=66719005a427f0c8a5701643
+    https://platform.minimax.io/docs/api-reference/speech-t2a-http
     """
 
     Settings = MiniMaxTTSSettings
     _settings: Settings
 
+    @deprecated(
+        "`MiniMaxHttpTTSService.InputParams` is deprecated since 0.0.105 and will be removed in "
+        "2.0.0. Use `MiniMaxHttpTTSService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Configuration parameters for MiniMax TTS.
 
         .. deprecated:: 0.0.105
             Use ``MiniMaxHttpTTSService.Settings`` directly via the ``settings`` parameter instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             language: Language for TTS generation. Supports 40 languages.
@@ -156,27 +193,21 @@ class MiniMaxHttpTTSService(TTSService):
             volume: Speech volume (range: 0 to 10).
             pitch: Pitch adjustment (range: -12 to 12).
             emotion: Emotional tone (options: "happy", "sad", "angry", "fearful",
-                "disgusted", "surprised", "calm", "fluent").
-            english_normalization: Deprecated; use `text_normalization` instead
-
-                .. deprecated:: 0.0.96
-                    The `english_normalization` parameter is deprecated and will be removed in a future version.
-                    Use the `text_normalization` parameter instead.
-
+                "disgusted", "surprised", "calm", "fluent", "whisper"). "fluent" and
+                "whisper" need a speech-2.6 model.
             text_normalization: Enable text normalization (Chinese/English).
             latex_read: Enable LaTeX formula reading.
             exclude_aggregated_audio: Whether to exclude aggregated audio in final chunk.
         """
 
-        language: Optional[Language] = Language.EN
-        speed: Optional[float] = 1.0
-        volume: Optional[float] = 1.0
-        pitch: Optional[int] = 0
-        emotion: Optional[str] = None
-        english_normalization: Optional[bool] = None  # Deprecated
-        text_normalization: Optional[bool] = None
-        latex_read: Optional[bool] = None
-        exclude_aggregated_audio: Optional[bool] = None
+        language: Language | None = Language.EN
+        speed: float | None = 1.0
+        volume: float | None = 1.0
+        pitch: int | None = 0
+        emotion: str | None = None
+        text_normalization: bool | None = None
+        latex_read: bool | None = None
+        exclude_aggregated_audio: bool | None = None
 
     def __init__(
         self,
@@ -184,13 +215,13 @@ class MiniMaxHttpTTSService(TTSService):
         api_key: str,
         base_url: str = "https://api.minimax.io/v1/t2a_v2",
         group_id: str,
-        model: Optional[str] = None,
-        voice_id: Optional[str] = None,
+        model: str | None = None,
+        voice_id: str | None = None,
         aiohttp_session: aiohttp.ClientSession,
-        sample_rate: Optional[int] = None,
+        sample_rate: int | None = None,
         stream: bool = True,
-        params: Optional[InputParams] = None,
-        settings: Optional[Settings] = None,
+        params: InputParams | None = None,
+        settings: Settings | None = None,
         **kwargs,
     ):
         """Initialize the MiniMax TTS service.
@@ -202,18 +233,17 @@ class MiniMaxHttpTTSService(TTSService):
                 Mainland China: https://api.minimaxi.chat/v1/t2a_v2
                 Western United States: https://api-uw.minimax.io/v1/t2a_v2
             group_id: MiniMax Group ID to identify project.
-            model: TTS model name. Defaults to "speech-02-turbo". Options include:
-                "speech-2.6-hd", "speech-2.6-turbo" (latest, supports Filipino/Tamil/Persian),
-                "speech-02-hd", "speech-02-turbo",
-                "speech-01-hd", "speech-01-turbo".
+            model: TTS model name. Defaults to "speech-2.8-turbo".
 
                 .. deprecated:: 0.0.105
                     Use ``settings=MiniMaxHttpTTSService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             voice_id: Voice identifier. Defaults to "Calm_Woman".
 
                 .. deprecated:: 0.0.105
                     Use ``settings=MiniMaxHttpTTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
             aiohttp_session: aiohttp.ClientSession for API communication.
             sample_rate: Output audio sample rate in Hz. If None, uses pipeline default.
@@ -222,6 +252,7 @@ class MiniMaxHttpTTSService(TTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=MiniMaxHttpTTSService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -229,7 +260,7 @@ class MiniMaxHttpTTSService(TTSService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="speech-02-turbo",
+            model="speech-2.8-turbo",
             voice="Calm_Woman",
             language=None,
             speed=1.0,
@@ -238,7 +269,9 @@ class MiniMaxHttpTTSService(TTSService):
             language_boost=None,
             emotion=None,
             text_normalization=None,
+            text_normalization_mode=None,
             latex_read=None,
+            pronunciation_dict=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -273,8 +306,10 @@ class MiniMaxHttpTTSService(TTSService):
                         "fearful",
                         "disgusted",
                         "surprised",
+                        "calm",
                         "neutral",
                         "fluent",
+                        "whisper",
                     ]
                     if params.emotion in supported_emotions:
                         default_settings.emotion = params.emotion
@@ -284,21 +319,12 @@ class MiniMaxHttpTTSService(TTSService):
                         )
 
                 # Resolve text_normalization
-                if params.english_normalization is not None:
-                    import warnings
-
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("always")
-                        warnings.warn(
-                            "Parameter `english_normalization` is deprecated and will be removed in a future version. Use `text_normalization` instead.",
-                            DeprecationWarning,
-                        )
-                    default_settings.text_normalization = params.english_normalization
                 if params.text_normalization is not None:
                     default_settings.text_normalization = params.text_normalization
 
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
+            self._warn_if_text_normalization(settings)
             default_settings.apply_update(settings)
 
         super().__init__(
@@ -321,6 +347,19 @@ class MiniMaxHttpTTSService(TTSService):
         self._audio_channel = 1
         self._audio_sample_rate = 0  # Set in start()
 
+        self._speech_28_expression_adapter = MiniMaxExpressionAdapter()
+
+    def get_expression_adapter(self) -> BaseExpressionAdapter:
+        """The adapter for the model: speech-2.8 models perform expression, others none.
+
+        Returns:
+            The expression adapter for the current model.
+        """
+        model = self._settings.model
+        if isinstance(model, str) and model.startswith("speech-2.8"):
+            return self._speech_28_expression_adapter
+        return super().get_expression_adapter()
+
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
 
@@ -329,7 +368,7 @@ class MiniMaxHttpTTSService(TTSService):
         """
         return True
 
-    def language_to_service_language(self, language: Language) -> Optional[str]:
+    def language_to_service_language(self, language: Language) -> str | None:
         """Convert a Language enum to MiniMax service language format.
 
         Args:
@@ -361,8 +400,6 @@ class MiniMaxHttpTTSService(TTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech.
         """
-        logger.debug(f"{self}: Generating TTS [{text}]")
-
         headers = {
             "accept": "application/json, text/plain, */*",
             "Content-Type": "application/json",
@@ -378,8 +415,9 @@ class MiniMaxHttpTTSService(TTSService):
         }
         if self._settings.emotion is not None:
             voice_setting["emotion"] = self._settings.emotion
-        if self._settings.text_normalization is not None:
-            voice_setting["text_normalization"] = self._settings.text_normalization
+        # In expressive conversation, the request's delivery chooses its emotion and
+        # its speed.
+        voice_setting.update(self.expression_settings)
         if self._settings.latex_read is not None:
             voice_setting["latex_read"] = self._settings.latex_read
 
@@ -401,6 +439,12 @@ class MiniMaxHttpTTSService(TTSService):
         }
         if self._settings.language_boost is not None:
             payload["language_boost"] = self._settings.language_boost
+        text_normalization_mode = self._text_normalization_mode()
+        if text_normalization_mode is not None:
+            payload["text_normalization_mode"] = text_normalization_mode
+        pronunciation_dict = assert_given(self._settings.pronunciation_dict)
+        if pronunciation_dict is not None:
+            payload["pronunciation_dict"] = {"tone": pronunciation_dict}
 
         try:
             async with self._session.post(
@@ -488,3 +532,35 @@ class MiniMaxHttpTTSService(TTSService):
             yield ErrorFrame(error=f"Unknown error occurred: {e}", exception=e)
         finally:
             await self.stop_ttfb_metrics()
+
+    async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
+        """Apply a settings delta, warning if it sets ``text_normalization``.
+
+        Args:
+            delta: A TTS settings delta.
+
+        Returns:
+            Dict mapping changed field names to their previous values.
+        """
+        self._warn_if_text_normalization(delta)
+        return await super()._update_settings(delta)
+
+    def _warn_if_text_normalization(self, settings: TTSSettings):
+        """Warn if ``settings`` sets the deprecated ``text_normalization``."""
+        if (
+            isinstance(settings, self.Settings)
+            and is_given(settings.text_normalization)
+            and settings.text_normalization is not None
+        ):
+            warn_deprecated(
+                "`MiniMaxHttpTTSService.Settings.text_normalization` is deprecated since 1.16.0 "
+                'and will be removed in 2.0.0. Use `text_normalization_mode="basic"` instead.',
+                stacklevel=3,
+            )
+
+    def _text_normalization_mode(self) -> str | None:
+        """Return the mode to request, with ``text_normalization`` read as "basic"."""
+        mode = assert_given(self._settings.text_normalization_mode)
+        if mode is None and self._settings.text_normalization:
+            mode = "basic"
+        return mode

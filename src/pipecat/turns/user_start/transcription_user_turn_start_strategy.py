@@ -31,9 +31,7 @@ class TranscriptionUserTurnStartStrategy(BaseUserTurnStartStrategy):
         Args:
             frame: The frame to be processed.
         """
-        await super().process_frame(frame)
-
         if isinstance(frame, InterimTranscriptionFrame) and self._use_interim:
-            await self.trigger_user_turn_started()
+            await self.report_user_turn_started()
         elif isinstance(frame, TranscriptionFrame):
-            await self.trigger_user_turn_started()
+            await self.report_user_turn_started()

@@ -12,22 +12,15 @@ runtime configuration changes.
 """
 
 import asyncio
-from typing import Any, Dict, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
+import soundfile as sf
 from loguru import logger
 
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.frames.frames import MixerControlFrame, MixerEnableFrame, MixerUpdateSettingsFrame
-
-try:
-    import soundfile as sf
-except ModuleNotFoundError as e:
-    logger.error(f"Exception: {e}")
-    logger.error(
-        "In order to use the soundfile mixer, you need to `pip install pipecat-ai[soundfile]`."
-    )
-    raise Exception(f"Missing module: {e}")
 
 
 class SoundfileMixer(BaseAudioMixer):
@@ -70,7 +63,7 @@ class SoundfileMixer(BaseAudioMixer):
         self._sample_rate = 0
 
         self._sound_pos = 0
-        self._sounds: Dict[str, Any] = {}
+        self._sounds: dict[str, Any] = {}
         self._current_sound = default_sound
         self._mixing = mixing
         self._loop = loop
@@ -190,6 +183,5 @@ class SoundfileMixer(BaseAudioMixer):
 
         sound_np = sound[start_pos:end_pos]
 
-        mixed_audio = np.clip(audio_np + sound_np * self._volume, -32768, 32767).astype(np.int16)
-
-        return mixed_audio.astype(np.int16).tobytes()
+        mixed_audio = audio_np + sound_np * float(self._volume)
+        return np.clip(mixed_audio, -32768, 32767).astype(np.int16).tobytes()

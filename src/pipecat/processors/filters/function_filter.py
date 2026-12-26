@@ -10,7 +10,7 @@ This module provides a processor that filters frames based on a custom function,
 allowing for flexible frame filtering logic in processing pipelines.
 """
 
-from typing import Awaitable, Callable, Optional
+from collections.abc import Awaitable, Callable
 
 from pipecat.frames.frames import CancelFrame, EndFrame, Frame, StartFrame, SystemFrame
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -29,7 +29,7 @@ class FunctionFilter(FrameProcessor):
     def __init__(
         self,
         filter: FilterType,
-        direction: Optional[FrameDirection] = FrameDirection.DOWNSTREAM,
+        direction: FrameDirection | None = FrameDirection.DOWNSTREAM,
         filter_system_frames: bool = False,
         **kwargs,
     ):
@@ -79,7 +79,6 @@ class FunctionFilter(FrameProcessor):
         """
         await super().process_frame(frame, direction)
 
-        passthrough = self._should_passthrough_frame(frame, direction)
-        allowed = await self._filter(frame)
-        if passthrough or allowed:
+        # Frames that pass through unfiltered never reach the filter function.
+        if self._should_passthrough_frame(frame, direction) or await self._filter(frame):
             await self.push_frame(frame, direction)

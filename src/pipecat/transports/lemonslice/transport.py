@@ -10,18 +10,21 @@ This module adds LemonSlice avatars to Daily rooms, enabling
 real-time voice conversations with synchronized avatars.
 """
 
+from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any
 
 import aiohttp
 from daily.daily import AudioData
 from loguru import logger
-from pydantic import BaseModel
+from PIL import Image
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
     CancelFrame,
+    ClientConnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
@@ -31,6 +34,7 @@ from pipecat.frames.frames import (
     OutputTransportMessageUrgentFrame,
     StartFrame,
 )
+from pipecat.pipeline.capabilities import BotCapabilities
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
@@ -41,29 +45,60 @@ from pipecat.transports.daily.transport import (
     DailyTransportClient,
 )
 from pipecat.transports.lemonslice.api import LemonSliceApi
+from pipecat.utils.shared import acquires, releases
 
 
 class LemonSliceNewSessionRequest(BaseModel):
     """Request model for creating a new LemonSlice session.
 
     Parameters:
-        agent_image_url: URL to an agent image. Provide either agent_id or agent_image_url.
-        agent_id: ID of a LemonSlice agent. Provide either agent_id or agent_image_url.
+        agent_image_url: URL to an agent image. Provide exactly one of ``agent_image_url``,
+            ``agent_id``, or ``agent_image``.
+        agent_id: ID of a LemonSlice agent. Provide exactly one of ``agent_image_url``,
+            ``agent_id``, or ``agent_image``.
+        agent_image: PIL image uploaded as the agent image. Provide exactly one of
+            ``agent_image_url``, ``agent_id``, or ``agent_image``.
         agent_prompt: A high-level system prompt that subtly influences the avatar's movements,
             expressions, and emotional demeanor.
         idle_timeout: Idle timeout in seconds.
+        audio_sample_rate: Sample rate the avatar captures your audio at and plays it back at.
+            One of 16000, 22050, 24000, 44100 or 48000.
+        model: The LemonSlice model to run the avatar on. Uses the default model when unset.
         daily_room_url: Daily room URL to use for the session.
         daily_token: Daily token for authenticating with the room.
-        lemonslice_properties: Additional properties to pass to the session.
+        lemonslice_properties: Additional connection properties to pass to the session.
+        api_url: Override the LemonSlice API URL.
     """
 
-    agent_image_url: Optional[str] = None
-    agent_id: Optional[str] = None
-    agent_prompt: Optional[str] = None
-    idle_timeout: Optional[int] = None
-    daily_room_url: Optional[str] = None
-    daily_token: Optional[str] = None
-    lemonslice_properties: Optional[dict] = None
+    model_config = ConfigDict(extra="allow", arbitrary_types_allowed=True)
+
+    agent_image_url: str | None = None
+    agent_id: str | None = None
+    agent_image: Image.Image | None = None
+    agent_prompt: str | None = None
+    idle_timeout: int | None = None
+    audio_sample_rate: int = 24000
+    model: str | None = None
+    daily_room_url: str | None = None
+    daily_token: str | None = None
+    lemonslice_properties: dict | None = None
+    api_url: str | None = None
+
+    @model_validator(mode="after")
+    def validate_agent_source(self) -> "LemonSliceNewSessionRequest":
+        """Ensure exactly one agent source is provided."""
+        given = [
+            source
+            for source in (self.agent_id, self.agent_image_url, self.agent_image)
+            if source is not None
+        ]
+        if len(given) == 0:
+            raise ValueError("Provide exactly one of agent_id, agent_image_url, or agent_image")
+        if len(given) > 1:
+            raise ValueError(
+                "Provide exactly one of agent_id, agent_image_url, or agent_image, not multiple"
+            )
+        return self
 
 
 class LemonSliceCallbacks(BaseModel):
@@ -107,10 +142,10 @@ class LemonSliceTransportClient:
         self,
         *,
         bot_name: str,
-        params: LemonSliceParams = LemonSliceParams(),
+        params: LemonSliceParams | None = None,
         callbacks: LemonSliceCallbacks,
         api_key: str,
-        session_request: Optional[LemonSliceNewSessionRequest] = None,
+        session_request: LemonSliceNewSessionRequest | None = None,
         session: aiohttp.ClientSession,
     ) -> None:
         """Initialize the LemonSlice transport client.
@@ -120,43 +155,53 @@ class LemonSliceTransportClient:
             params: Optional parameters for LemonSlice operation.
             callbacks: Callback handlers for LemonSlice-related events.
             api_key: API key for authenticating with LemonSlice API.
-            session_request: Optional session creation parameters. If not provided, a default
-                agent will be used.
+            session_request: Session creation parameters.
             session: The aiohttp session for making async HTTP requests.
         """
+        params = params or LemonSliceParams()
         self._bot_name = bot_name
         self._api = LemonSliceApi(api_key, session)
-        self._session_request = session_request or LemonSliceNewSessionRequest()
-        self._session_id: Optional[str] = None
-        self._control_url: Optional[str] = None
-        self._daily_transport_client: Optional[DailyTransportClient] = None
+        if session_request is None:
+            raise ValueError(
+                "session_request is required; provide exactly one of agent_id, "
+                "agent_image_url, or agent_image"
+            )
+        self._session_request = session_request
+        self._session_id: str | None = None
+        self._control_url: str | None = None
+        self._daily_transport_client: DailyTransportClient | None = None
         self._callbacks = callbacks
         self._params = params
 
     async def _initialize(self) -> str:
         """Initialize the conversation and return the room URL."""
+        connection_properties = dict(self._session_request.lemonslice_properties or {})
+        extra_properties = self._session_request.model_extra
         response = await self._api.create_session(
             agent_image_url=self._session_request.agent_image_url,
             agent_id=self._session_request.agent_id,
+            agent_image=self._session_request.agent_image,
             agent_prompt=self._session_request.agent_prompt,
             idle_timeout=self._session_request.idle_timeout,
+            audio_sample_rate=self._session_request.audio_sample_rate,
+            model=self._session_request.model,
             daily_room_url=self._session_request.daily_room_url,
             daily_token=self._session_request.daily_token,
-            properties=self._session_request.lemonslice_properties,
+            connection_properties=connection_properties if connection_properties else None,
+            extra_properties=extra_properties if extra_properties else None,
+            api_url=self._session_request.api_url,
         )
         self._session_id = response["session_id"]
         self._control_url = response["control_url"]
         return response["room_url"]
 
+    @acquires("client")
     async def setup(self, setup: FrameProcessorSetup):
         """Setup the client and initialize the conversation.
 
         Args:
             setup: The frame processor setup configuration.
         """
-        if self._session_id is not None:
-            logger.debug(f"Session ID already defined: {self._session_id}")
-            return
         try:
             room_url = await self._initialize()
             daily_callbacks = DailyCallbacks(
@@ -181,6 +226,10 @@ class LemonSliceTransportClient:
                 on_dialout_stopped=partial(self._on_handle_callback, "on_dialout_stopped"),
                 on_dialout_error=partial(self._on_handle_callback, "on_dialout_error"),
                 on_dialout_warning=partial(self._on_handle_callback, "on_dialout_warning"),
+                on_dtmf_event=partial(self._on_handle_callback, "on_dtmf_event"),
+                on_network_connection_status_updated=partial(
+                    self._on_handle_callback, "on_network_connection_status_updated"
+                ),
                 on_participant_joined=self._callbacks.on_participant_joined,
                 on_participant_left=self._callbacks.on_participant_left,
                 on_participant_updated=partial(self._on_handle_callback, "on_participant_updated"),
@@ -201,12 +250,10 @@ class LemonSliceTransportClient:
             await self._daily_transport_client.setup(setup)
         except Exception as e:
             logger.error(f"Failed to setup LemonSliceTransportClient: {e}")
-            if self._session_id and self._control_url:
-                await self._api.end_session(self._session_id, self._control_url)
-            self._session_id = None
-            self._control_url = None
+            await self._end_session()
             raise
 
+    @releases("client")
     async def cleanup(self):
         """Cleanup client resources."""
         try:
@@ -214,6 +261,17 @@ class LemonSliceTransportClient:
                 await self._daily_transport_client.cleanup()
         except Exception as e:
             logger.error(f"Exception during cleanup: {e}")
+        await self._end_session()
+
+    async def _end_session(self):
+        """End the LemonSlice session.
+
+        Idempotent: safe to call from stop(), cleanup(), and the setup error path.
+        """
+        if self._session_id and self._control_url:
+            await self._api.end_session(self._session_id, self._control_url)
+        self._session_id = None
+        self._control_url = None
 
     async def _on_joined(self, data):
         """Handle joined event."""
@@ -235,22 +293,35 @@ class LemonSliceTransportClient:
         """
         return "LemonSlice"
 
+    @acquires("session")
     async def start(self, frame: StartFrame):
         """Start the client and join the room.
 
         Args:
             frame: The start frame containing initialization parameters.
         """
-        await self._daily_transport_client.start(frame)
+        if not self._daily_transport_client:
+            return
+
         await self._daily_transport_client.join()
 
+    @releases("session")
     async def stop(self):
-        """Stop the client and end the conversation."""
+        """Stop the client and end the conversation.
+
+        Runs once the last of the transports sharing this client has stopped,
+        so the session outlives the audio the output transport is flushing.
+        """
+        if not self._daily_transport_client:
+            return
+
         await self._daily_transport_client.leave()
-        if self._session_id and self._control_url:
-            await self._api.end_session(self._session_id, self._control_url)
-        self._session_id = None
-        self._control_url = None
+        try:
+            await self._end_session()
+        except Exception as e:
+            # Raising would keep the output transport from passing the EndFrame
+            # on. cleanup() tries again.
+            logger.error(f"Failed to end LemonSlice session: {e}")
 
     async def capture_participant_video(
         self,
@@ -269,6 +340,9 @@ class LemonSliceTransportClient:
             video_source: Video source to capture from.
             color_format: Color format for video frames.
         """
+        if not self._daily_transport_client:
+            return
+
         await self._daily_transport_client.capture_participant_video(
             participant_id, callback, framerate, video_source, color_format
         )
@@ -290,6 +364,9 @@ class LemonSliceTransportClient:
             sample_rate: Desired sample rate for audio capture.
             callback_interval_ms: Interval between audio callbacks in milliseconds.
         """
+        if not self._daily_transport_client:
+            return
+
         await self._daily_transport_client.capture_participant_audio(
             participant_id, callback, audio_source, sample_rate, callback_interval_ms
         )
@@ -302,6 +379,9 @@ class LemonSliceTransportClient:
         Args:
             frame: The message frame to send.
         """
+        if self._daily_transport_client is None:
+            return
+
         await self._daily_transport_client.send_message(frame)
 
     @property
@@ -311,6 +391,10 @@ class LemonSliceTransportClient:
         Returns:
             The output sample rate in Hz.
         """
+        if not self._daily_transport_client:
+            # No client until setup() runs; 0 is what Daily reports before starting.
+            return 0
+
         return self._daily_transport_client.out_sample_rate
 
     @property
@@ -320,6 +404,10 @@ class LemonSliceTransportClient:
         Returns:
             The input sample rate in Hz.
         """
+        if not self._daily_transport_client:
+            # No client until setup() runs; 0 is what Daily reports before starting.
+            return 0
+
         return self._daily_transport_client.in_sample_rate
 
     async def send_interrupt_message(self) -> None:
@@ -418,8 +506,6 @@ class LemonSliceInputTransport(BaseInputTransport):
         super().__init__(params, **kwargs)
         self._client = client
         self._params = params
-        # Whether we have seen a StartFrame already.
-        self._initialized = False
 
     async def setup(self, setup: FrameProcessorSetup):
         """Setup the input transport.
@@ -442,11 +528,6 @@ class LemonSliceInputTransport(BaseInputTransport):
             frame: The start frame containing initialization parameters.
         """
         await super().start(frame)
-
-        if self._initialized:
-            return
-
-        self._initialized = True
 
         await self._client.start(frame)
         await self.set_transport_ready(frame)
@@ -528,10 +609,20 @@ class LemonSliceOutputTransport(BaseOutputTransport):
         self._client = client
         self._params = params
 
-        # Whether we have seen a StartFrame already.
-        self._initialized = False
         # This is the custom track destination expected by LemonSlice
-        self._transport_destination: Optional[str] = "stream"
+        self._transport_destination: str | None = "stream"
+
+    @property
+    def capabilities(self) -> BotCapabilities:
+        """The media this transport sends to the user.
+
+        The LemonSlice avatar publishes its video to the room itself, so the user
+        receives bot video even though this transport sends none.
+
+        Returns:
+            The ``audio_out`` capability, with ``video_out`` set.
+        """
+        return super().capabilities.override(BotCapabilities(video_out=True))
 
     async def setup(self, setup: FrameProcessorSetup):
         """Setup the output transport.
@@ -554,11 +645,6 @@ class LemonSliceOutputTransport(BaseOutputTransport):
             frame: The start frame containing initialization parameters.
         """
         await super().start(frame)
-
-        if self._initialized:
-            return
-
-        self._initialized = True
 
         await self._client.start(frame)
 
@@ -585,7 +671,7 @@ class LemonSliceOutputTransport(BaseOutputTransport):
         await super().cancel(frame)
         await self._client.stop()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a message to participants.
@@ -635,7 +721,24 @@ class LemonSliceOutputTransport(BaseOutputTransport):
         """Handle tts response stopped events by sending response_finished message."""
         await self._client.send_response_finished_message()
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio frames and transport messages to LemonSlice.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the LemonSlice transport.
 
         Args:
@@ -668,6 +771,8 @@ class LemonSliceTransport(BaseTransport):
 
     - on_client_connected(transport, participant): Participant connected to the session
     - on_client_disconnected(transport, participant): Participant disconnected from the session
+    - on_avatar_connected(transport, participant): LemonSlice avatar connected to the session
+    - on_avatar_disconnected(transport, participant, reason): LemonSlice avatar disconnected from the session
 
     Example::
 
@@ -681,10 +786,10 @@ class LemonSliceTransport(BaseTransport):
         bot_name: str,
         session: aiohttp.ClientSession,
         api_key: str,
-        session_request: Optional[LemonSliceNewSessionRequest] = None,
-        params: LemonSliceParams = LemonSliceParams(),
-        input_name: Optional[str] = None,
-        output_name: Optional[str] = None,
+        session_request: LemonSliceNewSessionRequest | None = None,
+        params: LemonSliceParams | None = None,
+        input_name: str | None = None,
+        output_name: str | None = None,
     ):
         """Initialize the LemonSlice transport.
 
@@ -692,12 +797,13 @@ class LemonSliceTransport(BaseTransport):
             bot_name: The name of the Pipecat bot.
             session: aiohttp session used for async HTTP requests.
             api_key: LemonSlice API key for authentication.
-            session_request: Optional session creation parameters. If not provided, a default
-                agent will be used.
+            session_request: Session creation parameters. Exactly one of agent_id,
+                agent_image_url, or agent_image must be provided.
             params: Optional LemonSlice-specific configuration parameters.
             input_name: Optional name for the input transport.
             output_name: Optional name for the output transport.
         """
+        params = params or LemonSliceParams()
         super().__init__(input_name=input_name, output_name=output_name)
         self._params = params
 
@@ -713,19 +819,23 @@ class LemonSliceTransport(BaseTransport):
             session=session,
             params=params,
         )
-        self._input: Optional[LemonSliceInputTransport] = None
-        self._output: Optional[LemonSliceOutputTransport] = None
+        self._input: LemonSliceInputTransport | None = None
+        self._output: LemonSliceOutputTransport | None = None
         self._lemonslice_participant_id = None
 
         # Register supported handlers. The user will only be able to register
         # these handlers.
         self._register_event_handler("on_client_connected")
         self._register_event_handler("on_client_disconnected")
+        self._register_event_handler("on_avatar_connected")
+        self._register_event_handler("on_avatar_disconnected")
 
     async def _on_participant_left(self, participant, reason):
         """Handle participant left events."""
         ls_bot_name = await self._client.get_bot_name()
-        if participant.get("info", {}).get("userName", "") != ls_bot_name:
+        if participant.get("info", {}).get("userName", "") == ls_bot_name:
+            await self._on_avatar_disconnected(participant, reason)
+        else:
             await self._on_client_disconnected(participant)
 
     async def _on_participant_joined(self, participant):
@@ -735,6 +845,7 @@ class LemonSliceTransport(BaseTransport):
         # Ignore the LemonSlice bot's microphone
         if participant.get("info", {}).get("userName", "") == ls_bot_name:
             self._lemonslice_participant_id = participant["id"]
+            await self._on_avatar_connected(participant)
         else:
             await self._on_client_connected(participant)
             if self._lemonslice_participant_id:
@@ -781,9 +892,19 @@ class LemonSliceTransport(BaseTransport):
             self._output = LemonSliceOutputTransport(client=self._client, params=self._params)
         return self._output
 
+    async def _on_avatar_connected(self, participant: Any):
+        """Handle avatar connected events."""
+        await self._call_event_handler("on_avatar_connected", participant)
+
+    async def _on_avatar_disconnected(self, participant: Any, reason: str):
+        """Handle avatar disconnected events."""
+        await self._call_event_handler("on_avatar_disconnected", participant, reason)
+
     async def _on_client_connected(self, participant: Any):
         """Handle client connected events."""
         await self._call_event_handler("on_client_connected", participant)
+        if self._input:
+            await self._input.push_frame(ClientConnectedFrame())
 
     async def _on_client_disconnected(self, participant: Any):
         """Handle client disconnected events."""

@@ -12,44 +12,54 @@ real-time communication features.
 """
 
 import asyncio
-import time
+from collections.abc import Awaitable, Callable, Mapping
 from concurrent.futures import CancelledError as FuturesCancelledError
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
+from enum import Enum
+from typing import Any
 
 import aiohttp
 from loguru import logger
 from pydantic import BaseModel
 
+from pipecat import version as pipecat_version
+from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
 from pipecat.frames.frames import (
     BotConnectedFrame,
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     DataFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
+    InputDTMFFrame,
     InputTransportMessageFrame,
     InterimTranscriptionFrame,
     OutputAudioRawFrame,
+    OutputDTMFFrame,
+    OutputDTMFUrgentFrame,
     OutputImageRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
     SpriteFrame,
     StartFrame,
+    STTMetadataFrame,
     TranscriptionFrame,
     UserAudioRawFrame,
     UserImageRawFrame,
     UserImageRequestFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.stt_latency import DEEPGRAM_TTFS_P99
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
+from pipecat.transports.video_in_sampler import _capture_framerate, _VideoInSamplers
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
+from pipecat.utils.shared import acquires, releases
 
 try:
     from daily import (
@@ -67,10 +77,8 @@ try:
     from daily import LogLevel as DailyLogLevel
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
-    logger.error(
-        "In order to use the Daily transport, you need to `pip install pipecat-ai[daily]`."
-    )
-    raise Exception(f"Missing module: {e}")
+    logger.error('In order to use the Daily transport, you need to `uv add "pipecat-ai[daily]"`.')
+    raise ImportError(f"Missing module: {e}") from e
 
 VAD_RESET_PERIOD_MS = 2000
 
@@ -83,7 +91,7 @@ class DailyOutputTransportMessageFrame(OutputTransportMessageFrame):
         participant_id: Optional ID of the participant this message is for/from.
     """
 
-    participant_id: Optional[str] = None
+    participant_id: str | None = None
 
 
 @dataclass
@@ -94,59 +102,7 @@ class DailyOutputTransportMessageUrgentFrame(OutputTransportMessageUrgentFrame):
         participant_id: Optional ID of the participant this message is for/from.
     """
 
-    participant_id: Optional[str] = None
-
-
-@dataclass
-class DailyTransportMessageFrame(DailyOutputTransportMessageFrame):
-    """Frame for transport messages in Daily calls.
-
-    .. deprecated:: 0.0.87
-        This frame is deprecated and will be removed in a future version.
-        Instead, use `DailyOutputTransportMessageFrame`.
-
-    Parameters:
-        participant_id: Optional ID of the participant this message is for/from.
-    """
-
-    def __post_init__(self):
-        super().__post_init__()
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "DailyTransportMessageFrame is deprecated and will be removed in a future version. "
-                "Instead, use DailyOutputTransportMessageFrame.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-
-
-@dataclass
-class DailyTransportMessageUrgentFrame(DailyOutputTransportMessageUrgentFrame):
-    """Frame for urgent transport messages in Daily calls.
-
-    .. deprecated:: 0.0.87
-        This frame is deprecated and will be removed in a future version.
-        Instead, use `DailyOutputTransportMessageUrgentFrame`.
-
-    Parameters:
-        participant_id: Optional ID of the participant this message is for/from.
-    """
-
-    def __post_init__(self):
-        super().__post_init__()
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "DailyTransportMessageUrgentFrame is deprecated and will be removed in a future version. "
-                "Instead, use DailyOutputTransportMessageUrgentFrame.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
+    participant_id: str | None = None
 
 
 @dataclass
@@ -157,32 +113,7 @@ class DailyInputTransportMessageFrame(InputTransportMessageFrame):
         participant_id: Optional ID of the participant this message is for/from.
     """
 
-    participant_id: Optional[str] = None
-
-
-class DailyInputTransportMessageUrgentFrame(DailyInputTransportMessageFrame):
-    """Frame for input urgent transport messages in Daily calls.
-
-    .. deprecated:: 0.0.87
-        This frame is deprecated and will be removed in a future version.
-        Instead, use `DailyInputTransportMessageFrame`.
-
-    Parameters:
-        participant_id: Optional ID of the participant this message is for/from.
-    """
-
-    def __post_init__(self):
-        super().__post_init__()
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn(
-                "DailyInputTransportMessageUrgentFrame is deprecated and will be removed in a future version. "
-                "Instead, use DailyInputTransportMessageFrame.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
+    participant_id: str | None = None
 
 
 @dataclass
@@ -194,7 +125,9 @@ class DailySIPTransferFrame(DataFrame):
     utterance before the transfer occurs.
 
     Parameters:
-        settings: SIP call transfer settings.
+        settings: SIP call transfer settings. When it has no ``sessionId``, the
+            transport uses the active dial-out session, then the active
+            dial-in session.
     """
 
     settings: Mapping[str, Any] = field(default_factory=dict)
@@ -209,7 +142,9 @@ class DailySIPReferFrame(DataFrame):
     before the REFER occurs.
 
     Parameters:
-        settings: SIP REFER settings.
+        settings: SIP REFER settings. When it has no ``sessionId``, the
+            transport uses the active dial-out session, then the active
+            dial-in session.
     """
 
     settings: Mapping[str, Any] = field(default_factory=dict)
@@ -226,13 +161,63 @@ class DailyUpdateRemoteParticipantsFrame(DataFrame):
     remote_participants: Mapping[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class DailyOutputDTMFFrame(OutputDTMFFrame):
+    """DTMF output frame with Daily-specific options for transport queuing.
+
+    A DTMF keypress output that will be queued after any preceding audio has
+    finished playing. Inherits ``buttons`` from :class:`OutputDTMFFrame`; the
+    extra fields are forwarded to Daily's ``send_dtmf`` as ``sessionId``,
+    ``digitDurationMs`` and ``method``.
+
+    Parameters:
+        session_id: Target participant session id. When ``None``, the
+            transport uses the active dial-out session, then the active
+            dial-in session. If neither exists, nothing is sent and an
+            error is pushed.
+        digit_duration_ms: Duration of each DTMF digit in milliseconds.
+            When ``None``, Daily's default duration is used.
+        method: DTMF delivery method (e.g. ``"telephone-event"``, ``"sip-info"``
+            or ``auto``).  When ``None``, Daily's default method is used.
+    """
+
+    session_id: str | None = None
+    digit_duration_ms: int | None = None
+    method: str | None = None
+
+
+@dataclass
+class DailyOutputDTMFUrgentFrame(OutputDTMFUrgentFrame):
+    """DTMF output frame with Daily-specific options for immediate sending.
+
+    A DTMF keypress output that will be sent right away. Inherits
+    ``buttons`` from :class:`OutputDTMFUrgentFrame`; the extra fields are
+    forwarded to Daily's ``send_dtmf`` as ``sessionId``, ``digitDurationMs``
+    and ``method``.
+
+    Parameters:
+        session_id: Target participant session id. When ``None``, the
+            transport uses the active dial-out session, then the active
+            dial-in session. If neither exists, nothing is sent and an
+            error is pushed.
+        digit_duration_ms: Duration of each DTMF digit in milliseconds.
+            When ``None``, Daily's default duration is used.
+        method: DTMF delivery method (e.g. ``"telephone-event"``, ``"sip-info"``
+            or ``auto``).  When ``None``, Daily's default method is used.
+    """
+
+    session_id: str | None = None
+    digit_duration_ms: int | None = None
+    method: str | None = None
+
+
 class WebRTCVADAnalyzer(VADAnalyzer):
     """Voice Activity Detection analyzer using WebRTC.
 
     Implements voice activity detection using Daily's native WebRTC VAD.
     """
 
-    def __init__(self, *, sample_rate: Optional[int] = None, params: Optional[VADParams] = None):
+    def __init__(self, *, sample_rate: int | None = None, params: VADParams | None = None):
         """Initialize the WebRTC VAD analyzer.
 
         Args:
@@ -322,7 +307,7 @@ class DailyCustomVideoTrackParams(BaseModel):
     width: int = 1024
     height: int = 768
     color_format: str = "RGB"
-    send_settings: Optional[Dict[str, Any]] = None
+    send_settings: dict[str, Any] | None = None
 
 
 class DailyCustomAudioTrackParams(BaseModel):
@@ -338,9 +323,9 @@ class DailyCustomAudioTrackParams(BaseModel):
             See https://reference-python.daily.co/types.html#audiopublishingsettings
     """
 
-    sample_rate: Optional[int] = None
+    sample_rate: int | None = None
     channels: int = 1
-    send_settings: Optional[Dict[str, Any]] = None
+    send_settings: dict[str, Any] | None = None
 
 
 class DailyParams(TransportParams):
@@ -351,9 +336,14 @@ class DailyParams(TransportParams):
         api_key: Daily API authentication key.
         audio_in_user_tracks: Receive users' audio in separate tracks
         camera_out_enabled: Whether to enable the main camera output track.
+        camera_out_send_settings: Camera output track publishing settings.
         custom_audio_track_params: Per-destination configuration for custom audio tracks.
         custom_video_track_params: Per-destination configuration for custom video tracks.
         dialin_settings: Optional settings for dial-in functionality.
+        initial_receive_bitrate: Expected download bandwidth in bits per second. The
+            SFU starts its estimate of what it can send the bot from this value, so
+            incoming video reaches full quality sooner. ``None`` keeps Daily's default
+            of 1 Mbps.
         microphone_out_enabled: Whether to enable the main microphone track.
         transcription_enabled: Whether to enable speech transcription.
         transcription_settings: Configuration for transcription service.
@@ -363,12 +353,28 @@ class DailyParams(TransportParams):
     api_key: str = ""
     audio_in_user_tracks: bool = True
     camera_out_enabled: bool = True
-    custom_audio_track_params: Optional[Mapping[str, DailyCustomAudioTrackParams]] = None
-    custom_video_track_params: Optional[Mapping[str, DailyCustomVideoTrackParams]] = None
-    dialin_settings: Optional[DailyDialinSettings] = None
+    camera_out_send_settings: dict[str, Any] | None = None
+    custom_audio_track_params: Mapping[str, DailyCustomAudioTrackParams] | None = None
+    custom_video_track_params: Mapping[str, DailyCustomVideoTrackParams] | None = None
+    dialin_settings: DailyDialinSettings | None = None
+    initial_receive_bitrate: int | None = None
     microphone_out_enabled: bool = True
     transcription_enabled: bool = False
     transcription_settings: DailyTranscriptionSettings = DailyTranscriptionSettings()
+
+
+# A video track in one of these states sends no frames until it changes again.
+_STOPPED_VIDEO_STATES = ("off", "blocked")
+
+
+def _video_state(participant: Mapping[str, Any], video_source: str) -> str | None:
+    """The state of a participant's video track, e.g. ``"playable"`` or ``"off"``."""
+    media = participant.get("media", {})
+    if video_source in ("camera", "screenVideo"):
+        track = media.get(video_source)
+    else:
+        track = media.get("customVideo", {}).get(video_source)
+    return track.get("state") if track else None
 
 
 class DailyCallbacks(BaseModel):
@@ -394,6 +400,9 @@ class DailyCallbacks(BaseModel):
         on_dialout_stopped: Called when dial-out is stopped.
         on_dialout_error: Called when dial-out encounters an error.
         on_dialout_warning: Called when dial-out has a warning.
+        on_dtmf_event: Called when a DTMF tone happens.
+        on_network_connection_status_updated: Called when a network connection
+            needed for the call is interrupted or connects.
         on_participant_joined: Called when a participant joins.
         on_participant_left: Called when a participant leaves.
         on_participant_updated: Called when participant info is updated.
@@ -415,7 +424,7 @@ class DailyCallbacks(BaseModel):
     on_client_connected: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_client_disconnected: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_dialin_connected: Callable[[Any], Awaitable[None]]
-    on_dialin_ready: Callable[[str], Awaitable[None]]
+    on_dialin_ready: Callable[[Mapping[str, Any] | str], Awaitable[None]]
     on_dialin_stopped: Callable[[Any], Awaitable[None]]
     on_dialin_error: Callable[[Any], Awaitable[None]]
     on_dialin_warning: Callable[[Any], Awaitable[None]]
@@ -424,6 +433,8 @@ class DailyCallbacks(BaseModel):
     on_dialout_stopped: Callable[[Any], Awaitable[None]]
     on_dialout_error: Callable[[Any], Awaitable[None]]
     on_dialout_warning: Callable[[Any], Awaitable[None]]
+    on_dtmf_event: Callable[[Any], Awaitable[None]]
+    on_network_connection_status_updated: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_participant_joined: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_participant_left: Callable[[Mapping[str, Any], str], Awaitable[None]]
     on_participant_updated: Callable[[Mapping[str, Any]], Awaitable[None]]
@@ -491,6 +502,23 @@ class DailyVideoTrack:
 CallClientError = str
 
 
+class _CallState(Enum):
+    """Where the client is in a call.
+
+    ``INTERRUPTED`` is still in the call, which Daily reports as joined, while
+    daily-core reconnects the signalling connection that carries app messages.
+    ``LEFT`` covers ``leave()``, a call that ends without it (the bot is
+    ejected, or the room or meeting ends), and a client released by
+    ``cleanup()`` without ``leave()`` when the pipeline never starts. App
+    messages can't be delivered in either state.
+    """
+
+    NOT_JOINED = "not_joined"
+    JOINED = "joined"
+    INTERRUPTED = "interrupted"
+    LEFT = "left"
+
+
 class DailyTransportClient(EventHandler):
     """Core client for interacting with Daily's API.
 
@@ -507,7 +535,7 @@ class DailyTransportClient(EventHandler):
     def __init__(
         self,
         room_url: str,
-        token: Optional[str],
+        token: str | None,
         bot_name: str,
         params: DailyParams,
         callbacks: DailyCallbacks,
@@ -530,7 +558,7 @@ class DailyTransportClient(EventHandler):
             Daily.init()
 
         self._room_url: str = room_url
-        self._token: Optional[str] = token
+        self._token: str | None = token
         self._bot_name: str = bot_name
         self._params: DailyParams = params
         self._callbacks = callbacks
@@ -544,16 +572,10 @@ class DailyTransportClient(EventHandler):
         self._dial_out_session_id: str = ""
         self._dial_in_session_id: str = ""
 
-        self._joining = False
-        self._joined = False
+        self._call_state = _CallState.NOT_JOINED
         self._joined_event = asyncio.Event()
-        self._leave_counter = 0
 
-        self._task_manager: Optional[BaseTaskManager] = None
-
-        # We use the executor to cleanup the client. We just do it from one
-        # place, so only one thread is really needed.
-        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._task_manager: BaseTaskManager | None = None
 
         self._client: CallClient = CallClient(event_handler=self)
 
@@ -575,15 +597,20 @@ class DailyTransportClient(EventHandler):
         self._in_sample_rate = 0
         self._out_sample_rate = 0
 
-        self._speaker: Optional[VirtualSpeakerDevice] = None
-        self._camera_track: Optional[DailyVideoTrack] = None
-        self._microphone_track: Optional[DailyAudioTrack] = None
-        self._custom_audio_tracks: Dict[str, DailyAudioTrack] = {}
-        self._custom_video_tracks: Dict[str, DailyVideoTrack] = {}
+        self._speaker: VirtualSpeakerDevice | None = None
+        self._camera_track: DailyVideoTrack | None = None
+        self._microphone_track: DailyAudioTrack | None = None
+        self._custom_audio_tracks: dict[str, DailyAudioTrack] = {}
+        # Custom video tracks will also include `screenVideo`.
+        self._custom_video_tracks: dict[str, DailyVideoTrack] = {}
 
     def _speaker_name(self):
         """Generate a unique virtual speaker name for this client instance."""
         return f"speaker-{self}"
+
+    def _in_call(self) -> bool:
+        """Whether the client is in a call, even if signalling is reconnecting."""
+        return self._call_state in (_CallState.JOINED, _CallState.INTERRUPTED)
 
     @property
     def room_url(self) -> str:
@@ -623,17 +650,24 @@ class DailyTransportClient(EventHandler):
 
     async def send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
-    ) -> Optional[CallClientError]:
+    ) -> CallClientError | None:
         """Send an application message to participants.
 
         Args:
             frame: The message frame to send.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
-        if not self._joined:
+        if self._call_state == _CallState.NOT_JOINED:
             self._join_message_queue.append(frame)
+            return None
+
+        # The call ended or signalling is reconnecting, either of which is
+        # reported when it happens. Reporting every dropped message would let a
+        # processor that relays errors as app messages (e.g. RTVIProcessor) feed
+        # on its own failures.
+        if self._call_state != _CallState.JOINED:
             return None
 
         participant_id = None
@@ -648,7 +682,7 @@ class DailyTransportClient(EventHandler):
         )
         return await future
 
-    async def read_next_audio_frame(self) -> Optional[InputAudioRawFrame]:
+    async def read_next_audio_frame(self) -> InputAudioRawFrame | None:
         """Reads the next 20ms audio frame from the virtual speaker."""
         if not self._speaker:
             return None
@@ -672,35 +706,36 @@ class DailyTransportClient(EventHandler):
             await asyncio.sleep(0.01)
             return None
 
-    async def register_audio_destination(self, destination: str):
-        """Register a custom audio destination for multi-track output.
+    async def register_audio_destination(self, destination: str, auto_silence: bool = True):
+        """Register an audio destination for multi-track output.
+
+        Built-in destination ("microphone") is configured at join time so it's
+        skipped here.
 
         Args:
             destination: The destination identifier to register.
+            auto_silence: If True, the audio source inserts silence when no audio is available.
+                If False, the source waits for audio data. Defaults to True.
         """
-        params = (self._params.custom_audio_track_params or {}).get(destination)
-        self._custom_audio_tracks[destination] = await self.add_custom_audio_track(
-            destination, params=params
-        )
-        publishing: Dict[str, Any] = {"customAudio": {destination: True}}
-        if params and params.send_settings:
-            publishing["customAudio"][destination] = {"sendSettings": params.send_settings}
-        self._client.update_publishing(publishing)
+        if destination == "screenAudio":
+            await self._register_screen_audio_destination(auto_silence=auto_silence)
+        else:
+            await self._register_custom_audio_destination(destination, auto_silence=auto_silence)
 
     async def register_video_destination(self, destination: str):
-        """Register a custom video destination for multi-track output.
+        """Register a video destination for multi-track output.
+
+        Built-in destination ("camera") is configured at join time so it's
+        skipped here.
 
         Args:
             destination: The destination identifier to register.
+
         """
-        params = (self._params.custom_video_track_params or {}).get(destination)
-        self._custom_video_tracks[destination] = await self.add_custom_video_track(
-            destination, params=params
-        )
-        publishing: Dict[str, Any] = {"customVideo": {destination: True}}
-        if params and params.send_settings:
-            publishing["customVideo"][destination] = {"sendSettings": params.send_settings}
-        self._client.update_publishing(publishing)
+        if destination == "screenVideo":
+            await self._register_screen_video_destination()
+        else:
+            await self._register_custom_video_destination(destination)
 
     async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the appropriate audio track.
@@ -714,7 +749,7 @@ class DailyTransportClient(EventHandler):
         future = self._get_event_loop().create_future()
 
         destination = frame.transport_destination
-        audio_source: Optional[CustomAudioSource] = None
+        audio_source: CustomAudioSource | None = None
         if not destination and self._microphone_track:
             audio_source = self._microphone_track.source
         elif destination and destination in self._custom_audio_tracks:
@@ -740,8 +775,8 @@ class DailyTransportClient(EventHandler):
             True if the video frame was written successfully, False otherwise.
         """
         destination = frame.transport_destination
-        video_source: Optional[CustomVideoSource] = None
-        if not destination and self._camera_track:
+        video_source: CustomVideoSource | None = None
+        if (not destination or destination == "camera") and self._camera_track:
             video_source = self._camera_track.source
         elif destination and destination in self._custom_video_tracks:
             track = self._custom_video_tracks[destination]
@@ -754,46 +789,23 @@ class DailyTransportClient(EventHandler):
             logger.warning(f"{self} unable to write video frames to destination [{destination}]")
             return False
 
+    @acquires("client")
     async def setup(self, setup: FrameProcessorSetup):
         """Setup the client with task manager and event queues.
 
         Args:
             setup: The frame processor setup configuration.
         """
-        if self._task_manager:
-            return
-
         self._task_manager = setup.task_manager
+
+        self._in_sample_rate = self._params.audio_in_sample_rate or setup.audio_in_sample_rate
+        self._out_sample_rate = self._params.audio_out_sample_rate or setup.audio_out_sample_rate
 
         self._event_queue = asyncio.Queue()
         self._event_task = self._task_manager.create_task(
             self._callback_task_handler(self._event_queue),
             f"{self}::event_callback_task",
         )
-
-    async def cleanup(self):
-        """Cleanup client resources and cancel tasks."""
-        if self._event_task and self._task_manager:
-            await self._task_manager.cancel_task(self._event_task)
-            self._event_task = None
-        if self._audio_task and self._task_manager:
-            await self._task_manager.cancel_task(self._audio_task)
-            self._audio_task = None
-        if self._video_task and self._task_manager:
-            await self._task_manager.cancel_task(self._video_task)
-            self._video_task = None
-        # Make sure we don't block the event loop in case `client.release()`
-        # takes extra time.
-        await self._get_event_loop().run_in_executor(self._executor, self._cleanup)
-
-    async def start(self, frame: StartFrame):
-        """Start the client and initialize audio/video components.
-
-        Args:
-            frame: The start frame containing initialization parameters.
-        """
-        self._in_sample_rate = self._params.audio_in_sample_rate or frame.audio_in_sample_rate
-        self._out_sample_rate = self._params.audio_out_sample_rate or frame.audio_out_sample_rate
 
         if self._params.audio_in_enabled:
             if self._params.audio_in_user_tracks and not self._audio_task and self._task_manager:
@@ -817,7 +829,11 @@ class DailyTransportClient(EventHandler):
                 self._callback_task_handler(self._video_queue),
                 f"{self}::video_callback_task",
             )
-        if self._params.video_out_enabled and not self._camera_track:
+        if (
+            self._params.video_out_enabled
+            and self._params.camera_out_enabled
+            and not self._camera_track
+        ):
             video_source = CustomVideoSource(
                 self._params.video_out_width,
                 self._params.video_out_height,
@@ -826,21 +842,45 @@ class DailyTransportClient(EventHandler):
             video_track = CustomVideoTrack(video_source)
             self._camera_track = DailyVideoTrack(source=video_source, track=video_track)
 
-        if self._params.audio_out_enabled and not self._microphone_track:
-            audio_source = CustomAudioSource(self._out_sample_rate, self._params.audio_out_channels)
+        if (
+            self._params.audio_out_enabled
+            and self._params.microphone_out_enabled
+            and not self._microphone_track
+        ):
+            logger.debug(
+                f"Creating custom audio source, auto silence {self._params.audio_out_auto_silence}"
+            )
+            audio_source = CustomAudioSource(
+                self._out_sample_rate,
+                self._params.audio_out_channels,
+                self._params.audio_out_auto_silence,
+            )
             audio_track = CustomAudioTrack(audio_source)
             self._microphone_track = DailyAudioTrack(source=audio_source, track=audio_track)
 
+    @releases("client")
+    async def cleanup(self):
+        """Cleanup client resources and cancel tasks."""
+        if self._event_task and self._task_manager:
+            await self._task_manager.cancel_task(self._event_task)
+            self._event_task = None
+        if self._audio_task and self._task_manager:
+            await self._task_manager.cancel_task(self._audio_task)
+            self._audio_task = None
+        if self._video_task and self._task_manager:
+            await self._task_manager.cancel_task(self._video_task)
+            self._video_task = None
+        # Stop sends on the event loop before releasing the client in a thread.
+        self._call_state = _CallState.LEFT
+        self._join_message_queue.clear()
+        # Make sure we don't block the event loop in case `client.release()`
+        # takes extra time.
+        await asyncio.to_thread(self._cleanup)
+
+    @acquires("room")
     async def join(self):
         """Join the Daily room with configured settings."""
-        # Transport already joined or joining, ignore.
-        if self._joined or self._joining:
-            # Increment leave counter if we already joined.
-            self._leave_counter += 1
-            return
-
         logger.info(f"Joining {self._room_url}")
-        self._joining = True
 
         # For performance reasons, never subscribe to video streams (unless a
         # video renderer is registered).
@@ -852,107 +892,109 @@ class DailyTransportClient(EventHandler):
 
         (data, error) = await self._join()
 
-        if not error:
-            self._joined = True
-            self._joining = False
-            # Increment leave counter if we successfully joined.
-            self._leave_counter += 1
-
-            participant_id = data.get("participants", {}).get("local", {}).get("id")
-            meeting_id = data.get("meetingSession", {}).get("id")
-            logger.info(
-                f"Joined {self._room_url}. Participant ID: {participant_id}, Meeting ID: {meeting_id}"
-            )
-
-            await self._callbacks.on_joined(data)
-
-            self._joined_event.set()
-
-            await self._flush_join_messages()
-        else:
+        if error:
             error_msg = f"Error joining {self._room_url}: {error}"
             logger.error(error_msg)
             await self._callbacks.on_error(error_msg)
-            self._joining = False
-
-    async def _join(self):
-        """Execute the actual room join operation."""
-        if not self._client:
             return
+
+        self._call_state = _CallState.JOINED
+
+        participant_id = data.get("participants", {}).get("local", {}).get("id")
+        meeting_id = data.get("meetingSession", {}).get("id")
+        logger.info(
+            f"Joined {self._room_url}. Participant ID: {participant_id}, Meeting ID: {meeting_id}"
+        )
+
+        await self._callbacks.on_joined(data)
+
+        self._joined_event.set()
+
+        await self._flush_join_messages()
+
+    async def _join(self) -> tuple[Any, Any]:
+        """Execute the actual room join operation.
+
+        Returns:
+            The ``(data, error)`` pair from the join completion; ``data`` is
+            the join payload on success, ``error`` an error message otherwise.
+        """
+        if not self._client:
+            return (None, "Daily client not initialized")
 
         future = self._get_event_loop().create_future()
 
         camera_enabled = self._params.video_out_enabled and self._params.camera_out_enabled
         microphone_enabled = self._params.audio_out_enabled and self._params.microphone_out_enabled
 
-        self._client.join(
-            self._room_url,
-            self._token,
-            completion=completion_callback(future),
-            client_settings={
-                "inputs": {
-                    "camera": {
-                        "isEnabled": camera_enabled,
-                        "settings": {
-                            "customTrack": {
-                                "id": self._camera_track.track.id
-                                if self._camera_track
-                                else "no-camera-track"
-                            }
-                        },
-                    },
-                    "microphone": {
-                        "isEnabled": microphone_enabled,
-                        "settings": {
-                            "customTrack": {
-                                "id": self._microphone_track.track.id
-                                if self._microphone_track
-                                else "no-microphone-track"
-                            }
-                        },
-                    },
-                },
-                "publishing": {
-                    "camera": {
-                        "sendSettings": {
-                            "maxQuality": "low",
-                            **(
-                                {"preferredCodec": self._params.video_out_codec}
-                                if self._params.video_out_codec
-                                else {}
-                            ),
-                            "encodings": {
-                                "low": {
-                                    "maxBitrate": self._params.video_out_bitrate,
-                                    "maxFramerate": self._params.video_out_framerate,
-                                }
-                            },
+        client_settings: dict[str, Any] = {
+            # Attributes the session to Pipecat in Daily's call logs.
+            "aboutClient": {"library": "pipecat-ai", "library_version": pipecat_version()},
+            "inputs": {
+                "camera": {
+                    "isEnabled": camera_enabled,
+                    "settings": {
+                        "customTrack": {
+                            "id": self._camera_track.track.id
+                            if self._camera_track
+                            else "no-camera-track"
                         }
                     },
-                    "microphone": {
-                        "sendSettings": {
-                            "channelConfig": "stereo"
-                            if self._params.audio_out_channels == 2
-                            else "mono",
-                            "bitrate": self._params.audio_out_bitrate,
+                },
+                "microphone": {
+                    "isEnabled": microphone_enabled,
+                    "settings": {
+                        "customTrack": {
+                            "id": self._microphone_track.track.id
+                            if self._microphone_track
+                            else "no-microphone-track"
                         }
                     },
                 },
             },
+            "publishing": {
+                "camera": {
+                    "isPublishing": camera_enabled,
+                    "sendSettings": self._params.camera_out_send_settings
+                    if self._params.camera_out_send_settings
+                    else {},
+                },
+                "microphone": {
+                    "isPublishing": microphone_enabled,
+                    "sendSettings": {
+                        "channelConfig": "stereo"
+                        if self._params.audio_out_channels == 2
+                        else "mono",
+                        "bitrate": self._params.audio_out_bitrate,
+                    },
+                },
+            },
+        }
+        if self._params.initial_receive_bitrate is not None:
+            client_settings["connection"] = {
+                "initialReceiveBitrate": self._params.initial_receive_bitrate
+            }
+
+        self._client.join(
+            self._room_url,
+            self._token,
+            completion=completion_callback(future),
+            client_settings=client_settings,
         )
 
         return await future
 
+    @releases("room")
     async def leave(self):
         """Leave the Daily room and cleanup resources."""
-        # Decrement leave counter when leaving.
-        self._leave_counter -= 1
-
         # Transport not joined, ignore.
-        if not self._joined or self._leave_counter > 0:
+        if self._call_state == _CallState.NOT_JOINED:
             return
 
-        self._joined = False
+        # A call that ended without leave() has nothing left to leave.
+        call_ended = self._call_state == _CallState.LEFT
+
+        self._call_state = _CallState.LEFT
         self._joined_event.clear()
 
         logger.info(f"Leaving {self._room_url}")
@@ -966,7 +1008,7 @@ class DailyTransportClient(EventHandler):
         for track_name, _ in self._custom_video_tracks.items():
             await self.remove_custom_video_track(track_name)
 
-        error = await self._leave()
+        error = None if call_ended else await self._leave()
         if not error:
             logger.info(f"Left {self._room_url}")
             await self._callbacks.on_left()
@@ -988,7 +1030,10 @@ class DailyTransportClient(EventHandler):
         """Cleanup the Daily client instance."""
         if self._client:
             self._client.release()
-            self._client = None
+            # The client is not usable after release(); the None breaks the
+            # declared CallClient type on purpose so a double cleanup is a
+            # no-op.
+            self._client = None  # pyright: ignore[reportAttributeAccessIssue]
 
     def participants(self) -> Mapping[str, Any]:
         """Get current participants in the room.
@@ -1006,61 +1051,61 @@ class DailyTransportClient(EventHandler):
         """
         return self._client.participant_counts()
 
-    async def start_dialout(self, settings) -> Tuple[str, Optional[CallClientError]]:
+    async def start_dialout(self, settings) -> tuple[str, CallClientError | None]:
         """Start a dial-out call to a phone number.
 
         Args:
             settings: Dial-out configuration settings.
 
         Returns:
-            session_id: Dail-out session ID.
-            error: An error description or None.
+            A ``(session_id, error)`` pair; ``error`` is None on success.
         """
         future = self._get_event_loop().create_future()
         self._client.start_dialout(settings, completion=completion_callback(future))
         return await future
 
-    async def stop_dialout(self, participant_id) -> Optional[CallClientError]:
+    async def stop_dialout(self, participant_id) -> CallClientError | None:
         """Stop a dial-out call for a specific participant.
 
         Args:
             participant_id: ID of the participant to stop dial-out for.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         future = self._get_event_loop().create_future()
         self._client.stop_dialout(participant_id, completion=completion_callback(future))
         return await future
 
-    async def send_dtmf(self, settings) -> Optional[CallClientError]:
+    async def send_dtmf(self, settings) -> CallClientError | None:
         """Send DTMF tones during a call.
 
         Args:
             settings: DTMF settings including tones and target session.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
-        session_id = settings.get("sessionId") or self._dial_out_session_id
+        session_id = (
+            settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
+        )
         if not session_id:
             return "Can't send DTMF if 'sessionId' is not set"
 
-        # Update 'sessionId' field.
-        settings["sessionId"] = session_id
+        settings = {**settings, "sessionId": session_id}
 
         future = self._get_event_loop().create_future()
         self._client.send_dtmf(settings, completion=completion_callback(future))
         return await future
 
-    async def sip_call_transfer(self, settings) -> Optional[CallClientError]:
+    async def sip_call_transfer(self, settings) -> CallClientError | None:
         """Transfer a SIP call to another destination.
 
         Args:
             settings: SIP call transfer settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         session_id = (
             settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
@@ -1068,29 +1113,36 @@ class DailyTransportClient(EventHandler):
         if not session_id:
             return "Can't transfer SIP call if 'sessionId' is not set"
 
-        # Update 'sessionId' field.
-        settings["sessionId"] = session_id
+        settings = {**settings, "sessionId": session_id}
 
         future = self._get_event_loop().create_future()
         self._client.sip_call_transfer(settings, completion=completion_callback(future))
         return await future
 
-    async def sip_refer(self, settings) -> Optional[CallClientError]:
+    async def sip_refer(self, settings) -> CallClientError | None:
         """Send a SIP REFER request.
 
         Args:
             settings: SIP REFER settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
+        session_id = (
+            settings.get("sessionId") or self._dial_out_session_id or self._dial_in_session_id
+        )
+        if not session_id:
+            return "Can't perform SIP REFER if 'sessionId' is not set"
+
+        settings = {**settings, "sessionId": session_id}
+
         future = self._get_event_loop().create_future()
         self._client.sip_refer(settings, completion=completion_callback(future))
         return await future
 
     async def start_recording(
         self, streaming_settings, stream_id, force_new
-    ) -> Tuple[str, Optional[CallClientError]]:
+    ) -> tuple[str, CallClientError | None]:
         """Start recording the call.
 
         Args:
@@ -1099,8 +1151,7 @@ class DailyTransportClient(EventHandler):
             force_new: Whether to force a new recording session.
 
         Returns:
-            stream_id: Unique identifier for the recording stream.
-            error: An error description or None.
+            A ``(stream_id, error)`` pair; ``error`` is None on success.
         """
         future = self._get_event_loop().create_future()
         self._client.start_recording(
@@ -1108,27 +1159,27 @@ class DailyTransportClient(EventHandler):
         )
         return await future
 
-    async def stop_recording(self, stream_id) -> Optional[CallClientError]:
+    async def stop_recording(self, stream_id) -> CallClientError | None:
         """Stop recording the call.
 
         Args:
             stream_id: Unique identifier for the recording stream to stop.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         future = self._get_event_loop().create_future()
         self._client.stop_recording(stream_id, completion=completion_callback(future))
         return await future
 
-    async def start_transcription(self, settings) -> Optional[CallClientError]:
+    async def start_transcription(self, settings) -> CallClientError | None:
         """Start transcription for the call.
 
         Args:
             settings: Transcription configuration settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         if not self._token:
             return "Transcription can't be started without a room token"
@@ -1137,11 +1188,11 @@ class DailyTransportClient(EventHandler):
         self._client.start_transcription(settings=settings, completion=completion_callback(future))
         return await future
 
-    async def stop_transcription(self) -> Optional[CallClientError]:
+    async def stop_transcription(self) -> CallClientError | None:
         """Stop transcription for the call.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         if not self._token:
             return "Transcription can't be stopped without a room token"
@@ -1151,8 +1202,8 @@ class DailyTransportClient(EventHandler):
         return await future
 
     async def send_prebuilt_chat_message(
-        self, message: str, user_name: Optional[str] = None
-    ) -> Optional[CallClientError]:
+        self, message: str, user_name: str | None = None
+    ) -> CallClientError | None:
         """Send a chat message to Daily's Prebuilt main room.
 
         Args:
@@ -1160,9 +1211,9 @@ class DailyTransportClient(EventHandler):
             user_name: Optional user name that will appear as sender of the message.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
-        if not self._joined:
+        if self._call_state != _CallState.JOINED:
             return "Can't send message if not joined"
 
         future = self._get_event_loop().create_future()
@@ -1181,7 +1232,7 @@ class DailyTransportClient(EventHandler):
             return
 
         self._transcription_ids.append(participant_id)
-        if self._joined and self._transcription_status:
+        if self._in_call() and self._transcription_status:
             await self.update_transcription(self._transcription_ids)
 
     async def capture_participant_audio(
@@ -1227,7 +1278,7 @@ class DailyTransportClient(EventHandler):
         self,
         participant_id: str,
         callback: Callable,
-        framerate: int = 30,
+        framerate: int | None = 30,
         video_source: str = "camera",
         color_format: str = "RGB",
     ):
@@ -1264,48 +1315,46 @@ class DailyTransportClient(EventHandler):
     async def add_custom_audio_track(
         self,
         track_name: str,
-        params: Optional[DailyCustomAudioTrackParams] = None,
+        params: DailyCustomAudioTrackParams | None = None,
+        auto_silence: bool = True,
     ) -> DailyAudioTrack:
         """Add a custom audio track for multi-stream output.
 
         Args:
             track_name: Name for the custom audio track.
             params: Optional per-track configuration for sample rate, channels, and sendSettings.
+            auto_silence: If True, the audio source inserts silence when no audio is available.
+                If False, the source waits for audio data. Defaults to True.
 
         Returns:
             The created DailyAudioTrack instance.
         """
         future = self._get_event_loop().create_future()
 
-        sample_rate = params.sample_rate if params and params.sample_rate else self._out_sample_rate
-        channels = params.channels if params else 1
-
-        audio_source = CustomAudioSource(sample_rate, channels)
-
-        audio_track = CustomAudioTrack(audio_source)
+        track = await self._create_audio_track(params, auto_silence)
 
         self._client.add_custom_audio_track(
             track_name=track_name,
-            audio_track=audio_track,
+            audio_track=track.track,
             ignore_audio_level=True,
             completion=completion_callback(future),
         )
 
         await future
 
-        track = DailyAudioTrack(source=audio_source, track=audio_track)
-
         return track
 
-    async def remove_custom_audio_track(self, track_name: str) -> Optional[CallClientError]:
+    async def remove_custom_audio_track(self, track_name: str) -> CallClientError | None:
         """Remove a custom audio track.
 
         Args:
             track_name: Name of the custom audio track to remove.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
+        if track_name == "screenAudio":
+            return
         future = self._get_event_loop().create_future()
         self._client.remove_custom_audio_track(
             track_name=track_name,
@@ -1316,7 +1365,7 @@ class DailyTransportClient(EventHandler):
     async def add_custom_video_track(
         self,
         track_name: str,
-        params: Optional[DailyCustomVideoTrackParams] = None,
+        params: DailyCustomVideoTrackParams | None = None,
     ) -> DailyVideoTrack:
         """Add a custom video track for multi-stream output.
 
@@ -1329,33 +1378,29 @@ class DailyTransportClient(EventHandler):
         """
         future = self._get_event_loop().create_future()
 
-        width = params.width if params else self._params.video_out_width
-        height = params.height if params else self._params.video_out_height
-        color_format = params.color_format if params else self._params.video_out_color_format
-
-        video_source = CustomVideoSource(width, height, color_format)
-
-        video_track = CustomVideoTrack(video_source)
+        video_track = await self._create_video_track(params)
 
         self._client.add_custom_video_track(
             track_name=track_name,
-            video_track=video_track,
+            video_track=video_track.track,
             completion=completion_callback(future),
         )
 
         await future
 
-        return DailyVideoTrack(source=video_source, track=video_track)
+        return video_track
 
-    async def remove_custom_video_track(self, track_name: str) -> Optional[CallClientError]:
+    async def remove_custom_video_track(self, track_name: str) -> CallClientError | None:
         """Remove a custom video track.
 
         Args:
             track_name: Name of the custom video track to remove.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
+        if track_name == "screenVideo":
+            return
         future = self._get_event_loop().create_future()
         self._client.remove_custom_video_track(
             track_name=track_name,
@@ -1365,7 +1410,7 @@ class DailyTransportClient(EventHandler):
 
     async def update_transcription(
         self, participants=None, instance_id=None
-    ) -> Optional[CallClientError]:
+    ) -> CallClientError | None:
         """Update transcription settings for specific participants.
 
         Args:
@@ -1373,7 +1418,7 @@ class DailyTransportClient(EventHandler):
             instance_id: Optional transcription instance ID.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         future = self._get_event_loop().create_future()
         self._client.update_transcription(
@@ -1383,7 +1428,7 @@ class DailyTransportClient(EventHandler):
 
     async def update_subscriptions(
         self, participant_settings=None, profile_settings=None
-    ) -> Optional[CallClientError]:
+    ) -> CallClientError | None:
         """Update media subscription settings.
 
         Args:
@@ -1391,7 +1436,7 @@ class DailyTransportClient(EventHandler):
             profile_settings: Global subscription profile settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         future = self._get_event_loop().create_future()
         self._client.update_subscriptions(
@@ -1403,14 +1448,14 @@ class DailyTransportClient(EventHandler):
 
     async def update_publishing(
         self, publishing_settings: Mapping[str, Any]
-    ) -> Optional[CallClientError]:
+    ) -> CallClientError | None:
         """Update media publishing settings.
 
         Args:
             publishing_settings: Publishing configuration settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         future = self._get_event_loop().create_future()
         self._client.update_publishing(
@@ -1421,20 +1466,115 @@ class DailyTransportClient(EventHandler):
 
     async def update_remote_participants(
         self, remote_participants: Mapping[str, Any]
-    ) -> Optional[CallClientError]:
+    ) -> CallClientError | None:
         """Update settings for remote participants.
 
         Args:
             remote_participants: Remote participant configuration settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         future = self._get_event_loop().create_future()
         self._client.update_remote_participants(
             remote_participants=remote_participants, completion=completion_callback(future)
         )
         return await future
+
+    async def _create_audio_track(
+        self,
+        params: DailyCustomAudioTrackParams | None = None,
+        auto_silence: bool = True,
+    ) -> DailyAudioTrack:
+        """Create an audio track for the given parameters."""
+        sample_rate = params.sample_rate if params and params.sample_rate else self._out_sample_rate
+        channels = params.channels if params else 1
+
+        audio_source = CustomAudioSource(sample_rate, channels, auto_silence)
+        audio_track = CustomAudioTrack(audio_source)
+
+        return DailyAudioTrack(source=audio_source, track=audio_track)
+
+    async def _create_video_track(
+        self,
+        params: DailyCustomVideoTrackParams | None = None,
+    ) -> DailyVideoTrack:
+        """Create a video track for the given parameters."""
+        width = params.width if params else self._params.video_out_width
+        height = params.height if params else self._params.video_out_height
+        color_format = params.color_format if params else self._params.video_out_color_format
+
+        video_source = CustomVideoSource(width, height, color_format)
+
+        video_track = CustomVideoTrack(video_source)
+
+        return DailyVideoTrack(source=video_source, track=video_track)
+
+    async def _register_custom_audio_destination(self, destination: str, auto_silence: bool = True):
+        """Register a custom audio destination for multi-track output."""
+        params = (self._params.custom_audio_track_params or {}).get(destination)
+        self._custom_audio_tracks[destination] = await self.add_custom_audio_track(
+            destination, params=params, auto_silence=auto_silence
+        )
+        publishing: dict[str, Any] = {"customAudio": {destination: True}}
+        if params and params.send_settings:
+            publishing["customAudio"][destination] = {"sendSettings": params.send_settings}
+        self._client.update_publishing(publishing)
+
+    async def _register_screen_audio_destination(self, auto_silence: bool = True):
+        """Register screen audio destination track."""
+        params = (self._params.custom_audio_track_params or {}).get("screenAudio")
+
+        audio_track = await self._create_audio_track(params, auto_silence)
+        self._custom_audio_tracks["screenAudio"] = audio_track
+
+        # screenAudio input settings.
+        inputs: dict[str, Any] = {
+            "screenAudio": {
+                "isEnabled": True,
+                "settings": {"customTrack": {"id": audio_track.track.id}},
+            }
+        }
+        self._client.update_inputs(inputs)
+
+        # screenAudio publishing settings.
+        publishing: dict[str, Any] = {"screenAudio": True}
+        if params and params.send_settings:
+            publishing["screenAudio"] = {"sendSettings": params.send_settings}
+        self._client.update_publishing(publishing)
+
+    async def _register_screen_video_destination(self):
+        """Register screen video destination track."""
+        params = (self._params.custom_video_track_params or {}).get("screenVideo")
+
+        video_track = await self._create_video_track(params)
+        self._custom_video_tracks["screenVideo"] = video_track
+
+        # screenVideo inpupts settings.
+        inputs: dict[str, Any] = {
+            "screenVideo": {
+                "isEnabled": True,
+                "settings": {"customTrack": {"id": video_track.track.id}},
+            }
+        }
+        self._client.update_inputs(inputs)
+
+        # screenVideo publishing settings.
+        publishing: dict[str, Any] = {"screenVideo": True}
+        if params and params.send_settings:
+            publishing["screenVideo"] = {"sendSettings": params.send_settings}
+        self._client.update_publishing(publishing)
+
+    async def _register_custom_video_destination(self, destination: str):
+        """Register a custom video destination for multi-track output."""
+        params = (self._params.custom_video_track_params or {}).get(destination)
+        self._custom_video_tracks[destination] = await self.add_custom_video_track(
+            destination, params=params
+        )
+        publishing: dict[str, Any] = {"customVideo": {destination: True}}
+        if params and params.send_settings:
+            publishing["customVideo"][destination] = {"sendSettings": params.send_settings}
+        self._client.update_publishing(publishing)
 
     #
     #
@@ -1464,7 +1604,7 @@ class DailyTransportClient(EventHandler):
         Args:
             state: The new call state.
         """
-        self._call_event_callback(self._callbacks.on_call_state_updated, state)
+        self._call_event_callback(self._handle_call_state_updated, state)
 
     def on_dialin_connected(self, data: Any):
         """Handle dial-in connected events.
@@ -1475,13 +1615,15 @@ class DailyTransportClient(EventHandler):
         self._dial_in_session_id = data["sessionId"] if "sessionId" in data else ""
         self._call_event_callback(self._callbacks.on_dialin_connected, data)
 
-    def on_dialin_ready(self, sip_endpoint: str):
+    def on_dialin_ready(self, data: Mapping[str, Any] | str):
         """Handle dial-in ready events.
 
         Args:
-            sip_endpoint: The SIP endpoint for dial-in.
+            data: The dial-in ready data. Newer `daily-python` versions send a
+                mapping with a `sipEndpoint` key, older ones send the SIP
+                endpoint string.
         """
-        self._call_event_callback(self._callbacks.on_dialin_ready, sip_endpoint)
+        self._call_event_callback(self._callbacks.on_dialin_ready, data)
 
     def on_dialin_stopped(self, data: Any):
         """Handle dial-in stopped events.
@@ -1560,6 +1702,23 @@ class DailyTransportClient(EventHandler):
         """
         self._call_event_callback(self._callbacks.on_dialout_warning, data)
 
+    def on_dtmf_event(self, data: Any):
+        """Handle incoming DTMF events.
+
+        Args:
+            data: DTMF data.
+        """
+        self._call_event_callback(self._callbacks.on_dtmf_event, data)
+
+    def on_network_connection_status_updated(self, status: Mapping[str, Any]):
+        """Handle network connection status events.
+
+        Args:
+            status: The connection ("signalling", "sendTransport" or
+                "recvTransport") and its event ("connected" or "interrupted").
+        """
+        self._call_event_callback(self._handle_network_connection_status_updated, status)
+
     def on_participant_joined(self, participant):
         """Handle participant joined events.
 
@@ -1593,6 +1752,12 @@ class DailyTransportClient(EventHandler):
         """
         logger.debug(f"Transcription started: {status}")
         self._transcription_status = status
+
+        # Daily reports this for every transcription in the room, not just ours,
+        # and an empty allow-list tells it to transcribe nobody.
+        if not self._params.transcription_enabled:
+            return
+
         self._call_event_callback(self.update_transcription, self._transcription_ids)
 
     def on_transcription_stopped(self, stopped_by, stopped_by_error):
@@ -1699,14 +1864,48 @@ class DailyTransportClient(EventHandler):
             # Wait to process any callback until we are joined.
             await self._joined_event.wait()
             (callback, *args) = await queue.get()
-            await callback(*args)
-            queue.task_done()
+            # A failing callback must not end this task, or every later
+            # callback on this queue would be dropped.
+            try:
+                await callback(*args)
+            except Exception:
+                logger.exception(f"{self} uncaught exception in callback {callback.__name__}")
+            finally:
+                queue.task_done()
 
     async def _flush_join_messages(self):
         """Send any messages that were queued before join completed."""
         for frame in self._join_message_queue:
             await self.send_message(frame)
         self._join_message_queue.clear()
+
+    async def _handle_call_state_updated(self, state: str):
+        """Track whether app messages can still be sent, then report the state."""
+        # leave() moves to LEFT before leaving, so reaching "left" while still
+        # in the call means the call ended underneath us.
+        if state == "left" and self._in_call():
+            self._call_state = _CallState.LEFT
+            await self._callbacks.on_error(
+                f"Disconnected from {self._room_url}; app messages will not be sent"
+            )
+        await self._callbacks.on_call_state_updated(state)
+
+    async def _handle_network_connection_status_updated(self, status: Mapping[str, Any]):
+        """Track whether signalling can carry app messages, then report the status."""
+        # An interruption is a warning, not an error: daily-core reconnects on
+        # its own, and the event lets the application react if it wants to.
+        if status.get("connection") == "signalling":
+            event = status.get("event")
+            if event == "interrupted" and self._call_state == _CallState.JOINED:
+                self._call_state = _CallState.INTERRUPTED
+                logger.warning(
+                    f"Signalling to {self._room_url} interrupted; "
+                    "app messages will not be sent until it reconnects"
+                )
+            elif event == "connected" and self._call_state == _CallState.INTERRUPTED:
+                self._call_state = _CallState.JOINED
+                logger.info(f"Signalling to {self._room_url} reconnected")
+        await self._callbacks.on_network_connection_status_updated(status)
 
     def _get_event_loop(self) -> asyncio.AbstractEventLoop:
         """Get the event loop from the task manager."""
@@ -1747,10 +1946,7 @@ class DailyInputTransport(BaseInputTransport):
         self._client = client
         self._params = params
 
-        self._video_renderers = {}
-
-        # Whether we have seen a StartFrame already.
-        self._initialized = False
+        self._video_samplers = _VideoInSamplers()
 
         # Whether we have started audio streaming.
         self._streaming_started = False
@@ -1760,25 +1956,81 @@ class DailyInputTransport(BaseInputTransport):
         self._capture_participant_audio = []
 
         # Audio task when using a virtual speaker (i.e. no user tracks).
-        self._audio_in_task: Optional[asyncio.Task] = None
+        self._audio_in_task: asyncio.Task | None = None
 
-        self._vad_analyzer: Optional[VADAnalyzer] = params.vad_analyzer
+    def _supports_video_in_source(self, video_source: str) -> bool:
+        """Whether this transport captures a video source listed in ``video_in_sources``.
 
-    @property
-    def vad_analyzer(self) -> Optional[VADAnalyzer]:
-        """Get the Voice Activity Detection analyzer.
+        Args:
+            video_source: The video source.
 
         Returns:
-            The VAD analyzer instance if configured.
+            Always ``True``: Daily captures the camera, the screen share and
+            custom tracks.
         """
-        return self._vad_analyzer
+        return True
 
-    async def start_audio_in_streaming(self):
+    async def setup(self, setup: FrameProcessorSetup):
+        """Setup the input transport with shared client setup.
+
+        Args:
+            setup: The frame processor setup configuration.
+        """
+        await super().setup(setup)
+
+        await self._client.setup(setup)
+
+        # Join the room.
+        await self._client.join()
+
+    async def cleanup(self):
+        """Release input transport resources at teardown."""
+        await super().cleanup()
+        await self._stop_audio_in_task()
+        await self._client.cleanup()
+        await self._transport.cleanup()
+
+    async def start(self, frame: StartFrame):
+        """Start the input transport and join the Daily room.
+
+        Args:
+            frame: The start frame containing initialization parameters.
+        """
+        # Parent start.
+        await super().start(frame)
+
+        # Indicate the transport that we are connected.
+        await self.set_transport_ready(frame)
+
+        if self._params.audio_in_stream_on_start:
+            await self._start_audio_in_streaming()
+
+    async def stop(self, frame: EndFrame):
+        """Stop the input transport and leave the Daily room.
+
+        Args:
+            frame: The end frame signaling transport shutdown.
+        """
+        # Parent stop.
+        await super().stop(frame)
+        await self._teardown()
+
+    async def cancel(self, frame: CancelFrame):
+        """Cancel the input transport and leave the Daily room.
+
+        Args:
+            frame: The cancel frame signaling immediate cancellation.
+        """
+        # Parent cancel.
+        await super().cancel(frame)
+        await self._teardown()
+
+    async def _start_audio_in_streaming(self):
         """Start receiving audio from participants."""
         if not self._params.audio_in_enabled:
             return
 
-        logger.debug(f"Start receiving audio")
+        logger.debug("Start receiving audio")
 
         if self._params.audio_in_enabled:
             if self._params.audio_in_user_tracks:
@@ -1794,73 +2046,20 @@ class DailyInputTransport(BaseInputTransport):
 
         self._streaming_started = True
 
-    async def setup(self, setup: FrameProcessorSetup):
-        """Setup the input transport with shared client setup.
+    async def _teardown(self):
+        """Leave the room and stop the audio-in task.
 
-        Args:
-            setup: The frame processor setup configuration.
+        Shared by stop() and cancel(). The room leave is balanced against join()
+        via the client's leave counter, so it stays out of cleanup(); the
+        audio-in task cancel is also reached from cleanup().
         """
-        await super().setup(setup)
-        await self._client.setup(setup)
-
-    async def cleanup(self):
-        """Cleanup input transport and shared resources."""
-        await super().cleanup()
-        await self._client.cleanup()
-        await self._transport.cleanup()
-
-    async def start(self, frame: StartFrame):
-        """Start the input transport and join the Daily room.
-
-        Args:
-            frame: The start frame containing initialization parameters.
-        """
-        # Parent start.
-        await super().start(frame)
-
-        if self._initialized:
-            return
-
-        self._initialized = True
-
-        # Setup client.
-        await self._client.start(frame)
-
-        # Join the room.
-        await self._client.join()
-
-        # Indicate the transport that we are connected.
-        await self.set_transport_ready(frame)
-
-        if self._params.audio_in_stream_on_start:
-            await self.start_audio_in_streaming()
-
-    async def stop(self, frame: EndFrame):
-        """Stop the input transport and leave the Daily room.
-
-        Args:
-            frame: The end frame signaling transport shutdown.
-        """
-        # Parent stop.
-        await super().stop(frame)
         # Leave the room.
         await self._client.leave()
         # Stop audio thread.
-        if self._audio_in_task:
-            await self.cancel_task(self._audio_in_task)
-            self._audio_in_task = None
+        await self._stop_audio_in_task()
 
-    async def cancel(self, frame: CancelFrame):
-        """Cancel the input transport and leave the Daily room.
-
-        Args:
-            frame: The cancel frame signaling immediate cancellation.
-        """
-        # Parent stop.
-        await super().cancel(frame)
-        # Leave the room.
-        await self._client.leave()
-        # Stop audio thread.
+    async def _stop_audio_in_task(self):
+        """Cancel the audio-in task if running. Idempotent."""
         if self._audio_in_task:
             await self.cancel_task(self._audio_in_task)
             self._audio_in_task = None
@@ -1892,6 +2091,12 @@ class DailyInputTransport(BaseInputTransport):
             frame: The transcription frame to push.
         """
         await self.push_frame(frame)
+
+    async def push_stt_metadata_frame(self):
+        """Broadcast STT metadata for Daily's built-in transcription (Deepgram)."""
+        await self.broadcast_frame(
+            STTMetadataFrame, service_name=self.name, ttfs_p99_latency=DEEPGRAM_TTFS_P99
+        )
 
     async def push_app_message(self, message: Any, sender: str):
         """Push an application message as an urgent transport frame.
@@ -1954,26 +2159,26 @@ class DailyInputTransport(BaseInputTransport):
     async def capture_participant_video(
         self,
         participant_id: str,
-        framerate: int = 30,
+        framerate: int | None = 30,
         video_source: str = "camera",
         color_format: str = "RGB",
+        *,
+        on_request_only: bool = False,
     ):
         """Capture video from a specific participant.
 
         Args:
             participant_id: ID of the participant to capture video from.
-            framerate: Desired framerate for video capture.
+            framerate: Frames per second to pass on, or ``None`` for every frame. It
+                doesn't apply with ``on_request_only``.
             video_source: Video source to capture from.
             color_format: Color format for video frames.
+            on_request_only: Pass on only the frames that answer image requests.
         """
-        if participant_id not in self._video_renderers:
-            self._video_renderers[participant_id] = {}
-
-        self._video_renderers[participant_id][video_source] = {
-            "framerate": framerate,
-            "timestamp": 0,
-            "render_next_frame": [],
-        }
+        framerate = _capture_framerate(
+            framerate, on_request_only, "DailyTransport.capture_participant_video"
+        )
+        self._video_samplers.capture(participant_id, video_source, framerate)
 
         await self._client.capture_participant_video(
             participant_id, self._on_participant_video_frame, framerate, video_source, color_format
@@ -1985,32 +2190,53 @@ class DailyInputTransport(BaseInputTransport):
         Args:
             frame: The user image request frame.
         """
-        if frame.user_id in self._video_renderers:
-            video_source = frame.video_source if frame.video_source else "camera"
-            self._video_renderers[frame.user_id][video_source]["render_next_frame"].append(frame)
+        video_source = frame.video_source if frame.video_source else "camera"
+        participant = self._client.participants().get(frame.user_id)
+        if participant and _video_state(participant, video_source) in _STOPPED_VIDEO_STATES:
+            error = f"{frame.user_id} isn't sending {video_source} video."
+            await self._answer_image_requests([frame], error)
+            return
+
+        if not self._video_samplers.add_request(frame.user_id, video_source, frame):
+            error = f"No {video_source} video is being captured from {frame.user_id}."
+            await self._answer_image_requests([frame], error)
+
+    async def update_participant_video(self, participant: Mapping[str, Any]):
+        """Answer the image requests waiting on a participant's video that stopped.
+
+        The sources stay captured, so their frames are sampled again if they restart.
+
+        Args:
+            participant: The participant, as in a participant-updated event.
+        """
+        participant_id = participant["id"]
+        media = participant.get("media", {})
+        video_sources = ["camera", "screenVideo", *media.get("customVideo", {})]
+        for video_source in video_sources:
+            if _video_state(participant, video_source) in _STOPPED_VIDEO_STATES:
+                requests = self._video_samplers.take_requests(participant_id, video_source)
+                error = f"{participant_id} stopped sending {video_source} video."
+                await self._answer_image_requests(requests, error)
+
+    async def remove_participant_video(self, participant_id: str):
+        """Stop sampling video from a participant who left.
+
+        Args:
+            participant_id: ID of the participant who left.
+        """
+        requests = self._video_samplers.remove_participant(participant_id)
+        await self._answer_image_requests(requests, f"{participant_id} left.")
+
+    async def remove_all_video(self):
+        """Stop sampling video from every participant, e.g. after leaving the room."""
+        requests = self._video_samplers.clear()
+        await self._answer_image_requests(requests, "The bot left the room.")
 
     async def _on_participant_video_frame(
         self, participant_id: str, video_frame: VideoFrame, video_source: str
     ):
         """Handle received participant video frames."""
-        render_frame = False
-
-        curr_time = time.time()
-        prev_time = self._video_renderers[participant_id][video_source]["timestamp"]
-        framerate = self._video_renderers[participant_id][video_source]["framerate"]
-
-        # Some times we render frames because of a request.
-        request_frame = None
-
-        if framerate > 0:
-            next_time = prev_time + 1 / framerate
-            render_frame = (next_time - curr_time) < 0.1
-
-        if self._video_renderers[participant_id][video_source]["render_next_frame"]:
-            request_frame = self._video_renderers[participant_id][video_source][
-                "render_next_frame"
-            ].pop(0)
-            render_frame = True
+        render_frame, request_frame = self._video_samplers.sample(participant_id, video_source)
 
         if render_frame:
             frame = UserImageRawFrame(
@@ -2024,7 +2250,6 @@ class DailyInputTransport(BaseInputTransport):
             )
             frame.transport_source = video_source
             await self.push_video_frame(frame)
-            self._video_renderers[participant_id][video_source]["timestamp"] = curr_time
 
 
 class DailyOutputTransport(BaseOutputTransport):
@@ -2049,9 +2274,8 @@ class DailyOutputTransport(BaseOutputTransport):
 
         self._transport = transport
         self._client = client
-
-        # Whether we have seen a StartFrame already.
-        self._initialized = False
+        # Set once a failed send is reported, until a send succeeds.
+        self._send_message_failure_reported = False
 
     async def setup(self, setup: FrameProcessorSetup):
         """Setup the output transport with shared client setup.
@@ -2060,7 +2284,11 @@ class DailyOutputTransport(BaseOutputTransport):
             setup: The frame processor setup configuration.
         """
         await super().setup(setup)
+
         await self._client.setup(setup)
+
+        # Join the room.
+        await self._client.join()
 
     async def cleanup(self):
         """Cleanup output transport and shared resources."""
@@ -2077,17 +2305,6 @@ class DailyOutputTransport(BaseOutputTransport):
         # Parent start.
         await super().start(frame)
 
-        if self._initialized:
-            return
-
-        self._initialized = True
-
-        # Setup client.
-        await self._client.start(frame)
-
-        # Join the room.
-        await self._client.join()
-
         # Indicate the transport that we are connected.
         await self.set_transport_ready(frame)
 
@@ -2099,8 +2316,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         # Parent stop.
         await super().stop(frame)
-        # Leave the room.
-        await self._client.leave()
+        await self._teardown()
 
     async def cancel(self, frame: CancelFrame):
         """Cancel the output transport and leave the Daily room.
@@ -2108,12 +2324,20 @@ class DailyOutputTransport(BaseOutputTransport):
         Args:
             frame: The cancel frame signaling immediate cancellation.
         """
-        # Parent stop.
+        # Parent cancel.
         await super().cancel(frame)
-        # Leave the room.
+        await self._teardown()
+
+    async def _teardown(self):
+        """Leave the room.
+
+        Shared by stop() and cancel(). The room leave is balanced against join()
+        via the client's leave counter, so it stays out of cleanup(), which
+        releases the shared client through its own teardown.
+        """
         await self._client.leave()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message to participants.
@@ -2122,7 +2346,13 @@ class DailyOutputTransport(BaseOutputTransport):
             frame: The transport message frame to send.
         """
         error = await self._client.send_message(frame)
-        if error:
+        if not error:
+            self._send_message_failure_reported = False
+        # Sends can fail before the client learns signalling is down. Reporting
+        # each failure would let a processor that relays errors as app messages
+        # (e.g. RTVIProcessor) feed on its own failures.
+        elif not self._send_message_failure_reported:
+            self._send_message_failure_reported = True
             await self.push_error(f"Unable to send message: {error}")
 
     async def register_video_destination(self, destination: str):
@@ -2138,13 +2368,37 @@ class DailyOutputTransport(BaseOutputTransport):
 
         Args:
             destination: The destination identifier to register.
-
-        Returns:
-            True if the audio frame was written successfully, False otherwise.
         """
         await self._client.register_audio_destination(destination)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames, transport messages and DTMF to the Daily call.
+
+        SIP transfer, SIP refer and remote participant update frames are carried
+        out once the audio before them has been sent.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            await self._write_dtmf(frame)
+            written = True
+        else:
+            await self._write_transport_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the Daily call.
 
         Args:
@@ -2155,7 +2409,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_audio_frame(frame)
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the Daily call.
 
         Args:
@@ -2166,7 +2420,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_video_frame(frame)
 
-    async def write_transport_frame(self, frame: Frame):
+    async def _write_transport_frame(self, frame: Frame):
         """Handle queued SIP frames after preceding audio has been sent.
 
         Args:
@@ -2193,18 +2447,31 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return True
 
-    async def _write_dtmf_native(self, frame):
+    async def _write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Use Daily's native send_dtmf method for telephone events.
 
         Args:
-            frame: The DTMF frame to write.
+            frame: The DTMF frame to write. When it is a
+                :class:`DailyOutputDTMFFrame` or
+                :class:`DailyOutputDTMFUrgentFrame`, the ``session_id``,
+                ``digit_duration_ms`` and ``method`` fields are also
+                forwarded to the Daily call client.
         """
-        await self._client.send_dtmf(
-            {
-                "sessionId": frame.transport_destination,
-                "tones": frame.button.value,
-            }
-        )
+        if not frame.buttons:
+            return
+
+        settings: dict[str, Any] = {"tones": frame.to_string()}
+        if isinstance(frame, (DailyOutputDTMFFrame, DailyOutputDTMFUrgentFrame)):
+            if frame.session_id is not None:
+                settings["sessionId"] = frame.session_id
+            if frame.digit_duration_ms is not None:
+                settings["digitDurationMs"] = frame.digit_duration_ms
+            if frame.method is not None:
+                settings["method"] = frame.method
+
+        error = await self._client.send_dtmf(settings)
+        if error:
+            await self.push_error(f"Unable to send DTMF: {error}")
 
 
 class DailyTransport(BaseTransport):
@@ -2223,6 +2490,10 @@ class DailyTransport(BaseTransport):
     - on_before_leave: [sync] Called just before the bot leaves the room.
     - on_error: Called when a transport error occurs. Args: (error: str)
     - on_call_state_updated: Called when the call state changes. Args: (state: str)
+    - on_network_connection_status_updated: Called when a network connection
+      needed for the call is interrupted or connects. Args: (status: dict, with
+      "connection": "signalling" | "sendTransport" | "recvTransport" and
+      "event": "connected" | "interrupted")
     - on_first_participant_joined: Called when the first participant joins.
       Args: (participant: dict)
     - on_participant_joined: Called when any participant joins.
@@ -2241,6 +2512,10 @@ class DailyTransport(BaseTransport):
       Args: (message: Any, sender: str)
     - on_transcription_message: Called when a transcription message is received.
       Args: (message: dict)
+    - on_transcription_stopped: Called when transcription stops.
+      Args: (stopped_by: str, stopped_by_error: bool)
+    - on_transcription_error: Called when a transcription error occurs.
+      Args: (message: str)
     - on_recording_started: Called when recording starts. Args: (status: str)
     - on_recording_stopped: Called when recording stops. Args: (stream_id: str)
     - on_recording_error: Called when a recording error occurs.
@@ -2275,11 +2550,11 @@ class DailyTransport(BaseTransport):
     def __init__(
         self,
         room_url: str,
-        token: Optional[str],
+        token: str | None,
         bot_name: str,
-        params: Optional[DailyParams] = None,
-        input_name: Optional[str] = None,
-        output_name: Optional[str] = None,
+        params: DailyParams | None = None,
+        input_name: str | None = None,
+        output_name: str | None = None,
     ):
         """Initialize the Daily transport.
 
@@ -2313,6 +2588,8 @@ class DailyTransport(BaseTransport):
             on_dialout_stopped=self._on_dialout_stopped,
             on_dialout_error=self._on_dialout_error,
             on_dialout_warning=self._on_dialout_warning,
+            on_dtmf_event=self._on_dtmf_event,
+            on_network_connection_status_updated=self._on_network_connection_status_updated,
             on_participant_joined=self._on_participant_joined,
             on_participant_left=self._on_participant_left,
             on_participant_updated=self._on_participant_updated,
@@ -2328,8 +2605,8 @@ class DailyTransport(BaseTransport):
         self._client = DailyTransportClient(
             room_url, token, bot_name, self._params, callbacks, self.name
         )
-        self._input: Optional[DailyInputTransport] = None
-        self._output: Optional[DailyOutputTransport] = None
+        self._input: DailyInputTransport | None = None
+        self._output: DailyOutputTransport | None = None
 
         self._other_participant_has_joined = False
 
@@ -2354,11 +2631,15 @@ class DailyTransport(BaseTransport):
         self._register_event_handler("on_dialout_stopped")
         self._register_event_handler("on_dialout_error")
         self._register_event_handler("on_dialout_warning")
+        self._register_event_handler("on_dtmf_event")
+        self._register_event_handler("on_network_connection_status_updated")
         self._register_event_handler("on_first_participant_joined")
         self._register_event_handler("on_participant_joined")
         self._register_event_handler("on_participant_left")
         self._register_event_handler("on_participant_updated")
         self._register_event_handler("on_transcription_message")
+        self._register_event_handler("on_transcription_stopped")
+        self._register_event_handler("on_transcription_error")
         self._register_event_handler("on_recording_started")
         self._register_event_handler("on_recording_stopped")
         self._register_event_handler("on_recording_error")
@@ -2367,6 +2648,17 @@ class DailyTransport(BaseTransport):
     #
     # BaseTransport
     #
+
+    def get_client_id(self, client: Any) -> str:
+        """The id of a client, as passed to ``on_client_connected``.
+
+        Args:
+            client: The client, as passed to the transport's client events.
+
+        Returns:
+            The participant's id.
+        """
+        return client["id"]
 
     def input(self) -> DailyInputTransport:
         """Get the input transport for receiving media and events.
@@ -2460,15 +2752,34 @@ class DailyTransport(BaseTransport):
         """
         return self._client.participant_counts()
 
-    async def start_dialout(self, settings=None) -> Tuple[str, Optional[CallClientError]]:
+    async def send_dtmf(self, settings) -> CallClientError | None:
+        """Send DTMF tones during a call.
+
+        Sends at once, ahead of audio still queued in the pipeline. To send the
+        tones after queued audio has played, push a :class:`DailyOutputDTMFFrame`
+        instead.
+
+        Args:
+            settings: DTMF settings including tones and target session.
+
+        Returns:
+            An error description, or None on success.
+        """
+        logger.debug(f"Sending DTMF: settings={settings}")
+
+        error = await self._client.send_dtmf(settings)
+        if error:
+            logger.error(f"Unable to send DTMF: {error}")
+        return error
+
+    async def start_dialout(self, settings=None) -> tuple[str, CallClientError | None]:
         """Start a dial-out call to a phone number.
 
         Args:
             settings: Dial-out configuration settings.
 
         Returns:
-            session_id: Dail-out session ID.
-            error: An error description or None.
+            A ``(session_id, error)`` pair; ``error`` is None on success.
         """
         logger.debug(f"Starting dialout: settings={settings}")
 
@@ -2477,14 +2788,14 @@ class DailyTransport(BaseTransport):
             logger.error(f"Unable to start dialout: {error}")
         return session_id, error
 
-    async def stop_dialout(self, participant_id) -> Optional[CallClientError]:
+    async def stop_dialout(self, participant_id) -> CallClientError | None:
         """Stop a dial-out call for a specific participant.
 
         Args:
             participant_id: ID of the participant to stop dial-out for.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         logger.debug(f"Stopping dialout: participant_id={participant_id}")
 
@@ -2493,14 +2804,18 @@ class DailyTransport(BaseTransport):
             logger.error(f"Unable to stop dialout: {error}")
         return error
 
-    async def sip_call_transfer(self, settings) -> Optional[CallClientError]:
+    async def sip_call_transfer(self, settings) -> CallClientError | None:
         """Transfer a SIP call to another destination.
+
+        Transfers at once, ahead of audio still queued in the pipeline, so the
+        caller can miss the end of what the bot is saying. To transfer after
+        queued audio has played, push a :class:`DailySIPTransferFrame` instead.
 
         Args:
             settings: SIP call transfer settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         logger.debug(f"Staring SIP call transfer: settings={settings}")
 
@@ -2509,14 +2824,18 @@ class DailyTransport(BaseTransport):
             logger.error(f"Unable to transfer SIP call: {error}")
         return error
 
-    async def sip_refer(self, settings) -> Optional[CallClientError]:
+    async def sip_refer(self, settings) -> CallClientError | None:
         """Send a SIP REFER request.
+
+        Sends at once, ahead of audio still queued in the pipeline, so the
+        caller can miss the end of what the bot is saying. To send it after
+        queued audio has played, push a :class:`DailySIPReferFrame` instead.
 
         Args:
             settings: SIP REFER settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         logger.debug(f"Staring SIP REFER: settings={settings}")
 
@@ -2527,7 +2846,7 @@ class DailyTransport(BaseTransport):
 
     async def start_recording(
         self, streaming_settings=None, stream_id=None, force_new=None
-    ) -> Tuple[str, Optional[CallClientError]]:
+    ) -> tuple[str, CallClientError | None]:
         """Start recording the call.
 
         Args:
@@ -2536,8 +2855,7 @@ class DailyTransport(BaseTransport):
             force_new: Whether to force a new recording session.
 
         Returns:
-            stream_id: Unique identifier for the recording stream.
-            error: An error description or None.
+            A ``(stream_id, error)`` pair; ``error`` is None on success.
         """
         logger.debug(
             f"Starting recording: stream_id={stream_id} force_new={force_new} settings={streaming_settings}"
@@ -2548,14 +2866,14 @@ class DailyTransport(BaseTransport):
             logger.error(f"Unable to start recording: {error}")
         return r_id, error
 
-    async def stop_recording(self, stream_id=None) -> Optional[CallClientError]:
+    async def stop_recording(self, stream_id=None) -> CallClientError | None:
         """Stop recording the call.
 
         Args:
             stream_id: Unique identifier for the recording stream to stop.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         logger.debug(f"Stopping recording: stream_id={stream_id}")
 
@@ -2564,14 +2882,14 @@ class DailyTransport(BaseTransport):
             logger.error(f"Unable to stop recording: {error}")
         return error
 
-    async def start_transcription(self, settings=None) -> Optional[CallClientError]:
+    async def start_transcription(self, settings=None) -> CallClientError | None:
         """Start transcription for the call.
 
         Args:
             settings: Transcription configuration settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         logger.debug(f"Starting transcription: settings={settings}")
 
@@ -2580,13 +2898,13 @@ class DailyTransport(BaseTransport):
             logger.error(f"Unable to start transcription: {error}")
         return error
 
-    async def stop_transcription(self) -> Optional[CallClientError]:
+    async def stop_transcription(self) -> CallClientError | None:
         """Stop transcription for the call.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
-        logger.debug(f"Stopping transcription")
+        logger.debug("Stopping transcription")
 
         error = await self._client.stop_transcription()
         if error:
@@ -2594,8 +2912,8 @@ class DailyTransport(BaseTransport):
         return error
 
     async def send_prebuilt_chat_message(
-        self, message: str, user_name: Optional[str] = None
-    ) -> Optional[CallClientError]:
+        self, message: str, user_name: str | None = None
+    ) -> CallClientError | None:
         """Send a chat message to Daily's Prebuilt main room.
 
         Args:
@@ -2603,7 +2921,7 @@ class DailyTransport(BaseTransport):
             user_name: Optional user name that will appear as sender of the message.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         error = await self._client.send_prebuilt_chat_message(message, user_name)
         if error:
@@ -2637,33 +2955,44 @@ class DailyTransport(BaseTransport):
     async def capture_participant_video(
         self,
         participant_id: str,
-        framerate: int = 30,
+        framerate: int | None = 30,
         video_source: str = "camera",
         color_format: str = "RGB",
+        *,
+        on_request_only: bool = False,
     ):
         """Capture video from a specific participant.
 
         Args:
             participant_id: ID of the participant to capture video from.
-            framerate: Desired framerate for video capture.
+            framerate: Frames per second to pass on, or ``None`` for every frame. It
+                doesn't apply with ``on_request_only``.
             video_source: Video source to capture from.
             color_format: Color format for video frames.
+            on_request_only: Pass on only the frames that answer image requests.
         """
+        framerate = _capture_framerate(
+            framerate, on_request_only, "DailyTransport.capture_participant_video"
+        )
         if self._input:
             await self._input.capture_participant_video(
-                participant_id, framerate, video_source, color_format
+                participant_id,
+                framerate,
+                video_source,
+                color_format,
+                on_request_only=framerate == 0,
             )
 
     async def update_publishing(
         self, publishing_settings: Mapping[str, Any]
-    ) -> Optional[CallClientError]:
+    ) -> CallClientError | None:
         """Update media publishing settings.
 
         Args:
             publishing_settings: Publishing configuration settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         logger.debug(f"Updating publishing settings: settings={publishing_settings}")
 
@@ -2674,7 +3003,7 @@ class DailyTransport(BaseTransport):
 
     async def update_subscriptions(
         self, participant_settings=None, profile_settings=None
-    ) -> Optional[CallClientError]:
+    ) -> CallClientError | None:
         """Update media subscription settings.
 
         Args:
@@ -2682,7 +3011,7 @@ class DailyTransport(BaseTransport):
             profile_settings: Global subscription profile settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         logger.debug(
             f"Updating subscriptions: participant_settings={participant_settings} profile_settings={profile_settings}"
@@ -2697,14 +3026,18 @@ class DailyTransport(BaseTransport):
 
     async def update_remote_participants(
         self, remote_participants: Mapping[str, Any]
-    ) -> Optional[CallClientError]:
+    ) -> CallClientError | None:
         """Update settings for remote participants.
+
+        Applies at once, ahead of audio still queued in the pipeline. To apply
+        the update after queued audio has played, push a
+        :class:`DailyUpdateRemoteParticipantsFrame` instead.
 
         Args:
             remote_participants: Remote participant configuration settings.
 
         Returns:
-            error: An error description or None.
+            An error description, or None on success.
         """
         logger.debug(f"Updating remote participants: remote_participants={remote_participants}")
 
@@ -2721,6 +3054,7 @@ class DailyTransport(BaseTransport):
 
     async def _on_joined(self, data):
         """Handle room joined events."""
+        transcription_started = False
         if self._params.transcription_enabled:
             # We report an error because we are starting transcription
             # internally and if it fails we need to know.
@@ -2728,11 +3062,20 @@ class DailyTransport(BaseTransport):
             error = await self.start_transcription(settings)
             if error:
                 await self._on_error(f"Unable to start transcription: {error}")
+            else:
+                transcription_started = True
+
+        # Push frames.
+        processor = self._input or self._output
+        if processor:
+            await processor.push_frame(BotConnectedFrame())
+
+        if self._input and transcription_started:
+            await self._input.push_stt_metadata_frame()
+
         await self._call_event_handler("on_joined", data)
         # Also call on_connected for compatibility with other transports
         await self._call_event_handler("on_connected", data)
-        if self._input:
-            await self._input.push_frame(BotConnectedFrame())
 
     async def _on_left(self):
         """Handle room left events."""
@@ -2767,7 +3110,13 @@ class DailyTransport(BaseTransport):
 
     async def _on_call_state_updated(self, state: str):
         """Handle call state update events."""
+        if state == "left" and self._input:
+            await self._input.remove_all_video()
         await self._call_event_handler("on_call_state_updated", state)
+
+    async def _on_network_connection_status_updated(self, status: Mapping[str, Any]):
+        """Handle network connection status events."""
+        await self._call_event_handler("on_network_connection_status_updated", status)
 
     async def _on_client_connected(self, participant: Any):
         """Handle client connected events."""
@@ -2801,25 +3150,31 @@ class DailyTransport(BaseTransport):
                 ) as r:
                     if r.status != 200:
                         text = await r.text()
-                        logger.error(
+                        await self._on_error(
                             f"Unable to handle dialin-ready event (status: {r.status}, error: {text})"
                         )
                         return
 
                     logger.debug("Event dialin-ready was handled successfully")
-            except asyncio.TimeoutError:
-                logger.error(f"Timeout handling dialin-ready event ({url})")
+            except TimeoutError:
+                await self._on_error(f"Timeout handling dialin-ready event ({url})")
             except Exception as e:
-                logger.error(f"Error handling dialin-ready event ({url}): {e}")
+                await self._on_error(f"Error handling dialin-ready event ({url}): {e}")
 
     async def _on_dialin_connected(self, data):
         """Handle dial-in connected events."""
         logger.debug(f"{self} dial-in connected: {data}")
         await self._call_event_handler("on_dialin_connected", data)
 
-    async def _on_dialin_ready(self, sip_endpoint):
+    async def _on_dialin_ready(self, data: Mapping[str, Any] | str):
         """Handle dial-in ready events."""
-        logger.debug(f"{self} dial-in ready: {sip_endpoint}")
+        logger.debug(f"{self} dial-in ready: {data}")
+        # Newer `daily-python` versions send a mapping with the SIP endpoint,
+        # older ones send the SIP endpoint string.
+        sip_endpoint = data.get("sipEndpoint", "") if isinstance(data, Mapping) else data
+        if not sip_endpoint:
+            await self._on_error(f"Dial-in ready event has no SIP endpoint: {data}")
+            return
         if self._params.dialin_settings:
             await self._handle_dialin_ready(sip_endpoint)
         await self._call_event_handler("on_dialin_ready", sip_endpoint)
@@ -2864,6 +3219,22 @@ class DailyTransport(BaseTransport):
         logger.warning(f"{self} dial-out warning: {data}")
         await self._call_event_handler("on_dialout_warning", data)
 
+    async def _on_dtmf_event(self, data):
+        """Handle incoming DTMF events."""
+        logger.debug(f"{self} DTMF event: {data}")
+        await self._call_event_handler("on_dtmf_event", data)
+
+        if not self._input:
+            return
+
+        try:
+            button = KeypadEntry(data["tone"])
+        except ValueError:
+            logger.warning(f"{self} Ignoring unsupported DTMF tone: {data['tone']!r}")
+            return
+
+        await self._input.push_frame(InputDTMFFrame(button=button))
+
     async def _on_participant_joined(self, participant):
         """Handle participant joined events."""
         id = participant["id"]
@@ -2873,6 +3244,17 @@ class DailyTransport(BaseTransport):
             await self._input.capture_participant_audio(
                 id, "microphone", self._client.in_sample_rate
             )
+
+        # Capture the configured video sources before the event handlers run, so
+        # a handler that captures a source itself takes precedence.
+        if self._input:
+            for video_source, source_params in self._params.video_in_sources.items():
+                await self._input.capture_participant_video(
+                    id,
+                    source_params.framerate,
+                    video_source,
+                    on_request_only=source_params.on_request_only,
+                )
 
         if not self._other_participant_has_joined:
             self._other_participant_has_joined = True
@@ -2888,6 +3270,9 @@ class DailyTransport(BaseTransport):
         """Handle participant left events."""
         id = participant["id"]
         logger.info(f"Participant left {id}")
+        if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame, client_id=id)
+            await self._input.remove_participant_video(id)
         await self._call_event_handler("on_participant_left", participant, reason)
         # Also call on_client_disconnected for compatibility with other transports
         await self._call_event_handler("on_client_disconnected", participant)
@@ -2895,6 +3280,8 @@ class DailyTransport(BaseTransport):
     async def _on_participant_updated(self, participant):
         """Handle participant updated events."""
         logger.trace(f"{self} participant updated: {participant}")
+        if self._input:
+            await self._input.update_participant_video(participant)
         await self._call_event_handler("on_participant_updated", participant)
 
     async def _on_transcription_message(self, message: Mapping[str, Any]) -> None:

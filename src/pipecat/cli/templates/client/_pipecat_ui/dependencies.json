@@ -1,0 +1,28 @@
+{
+  "source": {
+    "repository": "https://github.com/pipecat-ai/pipecat-ui.git",
+    "ref": "v1.2.0",
+    "commit": "0fd5d69ef53791b9630a9cde81e14f6d29038e4d"
+  },
+  "shadcn": "4.24.1",
+  "items": [
+    "@pipecat/console",
+    "select"
+  ],
+  "dependencies": {
+    "@base-ui/react": "^1.10.0",
+    "@pipecat-ai/client-js": "^1.20.0",
+    "@pipecat-ai/client-react": "^1.13.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "cn": "^0.5.2",
+    "lucide-react": "^1.94.0",
+    "react-resizable-panels": "^4.27.5",
+    "recharts": "^3.8.0",
+    "shadcn": "^4.24.1",
+    "tailwind-merge": "^3.7.3",
+    "tailwindcss": "^4.3.5",
+    "tw-animate-css": "^1.5.0",
+    "zustand": "^5.1.0"
+  }
+}

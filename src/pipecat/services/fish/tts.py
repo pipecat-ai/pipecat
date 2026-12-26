@@ -10,36 +10,38 @@ This module provides integration with Fish Audio's real-time TTS WebSocket API
 for streaming text-to-speech synthesis with customizable voice parameters.
 """
 
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator, Literal, Mapping, Optional, Self
+from typing import Any, Literal, Self
 
 from loguru import logger
 from pydantic import BaseModel
 
+from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
+from pipecat.adapters.tts.services.fish_adapter import FishAudioS2ExpressionAdapter
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     ErrorFrame,
     Frame,
-    InterruptionFrame,
-    StartFrame,
     TTSAudioRawFrame,
     TTSStoppedFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.settings import NOT_GIVEN, TTSSettings, _NotGiven
+from pipecat.processors.frame_processor import FrameProcessorSetup
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import InterruptibleTTSService
 from pipecat.transcriptions.language import Language
+from pipecat.utils.deprecation import deprecated
 from pipecat.utils.tracing.service_decorators import traced_tts
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 try:
     import ormsgpack
-    from websockets.asyncio.client import connect as websocket_connect
     from websockets.protocol import State
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
-    logger.error("In order to use Fish Audio, you need to `pip install pipecat-ai[fish]`.")
-    raise Exception(f"Missing module: {e}")
+    logger.error('In order to use Fish Audio, you need to `uv add "pipecat-ai[fish]"`.')
+    raise ImportError(f"Missing module: {e}") from e
 
 # FishAudio supports various output formats
 FishAudioOutputFormat = Literal["opus", "mp3", "pcm", "wav"]
@@ -50,20 +52,33 @@ class FishAudioTTSSettings(TTSSettings):
     """Settings for FishAudioTTSService.
 
     Parameters:
+        language: BCP-47 tag of the text, such as ``en`` or ``es-MX``. Fish Audio uses it
+            only to spell out numbers, dates, units and symbols; it does not change the
+            voice. Unset detects the language of each chunk.
         latency: Latency mode ("normal" or "balanced"). Defaults to "balanced".
         normalize: Whether to normalize audio output. Defaults to True.
         temperature: Controls randomness in speech generation (0.0-1.0).
         top_p: Controls diversity via nucleus sampling (0.0-1.0).
         prosody_speed: Speech speed multiplier (0.5-2.0). Defaults to 1.0.
         prosody_volume: Volume adjustment in dB (-20 to 20). Defaults to 0.
+        prosody_normalize_loudness: Whether to normalize output loudness for a more
+            consistent perceived volume. Applies to the S2 family and drama-3.
+        chunk_length: Text segment size for processing (100-300).
+        min_chunk_length: Minimum characters before splitting into a new chunk (0-100).
+        condition_on_previous_chunks: Whether to use previously generated audio as
+            context, for voice consistency across chunks.
     """
 
-    latency: str | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    normalize: bool | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    temperature: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    top_p: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    prosody_speed: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    prosody_volume: int | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    latency: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    normalize: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    temperature: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    top_p: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    prosody_speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    prosody_volume: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    prosody_normalize_loudness: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    chunk_length: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    min_chunk_length: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    condition_on_previous_chunks: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
     @classmethod
     def from_mapping(cls, settings: Mapping[str, Any]) -> Self:
@@ -71,8 +86,14 @@ class FishAudioTTSSettings(TTSSettings):
         flat = dict(settings)
         nested = flat.pop("prosody", None)
         if isinstance(nested, dict):
-            flat.setdefault("prosody_speed", nested.get("speed"))
-            flat.setdefault("prosody_volume", nested.get("volume"))
+            # Keys missing from the nested dict stay unset in the delta.
+            for key, name in (
+                ("speed", "prosody_speed"),
+                ("volume", "prosody_volume"),
+                ("normalize_loudness", "prosody_normalize_loudness"),
+            ):
+                if key in nested:
+                    flat.setdefault(name, nested[key])
         return super().from_mapping(flat)
 
 
@@ -82,16 +103,24 @@ class FishAudioTTSService(InterruptibleTTSService):
     Provides real-time text-to-speech synthesis using Fish Audio's WebSocket API.
     Supports various audio formats, customizable prosody controls, and streaming
     audio generation with interruption handling.
+
+    Uses the ``s3-pro`` model by default. Set ``Settings(model=...)`` to use
+    another Fish Audio model, such as ``s2.1-pro`` or ``drama-3``.
     """
 
     Settings = FishAudioTTSSettings
     _settings: Settings
 
+    @deprecated(
+        "`FishAudioTTSService.InputParams` is deprecated since 0.0.105 and will be removed in "
+        "2.0.0. Use `FishAudioTTSService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for Fish Audio TTS configuration.
 
         .. deprecated:: 0.0.105
             Use ``settings=FishAudioTTSService.Settings(...)`` instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             language: Language for synthesis. Defaults to English.
@@ -101,23 +130,22 @@ class FishAudioTTSService(InterruptibleTTSService):
             prosody_volume: Volume adjustment in dB. Defaults to 0.
         """
 
-        language: Optional[Language] = Language.EN
-        latency: Optional[str] = "normal"  # "normal" or "balanced"
-        normalize: Optional[bool] = True
-        prosody_speed: Optional[float] = 1.0  # Speech speed (0.5-2.0)
-        prosody_volume: Optional[int] = 0  # Volume adjustment in dB
+        language: Language | None = Language.EN
+        latency: str | None = "normal"  # "normal" or "balanced"
+        normalize: bool | None = True
+        prosody_speed: float | None = 1.0  # Speech speed (0.5-2.0)
+        prosody_volume: int | None = 0  # Volume adjustment in dB
 
     def __init__(
         self,
         *,
         api_key: str,
-        reference_id: Optional[str] = None,  # This is the voice ID
-        model: Optional[str] = None,  # Deprecated
-        model_id: Optional[str] = None,
+        reference_id: str | None = None,  # This is the voice ID
+        model_id: str | None = None,
         output_format: FishAudioOutputFormat = "pcm",
-        sample_rate: Optional[int] = None,
-        params: Optional[InputParams] = None,
-        settings: Optional[Settings] = None,
+        sample_rate: int | None = None,
+        params: InputParams | None = None,
+        settings: Settings | None = None,
         **kwargs,
     ):
         """Initialize the Fish Audio TTS service.
@@ -128,17 +156,13 @@ class FishAudioTTSService(InterruptibleTTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=FishAudioTTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
-            model: Deprecated. Reference ID of the voice model to use for synthesis.
-
-                .. deprecated:: 0.0.74
-                    The ``model`` parameter is deprecated and will be removed in version 0.1.0.
-                    Use ``reference_id`` instead to specify the voice model.
-
-            model_id: Specify which Fish Audio TTS model to use (e.g. "s1").
+            model_id: Specify which Fish Audio TTS model to use (e.g. "s3-pro" or "drama-3").
 
                 .. deprecated:: 0.0.105
                     Use ``settings=FishAudioTTSService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             output_format: Audio output format. Defaults to "pcm".
             sample_rate: Audio sample rate. If None, uses default.
@@ -146,33 +170,15 @@ class FishAudioTTSService(InterruptibleTTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=FishAudioTTSService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
             **kwargs: Additional arguments passed to the parent service.
         """
-        # Validation for model and reference_id parameters
-        if model and reference_id:
-            raise ValueError(
-                "Cannot specify both 'model' and 'reference_id'. Use 'reference_id' only."
-            )
-
-        if model:
-            import warnings
-
-            with warnings.catch_warnings():
-                warnings.simplefilter("always")
-                warnings.warn(
-                    "Parameter 'model' is deprecated and will be removed in a future version. "
-                    "Use 'reference_id' instead.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
-            reference_id = model
-
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="s2-pro",
+            model="s3-pro",
             voice=None,
             language=None,
             latency="balanced",
@@ -181,6 +187,10 @@ class FishAudioTTSService(InterruptibleTTSService):
             top_p=None,
             prosody_speed=1.0,
             prosody_volume=0,
+            prosody_normalize_loudness=None,
+            chunk_length=None,
+            min_chunk_length=None,
+            condition_on_previous_chunks=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -219,6 +229,7 @@ class FishAudioTTSService(InterruptibleTTSService):
 
         self._api_key = api_key
         self._base_url = "wss://api.fish.audio/v1/tts/live"
+        self._s2_expression_adapter = FishAudioS2ExpressionAdapter()
         self._websocket = None
         self._receive_task = None
 
@@ -233,6 +244,17 @@ class FishAudioTTSService(InterruptibleTTSService):
             True, as Fish Audio service supports metrics generation.
         """
         return True
+
+    def get_expression_adapter(self) -> BaseExpressionAdapter:
+        """The adapter for the model: bracket tags on S2 and S3 models, otherwise none.
+
+        Returns:
+            The expression adapter for the current model.
+        """
+        model = self._settings.model
+        if isinstance(model, str) and model.startswith(("s2", "s3")):
+            return self._s2_expression_adapter
+        return super().get_expression_adapter()
 
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
         """Apply a settings delta and reconnect if needed.
@@ -253,13 +275,13 @@ class FishAudioTTSService(InterruptibleTTSService):
 
         return changed
 
-    async def start(self, frame: StartFrame):
-        """Start the Fish Audio TTS service.
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
 
         Args:
-            frame: The start frame containing initialization parameters.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
+        await super().setup(setup)
         self._fish_sample_rate = self.sample_rate
         await self._connect()
 
@@ -286,8 +308,8 @@ class FishAudioTTSService(InterruptibleTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -305,27 +327,48 @@ class FishAudioTTSService(InterruptibleTTSService):
 
             logger.debug("Connecting to Fish Audio")
             headers = {"Authorization": f"Bearer {self._api_key}"}
-            headers["model"] = self._settings.model
-            self._websocket = await websocket_connect(self._base_url, additional_headers=headers)
+            model = assert_given(self._settings.model)
+            if model is not None:
+                headers["model"] = model
+            # With latency="normal", Fish sends a long sentence's audio in a few
+            # large messages, which can exceed the websockets default of 1 MiB.
+            websocket = await self._websocket_connect(
+                self._base_url, additional_headers=headers, max_size=16 * 1024 * 1024
+            )
+            self._websocket = websocket
+
+            prosody: dict[str, Any] = {
+                "speed": self._settings.prosody_speed,
+                "volume": self._settings.prosody_volume,
+            }
+            if self._settings.prosody_normalize_loudness is not None:
+                prosody["normalize_loudness"] = self._settings.prosody_normalize_loudness
 
             # Send initial start message with ormsgpack
-            request_settings = {
+            request_settings: dict[str, Any] = {
                 "sample_rate": self._fish_sample_rate,
                 "latency": self._settings.latency,
                 "format": self._output_format,
                 "normalize": self._settings.normalize,
-                "prosody": {
-                    "speed": self._settings.prosody_speed,
-                    "volume": self._settings.prosody_volume,
-                },
+                "prosody": prosody,
                 "reference_id": self._settings.voice,
             }
-            if self._settings.temperature is not None:
-                request_settings["temperature"] = self._settings.temperature
-            if self._settings.top_p is not None:
-                request_settings["top_p"] = self._settings.top_p
+            # Fish applies its own defaults to whatever the request leaves out.
+            for name in (
+                "temperature",
+                "top_p",
+                "chunk_length",
+                "min_chunk_length",
+                "condition_on_previous_chunks",
+            ):
+                value = getattr(self._settings, name)
+                if value is not None:
+                    request_settings[name] = value
+
+            if self._settings.language is not None:
+                request_settings["language"] = str(self._settings.language)
             start_message = {"event": "start", "request": {"text": "", **request_settings}}
-            await self._websocket.send(ormsgpack.packb(start_message))
+            await websocket.send(ormsgpack.packb(start_message))
             logger.debug("Sent start message to Fish Audio")
 
             await self._call_event_handler("on_connected")
@@ -349,7 +392,7 @@ class FishAudioTTSService(InterruptibleTTSService):
             self._websocket = None
             await self._call_event_handler("on_disconnected")
 
-    async def flush_audio(self, context_id: Optional[str] = None):
+    async def flush_audio(self, context_id: str | None = None):
         """Flush any buffered audio by sending a flush event to Fish Audio."""
         logger.trace(f"{self}: Flushing audio buffers")
         if not self._websocket or self._websocket.state is State.CLOSED:
@@ -362,9 +405,10 @@ class FishAudioTTSService(InterruptibleTTSService):
             return self._websocket
         raise Exception("Websocket not connected")
 
-    async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
-        await super()._handle_interruption(frame, direction)
+    async def on_audio_context_interrupted(self, context_id: str):
+        """Stop all metrics when audio context is interrupted."""
         await self.stop_all_metrics()
+        await super().on_audio_context_interrupted(context_id)
 
     async def _receive_messages(self):
         async for message in self._get_websocket():
@@ -375,10 +419,15 @@ class FishAudioTTSService(InterruptibleTTSService):
                         event = msg.get("event")
                         if event == "audio":
                             audio_data = msg.get("audio")
-                            # Only process larger chunks to remove msgpack overhead
-                            if audio_data and len(audio_data) > 1024:
-                                frame = TTSAudioRawFrame(audio_data, self.sample_rate, 1)
-                                await self.push_frame(frame)
+                            if audio_data:
+                                context_id = self.get_active_audio_context_id()
+                                frame = TTSAudioRawFrame(
+                                    audio_data,
+                                    self.sample_rate,
+                                    1,
+                                    context_id=context_id,
+                                )
+                                await self.append_to_audio_context(context_id, frame)
                                 await self.stop_ttfb_metrics()
                         elif event == "finish":
                             reason = msg.get("reason", "unknown")
@@ -393,7 +442,7 @@ class FishAudioTTSService(InterruptibleTTSService):
                 await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
 
     @traced_tts
-    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
+    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
         """Generate speech from text using Fish Audio's streaming API.
 
         Args:
@@ -405,9 +454,6 @@ class FishAudioTTSService(InterruptibleTTSService):
         """
         logger.debug(f"{self}: Generating Fish TTS: [{text}]")
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             # Send the text
             text_message = {
                 "event": "text",

@@ -7,44 +7,54 @@
 """Base LLM service implementation for services that use the AsyncOpenAI client."""
 
 import asyncio
-import base64
 import json
+import re
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any
 
-import httpx
 from loguru import logger
 from openai import (
-    NOT_GIVEN,
+    NOT_GIVEN as OPENAI_NOT_GIVEN,
+)
+from openai import (
+    APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
     AsyncStream,
+    BadRequestError,
     DefaultAsyncHttpxClient,
+    UnprocessableEntityError,
 )
-from openai.types.chat import ChatCompletionChunk, ChatCompletionMessageParam
+from openai._types import NotGiven as OpenAINotGiven
+from openai.types import CompletionUsage
+from openai.types.chat import ChatCompletionChunk
 from pydantic import BaseModel, Field
 
-from pipecat.adapters.services.open_ai_adapter import OpenAILLMInvocationParams
+from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
+from pipecat.adapters.llm.services.open_ai_adapter import (
+    OpenAILLMAdapter,
+    OpenAILLMInvocationParams,
+)
 from pipecat.frames.frames import (
     Frame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
-    LLMMessagesFrame,
     LLMTextFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.openai_llm_context import (
-    OpenAILLMContext,
-    OpenAILLMContextFrame,
-)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
-from pipecat.services.settings import NOT_GIVEN as _NOT_GIVEN
-from pipecat.services.settings import LLMSettings, _NotGiven
+from pipecat.services.openai._errors import classify_openai_error
+from pipecat.services.settings import LLMSettings
+from pipecat.utils.deprecation import deprecated
+from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.http import TIMEOUT_EXCEPTIONS, connection_limits
 from pipecat.utils.tracing.service_decorators import traced_llm
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 
 @dataclass
@@ -55,28 +65,71 @@ class OpenAILLMSettings(LLMSettings):
         max_completion_tokens: Maximum completion tokens to generate.
     """
 
-    max_completion_tokens: int | _NotGiven = field(default_factory=lambda: _NOT_GIVEN)
+    # Override inherited LLMSettings fields to also accept the OpenAI SDK's
+    # sentinel, which the service stores here so these fields can be passed
+    # through unchanged to the AsyncOpenAI client.
+    frequency_penalty: float | None | NotGiven | OpenAINotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    presence_penalty: float | None | NotGiven | OpenAINotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    seed: int | None | NotGiven | OpenAINotGiven = field(default_factory=lambda: NOT_GIVEN)
+    temperature: float | None | NotGiven | OpenAINotGiven = field(default_factory=lambda: NOT_GIVEN)
+    top_p: float | None | NotGiven | OpenAINotGiven = field(default_factory=lambda: NOT_GIVEN)
+    max_tokens: int | None | NotGiven | OpenAINotGiven = field(default_factory=lambda: NOT_GIVEN)
+    max_completion_tokens: int | None | NotGiven | OpenAINotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
 
 
-class BaseOpenAILLMService(LLMService):
+# OpenAI models that predate strict JSON schema replies: gpt-3.5, gpt-4 and
+# gpt-4-turbo, the first gpt-4o snapshot, chatgpt-4o and the o1 previews.
+OPENAI_MODEL_WITHOUT_RESPONSE_SCHEMA = re.compile(
+    r"^(gpt-3\.5|gpt-4($|-)|gpt-4o-2024-05-13|chatgpt-4o|o1-mini|o1-preview)"
+)
+
+
+class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
     """Base class for all services that use the AsyncOpenAI client.
 
-    This service consumes OpenAILLMContextFrame or LLMContextFrame frames,
-    which contain a reference to an OpenAILLMContext or LLMContext object. The
-    context defines what is sent to the LLM for completion, including user,
-    assistant, and system messages, as well as tool choices and function call
-    configurations.
+    This service consumes LLMContextFrame frames, which contain a reference to
+    an LLMContext object. The context defines what is sent to the LLM for
+    completion, including user, assistant, and system messages, as well as tool
+    choices and function call configurations.
     """
 
     Settings = OpenAILLMSettings
     _settings: Settings
 
+    # Set by services for providers other than OpenAI. Without a key the OpenAI
+    # client falls back to OPENAI_API_KEY and would send it to that provider.
+    _requires_api_key = False
+
+    supports_developer_role: bool = True
+    """Whether this service's API supports the "developer" message role.
+
+    OpenAI's native API supports it, but some OpenAI-compatible services
+    (e.g. Cerebras) do not. Subclasses that don't support it should set
+    this to ``False``, which causes the adapter to convert "developer"
+    messages to "user" messages before sending them to the API.
+    """
+
+    supports_response_schema: bool = True
+    """Whether the API can enforce a response schema. OpenAI-compatible
+    services whose API cannot should set this to ``False``."""
+
+    @deprecated(
+        "`BaseOpenAILLMService.InputParams` is deprecated since 0.0.105 and will be removed in "
+        "2.0.0. Use `BaseOpenAILLMService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for OpenAI model configuration.
 
         .. deprecated:: 0.0.105
             Use ``settings=BaseOpenAILLMService.Settings(...)`` instead of
             ``params=InputParams(...)``.
+            Will be removed in 2.0.0.
 
         Parameters:
             frequency_penalty: Penalty for frequent tokens (-2.0 to 2.0).
@@ -91,37 +144,49 @@ class BaseOpenAILLMService(LLMService):
             extra: Additional model-specific parameters.
         """
 
-        frequency_penalty: Optional[float] = Field(
-            default_factory=lambda: NOT_GIVEN, ge=-2.0, le=2.0
+        frequency_penalty: float | None = Field(  # pyright: ignore[reportAssignmentType]
+            default_factory=lambda: OPENAI_NOT_GIVEN, ge=-2.0, le=2.0
         )
-        presence_penalty: Optional[float] = Field(
-            default_factory=lambda: NOT_GIVEN, ge=-2.0, le=2.0
+        presence_penalty: float | None = Field(  # pyright: ignore[reportAssignmentType]
+            default_factory=lambda: OPENAI_NOT_GIVEN, ge=-2.0, le=2.0
         )
-        seed: Optional[int] = Field(default_factory=lambda: NOT_GIVEN, ge=0)
-        temperature: Optional[float] = Field(default_factory=lambda: NOT_GIVEN, ge=0.0, le=2.0)
+        seed: int | None = Field(  # pyright: ignore[reportAssignmentType]
+            default_factory=lambda: OPENAI_NOT_GIVEN, ge=0
+        )
+        temperature: float | None = Field(  # pyright: ignore[reportAssignmentType]
+            default_factory=lambda: OPENAI_NOT_GIVEN, ge=0.0, le=2.0
+        )
         # Note: top_k is currently not supported by the OpenAI client library,
         # so top_k is ignored right now.
-        top_k: Optional[int] = Field(default=None, ge=0)
-        top_p: Optional[float] = Field(default_factory=lambda: NOT_GIVEN, ge=0.0, le=1.0)
-        max_tokens: Optional[int] = Field(default_factory=lambda: NOT_GIVEN, ge=1)
-        max_completion_tokens: Optional[int] = Field(default_factory=lambda: NOT_GIVEN, ge=1)
-        service_tier: Optional[str] = Field(default_factory=lambda: NOT_GIVEN)
-        extra: Optional[Dict[str, Any]] = Field(default_factory=dict)
+        top_k: int | None = Field(default=None, ge=0)
+        top_p: float | None = Field(  # pyright: ignore[reportAssignmentType]
+            default_factory=lambda: OPENAI_NOT_GIVEN, ge=0.0, le=1.0
+        )
+        max_tokens: int | None = Field(  # pyright: ignore[reportAssignmentType]
+            default_factory=lambda: OPENAI_NOT_GIVEN, ge=1
+        )
+        max_completion_tokens: int | None = Field(  # pyright: ignore[reportAssignmentType]
+            default_factory=lambda: OPENAI_NOT_GIVEN, ge=1
+        )
+        service_tier: str | None = Field(  # pyright: ignore[reportAssignmentType]
+            default_factory=lambda: OPENAI_NOT_GIVEN
+        )
+        extra: dict[str, Any] | None = Field(default_factory=dict)
 
     def __init__(
         self,
         *,
-        model: Optional[str] = None,
+        model: str | None = None,
         api_key=None,
         base_url=None,
         organization=None,
         project=None,
-        default_headers: Optional[Mapping[str, str]] = None,
-        service_tier: Optional[str] = None,
-        params: Optional[InputParams] = None,
-        settings: Optional[Settings] = None,
-        retry_timeout_secs: Optional[float] = 5.0,
-        retry_on_timeout: Optional[bool] = False,
+        default_headers: Mapping[str, str] | None = None,
+        service_tier: str | None = None,
+        params: InputParams | None = None,
+        settings: Settings | None = None,
+        retry_timeout_secs: float | None = 5.0,
+        retry_on_timeout: bool | None = False,
         **kwargs,
     ):
         """Initialize the BaseOpenAILLMService.
@@ -131,6 +196,7 @@ class BaseOpenAILLMService(LLMService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=BaseOpenAILLMService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             api_key: OpenAI API key. If None, uses environment variable.
             base_url: Custom base URL for OpenAI API. If None, uses default.
@@ -142,25 +208,37 @@ class BaseOpenAILLMService(LLMService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=BaseOpenAILLMService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
-            retry_timeout_secs: Request timeout in seconds. Defaults to 5.0 seconds.
-            retry_on_timeout: Whether to retry the request once if it times out.
+            retry_timeout_secs: How long an inference may go without producing
+                output before it is abandoned and re-issued, when
+                ``retry_on_timeout`` is set. Defaults to 5.0 seconds.
+            retry_on_timeout: Whether to re-issue the request once if the first
+                attempt produces no output within ``retry_timeout_secs``. The
+                retry is unbounded.
             **kwargs: Additional arguments passed to the parent LLMService.
+
+        Raises:
+            ValueError: If the service is for a provider other than OpenAI and
+                ``api_key`` is empty.
         """
+        if self._requires_api_key and not api_key:
+            raise ValueError(f"{type(self).__name__} requires an api_key.")
+
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
             model="gpt-4.1",
             system_instruction=None,
-            frequency_penalty=NOT_GIVEN,
-            presence_penalty=NOT_GIVEN,
-            seed=NOT_GIVEN,
-            temperature=NOT_GIVEN,
-            top_p=NOT_GIVEN,
+            frequency_penalty=OPENAI_NOT_GIVEN,
+            presence_penalty=OPENAI_NOT_GIVEN,
+            seed=OPENAI_NOT_GIVEN,
+            temperature=OPENAI_NOT_GIVEN,
+            top_p=OPENAI_NOT_GIVEN,
             top_k=None,
-            max_tokens=NOT_GIVEN,
-            max_completion_tokens=NOT_GIVEN,
+            max_tokens=OPENAI_NOT_GIVEN,
+            max_completion_tokens=OPENAI_NOT_GIVEN,
             filter_incomplete_user_turns=False,
             user_turn_completion_config=None,
             extra={},
@@ -206,6 +284,11 @@ class BaseOpenAILLMService(LLMService):
         if self._settings.system_instruction:
             logger.debug(f"{self}: Using system instruction: {self._settings.system_instruction}")
 
+    async def cleanup(self):
+        """Release service resources and close the OpenAI-compatible client."""
+        await super().cleanup()
+        await self._client.close()
+
     def create_client(
         self,
         api_key=None,
@@ -234,7 +317,7 @@ class BaseOpenAILLMService(LLMService):
             organization=organization,
             project=project,
             http_client=DefaultAsyncHttpxClient(
-                limits=httpx.Limits(
+                limits=connection_limits(
                     max_keepalive_connections=100, max_connections=1000, keepalive_expiry=None
                 )
             ),
@@ -265,19 +348,25 @@ class BaseOpenAILLMService(LLMService):
         """
         return self._full_model_name
 
-    async def get_chat_completions(
-        self, params_from_context: OpenAILLMInvocationParams
-    ) -> AsyncStream[ChatCompletionChunk]:
+    async def get_chat_completions(self, context: LLMContext) -> AsyncStream[ChatCompletionChunk]:
         """Get streaming chat completions from OpenAI API with optional timeout and retry.
 
         Args:
-            params_from_context: Parameters, derived from the LLM context, to
-                use for the chat completion. Contains messages, tools, and tool
-                choice.
+            context: Context to use for the chat completion.
+                Contains messages, tools, and tool choice.
 
         Returns:
             Async stream of chat completion chunks.
         """
+        adapter = self.get_llm_adapter()
+        self._log_llm_response(context)
+
+        params_from_context = await adapter.get_llm_invocation_params(
+            context,
+            system_instruction=assert_given(self._settings.system_instruction),
+            convert_developer_to_user=not self.supports_developer_role,
+        )
+
         params = self.build_chat_completion_params(params_from_context)
 
         if self._retry_on_timeout:
@@ -286,7 +375,7 @@ class BaseOpenAILLMService(LLMService):
                     self._client.chat.completions.create(**params), timeout=self._retry_timeout_secs
                 )
                 return chunks
-            except (APITimeoutError, asyncio.TimeoutError):
+            except (TimeoutError, APITimeoutError):
                 # Retry, this time without a timeout so we get a response
                 logger.debug(f"{self}: Retrying chat completion due to timeout")
                 chunks = await self._client.chat.completions.create(**params)
@@ -319,7 +408,9 @@ class BaseOpenAILLMService(LLMService):
             "top_p": self._settings.top_p,
             "max_tokens": self._settings.max_tokens,
             "max_completion_tokens": self._settings.max_completion_tokens,
-            "service_tier": self._service_tier if self._service_tier is not None else NOT_GIVEN,
+            "service_tier": self._service_tier
+            if self._service_tier is not None
+            else OPENAI_NOT_GIVEN,
         }
 
         # Messages, tools, tool_choice
@@ -327,25 +418,48 @@ class BaseOpenAILLMService(LLMService):
 
         params.update(self._settings.extra)
 
-        # Prepend system instruction from constructor
-        if self._settings.system_instruction:
-            messages = params.get("messages", [])
-            if messages and messages[0].get("role") == "system":
-                logger.warning(
-                    f"{self}: Both system_instruction and an initial system message in context are set. This may be unintended."
-                )
-            params["messages"] = [
-                {"role": "system", "content": self._settings.system_instruction}
-            ] + messages
-
         return params
+
+    @staticmethod
+    def _merge_extra_body(params: dict[str, Any], fields: Mapping[str, Any]):
+        """Add provider-specific fields to a request's ``extra_body``.
+
+        The OpenAI client rejects keyword arguments it doesn't know, so fields
+        specific to an OpenAI-compatible provider travel in ``extra_body``,
+        which the client merges into the request JSON as-is.
+
+        Args:
+            params: Request parameters, updated in place. An ``extra_body``
+                already there, supplied through ``Settings.extra``, wins key by
+                key, matching how ``extra`` overrides every other request
+                parameter. It is copied rather than modified.
+            fields: Fields to add. Unset and ``None`` values are omitted.
+        """
+        extra_body = {
+            name: value for name, value in fields.items() if is_given(value) and value is not None
+        }
+        extra_body.update(params.get("extra_body") or {})
+        if extra_body:
+            params["extra_body"] = extra_body
+
+    @staticmethod
+    def model_supports_response_schema(model: str) -> bool:
+        """Whether a model can enforce a response schema.
+
+        OpenAI models before gpt-4o-mini and gpt-4o-2024-08-06 cannot.
+
+        Args:
+            model: The model name.
+        """
+        return not OPENAI_MODEL_WITHOUT_RESPONSE_SCHEMA.match(model)
 
     async def run_inference(
         self,
-        context: LLMContext | OpenAILLMContext,
-        max_tokens: Optional[int] = None,
-        system_instruction: Optional[str] = None,
-    ) -> Optional[str]:
+        context: LLMContext,
+        max_tokens: int | None = None,
+        system_instruction: str | None = None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> str | None:
         """Run a one-shot, out-of-band (i.e. out-of-pipeline) inference with the given LLM context.
 
         Args:
@@ -354,19 +468,22 @@ class BaseOpenAILLMService(LLMService):
                 overrides the service's default max_tokens/max_completion_tokens setting.
             system_instruction: Optional system instruction to use for this inference.
                 If provided, overrides any system instruction in the context.
+            response_schema: Optional JSON schema the reply must follow. The
+                service asks the provider to enforce it, so the reply is JSON
+                text matching the schema.
 
         Returns:
             The LLM's response as a string, or None if no response is generated.
         """
-        if isinstance(context, LLMContext):
-            adapter = self.get_llm_adapter()
-            invocation_params: OpenAILLMInvocationParams = adapter.get_llm_invocation_params(
-                context
-            )
-        else:
-            invocation_params = OpenAILLMInvocationParams(
-                messages=context.messages, tools=context.tools, tool_choice=context.tool_choice
-            )
+        effective_instruction = system_instruction or assert_given(
+            self._settings.system_instruction
+        )
+        adapter = self.get_llm_adapter()
+        invocation_params = await adapter.get_llm_invocation_params(
+            context,
+            system_instruction=effective_instruction,
+            convert_developer_to_user=not self.supports_developer_role,
+        )
 
         # Build params using the same method as streaming completions
         params = self.build_chat_completion_params(invocation_params)
@@ -374,15 +491,6 @@ class BaseOpenAILLMService(LLMService):
         # Override for non-streaming
         params["stream"] = False
         params.pop("stream_options", None)
-
-        # Prepend system instruction if provided
-        if system_instruction is not None:
-            messages = params.get("messages", [])
-            if messages and messages[0].get("role") == "system":
-                logger.warning(
-                    f"{self}: Both system_instruction and an initial system message in context are set. This may be unintended."
-                )
-            params["messages"] = [{"role": "system", "content": system_instruction}] + messages
 
         # Override max_tokens if provided
         if max_tokens is not None:
@@ -392,60 +500,59 @@ class BaseOpenAILLMService(LLMService):
             else:
                 params["max_tokens"] = max_tokens
 
+        response_schema = self._check_response_schema(response_schema)
+        if response_schema is not None:
+            params["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "response", "schema": response_schema, "strict": True},
+            }
+
         # LLM completion
         response = await self._client.chat.completions.create(**params)
 
         return response.choices[0].message.content
 
-    async def _stream_chat_completions_specific_context(
-        self, context: OpenAILLMContext
-    ) -> AsyncStream[ChatCompletionChunk]:
-        logger.debug(
-            f"{self}: Generating chat from LLM-specific context {context.get_messages_for_logging()}"
+    def _token_usage(self, usage: CompletionUsage) -> LLMTokenUsage:
+        """Convert a chat completion's usage into Pipecat's token usage.
+
+        Follows OpenAI's convention, where ``completion_tokens`` includes the
+        reasoning tokens reported in ``completion_tokens_details``. Providers
+        that report reasoning elsewhere, or apart from ``completion_tokens``,
+        override this.
+
+        Args:
+            usage: The usage reported with the completion.
+
+        Returns:
+            The token usage to report.
+        """
+        cached_tokens = (
+            usage.prompt_tokens_details.cached_tokens if usage.prompt_tokens_details else None
         )
-
-        messages: List[ChatCompletionMessageParam] = context.get_messages()
-
-        # base64 encode any images
-        for message in messages:
-            if message.get("mime_type") == "image/jpeg":
-                # Avoid .getvalue() which makes a full copy of BytesIO
-                raw_bytes = message["data"].read()
-                encoded_image = base64.b64encode(raw_bytes).decode("utf-8")
-                text = message.get("content", "")
-                message["content"] = [
-                    {"type": "text", "text": text},
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/jpeg;base64,{encoded_image}"},
-                    },
-                ]
-                # Explicit cleanup
-                del message["data"]
-                del message["mime_type"]
-
-        params = OpenAILLMInvocationParams(
-            messages=messages, tools=context.tools, tool_choice=context.tool_choice
+        # Tokens written into the prompt cache, billed above the input rate.
+        # Providers without prompt caching omit the field, which reads as "not
+        # reported" rather than zero.
+        cache_write_tokens = (
+            getattr(usage.prompt_tokens_details, "cache_write_tokens", None)
+            if usage.prompt_tokens_details
+            else None
         )
-        chunks = await self.get_chat_completions(params)
-
-        return chunks
-
-    async def _stream_chat_completions_universal_context(
-        self, context: LLMContext
-    ) -> AsyncStream[ChatCompletionChunk]:
-        adapter = self.get_llm_adapter()
-        logger.debug(
-            f"{self}: Generating chat from universal context {adapter.get_messages_for_logging(context)}"
+        reasoning_tokens = (
+            usage.completion_tokens_details.reasoning_tokens
+            if usage.completion_tokens_details
+            else None
         )
-
-        params: OpenAILLMInvocationParams = adapter.get_llm_invocation_params(context)
-        chunks = await self.get_chat_completions(params)
-
-        return chunks
+        return LLMTokenUsage(
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
+            total_tokens=usage.total_tokens,
+            cache_read_input_tokens=cached_tokens,
+            cache_creation_input_tokens=cache_write_tokens,
+            reasoning_tokens=reasoning_tokens,
+        )
 
     @traced_llm
-    async def _process_context(self, context: OpenAILLMContext | LLMContext):
+    async def _process_context(self, context: LLMContext):
         functions_list = []
         arguments_list = []
         tool_id_list = []
@@ -456,12 +563,8 @@ class BaseOpenAILLMService(LLMService):
 
         await self.start_ttfb_metrics()
 
-        # Generate chat completions using either OpenAILLMContext or universal LLMContext
-        chunk_stream = await (
-            self._stream_chat_completions_specific_context(context)
-            if isinstance(context, OpenAILLMContext)
-            else self._stream_chat_completions_universal_context(context)
-        )
+        # Generate chat completions from LLMContext
+        chunk_stream = await self.get_chat_completions(context)
 
         # Ensure stream and its async iterator are closed on cancellation/exception
         # to prevent socket leaks and uvloop crashes. Closing the iterator first
@@ -484,84 +587,86 @@ class BaseOpenAILLMService(LLMService):
                 elif hasattr(stream, "aclose"):
                     await stream.aclose()
 
-        async with _closing(chunk_stream) as chunk_iter:
-            async for chunk in chunk_iter:
-                if chunk.usage:
-                    cached_tokens = (
-                        chunk.usage.prompt_tokens_details.cached_tokens
-                        if chunk.usage.prompt_tokens_details
-                        else None
-                    )
-                    reasoning_tokens = (
-                        chunk.usage.completion_tokens_details.reasoning_tokens
-                        if chunk.usage.completion_tokens_details
-                        else None
-                    )
-                    tokens = LLMTokenUsage(
-                        prompt_tokens=chunk.usage.prompt_tokens,
-                        completion_tokens=chunk.usage.completion_tokens,
-                        total_tokens=chunk.usage.total_tokens,
-                        cache_read_input_tokens=cached_tokens,
-                        reasoning_tokens=reasoning_tokens,
-                    )
-                    await self.start_llm_usage_metrics(tokens)
+        # Providers differ in how often they send usage: some once at the end,
+        # others a cumulative snapshot on every chunk. Holding the latest and
+        # reporting it after the stream keeps that to one report per completion.
+        token_usage: LLMTokenUsage | None = None
 
-                if chunk.model and self.get_full_model_name() != chunk.model:
-                    self.set_full_model_name(chunk.model)
+        try:
+            async with _closing(chunk_stream) as chunk_iter:
+                async for chunk in chunk_iter:
+                    if chunk.usage:
+                        token_usage = self._token_usage(chunk.usage)
 
-                if chunk.choices is None or len(chunk.choices) == 0:
-                    continue
+                    if chunk.model and self.get_full_model_name() != chunk.model:
+                        self.set_full_model_name(chunk.model)
 
-                await self.stop_ttfb_metrics()
+                    if chunk.choices is None or len(chunk.choices) == 0:
+                        continue
 
-                if not chunk.choices[0].delta:
-                    continue
+                    await self.stop_ttfb_metrics()
 
-                if chunk.choices[0].delta.tool_calls:
-                    # We're streaming the LLM response to enable the fastest response times.
-                    # For text, we just yield each chunk as we receive it and count on consumers
-                    # to do whatever coalescing they need (eg. to pass full sentences to TTS)
-                    #
-                    # If the LLM is a function call, we'll do some coalescing here.
-                    # If the response contains a function name, we'll yield a frame to tell consumers
-                    # that they can start preparing to call the function with that name.
-                    # We accumulate all the arguments for the rest of the streamed response, then when
-                    # the response is done, we package up all the arguments and the function name and
-                    # yield a frame containing the function name and the arguments.
+                    if not chunk.choices[0].delta:
+                        continue
 
-                    tool_call = chunk.choices[0].delta.tool_calls[0]
-                    if tool_call.index != func_idx:
-                        functions_list.append(function_name)
-                        arguments_list.append(arguments)
-                        tool_id_list.append(tool_call_id)
-                        function_name = ""
-                        arguments = ""
-                        tool_call_id = ""
-                        func_idx += 1
-                    if tool_call.function and tool_call.function.name:
-                        function_name += tool_call.function.name
-                        tool_call_id = tool_call.id
-                    if tool_call.function and tool_call.function.arguments:
-                        # Keep iterating through the response to collect all the argument fragments
-                        arguments += tool_call.function.arguments
-                elif chunk.choices[0].delta.content:
-                    await self._push_llm_text(chunk.choices[0].delta.content)
+                    if chunk.choices[0].delta.tool_calls:
+                        # A turn that only calls tools produces no answer text, so
+                        # the call itself is what the caller gets and TTFAT ends
+                        # here rather than going unmeasured.
+                        await self.stop_ttfat_metrics()
 
-                # When gpt-4o-audio / gpt-4o-mini-audio is used for llm or stt+llm
-                # we need to get LLMTextFrame for the transcript
-                elif hasattr(chunk.choices[0].delta, "audio") and chunk.choices[0].delta.audio.get(
-                    "transcript"
-                ):
-                    await self.push_frame(LLMTextFrame(chunk.choices[0].delta.audio["transcript"]))
+                        # We're streaming the LLM response to enable the fastest response times.
+                        # For text, we just yield each chunk as we receive it and count on consumers
+                        # to do whatever coalescing they need (eg. to pass full sentences to TTS)
+                        #
+                        # If the LLM is a function call, we'll do some coalescing here.
+                        # If the response contains a function name, we'll yield a frame to tell consumers
+                        # that they can start preparing to call the function with that name.
+                        # We accumulate all the arguments for the rest of the streamed response, then when
+                        # the response is done, we package up all the arguments and the function name and
+                        # yield a frame containing the function name and the arguments.
+
+                        tool_call = chunk.choices[0].delta.tool_calls[0]
+                        if tool_call.index != func_idx:
+                            functions_list.append(function_name)
+                            arguments_list.append(arguments or "{}")
+                            tool_id_list.append(tool_call_id)
+                            function_name = ""
+                            arguments = ""
+                            tool_call_id = ""
+                            func_idx += 1
+                        if tool_call.function and tool_call.function.name:
+                            function_name += tool_call.function.name
+                            tool_call_id = tool_call.id
+                        if tool_call.function and tool_call.function.arguments:
+                            # Keep iterating through the response to collect all the argument fragments
+                            arguments += tool_call.function.arguments
+                    elif chunk.choices[0].delta.content:
+                        await self._push_llm_text(chunk.choices[0].delta.content)
+
+                    # When gpt-4o-audio / gpt-4o-mini-audio is used for llm or stt+llm
+                    # we need to get LLMTextFrame for the transcript
+                    elif (
+                        hasattr(chunk.choices[0].delta, "audio")
+                        and chunk.choices[0].delta.audio
+                        and chunk.choices[0].delta.audio.get("transcript")
+                    ):
+                        await self.push_frame(
+                            LLMTextFrame(chunk.choices[0].delta.audio["transcript"])
+                        )
+        finally:
+            # Report even if the response is interrupted or cancelled mid-stream.
+            if token_usage:
+                await self.start_llm_usage_metrics(token_usage)
 
         # if we got a function name and arguments, check to see if it's a function with
         # a registered handler. If so, run the registered callback, save the result to
         # the context, and re-prompt to get a chat answer. If we don't have a registered
         # handler, raise an exception.
-        if function_name and arguments:
+        if function_name:
             # added to the list as last function name and arguments not added to the list
             functions_list.append(function_name)
-            arguments_list.append(arguments)
+            arguments_list.append(arguments or "{}")
             tool_id_list.append(tool_call_id)
 
             function_calls = []
@@ -569,7 +674,11 @@ class BaseOpenAILLMService(LLMService):
             for function_name, arguments, tool_id in zip(
                 functions_list, arguments_list, tool_id_list
             ):
-                arguments = json.loads(arguments)
+                try:
+                    arguments = json.loads(arguments)
+                except json.JSONDecodeError:
+                    logger.warning(f"{self}: Failed to parse function call arguments: {arguments}")
+                    continue
                 function_calls.append(
                     FunctionCallFromLLM(
                         context=context,
@@ -581,12 +690,21 @@ class BaseOpenAILLMService(LLMService):
 
             await self.run_function_calls(function_calls)
 
+    def _classify_error(self, exception: Exception) -> ErrorCategory | None:
+        """Classify a content-filter rejection as ``ErrorCategory.CONTENT_FILTERED``.
+
+        Args:
+            exception: The exception to classify.
+
+        Returns:
+            The category, or None to fall back to the status code.
+        """
+        return classify_openai_error(exception)
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process frames for LLM completion requests.
 
-        Handles OpenAILLMContextFrame, LLMContextFrame, LLMMessagesFrame,
-        and LLMUpdateSettingsFrame to trigger LLM completions and manage
-        settings.
+        Handles LLMContextFrame to trigger LLM completions.
 
         Args:
             frame: The frame to process.
@@ -594,30 +712,49 @@ class BaseOpenAILLMService(LLMService):
         """
         await super().process_frame(frame, direction)
 
-        context = None
-        if isinstance(frame, OpenAILLMContextFrame):
-            # Handle OpenAI-specific context frames
-            context = frame.context
-        elif isinstance(frame, LLMContextFrame):
-            # Handle universal (LLM-agnostic) LLM context frames
-            context = frame.context
-        elif isinstance(frame, LLMMessagesFrame):
-            # NOTE: LLMMessagesFrame is deprecated, so we don't support the newer universal
-            # LLMContext with it
-            context = OpenAILLMContext.from_messages(frame.messages)
-        else:
-            await self.push_frame(frame, direction)
-
-        if context:
+        if isinstance(frame, LLMContextFrame):
             try:
                 await self.push_frame(LLMFullResponseStartFrame())
                 await self.start_processing_metrics()
-                await self._process_context(context)
-            except httpx.TimeoutException as e:
+                await self._process_context(frame.context)
+            except TIMEOUT_EXCEPTIONS as e:
                 await self._call_event_handler("on_completion_timeout")
                 await self.push_error(error_msg="LLM completion timeout", exception=e)
+            except LLMContextConversionError as e:
+                await self.push_error(error_msg=str(e), exception=e)
+                # A conversion failure (e.g. an unsupported file MIME type, corrupt
+                # base64 data) can't reach the API at all, but is just as much
+                # evidence of an invalid file as a rejection from OpenAI itself, so
+                # it gets the same best-effort cleanup.
+                frame.context.remove_invalid_file_message()
             except Exception as e:
-                await self.push_error(error_msg=f"Error during completion: {e}", exception=e)
+                # Only the payload-shaped errors (bad request, unprocessable
+                # content, payload too large — the latter has no dedicated
+                # OpenAI exception class, so match its status code) are
+                # grounds to remove a pending file message on a best-effort
+                # basis. The rest of the 4xx range — auth, permissions,
+                # not-found, rate limiting — says nothing about whether our
+                # request (or its file) was bad, and removing the file there
+                # would discard it for no benefit: the file isn't what needs
+                # fixing before the next retry can succeed. When a message is
+                # removed as a result of this error, the fault lay in
+                # application-supplied content and the context is repaired, so
+                # the error is pushed as APPLICATION instead of letting the
+                # rejection classify as permanent and cost the service its
+                # usability. A content-filter rejection keeps its own category
+                # even when a file is removed, since no response is coming.
+                removed = (
+                    isinstance(e, (BadRequestError, UnprocessableEntityError))
+                    or (isinstance(e, APIStatusError) and e.status_code == 413)
+                ) and frame.context.remove_invalid_file_message()
+                await self.push_error(
+                    error_msg=f"Error during completion: {e}",
+                    exception=e,
+                    category=classify_openai_error(e)
+                    or (ErrorCategory.APPLICATION if removed else None),
+                )
             finally:
                 await self.stop_processing_metrics()
                 await self.push_frame(LLMFullResponseEndFrame())
+        else:
+            await self.push_frame(frame, direction)

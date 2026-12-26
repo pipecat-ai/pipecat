@@ -7,11 +7,9 @@
 """Cerebras LLM service implementation using OpenAI-compatible interface."""
 
 from dataclasses import dataclass
-from typing import Optional
 
 from loguru import logger
 
-from pipecat.adapters.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
 
@@ -32,14 +30,15 @@ class CerebrasLLMService(OpenAILLMService):
 
     Settings = CerebrasLLMSettings
     _settings: Settings
+    _requires_api_key = True
 
     def __init__(
         self,
         *,
         api_key: str,
         base_url: str = "https://api.cerebras.ai/v1",
-        model: Optional[str] = None,
-        settings: Optional[Settings] = None,
+        model: str | None = None,
+        settings: Settings | None = None,
         **kwargs,
     ):
         """Initialize the Cerebras LLM service.
@@ -51,6 +50,7 @@ class CerebrasLLMService(OpenAILLMService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=CerebrasLLMService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
@@ -85,44 +85,3 @@ class CerebrasLLMService(OpenAILLMService):
         """
         logger.debug(f"Creating Cerebras client with api {base_url}")
         return super().create_client(api_key, base_url, **kwargs)
-
-    def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
-        """Build parameters for Cerebras chat completion request.
-
-        Cerebras supports a subset of OpenAI parameters, focusing on core
-        completion settings without advanced features like frequency/presence penalties.
-
-        Args:
-            params_from_context: Parameters, derived from the LLM context, to
-                use for the chat completion. Contains messages, tools, and tool
-                choice.
-
-        Returns:
-            Dictionary of parameters for the chat completion request.
-        """
-        params = {
-            "model": self._settings.model,
-            "stream": True,
-            "seed": self._settings.seed,
-            "temperature": self._settings.temperature,
-            "top_p": self._settings.top_p,
-            "max_completion_tokens": self._settings.max_completion_tokens,
-        }
-
-        # Messages, tools, tool_choice
-        params.update(params_from_context)
-
-        params.update(self._settings.extra)
-
-        # Prepend system instruction if set
-        if self._settings.system_instruction:
-            messages = params.get("messages", [])
-            if messages and messages[0].get("role") == "system":
-                logger.warning(
-                    f"{self}: Both system_instruction and an initial system message in context are set. This may be unintended."
-                )
-            params["messages"] = [
-                {"role": "system", "content": self._settings.system_instruction}
-            ] + messages
-
-        return params

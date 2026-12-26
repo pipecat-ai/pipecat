@@ -1,0 +1,283 @@
+#
+# Copyright (c) 2024-2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Tests for the Azure STT service init parameters and recognized handler."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
+
+from azure.cognitiveservices.speech import ProfanityOption, ResultReason
+
+from pipecat.frames.frames import (
+    InputAudioRawFrame,
+    STTUpdateSettingsFrame,
+    TranscriptionFrame,
+)
+from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.services.azure.stt import AzureSTTService
+from pipecat.tests.utils import WaitUntilFrame, run_test
+
+
+class TestAzureSTTProfanitySetting(unittest.TestCase):
+    """The ``profanity`` setting surfaces ``SpeechConfig.set_profanity`` as a
+    runtime-updatable ``AzureSTTSettings`` field."""
+
+    def _set_profanity_calls(self, profanity):
+        with patch("pipecat.services.azure.stt.SpeechConfig.set_profanity") as mock_set:
+            AzureSTTService(
+                api_key="fake",
+                region="eastus",
+                settings=AzureSTTService.Settings(profanity=profanity),
+            )
+        return [call.args for call in mock_set.call_args_list]
+
+    def test_profanity_omitted_is_no_op(self):
+        # Omitted keeps the Azure SDK default (Masked).
+        with patch("pipecat.services.azure.stt.SpeechConfig.set_profanity") as mock_set:
+            service = AzureSTTService(api_key="fake", region="eastus")
+        mock_set.assert_not_called()
+        self.assertIsNone(service.settings.profanity)
+
+    def test_profanity_raw_accepted(self):
+        self.assertEqual(self._set_profanity_calls("raw"), [(ProfanityOption.Raw,)])
+
+    def test_profanity_masked_accepted(self):
+        self.assertEqual(self._set_profanity_calls("masked"), [(ProfanityOption.Masked,)])
+
+    def test_profanity_removed_accepted(self):
+        self.assertEqual(self._set_profanity_calls("removed"), [(ProfanityOption.Removed,)])
+
+    def test_profanity_invalid_value_rejected(self):
+        # Out-of-range value fails fast at init instead of silently
+        # falling back to the SDK default.
+        with self.assertRaises(KeyError):
+            AzureSTTService(
+                api_key="fake",
+                region="eastus",
+                settings=AzureSTTService.Settings(profanity="nope"),  # type: ignore[arg-type]
+            )
+
+
+class TestAzureSTTModelSetting(unittest.TestCase):
+    """The inherited ``model`` setting names the Azure speech model the
+    recognizer runs, such as ``azure-transcribe-streaming``, through
+    ``SpeechConfig.model``."""
+
+    def _model_values(self, **kwargs):
+        with patch(
+            "pipecat.services.azure.stt.SpeechConfig.model", new_callable=PropertyMock
+        ) as mock_model:
+            AzureSTTService(api_key="fake", region="eastus", **kwargs)
+        return [call.args[0] for call in mock_model.call_args_list if call.args]
+
+    def test_model_sets_speech_config_model(self):
+        values = self._model_values(
+            settings=AzureSTTService.Settings(model="azure-transcribe-streaming")
+        )
+        self.assertEqual(values, ["azure-transcribe-streaming"])
+
+    def test_model_omitted_is_no_op(self):
+        # Omitted keeps Azure's standard real-time model.
+        self.assertEqual(self._model_values(), [])
+
+
+class TestAzureSTTSegmentationSilenceTimeout(unittest.TestCase):
+    """The ``segmentation_silence_timeout_ms`` setting surfaces Azure's
+    ``Speech_SegmentationSilenceTimeoutMs`` property, which decides how long a
+    pause has to be before Azure finalizes a phrase."""
+
+    def _segmentation_calls(self, mock_set):
+        from azure.cognitiveservices.speech import PropertyId
+
+        # SpeechConfig itself sets the recognition language through
+        # ``set_property``, so look only at the segmentation property.
+        return [
+            call
+            for call in mock_set.call_args_list
+            if call.args[0] == PropertyId.Speech_SegmentationSilenceTimeoutMs
+        ]
+
+    def test_timeout_sets_speech_config_property(self):
+        with patch("pipecat.services.azure.stt.SpeechConfig.set_property") as mock_set:
+            AzureSTTService(
+                api_key="fake",
+                region="eastus",
+                settings=AzureSTTService.Settings(segmentation_silence_timeout_ms=1200),
+            )
+            calls = self._segmentation_calls(mock_set)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0].args[1], "1200")
+
+    def test_timeout_omitted_is_no_op(self):
+        with patch("pipecat.services.azure.stt.SpeechConfig.set_property") as mock_set:
+            AzureSTTService(api_key="fake", region="eastus")
+            self.assertEqual(self._segmentation_calls(mock_set), [])
+
+
+class TestAzureSTTPostProcessingOption(unittest.TestCase):
+    """The ``post_processing_option`` setting surfaces Azure's
+    ``SpeechServiceResponse_PostProcessingOption`` property, which selects
+    display formatting (``TrueText``) or post-stream refinement
+    (``PostRefinement``) of final results."""
+
+    def _post_processing_calls(self, mock_set):
+        from azure.cognitiveservices.speech import PropertyId
+
+        # SpeechConfig itself sets the recognition language through
+        # ``set_property``, so look only at the post-processing property.
+        return [
+            call
+            for call in mock_set.call_args_list
+            if call.args[0] == PropertyId.SpeechServiceResponse_PostProcessingOption
+        ]
+
+    def test_option_sets_speech_config_property(self):
+        with patch("pipecat.services.azure.stt.SpeechConfig.set_property") as mock_set:
+            AzureSTTService(
+                api_key="fake",
+                region="eastus",
+                settings=AzureSTTService.Settings(post_processing_option="PostRefinement"),
+            )
+            calls = self._post_processing_calls(mock_set)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0].args[1], "PostRefinement")
+
+    def test_option_omitted_is_no_op(self):
+        with patch("pipecat.services.azure.stt.SpeechConfig.set_property") as mock_set:
+            AzureSTTService(api_key="fake", region="eastus")
+            self.assertEqual(self._post_processing_calls(mock_set), [])
+
+
+class FakeSignal:
+    """Stands in for an Azure SDK event signal."""
+
+    def __init__(self):
+        self.handlers = []
+
+    def connect(self, handler):
+        self.handlers.append(handler)
+
+    def fire(self, event):
+        for handler in self.handlers:
+            handler(event)
+
+
+class FakeSpeechRecognizer:
+    """Stands in for ``SpeechRecognizer``: the test fires its events."""
+
+    def __init__(self, speech_config, audio_config):
+        self.recognizing = FakeSignal()
+        self.recognized = FakeSignal()
+        self.canceled = FakeSignal()
+
+    def start_continuous_recognition_async(self):
+        pass
+
+    def stop_continuous_recognition_async(self):
+        pass
+
+
+class FakeAudioStream:
+    """Stands in for ``PushAudioInputStream``: every write is recognized as speech."""
+
+    def __init__(self, stream_format):
+        self.recognizer: FakeSpeechRecognizer | None = None
+
+    def write(self, audio):
+        assert self.recognizer is not None
+        result = SimpleNamespace(
+            reason=ResultReason.RecognizedSpeech, text="hello world", language=None
+        )
+        self.recognizer.recognized.fire(SimpleNamespace(result=result))
+
+    def close(self):
+        pass
+
+
+class TestAzureSTTModelUpdate(unittest.IsolatedAsyncioTestCase):
+    """A runtime ``model`` update reconnects with a recognizer for that model."""
+
+    async def test_model_reset_to_none_clears_speech_config_model(self):
+        models: list[str] = []
+
+        def make_recognizer(speech_config, audio_config):
+            models.append(speech_config.model)
+            return FakeSpeechRecognizer(speech_config, audio_config)
+
+        service = AzureSTTService(
+            api_key="fake",
+            region="eastus",
+            settings=AzureSTTService.Settings(model="azure-transcribe-streaming"),
+        )
+
+        with (
+            patch("pipecat.services.azure.stt.PushAudioInputStream", FakeAudioStream),
+            patch("pipecat.services.azure.stt.AudioConfig"),
+            patch("pipecat.services.azure.stt.SpeechRecognizer", make_recognizer),
+        ):
+            await run_test(
+                service,
+                frames_to_send=[
+                    STTUpdateSettingsFrame(delta=AzureSTTService.Settings(model=None)),
+                ],
+            )
+
+        self.assertEqual(models, ["azure-transcribe-streaming", ""])
+
+
+class TranscriptionObserver(BaseObserver):
+    """Records the transcription frames pushed in the pipeline."""
+
+    def __init__(self):
+        super().__init__()
+        self.frames: list[TranscriptionFrame] = []
+
+    async def on_push_frame(self, data: FramePushed):
+        if isinstance(data.frame, TranscriptionFrame):
+            self.frames.append(data.frame)
+
+
+class TestAzureSTTFinalizedFlag(unittest.IsolatedAsyncioTestCase):
+    """Azure's ``RecognizedSpeech`` event is the final recognition for an
+    utterance, so the emitted ``TranscriptionFrame`` carries ``finalized=True``
+    and downstream user-turn stop strategies can take their fast-path."""
+
+    async def test_recognized_speech_emits_finalized_transcription_frame(self):
+        streams: list[FakeAudioStream] = []
+
+        def make_stream(stream_format):
+            streams.append(FakeAudioStream(stream_format))
+            return streams[-1]
+
+        def make_recognizer(speech_config, audio_config):
+            streams[-1].recognizer = FakeSpeechRecognizer(speech_config, audio_config)
+            return streams[-1].recognizer
+
+        service = AzureSTTService(api_key="fake", region="eastus")
+        transcriptions = TranscriptionObserver()
+
+        with (
+            patch("pipecat.services.azure.stt.PushAudioInputStream", make_stream),
+            patch("pipecat.services.azure.stt.AudioConfig"),
+            patch("pipecat.services.azure.stt.SpeechRecognizer", make_recognizer),
+        ):
+            received_down, _ = await run_test(
+                service,
+                frames_to_send=[
+                    InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1),
+                    WaitUntilFrame(condition=lambda: transcriptions.frames),
+                ],
+                observers=[transcriptions],
+            )
+
+        transcripts = [f for f in received_down if isinstance(f, TranscriptionFrame)]
+        self.assertEqual([f.text for f in transcripts], ["hello world"])
+        self.assertTrue(transcripts[0].finalized)
+
+
+if __name__ == "__main__":
+    unittest.main()

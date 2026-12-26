@@ -23,38 +23,47 @@ Audio Format:
 import json
 import uuid
 from datetime import timedelta
-from enum import Enum
-from typing import Any, Dict, List, Optional
+from enum import StrEnum
+from typing import Any
 
 from loguru import logger
+from pydantic import model_validator
 
+from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
-from pipecat.audio.resamplers.soxr_stream_resampler import SOXRStreamAudioResampler
-from pipecat.audio.utils import pcm_to_ulaw, ulaw_to_pcm
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
-    StartFrame,
 )
 from pipecat.serializers.base_serializer import FrameSerializer
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 
 
-class AudioHookMessageType(str, Enum):
-    """AudioHook protocol message types."""
+class AudioHookMessageType(StrEnum):
+    """AudioHook protocol message types.
+
+    The server (Pipecat) sends ``pause`` and ``resume`` to ask Genesys to pause
+    or resume the audio stream. Genesys sends ``paused`` and ``resumed`` when the
+    stream actually pauses or resumes, whether the server asked or Genesys
+    decided on its own.
+    """
 
     OPEN = "open"
     OPENED = "opened"
     CLOSE = "close"
     CLOSED = "closed"
     PAUSE = "pause"
+    PAUSED = "paused"
+    RESUME = "resume"
     RESUMED = "resumed"
+    DISCARDED = "discarded"
     PING = "ping"
     PONG = "pong"
     UPDATE = "update"
@@ -63,7 +72,7 @@ class AudioHookMessageType(str, Enum):
     DISCONNECT = "disconnect"
 
 
-class AudioHookChannel(str, Enum):
+class AudioHookChannel(StrEnum):
     """AudioHook audio channel configuration."""
 
     EXTERNAL = "external"  # Customer audio only (mono)
@@ -71,7 +80,7 @@ class AudioHookChannel(str, Enum):
     BOTH = "both"  # Stereo: external=left, internal=right
 
 
-class AudioHookMediaFormat(str, Enum):
+class AudioHookMediaFormat(StrEnum):
     """Supported audio formats."""
 
     PCMU = "PCMU"  # μ-law, 8kHz
@@ -95,8 +104,28 @@ class GenesysAudioHookSerializer(FrameSerializer):
     - Text WebSocket frames for JSON control messages
     - Binary WebSocket frames for audio data
 
-    Example usage:
-        ```python
+    While Genesys has paused the stream, audio is dropped in both directions.
+    Genesys pauses on its own (for example during a hold) or when asked with
+    :meth:`create_pause_request`, and resumes the same way with
+    :meth:`create_resume_request`.
+
+    Event handlers available:
+
+    - on_open: Called when Genesys opens the session. Args: (message: dict)
+    - on_close: Called when Genesys closes the session. Args: (message: dict)
+    - on_ping: Called when Genesys sends a ping. Args: (message: dict)
+    - on_paused: Called when Genesys pauses the audio stream. Args: (message: dict)
+    - on_resumed: Called when Genesys resumes the audio stream. Args: (message: dict)
+    - on_update: Called when Genesys sends an update. Args: (message: dict)
+    - on_error: Called when Genesys reports an error. Args: (message: dict)
+    - on_dtmf: Called when Genesys sends a DTMF digit. Args: (message: dict)
+    - on_pause: Called when Genesys pauses the audio stream. Args: (message: dict)
+
+      .. deprecated:: 1.16.0
+          Use ``on_paused`` instead. Will be removed in 2.0.0.
+
+    Example usage::
+
         serializer = GenesysAudioHookSerializer(
             params=GenesysAudioHookSerializer.InputParams(
                 channel=AudioHookChannel.EXTERNAL,
@@ -112,7 +141,8 @@ class GenesysAudioHookSerializer(FrameSerializer):
                 audio_in_enabled=True,
                 audio_out_enabled=True,
                 serializer=serializer,
-                audio_out_fixed_packet_size=1600,  # Important: prevents 429 rate limiting from Genesys
+                # Send audio in 200 ms packets; Genesys rate-limits incoming messages
+                audio_out_10ms_chunks=20,
             ),
         )
 
@@ -122,9 +152,13 @@ class GenesysAudioHookSerializer(FrameSerializer):
 
         # Set output variables to return to Architect
         serializer.set_output_variables({"intent": "billing", "resolved": True})
-        ```
 
-    Attributes:
+        # Resume a session opened with start_paused=True
+        await worker.queue_frame(
+            OutputTransportMessageUrgentFrame(message=serializer.create_resume_request())
+        )
+
+    Parameters:
         PROTOCOL_VERSION: The AudioHook protocol version (currently "2").
     """
 
@@ -133,32 +167,72 @@ class GenesysAudioHookSerializer(FrameSerializer):
     class InputParams(FrameSerializer.InputParams):
         """Configuration parameters for GenesysAudioHookSerializer.
 
-        Attributes:
-            genesys_sample_rate: Sample rate used by Genesys (default: 8000 Hz).
-            sample_rate: Optional override for pipeline input sample rate.
+        Parameters:
+            audio_in_sample_rate: Sample rate of the audio Genesys sends, and the rate
+                the session is opened with (default: 8000 Hz).
+            audio_out_sample_rate: Sample rate of the audio sent to Genesys (default:
+                8000 Hz).
+            genesys_sample_rate: Sample rate used by Genesys.
+
+                .. deprecated:: 1.16.0
+                    Use ``audio_in_sample_rate`` and ``audio_out_sample_rate`` instead.
+                    Will be removed in 2.0.0.
+
+            sample_rate: Has no effect: incoming audio is converted to the pipeline's input rate.
+
+                .. deprecated:: 1.16.0
+                    Use :attr:`~pipecat.pipeline.worker.PipelineParams.audio_in_sample_rate`
+                    instead. Will be removed in 2.0.0.
+
             channel: Which audio channels to process (external, internal, both).
             media_format: Audio format (PCMU or L16).
             process_external: Whether to process external (customer) audio.
             process_internal: Whether to process internal (agent) audio.
             supported_languages: List of language codes the bot supports (e.g., ["en-US", "es-ES"]).
             selected_language: Default language code to use.
-            start_paused: Whether to start the session in paused state.
+            start_paused: Whether Genesys starts the audio stream paused. Send
+                :meth:`GenesysAudioHookSerializer.create_resume_request` to start it.
             ignore_rtvi_messages: Inherited from base FrameSerializer, defaults to True.
         """
 
-        genesys_sample_rate: int = 8000
-        sample_rate: Optional[int] = None
+        audio_in_sample_rate: int = 8000
+        audio_out_sample_rate: int = 8000
+        genesys_sample_rate: int | None = None
+        sample_rate: int | None = None
         channel: AudioHookChannel = AudioHookChannel.EXTERNAL
         media_format: AudioHookMediaFormat = AudioHookMediaFormat.PCMU
         process_external: bool = True
         process_internal: bool = False
-        supported_languages: Optional[List[str]] = None
-        selected_language: Optional[str] = None
+        supported_languages: list[str] | None = None
+        selected_language: str | None = None
         start_paused: bool = False
+
+        @model_validator(mode="before")
+        @classmethod
+        def _carry_deprecated_rates(cls, data: Any) -> Any:
+            if not isinstance(data, dict):
+                return data
+            if data.get("genesys_sample_rate") is not None:
+                warn_deprecated(
+                    "`GenesysAudioHookSerializer.InputParams.genesys_sample_rate` is deprecated "
+                    "since 1.16.0 and will be removed in 2.0.0. Use `audio_in_sample_rate` and "
+                    "`audio_out_sample_rate` instead.",
+                    stacklevel=3,
+                )
+                data.setdefault("audio_in_sample_rate", data["genesys_sample_rate"])
+                data.setdefault("audio_out_sample_rate", data["genesys_sample_rate"])
+            if data.get("sample_rate") is not None:
+                warn_deprecated(
+                    "`GenesysAudioHookSerializer.InputParams.sample_rate` is deprecated since "
+                    "1.16.0 and will be removed in 2.0.0. Use "
+                    "`PipelineParams.audio_in_sample_rate` instead.",
+                    stacklevel=3,
+                )
+            return data
 
     def __init__(
         self,
-        params: Optional[InputParams] = None,
+        params: InputParams | None = None,
         **kwargs,
     ):
         """Initialize the GenesysAudioHookSerializer.
@@ -167,16 +241,11 @@ class GenesysAudioHookSerializer(FrameSerializer):
             params: Configuration parameters.
             **kwargs: Additional arguments passed to BaseObject (e.g., name).
         """
-        super().__init__(params or GenesysAudioHookSerializer.InputParams(), **kwargs)
+        params = params or GenesysAudioHookSerializer.InputParams()
+        super().__init__(params, **kwargs)
+        self._params: GenesysAudioHookSerializer.InputParams = params
 
-        self._genesys_sample_rate = self._params.genesys_sample_rate
-        self._sample_rate = 0  # Pipeline input rate, set in setup()
         self._session_id = str(uuid.uuid4())
-
-        # Use Pipecat's official resampler if needed (SOXR)
-        # Only used for TTS output (16kHz → 8kHz), input goes without resampling
-        self._input_resampler = SOXRStreamAudioResampler()
-        self._output_resampler = SOXRStreamAudioResampler()
 
         # Protocol state
         self._client_seq = 0
@@ -186,21 +255,38 @@ class GenesysAudioHookSerializer(FrameSerializer):
         self._position = timedelta(0)
 
         # Session metadata
-        self._conversation_id: Optional[str] = None
-        self._participant: Optional[Dict[str, Any]] = None
-        self._custom_config: Optional[Dict[str, Any]] = None
-        self._media_info: Optional[List[Dict[str, Any]]] = None
-        self._input_variables: Optional[Dict[str, Any]] = None  # Custom input from Genesys
-        self._output_variables: Optional[Dict[str, Any]] = None  # Custom output to Genesys
+        self._conversation_id: str | None = None
+        self._participant: dict[str, Any] | None = None
+        self._custom_config: dict[str, Any] | None = None
+        self._media_info: list[dict[str, Any]] | None = None
+        self._input_variables: dict[str, Any] | None = None  # Custom input from Genesys
+        self._output_variables: dict[str, Any] | None = None  # Custom output to Genesys
 
         # Event handlers
         self._register_event_handler("on_open")
         self._register_event_handler("on_close")
         self._register_event_handler("on_ping")
+        self._register_event_handler("on_paused")
+        self._register_event_handler("on_resumed")
         self._register_event_handler("on_pause")
         self._register_event_handler("on_update")
         self._register_event_handler("on_error")
         self._register_event_handler("on_dtmf")
+
+    def add_event_handler(self, event_name: str, handler):
+        """Add an event handler for the specified event.
+
+        Args:
+            event_name: The name of the event to handle.
+            handler: The function to call when the event occurs.
+        """
+        if event_name == "on_pause":
+            warn_deprecated(
+                "`on_pause` is deprecated since 1.16.0 and will be removed in 2.0.0. "
+                "Use `on_paused` instead.",
+                stacklevel=2,
+            )
+        super().add_event_handler(event_name, handler)
 
     @property
     def session_id(self) -> str:
@@ -208,7 +294,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
         return self._session_id
 
     @property
-    def conversation_id(self) -> Optional[str]:
+    def conversation_id(self) -> str | None:
         """Get the Genesys conversation ID."""
         return self._conversation_id
 
@@ -219,25 +305,25 @@ class GenesysAudioHookSerializer(FrameSerializer):
 
     @property
     def is_paused(self) -> bool:
-        """Check if audio streaming is paused."""
+        """Whether Genesys has paused the audio stream."""
         return self._is_paused
 
     @property
-    def participant(self) -> Optional[Dict[str, Any]]:
+    def participant(self) -> dict[str, Any] | None:
         """Get participant info (ani, dnis, etc.) from the open message."""
         return self._participant
 
     @property
-    def input_variables(self) -> Optional[Dict[str, Any]]:
+    def input_variables(self) -> dict[str, Any] | None:
         """Get custom input variables from the open message."""
         return self._input_variables
 
     @property
-    def output_variables(self) -> Optional[Dict[str, Any]]:
+    def output_variables(self) -> dict[str, Any] | None:
         """Get custom output variables to send back to Genesys."""
         return self._output_variables
 
-    def set_output_variables(self, variables: Dict[str, Any]) -> None:
+    def set_output_variables(self, variables: dict[str, Any]) -> None:
         """Set custom output variables to send back to Genesys on close.
 
         These variables will be included in the 'closed' response when Genesys
@@ -246,8 +332,8 @@ class GenesysAudioHookSerializer(FrameSerializer):
         Args:
             variables: Dictionary of custom variables to send to Genesys.
 
-        Example:
-            ```python
+        Example::
+
             # During the conversation, collect data and set it
             serializer.set_output_variables({
                 "intent": "billing_inquiry",
@@ -255,19 +341,9 @@ class GenesysAudioHookSerializer(FrameSerializer):
                 "summary": "Customer asked about their bill",
                 "transfer_to": "billing_queue"
             })
-            ```
         """
         self._output_variables = variables
         logger.debug(f"Output variables set: {variables}")
-
-    async def setup(self, frame: StartFrame):
-        """Sets up the serializer with pipeline configuration.
-
-        Args:
-            frame: The StartFrame containing pipeline configuration.
-        """
-        self._sample_rate = self._params.sample_rate or frame.audio_in_sample_rate
-        logger.debug(f"GenesysAudioHookSerializer setup with sample_rate={self._sample_rate}")
 
     def _format_position(self, position: timedelta) -> str:
         """Format a timedelta as ISO 8601 duration string.
@@ -307,9 +383,9 @@ class GenesysAudioHookSerializer(FrameSerializer):
     def _create_message(
         self,
         msg_type: AudioHookMessageType,
-        parameters: Optional[Dict[str, Any]] = None,
+        parameters: dict[str, Any] | None = None,
         include_position: bool = True,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Create a protocol message with common fields.
 
         Based on the Genesys AudioHook protocol, responses include:
@@ -336,17 +412,16 @@ class GenesysAudioHookSerializer(FrameSerializer):
         if include_position:
             msg["position"] = self._format_position(self._position)
 
-        if parameters:
-            msg["parameters"] = parameters
+        msg["parameters"] = parameters if parameters is not None else {}
 
         return msg
 
     def create_opened_response(
         self,
         start_paused: bool = False,
-        supported_languages: Optional[List[str]] = None,
-        selected_language: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        supported_languages: list[str] | None = None,
+        selected_language: str | None = None,
+    ) -> dict[str, Any]:
         """Create an 'opened' response message for the client.
 
         This should be sent in response to an 'open' message from Genesys.
@@ -376,7 +451,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
                     "type": "audio",
                     "format": self._params.media_format.value,
                     "channels": channels,
-                    "rate": self._genesys_sample_rate,
+                    "rate": self._params.audio_in_sample_rate,
                 }
             ],
         }
@@ -393,6 +468,8 @@ class GenesysAudioHookSerializer(FrameSerializer):
         )
 
         self._is_open = True
+        # Genesys holds the stream until a 'resume', then confirms with 'resumed'.
+        self._is_paused = start_paused
 
         logger.debug(f"AudioHook session opened: {self._session_id}")
 
@@ -400,8 +477,8 @@ class GenesysAudioHookSerializer(FrameSerializer):
 
     def create_closed_response(
         self,
-        output_variables: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+        output_variables: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Create a 'closed' response message.
 
         This should be sent in response to a 'close' message from Genesys.
@@ -414,8 +491,8 @@ class GenesysAudioHookSerializer(FrameSerializer):
         Returns:
             Dictionary of the closed response message.
 
-        Example:
-            ```python
+        Example::
+
             # Pass custom data back to Genesys
             serializer.create_closed_response(
                 output_variables={
@@ -424,9 +501,8 @@ class GenesysAudioHookSerializer(FrameSerializer):
                     "summary": "Customer asked about their bill"
                 }
             )
-            ```
         """
-        parameters: Optional[Dict[str, Any]] = None
+        parameters: dict[str, Any] | None = None
 
         if output_variables:
             parameters = {"outputVariables": output_variables}
@@ -441,7 +517,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
 
         return msg
 
-    def create_pong_response(self) -> Dict[str, Any]:
+    def create_pong_response(self) -> dict[str, Any]:
         """Create a 'pong' response message.
 
         This should be sent in response to a 'ping' message from Genesys.
@@ -452,22 +528,44 @@ class GenesysAudioHookSerializer(FrameSerializer):
         msg = self._create_message(AudioHookMessageType.PONG)
         return msg
 
-    def create_resumed_response(self) -> Dict[str, Any]:
-        """Create a 'resumed' response message.
+    def create_pause_request(self) -> dict[str, Any]:
+        """Create a 'pause' message asking Genesys to pause the audio stream.
 
-        This should be sent in response to a 'pause' message when ready to resume.
+        Genesys answers with a 'paused' message, which pauses the session.
 
         Returns:
-            Dictionary of the resumed response message.
+            Dictionary of the pause message.
         """
-        msg = self._create_message(AudioHookMessageType.RESUMED)
+        return self._create_message(AudioHookMessageType.PAUSE)
 
-        self._is_paused = False
-        logger.debug(f"AudioHook session resumed: {self._session_id}")
+    def create_resume_request(self) -> dict[str, Any]:
+        """Create a 'resume' message asking Genesys to resume the audio stream.
 
-        return msg
+        Genesys answers with a 'resumed' message, which resumes the session.
+        Send it to start a session opened with ``start_paused=True``.
 
-    def create_barge_in_event(self) -> Dict[str, Any]:
+        Returns:
+            Dictionary of the resume message.
+        """
+        return self._create_message(AudioHookMessageType.RESUME)
+
+    @deprecated(
+        "`GenesysAudioHookSerializer.create_resumed_response` is deprecated since 1.16.0 and "
+        "will be removed in 2.0.0. Use `GenesysAudioHookSerializer.create_resume_request` "
+        "instead."
+    )
+    def create_resumed_response(self) -> dict[str, Any]:
+        """Create a 'resume' message asking Genesys to resume the audio stream.
+
+        .. deprecated:: 1.16.0
+            Use :meth:`create_resume_request` instead. Will be removed in 2.0.0.
+
+        Returns:
+            Dictionary of the resume message.
+        """
+        return self.create_resume_request()
+
+    def create_barge_in_event(self) -> dict[str, Any]:
         """Create a barge-in event message.
 
         This notifies Genesys Cloud that the user has interrupted the bot's
@@ -481,7 +579,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
             parameters={"entities": [{"type": "barge_in", "data": {}}]},
         )
 
-        logger.debug("🔇 Barge-in event sent to Genesys")
+        logger.debug("Barge-in event sent to Genesys")
 
         return msg
 
@@ -489,9 +587,9 @@ class GenesysAudioHookSerializer(FrameSerializer):
         self,
         reason: str = "completed",
         action: str = "transfer",
-        output_variables: Optional[Dict[str, Any]] = None,
-        info: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        output_variables: dict[str, Any] | None = None,
+        info: str | None = None,
+    ) -> dict[str, Any]:
         """Create a 'disconnect' message to initiate session termination.
 
         Args:
@@ -503,7 +601,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
         Returns:
             Dictionary of the disconnect message.
         """
-        parameters: Dict[str, Any] = {"reason": reason}
+        parameters: dict[str, Any] = {"reason": reason}
 
         # Build outputVariables
         out_vars = {"action": action}
@@ -527,7 +625,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
         code: int,
         message: str,
         retryable: bool = False,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Create an 'error' message.
 
         Args:
@@ -552,11 +650,11 @@ class GenesysAudioHookSerializer(FrameSerializer):
         logger.error(f"AudioHook error: {code} - {message}")
         return msg
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Genesys AudioHook format.
 
         Handles conversion of various frame types to AudioHook messages:
-        - AudioRawFrame -> Binary PCMU audio data (resampled to 8kHz)
+        - OutputAudioRawFrame -> Binary PCMU audio data
         - EndFrame/CancelFrame -> Disconnect message (JSON)
         - InterruptionFrame -> Barge-in event (JSON)
         - OutputTransportMessageFrame -> Pass-through JSON
@@ -565,59 +663,52 @@ class GenesysAudioHookSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Serialized data as string (JSON) or bytes (audio), or None if
-            the frame type is not handled or session is not open.
+            JSON messages as strings or audio as bytes, or an empty list if the
+            frame type is not handled or the session is not open.
         """
         if isinstance(frame, (EndFrame, CancelFrame)):
-            return json.dumps(
-                self.create_disconnect_message(
-                    output_variables=self.output_variables, reason="completed"
+            return [
+                json.dumps(
+                    self.create_disconnect_message(
+                        output_variables=self.output_variables, reason="completed"
+                    )
                 )
-            )
+            ]
 
-        elif isinstance(frame, AudioRawFrame):
+        elif isinstance(frame, OutputAudioRawFrame):
             if not self._is_open or self._is_paused:
-                return None
+                return []
 
-            data = frame.audio
-
-            # Convert PCM to μ-law at 8kHz for Genesys
-            if self._params.media_format == AudioHookMediaFormat.PCMU:
-                serialized_data = await pcm_to_ulaw(
-                    data,
-                    frame.sample_rate,
-                    self._genesys_sample_rate,
-                    self._output_resampler,
-                )
-            else:
-                # L16 format - just resample if needed
+            if self._params.media_format != AudioHookMediaFormat.PCMU:
                 logger.warning("L16 format not yet fully implemented")
-                return None
+                return []
 
-            if serialized_data is None or len(serialized_data) == 0:
-                return None
+            data = await self._resample_audio_out(frame)
+            if not data:
+                return []
 
-            return bytes(serialized_data)
+            return [g711.pcm_to_ulaw(data)]
 
         elif isinstance(frame, InterruptionFrame):
-            return json.dumps(self.create_barge_in_event())
+            await self._reset_audio_out()
+            return [json.dumps(self.create_barge_in_event())]
 
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             # Filter out RTVI messages using base class method
             if self.should_ignore_frame(frame):
-                return None
+                return []
             # Only pass through AudioHook protocol messages (those with "version" field)
             # Filter out RTVI and other non-AudioHook messages
             if isinstance(frame.message, dict) and "version" in frame.message:
-                return json.dumps(frame.message)
+                return [json.dumps(frame.message)]
             else:
                 # Not an AudioHook message, ignore
-                return None
+                return []
 
         # Ignore other frames - we don't need to process them here
-        return None
+        return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Genesys AudioHook data to Pipecat frames.
 
         Handles:
@@ -625,10 +716,11 @@ class GenesysAudioHookSerializer(FrameSerializer):
         - JSON 'open' -> OutputTransportMessageUrgentFrame with 'opened' response
         - JSON 'close' -> OutputTransportMessageUrgentFrame with 'closed' response
         - JSON 'ping' -> OutputTransportMessageUrgentFrame with 'pong' response
-        - JSON 'pause' -> Sets is_paused=True, returns None
+        - JSON 'paused' -> Sets is_paused=True, returns no frame
+        - JSON 'resumed' -> Sets is_paused=False, returns no frame
         - JSON 'dtmf' -> InputDTMFFrame
-        - JSON 'update' -> Updates participant info, returns None
-        - JSON 'error' -> Logs error, returns None
+        - JSON 'update' -> Updates participant info, returns no frame
+        - JSON 'error' -> Logs error, returns no frame
 
         Protocol responses (opened, closed, pong) are returned as urgent frames
         to be sent immediately through the transport.
@@ -637,20 +729,26 @@ class GenesysAudioHookSerializer(FrameSerializer):
             data: The raw WebSocket data from Genesys (binary audio or JSON text).
 
         Returns:
-            A Pipecat frame to process, or None if handled internally.
+            The Pipecat frame to process, or an empty list if handled internally.
         """
         # Binary data = audio
         if isinstance(data, bytes):
-            return await self._deserialize_audio(data)
+            frame = await self._deserialize_audio(data)
+            return [frame] if frame else []
 
         # Text data = JSON control message
         try:
             message = json.loads(data)
         except json.JSONDecodeError as e:
             logger.error(f"Failed to parse AudioHook message: {e}")
-            return None
+            return []
 
-        return await self._handle_control_message(message)
+        if not isinstance(message, dict):
+            logger.error("Failed to parse AudioHook message: expected a JSON object")
+            return []
+
+        frame = await self._handle_control_message(message)
+        return [frame] if frame else []
 
     async def _deserialize_audio(self, data: bytes) -> Frame | None:
         """Deserialize binary audio data to an InputAudioRawFrame.
@@ -659,13 +757,12 @@ class GenesysAudioHookSerializer(FrameSerializer):
             data: Raw audio bytes (PCMU or L16).
 
         Returns:
-            InputAudioRawFrame with PCM audio at pipeline sample rate.
+            InputAudioRawFrame with PCM audio at the pipeline's input rate.
         """
         if not self._is_open or self._is_paused:
             return None
 
         audio_data = data
-        original_len = len(data)
 
         # If Genesys sends stereo audio (BOTH channels), extract only the external channel (left)
         # Stereo audio comes interleaved: [L0, R0, L1, R1, ...]
@@ -673,38 +770,22 @@ class GenesysAudioHookSerializer(FrameSerializer):
             # For PCMU, each sample is 1 byte
             # Extract only bytes at even positions (left channel = external)
             audio_data = bytes(data[i] for i in range(0, len(data), 2))
-            logger.debug(
-                f"🔊 Stereo audio: {original_len} bytes → {len(audio_data)} bytes (external channel)"
-            )
 
-        if self._params.media_format == AudioHookMediaFormat.PCMU:
-            # Convert μ-law at 8kHz to PCM at pipeline rate
-            deserialized_data = await ulaw_to_pcm(
-                audio_data,
-                self._genesys_sample_rate,
-                self._sample_rate,
-                self._input_resampler,
-            )
-        else:
-            # L16 format
+        if self._params.media_format != AudioHookMediaFormat.PCMU:
             logger.warning("L16 format not yet fully implemented")
             return None
 
-        if deserialized_data is None or len(deserialized_data) == 0:
+        if not audio_data:
+            return None
+
+        audio = await self._resample_audio_in(g711.ulaw_to_pcm(audio_data))
+        if not audio:
             return None
 
         # Always use mono for STT - ElevenLabs expects single channel
-        num_channels = 1
+        return InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)
 
-        audio_frame = InputAudioRawFrame(
-            audio=deserialized_data,
-            num_channels=num_channels,
-            sample_rate=self._sample_rate,
-        )
-
-        return audio_frame
-
-    async def _handle_control_message(self, message: Dict[str, Any]) -> Frame | None:
+    async def _handle_control_message(self, message: dict[str, Any]) -> Frame | None:
         """Handle a JSON control message from Genesys.
 
         Args:
@@ -729,8 +810,15 @@ class GenesysAudioHookSerializer(FrameSerializer):
         elif msg_type == AudioHookMessageType.PING.value:
             return await self._handle_ping(message)
 
-        elif msg_type == AudioHookMessageType.PAUSE.value:
-            return await self._handle_pause(message)
+        elif msg_type == AudioHookMessageType.PAUSED.value:
+            return await self._handle_paused(message)
+
+        elif msg_type == AudioHookMessageType.RESUMED.value:
+            return await self._handle_resumed(message)
+
+        elif msg_type == AudioHookMessageType.DISCARDED.value:
+            logger.debug(f"AudioHook discarded audio: {message.get('parameters', {})}")
+            return None
 
         elif msg_type == AudioHookMessageType.UPDATE.value:
             return await self._handle_update(message)
@@ -752,7 +840,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
             logger.warning(f"Unknown AudioHook message type: {msg_type}")
             return None
 
-    async def _handle_open(self, message: Dict[str, Any]) -> Frame | None:
+    async def _handle_open(self, message: dict[str, Any]) -> Frame | None:
         """Handle an 'open' message from Genesys.
 
         This initializes the session with metadata from Genesys Cloud and
@@ -785,22 +873,22 @@ class GenesysAudioHookSerializer(FrameSerializer):
         # media is a list like: [{"type": "audio", "format": "PCMU", "channels": ["external"], "rate": 8000}]
         media_list = self._media_info
         if media_list and isinstance(media_list, list) and len(media_list) > 0:
-            audio_media: Dict[str, Any] = media_list[0]  # Get first media entry
+            audio_media: dict[str, Any] = media_list[0]  # Get first media entry
             channels = audio_media.get("channels", [])
             logger.debug(
-                f"📡 Genesys audio config: format={audio_media.get('format')}, channels={channels}, rate={audio_media.get('rate')}"
+                f"Genesys audio config: format={audio_media.get('format')}, channels={channels}, rate={audio_media.get('rate')}"
             )
             # channels is a list like ["external"] or ["external", "internal"]
             if isinstance(channels, list):
                 if "external" in channels and "internal" in channels:
                     self._params.channel = AudioHookChannel.BOTH
-                    logger.debug("📡 Stereo mode: extracting external channel")
+                    logger.debug("Stereo mode: extracting external channel")
                 elif "external" in channels:
                     self._params.channel = AudioHookChannel.EXTERNAL
-                    logger.debug("📡 Mono mode: external channel")
+                    logger.debug("Mono mode: external channel")
                 elif "internal" in channels:
                     self._params.channel = AudioHookChannel.INTERNAL
-                    logger.debug("📡 Mono mode: internal channel")
+                    logger.debug("Mono mode: internal channel")
 
         # Log participant info for debugging
         ani = self._participant.get("ani", "unknown") if self._participant else "unknown"
@@ -819,7 +907,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
             )
         )
 
-    async def _handle_close(self, message: Dict[str, Any]) -> Frame | None:
+    async def _handle_close(self, message: dict[str, Any]) -> Frame | None:
         """Handle a 'close' message from Genesys.
 
         Automatically responds with a 'closed' message. If output_variables
@@ -836,11 +924,11 @@ class GenesysAudioHookSerializer(FrameSerializer):
         params = message.get("parameters", {})
         reason = params.get("reason", "unknown")
 
-        logger.info(f"🔴 Genesys closed the connection: {reason}")
+        logger.info(f"Genesys closed the connection: {reason}")
 
         self._is_open = False
 
-        logger.info(f"Sending closed response to Genesys...")
+        logger.debug("Sending closed response to Genesys")
 
         await self._call_event_handler("on_close", message)
 
@@ -850,7 +938,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
             message=self.create_closed_response(output_variables=self._output_variables)
         )
 
-    async def _handle_ping(self, message: Dict[str, Any]) -> Frame | None:
+    async def _handle_ping(self, message: dict[str, Any]) -> Frame | None:
         """Handle a 'ping' message from Genesys.
 
         Automatically responds with a 'pong' message to maintain the connection.
@@ -861,38 +949,55 @@ class GenesysAudioHookSerializer(FrameSerializer):
         Returns:
             OutputTransportMessageUrgentFrame with pong response.
         """
-        logger.info(f"Sending pong response to Genesys...")
+        logger.trace("Sending pong response to Genesys")
 
         await self._call_event_handler("on_ping", message)
 
         # Return as urgent frame to be sent through pipeline immediately
         return OutputTransportMessageUrgentFrame(message=self.create_pong_response())
 
-    async def _handle_pause(self, message: Dict[str, Any]) -> Frame | None:
-        """Handle a 'pause' message from Genesys.
-
-        This is used when audio streaming is temporarily suspended
-        (e.g., during hold).
+    async def _handle_paused(self, message: dict[str, Any]) -> Frame | None:
+        """Handle a 'paused' message: Genesys has paused the audio stream.
 
         Args:
-            message: The pause message.
+            message: The paused message.
 
         Returns:
-            None (response should be sent via create_resumed_response()).
+            None.
         """
-        params = message.get("parameters", {})
-        reason = params.get("reason", "unknown")
-
-        logger.info(f"AudioHook pause request: reason={reason}")
+        logger.info(f"AudioHook session paused: {self._session_id}")
 
         self._is_paused = True
+        # Audio is dropped while paused, so what the resampler holds never plays.
+        await self._reset_audio_out()
 
+        await self._call_event_handler("on_paused", message)
         await self._call_event_handler("on_pause", message)
-
-        # Note: Application should call create_resumed_response() when ready
         return None
 
-    async def _handle_update(self, message: Dict[str, Any]) -> Frame | None:
+    async def _handle_resumed(self, message: dict[str, Any]) -> Frame | None:
+        """Handle a 'resumed' message: Genesys has resumed the audio stream.
+
+        Args:
+            message: The resumed message. Its parameters give the stream
+                position where audio resumed (``start``) and how much audio
+                Genesys discarded while paused (``discarded``).
+
+        Returns:
+            None.
+        """
+        params = message.get("parameters", {})
+        logger.info(
+            f"AudioHook session resumed: {self._session_id}, "
+            f"start={params.get('start')}, discarded={params.get('discarded')}"
+        )
+
+        self._is_paused = False
+
+        await self._call_event_handler("on_resumed", message)
+        return None
+
+    async def _handle_update(self, message: dict[str, Any]) -> Frame | None:
         """Handle an 'update' message from Genesys.
 
         Updates may include changes to participants or configuration.
@@ -914,7 +1019,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
 
         return None
 
-    async def _handle_error(self, message: Dict[str, Any]) -> Frame | None:
+    async def _handle_error(self, message: dict[str, Any]) -> Frame | None:
         """Handle an 'error' message from Genesys.
 
         Args:
@@ -933,7 +1038,7 @@ class GenesysAudioHookSerializer(FrameSerializer):
 
         return None
 
-    async def _handle_dtmf(self, message: Dict[str, Any]) -> Frame | None:
+    async def _handle_dtmf(self, message: dict[str, Any]) -> Frame | None:
         """Handle a 'dtmf' message from Genesys.
 
         DTMF (Dual-Tone Multi-Frequency) events are sent when the user

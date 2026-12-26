@@ -8,8 +8,9 @@
 
 import io
 import wave
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
-from typing import AsyncGenerator, Optional
+from typing import Literal, cast
 
 from loguru import logger
 from pydantic import BaseModel
@@ -19,17 +20,32 @@ from pipecat.frames.frames import (
     Frame,
     TTSAudioRawFrame,
 )
-from pipecat.services.settings import NOT_GIVEN, TTSSettings, _NotGiven
+from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language
+from pipecat.utils.deprecation import deprecated
 from pipecat.utils.tracing.service_decorators import traced_tts
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 try:
     from groq import AsyncGroq
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
-    logger.error("In order to use Groq, you need to `pip install pipecat-ai[groq]`.")
-    raise Exception(f"Missing module: {e}")
+    logger.error('In order to use Groq, you need to `uv add "pipecat-ai[groq]"`.')
+    raise ImportError(f"Missing module: {e}") from e
+
+# Hint set for `output_format`. The values mirror the Literal that
+# `groq.resources.audio.speech.AsyncSpeech.create` accepts on its
+# `response_format` parameter (also visible as the `response_format` field of
+# `groq.types.audio.SpeechCreateParams`). The groq SDK does not export this as
+# a named alias, so we redeclare it here.
+#
+# This alias is used in unions like `GroqAudioFormat | str`, so pyright shows
+# these values as completion hints without rejecting other strings. If groq
+# adds a new format before this list is updated, callers can still pass it and
+# we forward it through (with a cast at the API boundary). Keep in sync on a
+# best-effort basis when bumping the groq dep.
+GroqAudioFormat = Literal["flac", "mp3", "mulaw", "ogg", "wav"]
 
 
 @dataclass
@@ -40,46 +56,49 @@ class GroqTTSSettings(TTSSettings):
         speed: Speech speed multiplier. Defaults to 1.0.
     """
 
-    speed: float | None | _NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class GroqTTSService(TTSService):
     """Groq text-to-speech service implementation.
 
     Provides text-to-speech synthesis using Groq's TTS API. The service
-    operates at a fixed 48kHz sample rate and supports various voices
-    and output formats.
+    operates at a default 24kHz sample rate and supports various voices,
+    output formats, and sample rates.
     """
 
     Settings = GroqTTSSettings
     _settings: Settings
 
+    @deprecated(
+        "`GroqTTSService.InputParams` is deprecated since 0.0.105 and will be removed in 2.0.0. "
+        "Use `GroqTTSService.Settings` instead."
+    )
     class InputParams(BaseModel):
         """Input parameters for Groq TTS configuration.
 
         .. deprecated:: 0.0.105
             Use ``settings=GroqTTSService.Settings(...)`` instead.
+            Will be removed in 2.0.0.
 
         Parameters:
             language: Language for speech synthesis. Defaults to English.
             speed: Speech speed multiplier. Defaults to 1.0.
         """
 
-        language: Optional[Language] = Language.EN
-        speed: Optional[float] = 1.0
-
-    GROQ_SAMPLE_RATE = 48000  # Groq TTS only supports 48kHz sample rate
+        language: Language | None = Language.EN
+        speed: float | None = 1.0
 
     def __init__(
         self,
         *,
         api_key: str,
-        output_format: str = "wav",
-        params: Optional[InputParams] = None,
-        model_name: Optional[str] = None,
-        voice_id: Optional[str] = None,
-        sample_rate: Optional[int] = GROQ_SAMPLE_RATE,
-        settings: Optional[Settings] = None,
+        output_format: GroqAudioFormat | str = "wav",
+        params: InputParams | None = None,
+        model_name: str | None = None,
+        voice_id: str | None = None,
+        sample_rate: int | None = None,
+        settings: Settings | None = None,
         **kwargs,
     ):
         """Initialize Groq TTS service.
@@ -91,25 +110,25 @@ class GroqTTSService(TTSService):
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GroqTTSService.Settings(...)`` instead.
+                    Will be removed in 2.0.0.
 
             model_name: TTS model to use.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GroqTTSService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             voice_id: Voice identifier to use.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=GroqTTSService.Settings(voice=...)`` instead.
+                    Will be removed in 2.0.0.
 
-            sample_rate: Audio sample rate. Must be 48000 Hz for Groq TTS.
+            sample_rate: Audio sample rate. If None, uses default sample rate.
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
             **kwargs: Additional arguments passed to parent TTSService class.
         """
-        if sample_rate != self.GROQ_SAMPLE_RATE:
-            logger.warning(f"Groq TTS only supports {self.GROQ_SAMPLE_RATE}Hz sample rate. ")
-
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
             model="canopylabs/orpheus-v1-english",
@@ -147,7 +166,7 @@ class GroqTTSService(TTSService):
         )
 
         self._api_key = api_key
-        self._output_format = output_format
+        self._output_format: str = output_format
 
         self._client = AsyncGroq(api_key=self._api_key)
 
@@ -170,16 +189,28 @@ class GroqTTSService(TTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech data.
         """
-        logger.debug(f"{self}: Generating TTS [{text}]")
         measuring_ttfb = True
         try:
+            model = assert_given(self._settings.model)
+            voice = assert_given(self._settings.voice)
+            speed = assert_given(self._settings.speed)
+            if model is None:
+                raise ValueError("Groq TTS model must be specified")
+            if voice is None:
+                raise ValueError("Groq TTS voice must be specified")
+            if speed is None:
+                raise ValueError("Groq TTS speed must be specified")
             response = await self._client.audio.speech.create(
-                model=self._settings.model,
-                voice=self._settings.voice,
-                response_format=self._output_format,
+                model=model,
+                voice=voice,
+                # Cast satisfies groq's stricter Literal typing while letting
+                # callers pass any string (e.g. a newer groq format we haven't
+                # yet added to GroqAudioFormat). If the value is unsupported,
+                # groq's API will surface a runtime error with a clear message.
+                response_format=cast(GroqAudioFormat, self._output_format),
                 # Note: as of 2026-02-25, only a speed of 1.0 is supported, but
                 # here we pass it for completeness and future-proofing
-                speed=self._settings.speed,
+                speed=speed,
                 input=text,
             )
 

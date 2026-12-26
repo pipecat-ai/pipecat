@@ -7,11 +7,10 @@
 """Fireworks AI service implementation using OpenAI-compatible interface."""
 
 from dataclasses import dataclass
-from typing import Optional
 
 from loguru import logger
 
-from pipecat.adapters.services.open_ai_adapter import OpenAILLMInvocationParams
+from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
 
@@ -32,24 +31,26 @@ class FireworksLLMService(OpenAILLMService):
 
     Settings = FireworksLLMSettings
     _settings: Settings
+    _requires_api_key = True
 
     def __init__(
         self,
         *,
         api_key: str,
-        model: Optional[str] = None,
+        model: str | None = None,
         base_url: str = "https://api.fireworks.ai/inference/v1",
-        settings: Optional[Settings] = None,
+        settings: Settings | None = None,
         **kwargs,
     ):
         """Initialize the Fireworks LLM service.
 
         Args:
             api_key: The API key for accessing Fireworks AI.
-            model: The model identifier to use. Defaults to "accounts/fireworks/models/firefunction-v2".
+            model: The model identifier to use. Defaults to "accounts/fireworks/models/nemotron-3-ultra-nvfp4".
 
                 .. deprecated:: 0.0.105
                     Use ``settings=FireworksLLMService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
 
             base_url: The base URL for Fireworks API. Defaults to "https://api.fireworks.ai/inference/v1".
             settings: Runtime-updatable settings. When provided alongside deprecated
@@ -57,7 +58,7 @@ class FireworksLLMService(OpenAILLMService):
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
         """
         # 1. Initialize default_settings with hardcoded defaults
-        default_settings = self.Settings(model="accounts/fireworks/models/firefunction-v2")
+        default_settings = self.Settings(model="accounts/fireworks/models/nemotron-3-ultra-nvfp4")
 
         # 2. Apply direct init arg overrides (deprecated)
         if model is not None:
@@ -114,16 +115,5 @@ class FireworksLLMService(OpenAILLMService):
         params.update(params_from_context)
 
         params.update(self._settings.extra)
-
-        # Prepend system instruction if set
-        if self._settings.system_instruction:
-            messages = params.get("messages", [])
-            if messages and messages[0].get("role") == "system":
-                logger.warning(
-                    f"{self}: Both system_instruction and an initial system message in context are set. This may be unintended."
-                )
-            params["messages"] = [
-                {"role": "system", "content": self._settings.system_instruction}
-            ] + messages
 
         return params
