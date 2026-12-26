@@ -1339,6 +1339,30 @@ class TestObserverEdges(_CycleDriver, unittest.IsolatedAsyncioTestCase):
         await self._settle()
         self.assertEqual(self.breakdowns, [])
 
+    async def test_a_function_call_between_cycles_does_not_extend_the_next_turn(self):
+        """A background call after the first audio did not hold up the next reply."""
+        await self._cycle()
+        await self._push(
+            FunctionCallInProgressFrame(
+                function_name="background",
+                tool_call_id="previous",
+                arguments={},
+                cancel_on_interruption=False,
+            )
+        )
+        self._wait(1.0)
+        await self._push(
+            FunctionCallResultFrame(
+                function_name="background", tool_call_id="previous", arguments={}, result={}
+            )
+        )
+        self._wait(0.5)
+
+        breakdown = await self._cycle(tools="one")
+
+        self.assertAlmostEqual(breakdown.total_secs, self.spoke_at - self.silence_at, places=6)
+        self.assertEqual([call.function_name for call in breakdown.function_calls], ["get_weather"])
+
     async def test_a_greeting_is_measured_from_where_startup_ends(self):
         """The first thing the bot says has a timeline of its own."""
         await self._push(ClientConnectedFrame())
