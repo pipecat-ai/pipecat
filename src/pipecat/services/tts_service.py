@@ -2868,6 +2868,8 @@ class InterruptibleTTSService(WebsocketTTSService):
         # reconnect.
         self._interruption_processed = asyncio.Event()
         self._interruption_processed.set()
+        # The task processing it.
+        self._interruption_processing_task: asyncio.Task | None = None
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         # If the bot is not speaking we don't need to reconnect when the user
@@ -2906,9 +2908,14 @@ class InterruptibleTTSService(WebsocketTTSService):
         """Wait for an interruption being processed, and for the reconnect it starts.
 
         Cancelling the wait, as another interruption does, leaves the reconnect
-        running.
+        running. An event handler either of them runs can change the settings, and
+        doesn't wait for the work it is part of.
         """
-        await self._interruption_processed.wait()
+        current_task = asyncio.current_task()
+        if current_task is self._interruption_reconnect_task:
+            return
+        if current_task is not self._interruption_processing_task:
+            await self._interruption_processed.wait()
         if self._interruption_reconnect_task:
             await asyncio.wait([self._interruption_reconnect_task])
 
@@ -2937,7 +2944,8 @@ class InterruptibleTTSService(WebsocketTTSService):
             self._interruption_reconnect_task = None
             if self._disconnecting:
                 # A close cut short can leave the session open at the provider.
-                await asyncio.wait([task])
+                # Giving up on this wait gives up on the close too.
+                await task
             else:
                 await self.cancel_task(task)
         await super()._disconnect()
@@ -2981,9 +2989,11 @@ class InterruptibleTTSService(WebsocketTTSService):
             # processed as soon as the turn is dropped, so the text and settings
             # among them wait until the interruption is dealt with.
             self._interruption_processed.clear()
+            self._interruption_processing_task = asyncio.current_task()
             try:
                 await super().process_frame(frame, direction)
             finally:
+                self._interruption_processing_task = None
                 self._interruption_processed.set()
         else:
             await super().process_frame(frame, direction)

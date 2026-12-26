@@ -29,7 +29,7 @@ signal into _bot_speaking would let a turn that produces zero audio look
 import asyncio
 import time
 import unittest
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -57,7 +57,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import InterruptibleTTSService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 
 _SAMPLE_RATE = 16000
 
@@ -385,6 +385,8 @@ class _WebsocketInterruptibleTTSService(InterruptibleTTSService):
         self._server = server
         # Seconds each interruption took to leave the service.
         self.interruptions_held: list[float] = []
+        # Whether any audio has left the service.
+        self.audio_pushed = False
         # The voice each connection was opened with.
         self.voices: list[str] = []
 
@@ -401,6 +403,8 @@ class _WebsocketInterruptibleTTSService(InterruptibleTTSService):
         if isinstance(frame, InterruptionFrame) and self._interruption_start:
             self.interruptions_held.append(time.monotonic() - self._interruption_start)
         await super().push_frame(frame, direction)
+        if isinstance(frame, TTSAudioRawFrame):
+            self.audio_pushed = True
 
     async def _update_settings(self, delta):
         changed = await super()._update_settings(delta)
@@ -445,25 +449,33 @@ class _WebsocketInterruptibleTTSService(InterruptibleTTSService):
         yield None
 
 
-async def _interrupt(server: _FakeServer, *after: Frame, behind: Sequence[Frame] = ()):
+async def _interrupt(
+    server: _FakeServer,
+    *after: Frame,
+    behind: Sequence[Frame] = (),
+    handlers: dict[str, Callable] | None = None,
+):
     """Interrupt a reply that is playing, then send ``after``.
 
     Args:
         server: The server the service speaks through.
         *after: Frames to send after the interruption.
         behind: Frames to queue behind the reply before it is interrupted.
+        handlers: Event handlers to add to the service, by event name.
 
     Returns:
         The service, and the downstream and upstream frames.
     """
     tts = _WebsocketInterruptibleTTSService(server)
+    for event, handler in (handlers or {}).items():
+        tts.add_event_handler(event, handler)
     down, up = await asyncio.wait_for(
         run_test(
             tts,
             frames_to_send=[
                 TTSSpeakFrame("First."),
                 *behind,
-                SleepFrame(sleep=0.1),
+                WaitUntilFrame(condition=lambda: tts.audio_pushed),
                 InterruptionFrame(),
                 *after,
             ],
@@ -593,6 +605,54 @@ async def test_failed_reconnect_is_reported_and_the_next_text_connects():
     assert len(errors) == 1
     assert "failed to reconnect after an interruption" in errors[0]
     assert server.text_per_connection == [["First."], ["Second."]]
+    assert _spoken_after_last_interruption(down) == {2}
+
+
+@pytest.mark.asyncio
+async def test_error_handler_can_change_the_voice_after_a_failed_reconnect():
+    voice_changed = asyncio.Event()
+
+    async def change_voice(tts, error):
+        async with asyncio.timeout(2):
+            await tts.set_voice("two")
+        voice_changed.set()
+
+    async with _FakeServer(reconnect_delay=0.1, refuse_handshakes={2}).run() as server:
+        tts, down, up = await _interrupt(
+            server,
+            WaitUntilFrame(condition=voice_changed.is_set),
+            TTSSpeakFrame("Second."),
+            SleepFrame(sleep=0.4),
+            handlers={"on_error": change_voice},
+        )
+
+    assert tts.voices == ["one", "one", "two"]
+    assert server.text_per_connection == [["First."], ["Second."]]
+    assert _spoken_after_last_interruption(down) == {2}
+    assert len([frame for frame in up if isinstance(frame, ErrorFrame)]) == 1
+
+
+@pytest.mark.asyncio
+async def test_push_handler_can_change_the_voice_while_an_interruption_is_processed():
+    voice_changed = asyncio.Event()
+
+    async def change_voice(tts, frame):
+        if isinstance(frame, InterruptionFrame):
+            async with asyncio.timeout(2):
+                await tts.set_voice("two")
+            voice_changed.set()
+
+    async with _FakeServer(reconnect_delay=0.1).run() as server:
+        tts, down, _ = await _interrupt(
+            server,
+            WaitUntilFrame(condition=voice_changed.is_set),
+            TTSSpeakFrame("Second."),
+            SleepFrame(sleep=0.4),
+            handlers={"on_before_push_frame": change_voice},
+        )
+
+    assert tts.voices == ["one", "one", "two"]
+    assert server.text_per_connection == [["First."], [], ["Second."]]
     assert _spoken_after_last_interruption(down) == {2}
 
 

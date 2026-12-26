@@ -173,9 +173,12 @@ class _InterruptibleBidiClient(_FakeBidiClient):
             return
         await super().close_session()
         self.closing = True
-        if self.number == 1:
-            await self.finish_close.wait()
-        self.closed = True
+        try:
+            if self.number == 1:
+                await self.finish_close.wait()
+            self.closed = True
+        finally:
+            self.closing = False
 
     def _speak(self, samples: int):
         audio = base64.b64encode(bytes([self.number]) * 2 * samples).decode()
@@ -205,10 +208,11 @@ async def _interrupt_speech(run: ServiceRun):
     await wait_until(lambda: run.downstream.of_type(InterruptionFrame), "the interruption")
 
 
-def _nvidia_run() -> ServiceRun:
-    return ServiceRun(
-        NvidiaSageMakerTTSService(endpoint_name="endpoint", region="us-west-2", sample_rate=16000)
-    )
+def _nvidia_run(
+    service_class: type[NvidiaSageMakerTTSService] = NvidiaSageMakerTTSService, **worker_args
+) -> ServiceRun:
+    service = service_class(endpoint_name="endpoint", region="us-west-2", sample_rate=16000)
+    return ServiceRun(service, **worker_args)
 
 
 @pytest.mark.asyncio
@@ -225,14 +229,32 @@ async def test_reply_after_an_interruption_has_no_audio_of_the_interrupted_one(b
 
 @pytest.mark.asyncio
 async def test_session_end_while_an_interrupted_session_closes_lets_it_close(bidi_client):
+    class FinishesCloseWhenEnded(NvidiaSageMakerTTSService):
+        """Lets the first session close once the end of the session disconnects as well."""
+
+        async def _disconnect(self):
+            if bidi_client.clients[0].closing:
+                bidi_client.finish_close.set()
+            await super()._disconnect()
+
     bidi_client.finish_close.clear()
-    async with _nvidia_run().running() as run:
+    async with _nvidia_run(FinishesCloseWhenEnded).running() as run:
         await _interrupt_speech(run)
         await wait_until(lambda: bidi_client.clients[0].closing, "the session to start closing")
-        asyncio.get_running_loop().call_later(0.1, bidi_client.finish_close.set)
         await run.end()
 
     assert [client.closed for client in bidi_client.clients] == [True]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_gives_up_on_an_interrupted_session_that_never_closes(bidi_client):
+    bidi_client.finish_close.clear()
+    async with _nvidia_run(cancel_timeout_secs=0.2).running() as run:
+        await _interrupt_speech(run)
+        await wait_until(lambda: bidi_client.clients[0].closing, "the session to start closing")
+        await run.worker.cancel()
+
+    assert [client.closing for client in bidi_client.clients] == [False]
 
 
 @pytest.mark.asyncio
