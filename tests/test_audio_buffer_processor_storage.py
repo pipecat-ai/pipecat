@@ -7,22 +7,43 @@
 import asyncio
 import struct
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from pipecat.audio.recording.base_recording_storage import BaseRecordingStorage
+from pipecat.clocks.base_clock import BaseClock
 from pipecat.frames.frames import (
     AudioBufferStartRecordingFrame,
     AudioBufferStopRecordingFrame,
+    EndFrame,
     ErrorFrame,
     InputAudioRawFrame,
+    StartFrame,
 )
 from pipecat.processors.audio.audio_buffer_processor import AudioBufferProcessor
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 SAMPLE_RATE = 16000
 ONE_SECOND = SAMPLE_RATE * 2
 THIRTY_SECONDS = ONE_SECOND * 30
+
+
+class _FakeClock(BaseClock):
+    """A pipeline clock that moves only when a test moves it."""
+
+    def __init__(self):
+        self.ns = 0
+
+    def get_time(self) -> int:
+        return self.ns
+
+    def start(self):
+        pass
+
+    def advance(self, ms: float):
+        self.ns += int(ms * 1_000_000)
 
 
 class FakeStorage(BaseRecordingStorage):
@@ -89,16 +110,32 @@ class TestAudioBufferProcessorStorage(unittest.IsolatedAsyncioTestCase):
     async def test_stores_recording_in_thirty_second_chunks(self):
         storage = FakeStorage()
         processor = _make_processor(storage, auto_start_recording=True)
+        clock = _FakeClock()
+        await processor.setup(
+            FrameProcessorSetup(
+                clock=clock,
+                task_manager=TaskManager(),
+                pipeline_worker=SimpleNamespace(app_resources=None),  # type: ignore[arg-type]
+            )
+        )
+        await processor.process_frame(
+            StartFrame(audio_out_sample_rate=SAMPLE_RATE), FrameDirection.DOWNSTREAM
+        )
         frames, audio = _user_audio(61)
 
-        await run_test(processor, frames_to_send=frames)
+        # The frames arrive as they are said, one every 10 ms.
+        for frame in frames:
+            clock.advance(10)
+            await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+        await processor.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+        await processor.cleanup()
 
         self.assertEqual(storage.calls[0], ("start", SAMPLE_RATE, 1))
         self.assertEqual(storage.names()[-1], "finish")
-        # The audio arrives at once, faster than it was said, so only the first
-        # write is a second old before the pipeline ends; the last holds the rest.
+        # Each write during the call is 30 s, handed over a second after its
+        # end; the write at the end holds the last second.
         writes = [call[1] for call in storage.calls if call[0] == "write"]
-        self.assertEqual([len(w) for w in writes], [THIRTY_SECONDS, THIRTY_SECONDS + ONE_SECOND])
+        self.assertEqual([len(w) for w in writes], [THIRTY_SECONDS, THIRTY_SECONDS, ONE_SECOND])
         self.assertEqual(storage.written(), audio)
 
     async def test_slow_storage_keeps_order_and_stop_does_not_wait(self):

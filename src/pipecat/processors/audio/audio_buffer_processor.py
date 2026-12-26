@@ -668,6 +668,8 @@ class AudioBufferProcessor(FrameProcessor):
             self._user_segment_open = True
             self._extend_track_start(start)
 
+        # An open segment always has an end.
+        assert self._user_segment_end is not None
         resampled = await self._resample_input_audio(frame)
         self._write_track(self._user_audio_buffer, self._user_segment_end, resampled)
         self._user_segment_end += len(resampled) // 2
@@ -707,6 +709,7 @@ class AudioBufferProcessor(FrameProcessor):
 
     def _move_user_segment(self, shift: int):
         """Move the user segment in progress back by some samples."""
+        assert self._user_segment_end is not None
         start = max(self._user_segment_start, self._track_start)
         offset = (start - self._track_start) * 2
         end = (self._user_segment_end - self._track_start) * 2
