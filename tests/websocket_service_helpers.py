@@ -807,10 +807,9 @@ class ServiceRun:
 
     Args:
         service: The service to run.
-        **worker_args: More arguments for the ``PipelineWorker``.
     """
 
-    def __init__(self, service: FrameProcessor, **worker_args):
+    def __init__(self, service: FrameProcessor):
         self.service = service
         self.upstream = FrameCollector(FrameDirection.UPSTREAM)
         self.downstream = FrameCollector(FrameDirection.DOWNSTREAM)
@@ -819,7 +818,6 @@ class ServiceRun:
             params=PipelineParams(audio_in_sample_rate=SAMPLE_RATE),
             enable_rtvi=False,
             cancel_on_idle_timeout=False,
-            **worker_args,
         )
         self.errors: list[ReportedError] = []
         self.connection_errors: list[str] = []

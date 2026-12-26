@@ -2840,8 +2840,8 @@ class InterruptibleTTSService(WebsocketTTSService):
     """Websocket-based TTS service that handles interruptions without word timestamps.
 
     Designed for TTS services that don't support word timestamps. Handles interruptions
-    by reconnecting the websocket when the bot is speaking and gets interrupted. The
-    interruption doesn't wait for the reconnect; text to speak next does.
+    by reconnecting the websocket when the bot is speaking and gets interrupted, once
+    the interruption has been passed on.
     """
 
     def __init__(self, **kwargs):
@@ -2862,14 +2862,8 @@ class InterruptibleTTSService(WebsocketTTSService):
         # _bot_speaking so this early, unconfirmed marker never makes a turn
         # that produces no audio look like one that played.
         self._tts_started: bool = False
-        # Replaces the connection of an interrupted turn, while it runs.
-        self._interruption_reconnect_task: asyncio.Task | None = None
-        # Cleared while an interruption is processed, which decides whether to
-        # reconnect.
-        self._interruption_processed = asyncio.Event()
-        self._interruption_processed.set()
-        # The task processing it.
-        self._interruption_processing_task: asyncio.Task | None = None
+        # Whether the interruption being processed has to reconnect.
+        self._reconnect_after_interruption: bool = False
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         # If the bot is not speaking we don't need to reconnect when the user
@@ -2885,70 +2879,8 @@ class InterruptibleTTSService(WebsocketTTSService):
         keep_connection = bool(contexts) and all(not c.interruptible for c in contexts)
         self._bot_speaking = False
         self._tts_started = False
+        self._reconnect_after_interruption = should_reconnect and not keep_connection
         await super()._handle_interruption(frame, direction)
-        if should_reconnect and not keep_connection and self._connection_settled():
-            # The output transport plays the interrupted turn until the
-            # interruption reaches it, so the network is left to a task.
-            self._interruption_reconnect_task = self.create_task(
-                self._reconnect_after_interruption(), name="interruption_reconnect"
-            )
-
-    async def _reconnect_after_interruption(self):
-        try:
-            await self._disconnect()
-            # Disconnecting for another reason meanwhile leaves nothing to connect for.
-            if self._interruption_reconnect_task is asyncio.current_task():
-                await self._connect()
-        except Exception as e:
-            await self.push_error(
-                error_msg=f"{self} failed to reconnect after an interruption: {e}", exception=e
-            )
-
-    async def _wait_for_interruption_reconnect(self):
-        """Wait for an interruption being processed, and for the reconnect it starts.
-
-        Cancelling the wait, as another interruption does, leaves the reconnect
-        running. An event handler either of them runs can change the settings, and
-        doesn't wait for the work it is part of.
-        """
-        current_task = asyncio.current_task()
-        if current_task is self._interruption_reconnect_task:
-            return
-        if current_task is not self._interruption_processing_task:
-            await self._interruption_processed.wait()
-        if self._interruption_reconnect_task:
-            await asyncio.wait([self._interruption_reconnect_task])
-
-    async def _prepare_to_speak(self):
-        await self._wait_for_interruption_reconnect()
-        await super()._prepare_to_speak()
-
-    async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
-        """Apply a settings delta once no interrupted turn's connection is being replaced.
-
-        Args:
-            delta: A TTS settings delta.
-
-        Returns:
-            Dict mapping changed field names to their previous values.
-        """
-        # Services send new settings on the connection, or reconnect to apply them.
-        await self._wait_for_interruption_reconnect()
-        return await super()._update_settings(delta)
-
-    async def _disconnect(self):
-        # Disconnecting for another reason, such as the end of the session, ends
-        # the reconnect, which would otherwise open a connection afterwards.
-        task = self._interruption_reconnect_task
-        if task and task is not asyncio.current_task():
-            self._interruption_reconnect_task = None
-            if self._disconnecting:
-                # A close cut short can leave the session open at the provider.
-                # Giving up on this wait gives up on the close too.
-                await task
-            else:
-                await self.cancel_task(task)
-        await super()._disconnect()
 
     def _connection_settled(self) -> bool:
         """Whether the connection is open and not being reconnected.
@@ -2957,11 +2889,7 @@ class InterruptibleTTSService(WebsocketTTSService):
         turn. Otherwise the receive loop, or the next text, opens a new one, and
         an interruption that connected as well would replace it.
         """
-        reconnecting = self._reconnect_in_progress or (
-            self._interruption_reconnect_task is not None
-            and not self._interruption_reconnect_task.done()
-        )
-        return self._connection_open() and not reconnecting
+        return self._connection_open() and not self._reconnect_in_progress
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         """Push a frame downstream with TTS-specific handling.
@@ -2984,21 +2912,16 @@ class InterruptibleTTSService(WebsocketTTSService):
             frame: The frame to process.
             direction: The direction of frame processing.
         """
-        if isinstance(frame, InterruptionFrame):
-            # Uninterruptible frames queued behind the interrupted turn are
-            # processed as soon as the turn is dropped, so the text and settings
-            # among them wait until the interruption is dealt with.
-            self._interruption_processed.clear()
-            self._interruption_processing_task = asyncio.current_task()
-            try:
-                await super().process_frame(frame, direction)
-            finally:
-                self._interruption_processing_task = None
-                self._interruption_processed.set()
-        else:
-            await super().process_frame(frame, direction)
+        await super().process_frame(frame, direction)
 
-        if isinstance(frame, BotStartedSpeakingFrame):
+        if isinstance(frame, InterruptionFrame):
+            # The output transport plays the interrupted turn until the
+            # interruption reaches it, so reconnecting comes after passing it on.
+            # Frames that arrive meanwhile wait for this call to return.
+            if self._reconnect_after_interruption and self._connection_settled():
+                await self._disconnect()
+                await self._connect()
+        elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
         elif isinstance(frame, BotStoppedSpeakingFrame):
             # The turn ended normally; nothing left to reconnect for.
