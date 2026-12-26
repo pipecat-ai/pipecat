@@ -7,6 +7,7 @@
 """This module defines a summarizer for managing LLM context summarization."""
 
 import asyncio
+import copy
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -379,15 +380,22 @@ class LLMContextSummarizer(BaseObject):
             frame: The summarization request frame.
         """
         timeout = frame.summarization_timeout or DEFAULT_SUMMARIZATION_TIMEOUT
-        messages = list(self._context.messages)
 
         try:
+            # Summarize a copy, so the result can be compared with the context.
+            messages = copy.deepcopy(self._context.messages)
+            frame.context = LLMContext(messages=messages)
             summary, last_index = await asyncio.wait_for(
                 llm._generate_summary(frame),
                 timeout=timeout,
             )
-            # The summary only replaces the messages it was generated from.
-            if self._context.messages[: last_index + 1] != messages[: last_index + 1]:
+            # The summary only replaces the messages it was generated from. The
+            # leading system message is not one of them.
+            start = min(
+                self._leading_system_message_count(messages),
+                self._leading_system_message_count(self._context.messages),
+            )
+            if self._context.messages[start : last_index + 1] != messages[start : last_index + 1]:
                 last_index = -1
             result_frame = LLMContextSummaryResultFrame(
                 request_id=frame.request_id,

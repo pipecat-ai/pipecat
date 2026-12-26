@@ -1144,6 +1144,42 @@ class TestDedicatedLLMSummarization(unittest.IsolatedAsyncioTestCase):
 
         await summarizer.cleanup()
 
+    async def test_dedicated_llm_summary_skipped_when_message_edited(self):
+        """Test that a dedicated LLM summary is not applied over a message edited in place."""
+        dedicated_llm = LLMService()
+        context, config = self._create_context_and_config(dedicated_llm)
+        summarizer, release, _ = await self._create_summarizer_with_held_summary(
+            context, config, dedicated_llm
+        )
+
+        context.messages[0]["content"] = "Edited message"
+        release.set()
+        await self._summaries_done()
+
+        self.assertEqual(len(context.messages), 10)
+        self.assertEqual(context.messages[0]["content"], "Edited message")
+
+        await summarizer.cleanup()
+
+    async def test_dedicated_llm_summary_applied_when_system_message_replaced(self):
+        """Test that a dedicated LLM summary is applied when only the system message changed."""
+        dedicated_llm = LLMService()
+        context, config = self._create_context_and_config(dedicated_llm)
+        context.set_messages([{"role": "system", "content": "Old system"}, *context.messages])
+        summarizer, release, _ = await self._create_summarizer_with_held_summary(
+            context, config, dedicated_llm
+        )
+
+        new_system = {"role": "system", "content": "New system"}
+        context.set_messages([new_system, *context.messages[1:]])
+        release.set()
+        await self._summaries_done()
+
+        self.assertEqual(context.messages[0], new_system)
+        self.assertIn("Summary 1", context.messages[1]["content"])
+
+        await summarizer.cleanup()
+
     async def test_end_frame_cancels_dedicated_llm_summary(self):
         """Test that ending the pipeline cancels a dedicated LLM summary."""
         dedicated_llm = LLMService()
