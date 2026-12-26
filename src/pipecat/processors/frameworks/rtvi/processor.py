@@ -30,6 +30,7 @@ from pipecat.frames.frames import (
     InputTransportStartAudioStreamingFrame,
     LLMConfigureOutputFrame,
     LLMMessagesAppendFrame,
+    LLMRunFrame,
     OutputTransportMessageUrgentFrame,
     StartFrame,
     SystemFrame,
@@ -617,14 +618,19 @@ class RTVIProcessor(FrameProcessor):
 
         cur_llm_skip_tts = self._llm_skip_tts
         should_skip_tts = not opts.audio_response
-        toggle_skip_tts = cur_llm_skip_tts != should_skip_tts
-        if toggle_skip_tts:
-            output_frame = LLMConfigureOutputFrame(skip_tts=should_skip_tts)
-            await self.push_frame(output_frame)
+        if not opts.run_immediately or cur_llm_skip_tts == should_skip_tts:
+            await self.push_frame(file_frame)
+            return
+
+        # The assistant aggregator adds the file and runs the LLM from behind it,
+        # by when the LLM would have its previous output setting back. Have it
+        # only add the file, and run the LLM from here, between the two settings.
+        file_frame.run_llm = False
         await self.push_frame(file_frame)
-        if toggle_skip_tts:
-            output_frame = LLMConfigureOutputFrame(skip_tts=cur_llm_skip_tts)
-            await self.push_frame(output_frame)
+        await self.pipeline_worker.flush_pipeline()
+        await self.push_frame(LLMConfigureOutputFrame(skip_tts=should_skip_tts))
+        await self.push_frame(LLMRunFrame())
+        await self.push_frame(LLMConfigureOutputFrame(skip_tts=cur_llm_skip_tts))
 
     async def _handle_client_message(self, msg_id: str, data: RTVI.RawClientMessageData):
         """Handle a client message frame."""

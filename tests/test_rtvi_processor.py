@@ -19,22 +19,35 @@ from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
     ClientDisconnectedFrame,
     ClientFunctionCallResultFrame,
+    EndFrame,
+    Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InputTransportMessageFrame,
     InputTransportStartAudioStreamingFrame,
     InterruptionFrame,
     LLMConfigureOutputFrame,
+    LLMContextFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
+    LLMTextFrame,
     OutputTransportMessageUrgentFrame,
     StartFrame,
     UserFileRawFrame,
     UserImageRawFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.frameworks.rtvi.frames import RTVIClientMessageFrame, RTVISendTextFrame
 from pipecat.processors.frameworks.rtvi.processor import RTVIProcessor
+from pipecat.services.llm_service import LLMService
+from pipecat.services.settings import LLMSettings
 from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.workers.runner import WorkerRunner
 from tests.frame_processor_helpers import frame_processor_setup
 
 # The id of the client message that marks the end of the messages before it.
@@ -425,6 +438,88 @@ class TestRTVISendFile(_ClientTestCase):
         self.assertFalse(self._interrupted())
         frames = self._pushed_frames()
         self.assertFalse(frames[0].run_llm)
+
+
+class _ReplyingLLM(LLMService):
+    """Answers each context, and keeps the context's messages and the text it answered with."""
+
+    def __init__(self):
+        super().__init__(settings=LLMSettings(model="test-model"))
+        self.messages: list[list] = []
+        self.texts: list[LLMTextFrame] = []
+        self.replied = asyncio.Event()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+            return
+        self.messages.append(list(frame.context.get_messages()))
+        await self.push_frame(LLMFullResponseStartFrame())
+        text = LLMTextFrame("It's a cat.")
+        self.texts.append(text)
+        await self.push_frame(text)
+        await self.push_frame(LLMFullResponseEndFrame())
+        self.replied.set()
+
+
+class TestRTVISendFileReply(unittest.IsolatedAsyncioTestCase):
+    async def _reply_to_file(self, source: dict, **options) -> _ReplyingLLM:
+        """Send a file to a bot, and wait for its reply."""
+        llm = _ReplyingLLM()
+        aggregators = LLMContextAggregatorPair(LLMContext())
+        worker = PipelineWorker(
+            Pipeline([aggregators.user(), llm, aggregators.assistant()]),
+            enable_rtvi=True,
+            cancel_on_idle_timeout=False,
+        )
+        started = asyncio.Event()
+
+        @worker.event_handler("on_pipeline_started")
+        async def on_pipeline_started(worker, frame):
+            started.set()
+
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        running = asyncio.create_task(runner.run())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            message = {
+                "label": RTVI.MESSAGE_LABEL,
+                "type": "send-file",
+                "id": "msg-1",
+                "data": {
+                    "content": "What is this?",
+                    "file": {"format": "image/png", "source": source},
+                    "options": options,
+                },
+            }
+            await worker.queue_frame(InputTransportMessageFrame(message=message))
+            await asyncio.wait_for(llm.replied.wait(), timeout=5)
+        finally:
+            await worker.queue_frame(EndFrame())
+            await asyncio.wait_for(running, timeout=5)
+        return llm
+
+    async def test_a_text_only_reply_to_a_file_skips_the_tts(self):
+        sources = [
+            {"type": "url", "url": "https://example.com/cat.png"},
+            {"type": "bytes", "bytes": base64.b64encode(b"\x89PNG").decode()},
+        ]
+        for source in sources:
+            with self.subTest(source=source["type"]):
+                llm = await self._reply_to_file(source, audio_response=False)
+
+                self.assertEqual([frame.skip_tts for frame in llm.texts], [True])
+                (messages,) = llm.messages
+                self.assertEqual([message["role"] for message in messages], ["user"])
+
+    async def test_a_reply_to_a_file_is_spoken_by_default(self):
+        llm = await self._reply_to_file({"type": "url", "url": "https://example.com/cat.png"})
+
+        (text,) = llm.texts
+        self.assertFalse(text.skip_tts)
+        self.assertEqual(len(llm.messages), 1)
 
 
 @dataclass
