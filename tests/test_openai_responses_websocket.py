@@ -27,7 +27,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
-from pipecat.services.llm_service import FunctionCallFromLLM
+from pipecat.services.llm_service import FunctionCallFromLLM, FunctionCallParams
 from pipecat.services.openai.responses.llm import OpenAIResponsesLLMService
 from pipecat.tests.utils import SleepFrame, run_test
 from tests.openai_responses_helpers import (
@@ -413,6 +413,37 @@ class TestResponseEventsText:
 
 
 class TestResponseEventsFunctionCalls:
+    @pytest.mark.asyncio
+    async def test_incomplete_output_item_does_not_drop_completed_sibling(self):
+        calls = []
+
+        async def get_weather(params: FunctionCallParams):
+            calls.append((params.tool_call_id, params.arguments))
+            await params.result_callback({"forecast": "sunny"})
+
+        service = _service()
+        service.register_function("get_weather", get_weather)
+        complete = {**_output_call("call_1"), "status": "completed"}
+        partial = {**_output_call("call_2"), "id": "fc_2", "arguments": '{"location": "NY'}
+        reply = [
+            {
+                "type": "response.output_item.added",
+                "item": {**complete, "status": "in_progress", "arguments": ""},
+            },
+            {"type": "response.output_item.done", "item": complete},
+            {"type": "response.output_item.added", "item": {**partial, "arguments": ""}},
+            {"type": "response.output_item.done", "item": {**partial, "status": "incomplete"}},
+            {
+                "type": "response.incomplete",
+                "response": {"incomplete_details": {"reason": "max_output_tokens"}},
+            },
+        ]
+        run = await _run(service, [_turn(_user("hi"))], FakeResponsesWebsocket(reply))
+
+        assert calls == [("call_1", {"location": "SF"})]
+        assert [call.tool_call_id for call in run.function_calls] == ["call_1"]
+        assert "max_output_tokens" in run.errors[0]
+
     @pytest.mark.asyncio
     async def test_function_call_sequence(self):
         run = await _respond(
