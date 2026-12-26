@@ -336,6 +336,19 @@ class TestUserAudioPlacement(_TimelineTestCase):
 
         self.assertEqual(user, _pcm(7))
 
+    async def test_segments_delivered_together_at_the_start_dont_overlap(self):
+        """Two bursts at the start, split by a mute, each move back without overlapping."""
+        for _ in range(10):
+            await self.user(1)
+        await self.send(UserMuteStartedFrame())
+        await self.send(UserMuteStoppedFrame())
+        for _ in range(10):
+            await self.user(2)
+        user, _ = await self.stop()
+
+        self.assertEqual(self.ms_with(user, 1), 200)
+        self.assertEqual(self.ms_with(user, 2), 200)
+
 
 class TestBotAudioPlacement(_TimelineTestCase):
     """Bot audio goes where it plays, however early the transport pushes it."""
@@ -414,6 +427,37 @@ class TestBotAudioPlacement(_TimelineTestCase):
         # 1.0 s on the clock: 0.8 s into the recording.
         self.assertEqual(self.ms_of(bot, -51), 800)
 
+    async def _push_frames_ahead_with_a_late_wake(self, late_ms: float):
+        """Push frames the way a websocket transport does, and wake late once.
+
+        The transport sends each frame to the client and pushes it on one frame
+        later, so the client holds one frame more than the recorder has seen.
+        """
+        for k in range(1, 6):
+            await self.bot(-k)
+            self.clock.advance(20)
+        self.clock.advance(late_ms)
+        for k in range(6, 9):
+            await self.bot(-k)
+            self.clock.advance(20)
+
+    async def test_a_frame_pushed_late_continues_the_reply(self):
+        """The client still holds a frame, so a late push doesn't leave a gap."""
+        await self._push_frames_ahead_with_a_late_wake(late_ms=35)
+        _, bot = await self.stop(EndFrame())
+
+        for k in range(1, 9):
+            self.assertEqual(self.ms_of(bot, -k), (k - 1) * 20)
+            self.assertEqual(self.ms_with(bot, -k), 20)
+
+    async def test_a_frame_pushed_much_later_starts_at_the_clock(self):
+        """Later than one frame plus the margin, the client ran out: the gap is real."""
+        await self._push_frames_ahead_with_a_late_wake(late_ms=60)
+        _, bot = await self.stop(EndFrame())
+
+        self.assertEqual(self.ms_of(bot, -5), 80)
+        self.assertEqual(self.ms_of(bot, -6), 160)
+
 
 class TestUnplayedBotAudio(_TimelineTestCase):
     """Bot audio cut off before it played is left out of the recording."""
@@ -469,6 +513,31 @@ class TestUnplayedBotAudio(_TimelineTestCase):
 
         self.assertEqual(self.ms_with(bot, -10), 20)
 
+    async def test_an_interruption_keeps_every_resampled_sample_a_paced_transport_played(self):
+        """The resampler's tail of audio that played stays, whatever the frame length."""
+        # 880 samples at 22.05 kHz don't resample to a whole number of samples,
+        # so a frame's resampled length varies by one from frame to frame.
+        frame_audio = struct.pack("<880h", *([1000] * 880))
+        for frames in range(1, 8):
+            with self.subTest(frames=frames):
+                await self.asyncTearDown()
+                await self.asyncSetUp()
+                resampler = create_stream_resampler()
+                expected = b""
+                self.clock.advance(40)
+                for _ in range(frames):
+                    await self.send(
+                        OutputAudioRawFrame(audio=frame_audio, sample_rate=22050, num_channels=1)
+                    )
+                    expected += await resampler.resample(frame_audio, 22050, 16000)
+                    self.clock.advance(880 / 22.05)
+                expected += await resampler.flush()
+                await self.send(InterruptionFrame())
+                _, bot = await self.stop()
+
+                # The first frame was pushed after playing it, at 40 ms.
+                self.assertEqual(bot[40 * 32 :].rstrip(b"\x00"), expected.rstrip(b"\x00"))
+
 
 class TestSavesDuringTheCall(_TimelineTestCase):
     """Audio handed over during the call is the same as one recording at the end."""
@@ -515,6 +584,79 @@ class TestSavesDuringTheCall(_TimelineTestCase):
         self.assertGreater(handed_over, 0)
         self.assertLessEqual(handed_over, 1000 * 32)
         await self.stop()
+
+    async def test_a_tiny_buffer_size_still_hands_over_everything(self):
+        await self._restart(1)
+        await self.user_frames(range(1, 61))
+        user, bot = await self.stop(EndFrame())
+
+        self.assertEqual(len(user), 60 * _FRAME_BYTES)
+        self.assertEqual(len(bot), len(user))
+        for k in (1, 30, 60):
+            self.assertEqual(self.ms_of(user, k), (k - 1) * 20)
+
+
+class TestRecordingAgain(_TimelineTestCase):
+    """A recording started again after a stop holds only its own audio."""
+
+    async def test_a_second_recording_starts_fresh(self):
+        await self.user_frames(range(1, 11))
+        await self.bot_frames_after_playing(range(-1, -11, -1))
+        await self.stop()
+        self.chunks.clear()
+        self.clock.advance(1000)
+
+        await self.processor.start_recording()
+        await self.user_frames(range(11, 21))
+        user, bot = await self.stop()
+
+        self.assertEqual(self.ms_of(user, 11), 0)
+        self.assertEqual(len(user), 10 * _FRAME_BYTES)
+        self.assertEqual(bot, bytes(len(user)))
+
+
+class TestSampleRates(unittest.IsolatedAsyncioTestCase):
+    """Audio already at the recording's rate is recorded unchanged."""
+
+    async def test_8khz_audio_is_recorded_unchanged(self):
+        clock = _FakeClock()
+        processor = AudioBufferProcessor(sample_rate=8000, num_channels=2)
+        await processor.setup(
+            FrameProcessorSetup(
+                clock=clock,
+                task_manager=TaskManager(),
+                pipeline_worker=SimpleNamespace(app_resources=None),  # type: ignore[arg-type]
+            )
+        )
+        await processor.process_frame(
+            StartFrame(audio_out_sample_rate=8000), FrameDirection.DOWNSTREAM
+        )
+        await processor.start_recording()
+
+        # 20 ms frames of varying samples, so any filtering would change them.
+        user_audio = b""
+        bot_audio = b""
+        for k in range(10):
+            clock.advance(20)
+            user = struct.pack("<160h", *[(k * 160 + i) % 2000 - 1000 for i in range(160)])
+            bot = struct.pack("<160h", *[1000 - (k * 160 + i) % 2000 for i in range(160)])
+            await processor.process_frame(
+                InputAudioRawFrame(audio=user, sample_rate=8000, num_channels=1),
+                FrameDirection.DOWNSTREAM,
+            )
+            await processor.process_frame(
+                OutputAudioRawFrame(audio=bot, sample_rate=8000, num_channels=1),
+                FrameDirection.DOWNSTREAM,
+            )
+            user_audio += user
+            bot_audio += bot
+        user_track, bot_track = await _capture_track_audio(processor)
+        await processor.cleanup()
+
+        # Pushed after playing, the bot audio starts one frame (320 bytes) after
+        # the user's, and the user track is padded to the same length.
+        self.assertEqual(user_track, user_audio + bytes(320))
+        self.assertEqual(bot_track, bytes(320) + bot_audio)
 
 
 class TestResamplingAcrossPauses(_TimelineTestCase):
@@ -1017,6 +1159,29 @@ class TestTurnAudio(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(events, [("user", 1, TURN_CHUNK), ("bot", 1, TURN_CHUNK)])
+
+    async def test_resampled_bot_audio_keeps_every_sample_across_a_pause(self):
+        """A pause inside a run of bot speech doesn't drop the resampler's tail."""
+        chunk = b"\x11\x00" * 2400  # 0.1 s at 24 kHz
+        events = await self._turn_events(
+            [
+                *_user_run(),
+                BotStartedSpeakingFrame(),
+                SleepFrame(sleep=0.05),
+                OutputAudioRawFrame(audio=chunk, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.4),
+                OutputAudioRawFrame(audio=chunk, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.2),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(sleep=0.2),
+            ]
+        )
+
+        expected = b""
+        for _ in range(2):
+            resampler = create_stream_resampler()
+            expected += await resampler.resample(chunk, 24000, 16000) + await resampler.flush()
+        self.assertEqual(events[1], ("bot", 1, expected))
 
 
 if __name__ == "__main__":
