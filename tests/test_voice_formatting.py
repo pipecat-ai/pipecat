@@ -182,6 +182,9 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
             "Keep \\~\\~this\\~\\~": "Keep ~~this~~",
             "A \\\\ backslash": "A \\ backslash",
             "Code `a\\_b` stays": "Code a\\_b stays",
+            "Use \\`name\\` here": "Use `name` here",
+            "Type \\` before `__init__`": "Type ` before __init__",
+            "A \\\\`name`": "A \\name",
             "C:\\Users\\me": "C:\\Users\\me",
         }
         for text, expected in cases.items():

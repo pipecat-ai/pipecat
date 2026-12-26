@@ -74,15 +74,19 @@ class StripMarkdown:
         codes: list[str] = []
 
         def _hold(m: re.Match) -> str:
-            codes.append(m.group(2))
+            codes.append(m.group(2) or m.group(3))
             return f"{_CODE_OPEN}{len(codes) - 1}{_CODE_CLOSE}"
 
         # Match whole runs of one or two backticks, with an equally long closer.
         # A different-length run inside the span is literal code content.
-        text = re.sub(r"(?<!`)(`{1,2})(?!`)(.+?)(?<!`)\1(?!`)", _hold, text, flags=re.DOTALL)
-        # Backslash escapes (\_, \#, \[): the character is text, not markup, so hold
-        # it aside like code and drop the backslash
-        text = re.sub(r"(\\)([!-/:-@\[-`{-~])", _hold, text)
+        # Match escapes in the same pass: an escaped backtick can't open a span,
+        # and a backslash inside an open span stays part of the code.
+        text = re.sub(
+            r"(?<!`)(`{1,2})(?!`)(.+?)(?<!`)\1(?!`)|\\([!-/:-@\[-`{-~])",
+            _hold,
+            text,
+            flags=re.DOTALL,
+        )
         # Blockquote markers, nested ones included, before the line-start rules
         # below so a bullet, header or rule inside a quote is still recognized
         text = re.sub(r"^(?:>[ \t]?)+", "", text, flags=re.MULTILINE)
