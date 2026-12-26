@@ -60,6 +60,7 @@ class ExpressionDelivery(StrEnum):
     """
 
     AFFECTIONATE = "affectionate"
+    AFRAID = "afraid"
     AGITATED = "agitated"
     ALARMED = "alarmed"
     AMAZED = "amazed"
@@ -71,6 +72,7 @@ class ExpressionDelivery(StrEnum):
     APOLOGETIC = "apologetic"
     APPALLED = "appalled"
     ASHAMED = "ashamed"
+    ASSERTIVE = "assertive"
     BORED = "bored"
     CALM = "calm"
     CAUTIOUS = "cautious"
@@ -120,6 +122,7 @@ class ExpressionDelivery(StrEnum):
     INSECURE = "insecure"
     IRONIC = "ironic"
     JEALOUS = "jealous"
+    LAUGHING = "laughing"
     LONELY = "lonely"
     LOUD = "loud"
     MAD = "mad"
@@ -127,6 +130,7 @@ class ExpressionDelivery(StrEnum):
     MISCHIEVOUS = "mischievous"
     MOCKING = "mocking"
     MOVED = "moved"
+    MUMBLING = "mumbling"
     MUTTERING = "muttering"
     MYSTERIOUS = "mysterious"
     NERVOUS = "nervous"
@@ -161,6 +165,7 @@ class ExpressionDelivery(StrEnum):
     SLOW = "slow"
     SOFT = "soft"
     SOMBER = "somber"
+    SOOTHING = "soothing"
     STERN = "stern"
     SURPRISED = "surprised"
     SYMPATHETIC = "sympathetic"
@@ -328,6 +333,9 @@ class ExpressionCapabilities:
         pause_range_ms: The shortest and longest pause the service can make,
             in milliseconds, or None when it can't pause.
         emphasis: Whether the service can stress words marked ``^^word^^``.
+        reactions: Whether another speaker can react with a few words while a
+            line goes on, written ``[[react: oh no]]``, for a service that voices
+            several speakers.
         delivery_scope: Where in a response the service can change delivery.
         service_vocabulary: The names the service performs universal deliveries and
             sounds by (:class:`ExpressionDelivery`, :class:`ExpressionSound`),
@@ -344,6 +352,7 @@ class ExpressionCapabilities:
     allows_free_text_delivery: bool = False
     pause_range_ms: tuple[int, int] | None = None
     emphasis: bool = False
+    reactions: bool = False
     delivery_scope: DeliveryScope = DeliveryScope.ANYWHERE
     service_vocabulary: dict[ExpressionDelivery | ExpressionSound, list[str]] = field(
         default_factory=dict

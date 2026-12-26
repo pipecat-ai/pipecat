@@ -10,6 +10,7 @@ import importlib
 from abc import ABC
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -17,17 +18,30 @@ import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     AggregatedTextProgressFrame,
+    BotStartedSpeakingFrame,
     Frame,
     TTSTextFrame,
 )
+from pipecat.observers.base_observer import FramePushed
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.frameworks.rtvi.observer import RTVIObserver, RTVIObserverParams
 from pipecat.services.tts_service import TTSService
+from pipecat.tests.utils import run_test
+from pipecat.transports.base_output import BaseOutputTransport
+from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.text.base_text_aggregator import TextType
 
 
 class _TestTTSService(TTSService):
+    """Records the text it is asked to synthesize, and synthesizes nothing."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.spoken: list[str] = []
+
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
-        yield  # pragma: no cover
+        self.spoken.append(text)
+        yield None
 
 
 @dataclass
@@ -40,11 +54,11 @@ class _AbstractAppTextFrame(_AppTextFrame, ABC):
 
 
 async def _transform(text: str, text_type: str) -> str:
-    return text
+    return text.upper()
 
 
 async def _bot_output_transform(text, text_type, accumulated_text=None, remaining_text=None):
-    return RTVI.BotOutputTransformResult(text=text)
+    return RTVI.BotOutputTransformResult(text=text.upper())
 
 
 @pytest.mark.parametrize("frame_cls", [AggregatedTextFrame, TTSTextFrame])
@@ -101,30 +115,73 @@ def test_rtvi_observer_params_skip_aggregator_types():
     assert params.skip_text_types == ["status"]
 
 
-def test_rtvi_observer_transformer_aggregation_type():
+async def _bot_outputs(observer: RTVIObserver, *segments: tuple[str, str]) -> list[str]:
+    """The bot-output texts the observer sends for spoken segments of the given text and type."""
+    observer.send_rtvi_message = AsyncMock()
+    transport = BaseOutputTransport(TransportParams())
+    frames: list[Frame] = [BotStartedSpeakingFrame()]
+    for text, text_type in segments:
+        segment = AggregatedTextFrame(text, text_type, context_id="turn")
+        segment.will_be_spoken = True
+        frames.append(segment)
+    for frame in frames:
+        await observer.on_push_frame(
+            FramePushed(
+                source=transport,
+                destination=transport,
+                frame=frame,
+                direction=FrameDirection.DOWNSTREAM,
+                timestamp=0,
+                first_push=True,
+            )
+        )
+    return [
+        call.args[0].data.text
+        for call in observer.send_rtvi_message.await_args_list
+        if isinstance(call.args[0], RTVI.BotOutputMessage)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rtvi_observer_transformer_aggregation_type():
+    segments = (("Hold on.", "status"), ("Hello.", TextType.SENTENCE))
     observer = RTVIObserver()
     with pytest.warns(DeprecationWarning, match="`aggregation_type` is deprecated"):
         observer.add_bot_output_transformer(_bot_output_transform, aggregation_type="status")
-    assert [t[0] for t in observer._aggregation_transforms] == ["status"]
+    assert await _bot_outputs(observer, *segments) == ["HOLD ON.", "Hello."]
     with pytest.warns(DeprecationWarning, match="`aggregation_type` is deprecated"):
         observer.remove_bot_output_transformer(_bot_output_transform, aggregation_type="status")
-    assert observer._aggregation_transforms == []
+    assert await _bot_outputs(observer, *segments) == ["Hold on.", "Hello."]
 
 
-def test_tts_service_skip_aggregator_types():
+async def _spoken(tts: _TestTTSService, *segments: tuple[str, str]) -> list[str]:
+    """The text the TTS service synthesizes for segments of the given text and type."""
+    await run_test(
+        tts, frames_to_send=[AggregatedTextFrame(text, text_type) for text, text_type in segments]
+    )
+    return tts.spoken
+
+
+@pytest.mark.asyncio
+async def test_tts_service_skip_aggregator_types():
     with pytest.warns(DeprecationWarning, match="`skip_aggregator_types` is deprecated"):
         tts = _TestTTSService(skip_aggregator_types=["status"])
-    assert tts._skip_text_types == ["status"]
+    assert await _spoken(tts, ("Hold on.", "status"), ("Hello.", TextType.SENTENCE)) == ["Hello."]
 
 
-def test_tts_service_transformer_aggregation_type():
+@pytest.mark.asyncio
+async def test_tts_service_transformer_aggregation_type():
+    segments = (("Hold on.", "status"), ("Hello.", TextType.SENTENCE))
     tts = _TestTTSService()
     with pytest.warns(DeprecationWarning, match="`aggregation_type` is deprecated"):
         tts.add_text_transformer(_transform, aggregation_type="status")
-    assert tts._text_transforms == [("status", _transform)]
+    assert await _spoken(tts, *segments) == ["HOLD ON.", "Hello."]
+    tts = _TestTTSService()
+    with pytest.warns(DeprecationWarning, match="`aggregation_type` is deprecated"):
+        tts.add_text_transformer(_transform, aggregation_type="status")
     with pytest.warns(DeprecationWarning, match="`aggregation_type` is deprecated"):
         tts.remove_text_transformer(_transform, aggregation_type="status")
-    assert tts._text_transforms == []
+    assert await _spoken(tts, *segments) == ["Hold on.", "Hello."]
 
 
 @pytest.mark.parametrize("field", ["output_type", "text_type", "aggregated_by"])

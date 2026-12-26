@@ -9,7 +9,12 @@
 import unittest
 from unittest.mock import AsyncMock
 
-from pipecat.frames.frames import LLMMarkerFrame, LLMMarkerResponseFrame
+from pipecat.frames.frames import (
+    FunctionCallResultFrame,
+    LLMMarkerFrame,
+    LLMMarkerResponseFrame,
+    VADUserStartedSpeakingFrame,
+)
 from pipecat.observers.base_observer import FramePushed
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi.frames import RTVIConfigureObserverFrame
@@ -20,66 +25,109 @@ from pipecat.processors.frameworks.rtvi.observer import (
 )
 
 
-class TestRTVIConfigureObserver(unittest.TestCase):
-    def test_raises_report_level_at_runtime(self):
-        # Agents default to the secure NONE; a config frame elevates it live.
-        observer = RTVIObserver(params=RTVIObserverParams())
-        self.assertEqual(
-            observer._get_function_call_report_level("get_weather"),
-            RTVIFunctionCallReportLevel.NONE,
+class _RecordingObserver(RTVIObserver):
+    """An RTVIObserver that records the messages it sends."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.sent = []
+
+    async def send_rtvi_message(self, model, exclude_none: bool = True):
+        self.sent.append(model)
+
+    async def push(self, frame):
+        """Show the observer a frame pushed in the pipeline."""
+        source = FrameProcessor()
+        await self.on_push_frame(
+            FramePushed(
+                source=source,
+                destination=source,
+                frame=frame,
+                direction=FrameDirection.DOWNSTREAM,
+                timestamp=0,
+            )
         )
-        observer._apply_config(
+
+    async def reported_call(self) -> tuple[str | None, object]:
+        """The function name and result a finished get_weather call is reported with."""
+        self.sent.clear()
+        await self.push(
+            FunctionCallResultFrame(
+                function_name="get_weather", tool_call_id="call_1", arguments={}, result="62"
+            )
+        )
+        (message,) = self.sent
+        return message.data.function_name, message.data.result
+
+    async def sent_types(self, frame) -> list[str]:
+        """The types of the messages the observer sends for a frame."""
+        self.sent.clear()
+        await self.push(frame)
+        return [m.type for m in self.sent]
+
+
+class TestRTVIConfigureObserver(unittest.IsolatedAsyncioTestCase):
+    async def test_raises_report_level_at_runtime(self):
+        # Agents default to the secure NONE; a config frame elevates it live.
+        observer = _RecordingObserver(params=RTVIObserverParams())
+        self.assertEqual(await observer.reported_call(), (None, None))
+        await observer.push(
             RTVIConfigureObserverFrame(
                 function_call_report_level={"*": RTVIFunctionCallReportLevel.FULL}
             )
         )
-        self.assertEqual(
-            observer._get_function_call_report_level("get_weather"),
-            RTVIFunctionCallReportLevel.FULL,
-        )
+        self.assertEqual(await observer.reported_call(), ("get_weather", "62"))
 
-    def test_none_field_leaves_config_unchanged(self):
-        observer = RTVIObserver(
+    async def test_none_field_leaves_config_unchanged(self):
+        observer = _RecordingObserver(
             params=RTVIObserverParams(
                 function_call_report_level={"*": RTVIFunctionCallReportLevel.NAME}
             )
         )
-        observer._apply_config(RTVIConfigureObserverFrame(function_call_report_level=None))
+        await observer.push(RTVIConfigureObserverFrame(function_call_report_level=None))
+        self.assertEqual(await observer.reported_call(), ("get_weather", None))
+
+    async def test_enables_vad_user_speaking_at_runtime(self):
+        # Off by default; a config frame enables raw VAD speaking events live.
+        observer = _RecordingObserver(params=RTVIObserverParams())
+        self.assertEqual(await observer.sent_types(VADUserStartedSpeakingFrame()), [])
+        await observer.push(RTVIConfigureObserverFrame(vad_user_speaking_enabled=True))
         self.assertEqual(
-            observer._get_function_call_report_level("get_weather"),
-            RTVIFunctionCallReportLevel.NAME,
+            await observer.sent_types(VADUserStartedSpeakingFrame()),
+            ["vad-user-started-speaking"],
+        )
+        # A None field leaves it unchanged.
+        await observer.push(RTVIConfigureObserverFrame(vad_user_speaking_enabled=None))
+        self.assertEqual(
+            await observer.sent_types(VADUserStartedSpeakingFrame()),
+            ["vad-user-started-speaking"],
         )
 
-    def test_enables_vad_user_speaking_at_runtime(self):
-        # Off by default; a config frame enables raw VAD speaking events live.
-        observer = RTVIObserver(params=RTVIObserverParams())
-        self.assertFalse(observer._params.vad_user_speaking_enabled)
-        observer._apply_config(RTVIConfigureObserverFrame(vad_user_speaking_enabled=True))
-        self.assertTrue(observer._params.vad_user_speaking_enabled)
-        # A None field leaves it unchanged.
-        observer._apply_config(RTVIConfigureObserverFrame(vad_user_speaking_enabled=None))
-        self.assertTrue(observer._params.vad_user_speaking_enabled)
-
-    def test_enables_llm_markers_at_runtime(self):
+    async def test_enables_llm_markers_at_runtime(self):
         # Off by default; a config frame enables the LLM's sideband markers live.
-        observer = RTVIObserver(params=RTVIObserverParams())
-        self.assertFalse(observer._params.bot_llm_marker_enabled)
-        observer._apply_config(RTVIConfigureObserverFrame(bot_llm_marker_enabled=True))
-        self.assertTrue(observer._params.bot_llm_marker_enabled)
-        observer._apply_config(RTVIConfigureObserverFrame(bot_llm_marker_enabled=None))
-        self.assertTrue(observer._params.bot_llm_marker_enabled)
+        observer = _RecordingObserver(params=RTVIObserverParams())
+        marker = LLMMarkerResponseFrame(raw="● Hi", marker="●")
+        self.assertEqual(await observer.sent_types(marker), [])
+        await observer.push(RTVIConfigureObserverFrame(bot_llm_marker_enabled=True))
+        self.assertEqual(await observer.sent_types(marker), ["bot-llm-marker"])
+        await observer.push(RTVIConfigureObserverFrame(bot_llm_marker_enabled=None))
+        self.assertEqual(await observer.sent_types(marker), ["bot-llm-marker"])
 
-    def test_config_leaves_the_callers_params_alone(self):
+    async def test_config_leaves_the_callers_params_alone(self):
         # Sessions sharing one params object each get their own settings.
         params = RTVIObserverParams()
-        observer = RTVIObserver(params=params)
-        observer._apply_config(
+        observer = _RecordingObserver(params=params)
+        await observer.push(
             RTVIConfigureObserverFrame(vad_user_speaking_enabled=True, bot_llm_marker_enabled=True)
         )
-        self.assertTrue(observer._params.vad_user_speaking_enabled)
+        self.assertEqual(
+            await observer.sent_types(VADUserStartedSpeakingFrame()),
+            ["vad-user-started-speaking"],
+        )
         self.assertFalse(params.vad_user_speaking_enabled)
         self.assertFalse(params.bot_llm_marker_enabled)
-        self.assertFalse(RTVIObserver(params=params)._params.vad_user_speaking_enabled)
+        other = _RecordingObserver(params=params)
+        self.assertEqual(await other.sent_types(VADUserStartedSpeakingFrame()), [])
 
 
 class TestRTVIObserverLLMMarkers(unittest.IsolatedAsyncioTestCase):

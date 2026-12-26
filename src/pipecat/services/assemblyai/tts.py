@@ -32,10 +32,10 @@ from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.tracing.service_decorators import traced_tts
 from pipecat.utils.types import is_given
 
-# Audrey, a voice from AssemblyAI's public voice library. Spoken when no voice
-# is set and the language is English or not set; in another language the
+# Montgomery, a voice from AssemblyAI's public voice library. Spoken when no
+# voice is set and the language is English or not set; in another language the
 # server picks that language's default voice.
-_DEFAULT_VOICE_ID = "49c443a4-8a1d-5f7e-b70b-98bdbd9823c3"
+_DEFAULT_VOICE_ID = "aai-montgomery"
 
 # Languages written without spaces between words. Their WordBoundaries list a
 # unit per Han or kana character, so word frames carry the text's own spacing.
@@ -125,7 +125,7 @@ class AssemblyAITTSSettings(TTSSettings):
 
     ``voice`` is the API's ``voice_id``: any voice by its ID, an AssemblyAI
     voice by its library slug, such as ``aai-jane``, or a cloned voice by the
-    slug the AssemblyAI dashboard shows. Unset, the voice is Audrey
+    slug the AssemblyAI dashboard shows. Unset, the voice is Montgomery
     (``_DEFAULT_VOICE_ID``) when ``language`` is English or unset, and
     otherwise the server's default voice for that language.
 
@@ -181,7 +181,7 @@ class AssemblyAITTSService(WebsocketTTSService):
 
     Example::
 
-        # Speaks in Audrey, the default voice.
+        # Speaks in Montgomery, the default voice.
         tts = AssemblyAITTSService(api_key=os.getenv("ASSEMBLYAI_API_KEY"))
 
         # Another voice, by its ID: Keegan.
@@ -351,8 +351,8 @@ class AssemblyAITTSService(WebsocketTTSService):
 
     async def _open_session(self):
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _close_session(self):
         if self._receive_task:
@@ -388,6 +388,8 @@ class AssemblyAITTSService(WebsocketTTSService):
             if self._websocket and self._websocket.state is State.OPEN:
                 return
 
+            # The last session may have ended without a disconnect to reset it.
+            self._reset_session_state()
             url = self._build_websocket_url()
             logger.debug(f"{self}: connecting to {url}")
             headers = {
@@ -735,16 +737,8 @@ class AssemblyAITTSService(WebsocketTTSService):
         Yields:
             Frame: None, as audio arrives via the WebSocket receive task.
         """
-        if self._reconnect_in_progress:
-            # The receive loop owns the connection until it reconnects.
-            yield ErrorFrame(error="AssemblyAI TTS is reconnecting; text not spoken")
-            yield TTSStoppedFrame(context_id=context_id)
-            return
-
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-            else:
+            if self._connection_open():
                 await self._renew_session_if_expiring()
 
             owner = self._requests.get(self._next_flush_id)

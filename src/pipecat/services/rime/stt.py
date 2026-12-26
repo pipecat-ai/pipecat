@@ -130,13 +130,6 @@ def _error_category(error: Exception) -> ErrorCategory:
     return ErrorCategory.UNKNOWN
 
 
-def _frame_language(language: str | None) -> Language | None:
-    try:
-        return Language(language)
-    except ValueError:
-        return None
-
-
 @dataclass
 class _Segment:
     """One VAD speech segment and the stream that transcribes it.
@@ -462,7 +455,7 @@ class RimeSTTService(STTService):
                                 text,
                                 self._user_id,
                                 time_now_iso8601(),
-                                _frame_language(cast(str, settings.language)),
+                                self._frame_language(cast(str, settings.language)),
                                 result=update,
                             )
                         )
@@ -490,7 +483,7 @@ class RimeSTTService(STTService):
             return
         if latest:
             self.confirm_finalize()
-        frame_language = _frame_language(language)
+        frame_language = self._frame_language(language)
         # Report usage before the transcription frame so tracing can attach it
         # to the STT span the frame closes.
         await self.emit_stt_usage_metrics()

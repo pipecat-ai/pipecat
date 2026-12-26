@@ -116,6 +116,7 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
         vad_force_turn_endpoint: bool = False,
         watchdog_min_timeout: float = 0.5,
         enable_eager_end_of_turn: bool = False,
+        connection_timeout: float = 10.0,
         settings: Settings | None = None,
         **kwargs,
     ):
@@ -151,6 +152,9 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
                 withdraws. Turning it on sets ``eager_eot_threshold`` to 0.5
                 when the settings leave it unset, since Flux reports no
                 prediction without it.
+            connection_timeout: Seconds to wait for the SageMaker session to
+                open and Flux to confirm it before treating the connection as
+                failed. Defaults to 10.0.
             settings: Runtime-updatable settings.
             **kwargs: Additional arguments passed to the parent STTService.
 
@@ -186,6 +190,7 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
             vad_force_turn_endpoint=vad_force_turn_endpoint,
             watchdog_min_timeout=watchdog_min_timeout,
             enable_eager_end_of_turn=enable_eager_end_of_turn,
+            connection_timeout=connection_timeout,
             settings=default_settings,
             sample_rate=sample_rate,
             **kwargs,
@@ -282,14 +287,14 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
 
         Raises:
             FluxConnectionNotConfirmedError: If the session does not open within
-                ``_CONNECTION_TIMEOUT``.
+                ``connection_timeout``.
         """
         assert self._client is not None
         try:
-            await asyncio.wait_for(self._client.start_session(), timeout=self._CONNECTION_TIMEOUT)
+            await asyncio.wait_for(self._client.start_session(), timeout=self._connection_timeout)
         except TimeoutError:
             raise FluxConnectionNotConfirmedError(
-                f"SageMaker session did not open within {self._CONNECTION_TIMEOUT}s; "
+                f"SageMaker session did not open within {self._connection_timeout}s; "
                 "the endpoint may not accept the current connection settings (see "
                 f"CloudWatch log group /aws/sagemaker/Endpoints/{self._endpoint_name})"
             ) from None

@@ -48,7 +48,7 @@ from pipecat.services.stt_latency import DEFAULT_TTFS_P99
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import deprecated, warn_deprecated
-from pipecat.utils.text.transforms.text_transform import TextTransform
+from pipecat.utils.text.transforms.text_transform import TextTransform, apply_text_transform
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.types import is_given
 
@@ -174,7 +174,8 @@ class STTService(AIService):
             text_transforms: Transforms to rewrite each transcript with before it is
                 pushed, as ``(text_type, transform)`` pairs: ``TranscriptionType.FINAL``,
                 ``TranscriptionType.INTERIM``, or ``"*"`` for both. They run in
-                order.
+                order. A transform with a ``language`` argument is given the
+                transcript's language.
             settings: The runtime-updatable settings for the STT service.
             **kwargs: Additional arguments passed to the parent AIService.
         """
@@ -422,6 +423,21 @@ class STTService(AIService):
             2026-04-28, first-party services return a string.
         """
         return Language(language)
+
+    @staticmethod
+    def _frame_language(language: str | None) -> Language | None:
+        """Return a language code as a ``Language`` for transcription frames.
+
+        Args:
+            language: A language code, or ``None`` when there is no language.
+
+        Returns:
+            The matching ``Language``, or ``None`` for a missing or unknown code.
+        """
+        try:
+            return Language(language)
+        except ValueError:
+            return None
 
     @staticmethod
     def _speaker_runs(
@@ -855,7 +871,7 @@ class STTService(AIService):
         text = frame.text
         for transform_type, transform in self._text_transforms:
             if transform_type in (text_type, "*"):
-                text = await transform(text, text_type)
+                text = await apply_text_transform(transform, text, text_type, frame.language)
         if text != frame.text:
             frame.text = text
             frame.result = None
