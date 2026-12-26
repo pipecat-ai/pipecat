@@ -62,11 +62,14 @@ class IcosiaCallbacks(BaseModel):
         on_connected: Called when the ICOSIA session is ready and connected.
         on_participant_connected: Called when a remote LiveKit participant joins.
         on_participant_disconnected: Called when a remote LiveKit participant leaves.
+        on_disconnected: Optional callback invoked when the control WebSocket closes
+            unexpectedly after ``session.ready``.
     """
 
     on_connected: Callable[[], Awaitable[None]]
     on_participant_connected: Callable[[str], Awaitable[None]]
     on_participant_disconnected: Callable[[str], Awaitable[None]]
+    on_disconnected: Callable[[str], Awaitable[None]] | None = None
 
 
 class IcosiaClient:
@@ -125,6 +128,7 @@ class IcosiaClient:
         self._in_sample_rate = 0
         self._out_sample_rate = ICOSIA_SAMPLE_RATE
         self._connected = False
+        self._closing = False
         self._transport_ready = False
 
         self._event_queue: (
@@ -135,6 +139,10 @@ class IcosiaClient:
         self._livekit_room: Any = None
         self._video_task: asyncio.Task[Any] | None = None
         self._audio_task: asyncio.Task[Any] | None = None
+        self._video_stream: Any = None
+        self._audio_stream: Any = None
+        self._video_track_sid: str | None = None
+        self._audio_track_sid: str | None = None
         self._video_frame_callback: Callable[[ImageRawFrame], Awaitable[None]] | None = None
         self._audio_frame_callback: Callable[[AudioRawFrame], Awaitable[None]] | None = None
 
@@ -228,6 +236,7 @@ class IcosiaClient:
             setup: Frame processor setup containing the task manager and sample rates.
         """
         self._task_manager = setup.task_manager
+        self._closing = False
         try:
             self._in_sample_rate = self._params.audio_in_sample_rate or setup.audio_in_sample_rate
             self._out_sample_rate = self._params.audio_out_sample_rate or ICOSIA_SAMPLE_RATE
@@ -281,9 +290,13 @@ class IcosiaClient:
                 )
 
             self._call_event_callback(self._callbacks.on_connected)
+        except asyncio.CancelledError:
+            logger.debug("IcosiaClient setup cancelled; running teardown")
+            await self._teardown(raise_on_end_error=False)
+            raise
         except Exception as e:
             logger.error(f"Failed to setup IcosiaClient: {e}")
-            await self._teardown()
+            await self._teardown(raise_on_end_error=False)
             raise
 
     @releases("client")
@@ -296,8 +309,10 @@ class IcosiaClient:
         logger.debug("IcosiaClient stopping")
         await self._teardown()
 
-    async def _teardown(self) -> None:
+    async def _teardown(self, *, raise_on_end_error: bool = True) -> None:
         """Idempotently close WebSocket, LiveKit room, background tasks, and REST session."""
+        self._closing = True
+        end_session_error: Exception | None = None
         try:
             if self._keepalive_task and self._task_manager:
                 await self._task_manager.cancel_task(self._keepalive_task)
@@ -312,15 +327,22 @@ class IcosiaClient:
 
             if self._icosia_session is not None:
                 sid = self._icosia_session.id
-                self._icosia_session = None
-                with contextlib.suppress(Exception):
+                try:
                     await self._api.end_session(sid)
-                logger.debug(f"ICOSIA session ended: {sid}")
+                except Exception as e:
+                    logger.error(f"Failed to end ICOSIA session {sid}: {e}")
+                    end_session_error = e
+                else:
+                    self._icosia_session = None
+                    logger.debug(f"ICOSIA session ended: {sid}")
 
             self._connected = False
             self._ready_info = None
         except Exception as e:
             logger.error(f"Exception during IcosiaClient teardown: {e}")
+
+        if end_session_error is not None and raise_on_end_error:
+            raise end_session_error
 
     async def _ws_connect(
         self,
@@ -382,6 +404,7 @@ class IcosiaClient:
         ws = self._websocket
         if ws is None:
             return
+        disconnect_reason: str | None = None
         try:
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
@@ -392,18 +415,28 @@ class IcosiaClient:
                     if isinstance(event, dict):
                         self._handle_ws_server_event(event)
                 elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                    disconnect_reason = f"ICOSIA control WebSocket closed (code={ws.close_code})"
                     break
                 elif msg.type == aiohttp.WSMsgType.ERROR:
+                    disconnect_reason = f"ICOSIA control WebSocket error: {ws.exception()}"
                     break
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            disconnect_reason = f"ICOSIA control WebSocket receive error: {e}"
             logger.error(f"IcosiaClient WebSocket receive error: {e}")
         finally:
             self._connected = False
             if self._ready_future is not None and not self._ready_future.done():
                 self._ready_future.set_exception(
-                    RuntimeError("ICOSIA control WebSocket closed before session.ready")
+                    RuntimeError(
+                        disconnect_reason or "ICOSIA control WebSocket closed before session.ready"
+                    )
+                )
+            elif not self._closing and self._callbacks.on_disconnected is not None:
+                self._call_event_callback(
+                    self._callbacks.on_disconnected,
+                    disconnect_reason or "ICOSIA control WebSocket closed unexpectedly",
                 )
             logger.debug("IcosiaClient WebSocket receive handler exited")
 
@@ -430,6 +463,7 @@ class IcosiaClient:
 
     async def _ws_disconnect(self) -> None:
         """Send ``session.end`` and close the control WebSocket cleanly."""
+        self._closing = True
         self._connected = False
         ws = self._websocket
         self._websocket = None
@@ -445,8 +479,10 @@ class IcosiaClient:
     async def _ws_send_json(self, message: dict[str, Any]) -> None:
         """Send a JSON control frame on the WebSocket if connected."""
         if not self._connected or self._websocket is None or self._websocket.closed:
-            logger.debug("IcosiaClient WebSocket is not connected; dropping JSON frame")
-            return
+            if self._closing:
+                logger.debug("IcosiaClient WebSocket is closing; dropping JSON frame")
+                return
+            raise ConnectionError("ICOSIA control WebSocket is not connected")
         await self._websocket.send_json(message)
 
     async def _keepalive_handler(self) -> None:
@@ -501,8 +537,10 @@ class IcosiaClient:
         if len(pcm_24k_mono_le) % 2 != 0:
             raise ValueError("PCM16 audio chunk must have an even number of bytes")
         if not self._connected or self._websocket is None or self._websocket.closed:
-            logger.debug("IcosiaClient WebSocket is not connected; dropping audio chunk")
-            return
+            if self._closing:
+                logger.debug("IcosiaClient WebSocket is closing; dropping audio chunk")
+                return
+            raise ConnectionError("ICOSIA control WebSocket is not connected")
 
         for offset in range(0, len(pcm_24k_mono_le), ICOSIA_AUDIO_CHUNK_BYTES):
             chunk = pcm_24k_mono_le[offset : offset + ICOSIA_AUDIO_CHUNK_BYTES]
@@ -575,6 +613,73 @@ class IcosiaClient:
     # LiveKit room subscriber for receiving avatar video and audio frames
     #
 
+    def _is_avatar_participant(self, participant_id: str) -> bool:
+        """Return whether ``participant_id`` matches the configured LiveKit avatar identity."""
+        lk_cfg = self._session_params.livekit_config
+        if lk_cfg is None:
+            return True
+        return participant_id == lk_cfg.avatar_identity
+
+    async def _close_stream(self, stream: Any) -> None:
+        """Close a LiveKit media stream if it supports ``aclose()``."""
+        if stream is not None and hasattr(stream, "aclose"):
+            with contextlib.suppress(Exception):
+                await stream.aclose()
+
+    async def _stop_audio_capture(self, track_sid: str | None = None) -> None:
+        """Close the active audio stream and cancel its capture task."""
+        if track_sid is not None and self._audio_track_sid is not None:
+            if self._audio_track_sid != track_sid:
+                return
+        stream = self._audio_stream
+        task = self._audio_task
+        self._audio_stream = None
+        self._audio_task = None
+        self._audio_track_sid = None
+        await self._close_stream(stream)
+        if task and self._task_manager:
+            await self._task_manager.cancel_task(task)
+
+    async def _stop_video_capture(self, track_sid: str | None = None) -> None:
+        """Close the active video stream and cancel its capture task."""
+        if track_sid is not None and self._video_track_sid is not None:
+            if self._video_track_sid != track_sid:
+                return
+        stream = self._video_stream
+        task = self._video_task
+        self._video_stream = None
+        self._video_task = None
+        self._video_track_sid = None
+        await self._close_stream(stream)
+        if task and self._task_manager:
+            await self._task_manager.cancel_task(task)
+
+    def _start_audio_capture(self, track: Any, rtc: Any) -> None:
+        """Start capturing audio frames from a LiveKit audio track."""
+        assert self._task_manager is not None
+        if self._audio_task is not None and not self._audio_task.done():
+            return
+        audio_stream = rtc.AudioStream(track=track, sample_rate=self._in_sample_rate)
+        self._audio_stream = audio_stream
+        self._audio_track_sid = getattr(track, "sid", None)
+        self._audio_task = self._task_manager.create_task(
+            self._process_audio_frames(audio_stream),
+            name="IcosiaClient_Receive_Audio",
+        )
+
+    def _start_video_capture(self, track: Any, rtc: Any) -> None:
+        """Start capturing video frames from a LiveKit video track."""
+        assert self._task_manager is not None
+        if self._video_task is not None and not self._video_task.done():
+            return
+        video_stream = rtc.VideoStream(track)
+        self._video_stream = video_stream
+        self._video_track_sid = getattr(track, "sid", None)
+        self._video_task = self._task_manager.create_task(
+            self._process_video_frames(video_stream),
+            name="IcosiaClient_Receive_Video",
+        )
+
     async def capture_participant_audio(
         self,
         participant_id: str,
@@ -582,8 +687,12 @@ class IcosiaClient:
     ) -> None:
         """Start capturing audio frames from a LiveKit participant."""
         assert self._task_manager is not None
+        if not self._is_avatar_participant(participant_id):
+            return
         self._audio_frame_callback = callback
-        if self._audio_task is not None or self._livekit_room is None:
+        if (self._audio_task is not None and not self._audio_task.done()) or (
+            self._livekit_room is None
+        ):
             return
 
         _, rtc, _ = _import_livekit()
@@ -591,13 +700,7 @@ class IcosiaClient:
             participant = self._livekit_room.remote_participants[participant_id]
             for track_pub in participant.track_publications.values():
                 if track_pub.kind == rtc.TrackKind.KIND_AUDIO and track_pub.track is not None:
-                    audio_stream = rtc.AudioStream(
-                        track=track_pub.track, sample_rate=self._in_sample_rate
-                    )
-                    self._audio_task = self._task_manager.create_task(
-                        self._process_audio_frames(audio_stream),
-                        name="IcosiaClient_Receive_Audio",
-                    )
+                    self._start_audio_capture(track_pub.track, rtc)
                     break
 
     async def capture_participant_video(
@@ -607,8 +710,12 @@ class IcosiaClient:
     ) -> None:
         """Start capturing video frames from a LiveKit participant."""
         assert self._task_manager is not None
+        if not self._is_avatar_participant(participant_id):
+            return
         self._video_frame_callback = callback
-        if self._video_task is not None or self._livekit_room is None:
+        if (self._video_task is not None and not self._video_task.done()) or (
+            self._livekit_room is None
+        ):
             return
 
         _, rtc, _ = _import_livekit()
@@ -616,11 +723,7 @@ class IcosiaClient:
             participant = self._livekit_room.remote_participants[participant_id]
             for track_pub in participant.track_publications.values():
                 if track_pub.kind == rtc.TrackKind.KIND_VIDEO and track_pub.track is not None:
-                    video_stream = rtc.VideoStream(track_pub.track)
-                    self._video_task = self._task_manager.create_task(
-                        self._process_video_frames(video_stream),
-                        name="IcosiaClient_Receive_Video",
-                    )
+                    self._start_video_capture(track_pub.track, rtc)
                     break
 
     async def _process_audio_frames(self, stream: Any) -> None:
@@ -642,6 +745,12 @@ class IcosiaClient:
             raise
         except Exception as e:
             logger.error(f"Error reading ICOSIA audio stream: {e}")
+        finally:
+            await self._close_stream(stream)
+            if self._audio_task is asyncio.current_task():
+                self._audio_task = None
+                self._audio_stream = None
+                self._audio_track_sid = None
 
     async def _process_video_frames(self, stream: Any) -> None:
         """Forward decoded LiveKit RGB24 video frames to the registered callback."""
@@ -665,6 +774,27 @@ class IcosiaClient:
             raise
         except Exception as e:
             logger.error(f"Error reading ICOSIA video stream: {e}")
+        finally:
+            await self._close_stream(stream)
+            if self._video_task is asyncio.current_task():
+                self._video_task = None
+                self._video_stream = None
+                self._video_track_sid = None
+
+    async def _handle_track_unsubscribed(self, track_kind: Any, track_sid: str | None) -> None:
+        """Release capture resources when an avatar media track is unsubscribed."""
+        _, rtc, _ = _import_livekit()
+        if track_kind == rtc.TrackKind.KIND_VIDEO:
+            await self._stop_video_capture(track_sid=track_sid)
+        elif track_kind == rtc.TrackKind.KIND_AUDIO:
+            await self._stop_audio_capture(track_sid=track_sid)
+
+    async def _handle_participant_disconnected(self, participant_id: str) -> None:
+        """Release avatar capture tasks when the avatar leaves and notify callbacks."""
+        if self._is_avatar_participant(participant_id):
+            await self._stop_video_capture()
+            await self._stop_audio_capture()
+        await self._callbacks.on_participant_disconnected(participant_id)
 
     async def _livekit_connect(self, livekit_url: str, subscriber_token: str) -> None:
         """Join the configured LiveKit room to subscribe to the avatar's tracks."""
@@ -682,32 +812,24 @@ class IcosiaClient:
         @self._livekit_room.on("track_subscribed")
         def on_track_subscribed(track: Any, publication: Any, participant: Any) -> None:
             assert self._task_manager is not None
-            if (
-                track.kind == rtc.TrackKind.KIND_VIDEO
-                and self._video_frame_callback is not None
-                and self._video_task is None
-            ):
-                video_stream = rtc.VideoStream(track)
-                self._video_task = self._task_manager.create_task(
-                    self._process_video_frames(video_stream),
-                    name="IcosiaClient_Receive_Video",
-                )
-            elif (
-                track.kind == rtc.TrackKind.KIND_AUDIO
-                and self._audio_frame_callback is not None
-                and self._audio_task is None
-            ):
-                audio_stream = rtc.AudioStream(track=track, sample_rate=self._in_sample_rate)
-                self._audio_task = self._task_manager.create_task(
-                    self._process_audio_frames(audio_stream),
-                    name="IcosiaClient_Receive_Audio",
-                )
+            if not self._is_avatar_participant(participant.identity):
+                return
+            if track.kind == rtc.TrackKind.KIND_VIDEO and self._video_frame_callback is not None:
+                self._start_video_capture(track, rtc)
+            elif track.kind == rtc.TrackKind.KIND_AUDIO and self._audio_frame_callback is not None:
+                self._start_audio_capture(track, rtc)
+
+        @self._livekit_room.on("track_unsubscribed")
+        def on_track_unsubscribed(track: Any, publication: Any, participant: Any) -> None:
+            if not self._is_avatar_participant(participant.identity):
+                return
+            self._call_event_callback(
+                self._handle_track_unsubscribed, track.kind, getattr(track, "sid", None)
+            )
 
         @self._livekit_room.on("participant_disconnected")
         def on_participant_disconnected(participant: Any) -> None:
-            self._call_event_callback(
-                self._callbacks.on_participant_disconnected, participant.identity
-            )
+            self._call_event_callback(self._handle_participant_disconnected, participant.identity)
 
         await self._livekit_room.connect(livekit_url, subscriber_token)
         logger.debug(f"IcosiaClient connected to LiveKit room: {self._livekit_room.name}")
@@ -720,12 +842,8 @@ class IcosiaClient:
     async def _livekit_disconnect(self) -> None:
         """Cancel LiveKit stream tasks and disconnect from the room."""
         try:
-            if self._video_task and self._task_manager:
-                await self._task_manager.cancel_task(self._video_task)
-                self._video_task = None
-            if self._audio_task and self._task_manager:
-                await self._task_manager.cancel_task(self._audio_task)
-                self._audio_task = None
+            await self._stop_video_capture()
+            await self._stop_audio_capture()
             if self._livekit_room is not None:
                 await self._livekit_room.disconnect()
                 self._livekit_room = None

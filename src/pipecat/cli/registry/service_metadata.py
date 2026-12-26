@@ -1405,6 +1405,9 @@ class ServiceRegistry:
             class_name=["IcosiaVideoService"],
             env_prefix="ICOSIA",
             include_params=["api_key", "avatar_id"],
+            additional_imports=[
+                "from pipecat.services.icosia.api import IcosiaLiveKitConfig, IcosiaSessionParams",
+            ],
         ),
     ]
 
@@ -1604,6 +1607,21 @@ MANUAL_SERVICE_CONFIGS = {
         "    session=session,\n"
         "    session_request=LiveAvatarNewSessionRequest(\n"
         '        avatar_id=os.getenv("HEYGEN_AVATAR_ID"),\n'
+        "    ),\n"
+        ")"
+    ),
+    "icosia_video": (
+        "IcosiaVideoService(\n"
+        '    api_key=os.getenv("ICOSIA_API_KEY"),\n'
+        "    session=session,\n"
+        "    session_params=IcosiaSessionParams(\n"
+        '        avatar_id=os.getenv("ICOSIA_AVATAR_ID"),\n'
+        "        livekit_config=IcosiaLiveKitConfig(\n"
+        '            url=os.getenv("LIVEKIT_URL"),\n'
+        '            room_name=os.getenv("LIVEKIT_ROOM_NAME", "icosia-avatar"),\n'
+        '            api_key=os.getenv("LIVEKIT_API_KEY"),\n'
+        '            api_secret=os.getenv("LIVEKIT_API_SECRET"),\n'
+        "        ),\n"
         "    ),\n"
         ")"
     ),

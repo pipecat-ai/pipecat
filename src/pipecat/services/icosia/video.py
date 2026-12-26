@@ -58,6 +58,8 @@ from pipecat.transports.base_transport import TransportParams
 # Same utterance-end silence timeout used by BaseOutputTransport / HeyGenVideoService.
 AVATAR_VAD_STOP_SECS = 0.35
 
+_SEND_QUEUE_STOP = object()
+
 
 @dataclass
 class IcosiaVideoSettings(ServiceSettings):
@@ -126,7 +128,7 @@ class IcosiaVideoService(AIService):
 
         self._client: IcosiaClient | None = None
         self._send_task: asyncio.Task | None = None
-        self._queue: asyncio.Queue[Frame] = asyncio.Queue()
+        self._queue: asyncio.Queue[Frame | object] = asyncio.Queue()
         self._resampler = create_stream_resampler(clear_after_secs=None)
         self._is_interrupting = False
         self._other_participant_has_joined = False
@@ -155,6 +157,7 @@ class IcosiaVideoService(AIService):
                 on_connected=self._on_connected,
                 on_participant_connected=self._on_participant_connected,
                 on_participant_disconnected=self._on_participant_disconnected,
+                on_disconnected=self._on_disconnected,
             ),
             base_url=self._base_url,
         )
@@ -172,10 +175,27 @@ class IcosiaVideoService(AIService):
         """Handle ICOSIA session ready and connected."""
         logger.info("ICOSIA avatar session connected")
 
+    async def _on_disconnected(self, reason: str) -> None:
+        """Handle unexpected ICOSIA control WebSocket closure."""
+        logger.error(f"ICOSIA avatar session disconnected unexpectedly: {reason}")
+        await self._cancel_send_task()
+        self._clip_id = None
+        await self.push_error(
+            error_msg=f"ICOSIA connection lost: {reason}",
+            force_treat_as_permanent=True,
+        )
+
+    def _is_avatar_participant(self, participant_id: str) -> bool:
+        """Return whether ``participant_id`` matches the configured LiveKit avatar identity."""
+        lk_cfg = self._session_params.livekit_config
+        if lk_cfg is None:
+            return True
+        return participant_id == lk_cfg.avatar_identity
+
     async def _on_participant_connected(self, participant_id: str) -> None:
         """Handle a LiveKit participant joining and bind avatar media callbacks."""
         logger.info(f"ICOSIA LiveKit participant connected: {participant_id}")
-        if not self._client:
+        if not self._client or not self._is_avatar_participant(participant_id):
             return
 
         if not self._other_participant_has_joined:
@@ -190,6 +210,8 @@ class IcosiaVideoService(AIService):
     async def _on_participant_disconnected(self, participant_id: str) -> None:
         """Handle a LiveKit participant leaving."""
         logger.info(f"ICOSIA LiveKit participant disconnected: {participant_id}")
+        if self._is_avatar_participant(participant_id):
+            self._other_participant_has_joined = False
 
     async def _on_participant_video_frame(self, video_frame: ImageRawFrame) -> None:
         """Push incoming avatar video frames downstream."""
@@ -221,13 +243,13 @@ class IcosiaVideoService(AIService):
         await self._create_send_task()
 
     async def stop(self, frame: EndFrame) -> None:
-        """Stop the ICOSIA video service gracefully.
+        """Stop the ICOSIA video service gracefully after draining queued speech.
 
         Args:
             frame: The pipeline end frame.
         """
         await super().stop(frame)
-        await self._teardown()
+        await self._drain_and_teardown()
 
     async def cancel(self, frame: CancelFrame) -> None:
         """Cancel the ICOSIA video service immediately.
@@ -283,10 +305,12 @@ class IcosiaVideoService(AIService):
         """
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, (UserStartedSpeakingFrame, InterruptionFrame)):
-            await self._handle_interruption(
-                set_listening=isinstance(frame, UserStartedSpeakingFrame)
-            )
+        if isinstance(frame, InterruptionFrame):
+            await self._handle_interruption()
+            await self.push_frame(frame, direction)
+        elif isinstance(frame, UserStartedSpeakingFrame):
+            if self._client:
+                await self._client.set_state("listening")
             await self.push_frame(frame, direction)
         elif isinstance(frame, UserStoppedSpeakingFrame):
             if self._client:
@@ -299,7 +323,8 @@ class IcosiaVideoService(AIService):
         elif isinstance(frame, (TTSAudioRawFrame, SpeechOutputAudioRawFrame)):
             await self._handle_audio_frame(frame)
         elif isinstance(frame, TTSStoppedFrame):
-            await self._queue.put(frame)
+            if self._send_task is not None and not self._send_task.done():
+                await self._queue.put(frame)
             await self.push_frame(frame, direction)
         elif isinstance(frame, TTSStartedFrame):
             await self.start_ttfb_metrics()
@@ -310,7 +335,7 @@ class IcosiaVideoService(AIService):
         else:
             await self.push_frame(frame, direction)
 
-    async def _handle_interruption(self, *, set_listening: bool) -> None:
+    async def _handle_interruption(self) -> None:
         """Interrupt active speech, drop buffered audio, and reset the resampler."""
         if not self._client:
             return
@@ -322,8 +347,24 @@ class IcosiaVideoService(AIService):
         await self._client.interrupt()
         self._is_interrupting = False
         await self._create_send_task()
-        if set_listening:
-            await self._client.set_state("listening")
+
+    async def _drain_and_teardown(self) -> None:
+        """Drain accepted speech from the send queue, then stop the client."""
+        self._other_participant_has_joined = False
+        if self._send_task is not None and not self._send_task.done():
+            await self._queue.put(_SEND_QUEUE_STOP)
+            try:
+                await self._send_task
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"Exception while draining ICOSIA audio send task: {e}")
+            finally:
+                self._send_task = None
+        else:
+            self._send_task = None
+        if self._client:
+            await self._client.stop()
 
     async def _teardown(self) -> None:
         """Idempotently stop the client and cancel the audio send task."""
@@ -346,6 +387,8 @@ class IcosiaVideoService(AIService):
 
     async def _handle_audio_frame(self, frame: OutputAudioRawFrame) -> None:
         """Enqueue a bot speech audio frame for resampling and streaming."""
+        if self._send_task is None or self._send_task.done():
+            return
         await self._queue.put(frame)
 
     async def _flush_and_close_clip(self, audio_buffer: bytearray) -> None:
@@ -374,9 +417,21 @@ class IcosiaVideoService(AIService):
         audio_buffer = bytearray()
         self._clip_id = None
 
-        while True:
-            try:
-                frame = await asyncio.wait_for(self._queue.get(), timeout=AVATAR_VAD_STOP_SECS)
+        try:
+            while True:
+                try:
+                    frame = await asyncio.wait_for(self._queue.get(), timeout=AVATAR_VAD_STOP_SECS)
+                except TimeoutError:
+                    if self._clip_id is not None:
+                        await self._flush_and_close_clip(audio_buffer)
+                    continue
+
+                if frame is _SEND_QUEUE_STOP:
+                    if self._clip_id is not None:
+                        await self._flush_and_close_clip(audio_buffer)
+                    self._queue.task_done()
+                    break
+
                 if self._is_interrupting:
                     self._queue.task_done()
                     break
@@ -399,6 +454,16 @@ class IcosiaVideoService(AIService):
                     await self._flush_and_close_clip(audio_buffer)
 
                 self._queue.task_done()
-            except TimeoutError:
-                if self._clip_id is not None:
-                    await self._flush_and_close_clip(audio_buffer)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"ICOSIA audio send task failed: {e}")
+            await self.push_error(
+                error_msg=f"ICOSIA audio send failed: {e}",
+                exception=e,
+                force_treat_as_permanent=True,
+            )
+        finally:
+            self._clip_id = None
+            if self._send_task is asyncio.current_task():
+                self._send_task = None

@@ -206,7 +206,10 @@ IMPORTS = {
     ],
     "tavus_video": ["from pipecat.services.tavus.video import TavusVideoService"],
     "simli_video": ["from pipecat.services.simli.video import SimliVideoService"],
-    "icosia_video": ["from pipecat.services.icosia import IcosiaVideoService"],
+    "icosia_video": [
+        "from pipecat.services.icosia import IcosiaVideoService",
+        "from pipecat.services.icosia.api import IcosiaLiveKitConfig, IcosiaSessionParams",
+    ],
 }
 
 # Additional imports for features (generated from FEATURE_DEFINITIONS)

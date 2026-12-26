@@ -22,6 +22,7 @@ from pipecat.audio.utils import create_stream_resampler
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     AudioRawFrame,
+    ErrorFrame,
     ImageRawFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
@@ -69,6 +70,8 @@ class FakeIcosiaClient:
     is_transport_ready: bool = False
     video_callback: Any = None
     audio_callback: Any = None
+    captured_participants: list[str] = field(default_factory=list)
+    fail_on_send_audio: Exception | None = None
 
     @property
     def out_sample_rate(self) -> int:
@@ -96,6 +99,8 @@ class FakeIcosiaClient:
         self.started_clips.append(clip_id)
 
     async def send_audio(self, pcm_24k_mono_le: bytes) -> None:
+        if self.fail_on_send_audio is not None:
+            raise self.fail_on_send_audio
         self.sent_audio.append(pcm_24k_mono_le)
 
     async def end_speech(self, clip_id: str) -> None:
@@ -113,6 +118,7 @@ class FakeIcosiaClient:
         self.performs.append(kwargs)
 
     async def capture_participant_video(self, participant_id: str, callback: Any) -> None:
+        self.captured_participants.append(participant_id)
         self.video_callback = callback
 
     async def capture_participant_audio(self, participant_id: str, callback: Any) -> None:
@@ -169,7 +175,8 @@ async def test_pause_in_reply_leaves_no_gap_in_avatar_audio(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_tts_stopped_flushes_and_closes_clip_immediately():
+async def test_tts_stopped_flushes_and_closes_clip_immediately(monkeypatch):
+    monkeypatch.setattr(icosia_video, "AVATAR_VAD_STOP_SECS", 60.0)
     clip = _tone(16000, 3200)
 
     client, _ = await _run_video_service(
@@ -194,6 +201,7 @@ async def test_user_interruption_cancels_current_speech_and_resets_resampler(mon
         lambda c: [
             interrupted,
             _until(lambda: bool(c.sent_audio)),
+            InterruptionFrame(),
             UserStartedSpeakingFrame(),
             _until(lambda: "listening" in c.states),
             UserStoppedSpeakingFrame(),
@@ -208,6 +216,110 @@ async def test_user_interruption_cancels_current_speech_and_resets_resampler(mon
     assert client.states == ["listening", "thinking"]
     assert len(client.started_clips) == 2
     assert len(client.ended_clips) == 1
+
+
+@pytest.mark.asyncio
+async def test_user_started_speaking_without_interruption_frame_does_not_interrupt(monkeypatch):
+    monkeypatch.setattr(icosia_video, "AVATAR_VAD_STOP_SECS", 60.0)
+    clip = _tone(16000, 4000)
+
+    client, _ = await _run_video_service(
+        lambda c: [
+            TTSAudioRawFrame(clip, 16000, 1),
+            _until(lambda: bool(c.sent_audio)),
+            UserStartedSpeakingFrame(),
+            _until(lambda: "listening" in c.states),
+            TTSStoppedFrame(),
+            _until(lambda: bool(c.ended_clips)),
+        ]
+    )
+
+    assert client.interrupt_count == 0
+    assert client.states == ["listening"]
+    assert client.audio == await _resampled(clip, 16000)
+    assert len(client.ended_clips) == 1
+
+
+@pytest.mark.asyncio
+async def test_end_frame_drains_queued_speech_before_teardown(monkeypatch):
+    monkeypatch.setattr(icosia_video, "AVATAR_VAD_STOP_SECS", 60.0)
+    clip = _tone(16000, 3200)
+
+    client, _ = await _run_video_service(
+        lambda c: [
+            TTSAudioRawFrame(clip, 16000, 1),
+            TTSStoppedFrame(),
+        ]
+    )
+
+    assert client.audio == await _resampled(clip, 16000)
+    assert len(client.started_clips) == 1
+    assert client.ended_clips == client.started_clips
+    assert client.stopped
+
+
+@pytest.mark.asyncio
+async def test_sender_failure_pushes_error_and_clears_send_task(monkeypatch):
+    monkeypatch.setattr(icosia_video, "AVATAR_VAD_STOP_SECS", 60.0)
+    client = FakeIcosiaClient(fail_on_send_audio=ConnectionError("ws broken"))
+
+    def _make_client(**kwargs: Any) -> FakeIcosiaClient:
+        client.callbacks = kwargs.get("callbacks")
+        return client
+
+    service = IcosiaVideoService(api_key="ik_test_secret", session=MagicMock())
+    with patch("pipecat.services.icosia.video.IcosiaClient", side_effect=_make_client):
+        _, up = await run_test(
+            service,
+            frames_to_send=[
+                TTSAudioRawFrame(_tone(ICOSIA_SAMPLE_RATE, 2400), ICOSIA_SAMPLE_RATE, 1),
+                _until(lambda: service._send_task is None),
+            ],
+        )
+
+    assert service._send_task is None
+    assert any(isinstance(f, ErrorFrame) and "ws broken" in f.error for f in up)
+
+
+@pytest.mark.asyncio
+async def test_only_configured_avatar_participant_is_bound():
+    client = FakeIcosiaClient()
+
+    def _make_client(**kwargs: Any) -> FakeIcosiaClient:
+        client.callbacks = kwargs.get("callbacks")
+        return client
+
+    service = IcosiaVideoService(
+        api_key="ik_test_secret",
+        session=MagicMock(),
+        session_params=IcosiaSessionParams(
+            livekit_config=IcosiaLiveKitConfig(
+                url="wss://lk.example.com",
+                publisher_token="pub_tok",
+                avatar_identity="expected-avatar",
+            )
+        ),
+    )
+    done = asyncio.Event()
+
+    async def _drive() -> None:
+        while client.callbacks is None:
+            await asyncio.sleep(0.01)
+        await client.callbacks.on_participant_connected("other-user")
+        assert client.captured_participants == []
+        await client.callbacks.on_participant_connected("expected-avatar")
+        assert client.captured_participants == ["expected-avatar"]
+        await client.callbacks.on_participant_disconnected("expected-avatar")
+        await client.callbacks.on_participant_connected("expected-avatar")
+        assert client.captured_participants == ["expected-avatar", "expected-avatar"]
+        done.set()
+
+    driver = asyncio.create_task(_drive())
+    try:
+        with patch("pipecat.services.icosia.video.IcosiaClient", side_effect=_make_client):
+            await run_test(service, frames_to_send=[_until(lambda: done.is_set())])
+    finally:
+        await driver
 
 
 @pytest.mark.asyncio
@@ -502,3 +614,240 @@ async def test_mock_icosia_server_full_session_lifecycle():
     assert bytes(received_audio) == pcm
     assert deleted_sessions == ["sess_mock_1"]
     assert "sess_mock_1" in keepalives
+
+
+@pytest.mark.asyncio
+async def test_unexpected_ws_closure_after_ready_notifies_on_disconnected():
+    """Verify unexpected WS closure after session.ready triggers on_disconnected."""
+    server_ws: list[web.WebSocketResponse] = []
+
+    async def handle_create_session(_request: web.Request) -> web.Response:
+        return web.json_response({"id": "sess_drop", "state": "starting"})
+
+    async def handle_delete_session(request: web.Request) -> web.Response:
+        return web.json_response({"id": request.match_info["id"], "state": "ended"})
+
+    async def handle_control_ws(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(protocols=("icosia.v1",))
+        await ws.prepare(request)
+        server_ws.append(ws)
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                ev = msg.json()
+                if ev.get("event") == "session.start":
+                    await ws.send_json({"event": "session.ready", "avatar": "av_1"})
+        return ws
+
+    app = web.Application()
+    app.router.add_post("/v1/sessions", handle_create_session)
+    app.router.add_delete("/v1/sessions/{id}", handle_delete_session)
+    app.router.add_get("/v1/sessions/{id}/control", handle_control_ws)
+
+    server = TestServer(app)
+    await server.start_server()
+    base_url = str(server.make_url("")).rstrip("/")
+    disconnected_reasons: list[str] = []
+    disconnected_ev = asyncio.Event()
+
+    async def on_connected() -> None:
+        pass
+
+    async def on_noop(_pid: str) -> None:
+        pass
+
+    async def on_disconnected(reason: str) -> None:
+        disconnected_reasons.append(reason)
+        disconnected_ev.set()
+
+    task_manager = TaskManager(loop=asyncio.get_running_loop())
+    try:
+        async with aiohttp.ClientSession() as http:
+            client = IcosiaClient(
+                api_key="ik_test_key",
+                session=http,
+                params=TransportParams(
+                    audio_in_sample_rate=48000,
+                    audio_out_sample_rate=ICOSIA_SAMPLE_RATE,
+                ),
+                session_params=IcosiaSessionParams(avatar_id="av_1"),
+                callbacks=IcosiaCallbacks(
+                    on_connected=on_connected,
+                    on_participant_connected=on_noop,
+                    on_participant_disconnected=on_noop,
+                    on_disconnected=on_disconnected,
+                ),
+                base_url=base_url,
+                keepalive_interval_s=0,
+            )
+            await client.setup(
+                FrameProcessorSetup(
+                    clock=SystemClock(),
+                    task_manager=task_manager,
+                    pipeline_worker=MagicMock(),
+                )
+            )
+            await server_ws[0].close(code=1011, message=b"server crash")
+            await asyncio.wait_for(disconnected_ev.wait(), timeout=5.0)
+            assert disconnected_reasons
+
+            with pytest.raises(ConnectionError):
+                await client.send_audio(_tone(ICOSIA_SAMPLE_RATE, 240))
+
+            await client.cleanup()
+    finally:
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_teardown_retains_session_on_delete_failure_and_allows_retry():
+    """If DELETE /v1/sessions/{id} fails, retain session_id and expose the error for retry."""
+    delete_attempts = 0
+
+    async def handle_create_session(_request: web.Request) -> web.Response:
+        return web.json_response({"id": "sess_retry", "state": "starting"})
+
+    async def handle_delete_session(request: web.Request) -> web.Response:
+        nonlocal delete_attempts
+        delete_attempts += 1
+        if delete_attempts == 1:
+            return web.json_response(
+                {"error": {"code": "internal", "message": "transient error"}}, status=500
+            )
+        return web.json_response({"id": request.match_info["id"], "state": "ended"})
+
+    async def handle_control_ws(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(protocols=("icosia.v1",))
+        await ws.prepare(request)
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT and msg.json().get("event") == "session.start":
+                await ws.send_json({"event": "session.ready", "avatar": "av_1"})
+            elif msg.type == aiohttp.WSMsgType.TEXT and msg.json().get("event") == "session.end":
+                break
+        await ws.close()
+        return ws
+
+    app = web.Application()
+    app.router.add_post("/v1/sessions", handle_create_session)
+    app.router.add_delete("/v1/sessions/{id}", handle_delete_session)
+    app.router.add_get("/v1/sessions/{id}/control", handle_control_ws)
+
+    server = TestServer(app)
+    await server.start_server()
+    base_url = str(server.make_url("")).rstrip("/")
+    task_manager = TaskManager(loop=asyncio.get_running_loop())
+
+    async def on_connected() -> None:
+        pass
+
+    async def on_noop(_pid: str) -> None:
+        pass
+
+    try:
+        async with aiohttp.ClientSession() as http:
+            client = IcosiaClient(
+                api_key="ik_test_key",
+                session=http,
+                params=TransportParams(
+                    audio_in_sample_rate=48000,
+                    audio_out_sample_rate=ICOSIA_SAMPLE_RATE,
+                ),
+                session_params=IcosiaSessionParams(avatar_id="av_1"),
+                callbacks=IcosiaCallbacks(
+                    on_connected=on_connected,
+                    on_participant_connected=on_noop,
+                    on_participant_disconnected=on_noop,
+                ),
+                base_url=base_url,
+                keepalive_interval_s=0,
+            )
+            await client.setup(
+                FrameProcessorSetup(
+                    clock=SystemClock(),
+                    task_manager=task_manager,
+                    pipeline_worker=MagicMock(),
+                )
+            )
+            with pytest.raises(IcosiaApiError):
+                await client.stop()
+            assert client.session_id == "sess_retry"
+
+            await client.cleanup()
+            assert client.session_id is None
+            assert delete_attempts == 2
+    finally:
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_cancellation_releases_session():
+    """Cancelling setup() after session creation tears down the REST session."""
+    deleted_sessions: list[str] = []
+    ws_connected = asyncio.Event()
+
+    async def handle_create_session(_request: web.Request) -> web.Response:
+        return web.json_response({"id": "sess_cancel", "state": "starting"})
+
+    async def handle_delete_session(request: web.Request) -> web.Response:
+        deleted_sessions.append(request.match_info["id"])
+        return web.json_response({"id": request.match_info["id"], "state": "ended"})
+
+    async def handle_control_ws(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(protocols=("icosia.v1",))
+        await ws.prepare(request)
+        ws_connected.set()
+        async for _ in ws:
+            pass
+        return ws
+
+    app = web.Application()
+    app.router.add_post("/v1/sessions", handle_create_session)
+    app.router.add_delete("/v1/sessions/{id}", handle_delete_session)
+    app.router.add_get("/v1/sessions/{id}/control", handle_control_ws)
+
+    server = TestServer(app)
+    await server.start_server()
+    base_url = str(server.make_url("")).rstrip("/")
+    task_manager = TaskManager(loop=asyncio.get_running_loop())
+
+    async def on_connected() -> None:
+        pass
+
+    async def on_noop(_pid: str) -> None:
+        pass
+
+    try:
+        async with aiohttp.ClientSession() as http:
+            client = IcosiaClient(
+                api_key="ik_test_key",
+                session=http,
+                params=TransportParams(
+                    audio_in_sample_rate=48000,
+                    audio_out_sample_rate=ICOSIA_SAMPLE_RATE,
+                ),
+                session_params=IcosiaSessionParams(avatar_id="av_1"),
+                callbacks=IcosiaCallbacks(
+                    on_connected=on_connected,
+                    on_participant_connected=on_noop,
+                    on_participant_disconnected=on_noop,
+                ),
+                base_url=base_url,
+                keepalive_interval_s=0,
+            )
+            setup_task = asyncio.create_task(
+                client.setup(
+                    FrameProcessorSetup(
+                        clock=SystemClock(),
+                        task_manager=task_manager,
+                        pipeline_worker=MagicMock(),
+                    )
+                )
+            )
+            await asyncio.wait_for(ws_connected.wait(), timeout=5.0)
+            setup_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await setup_task
+
+            assert client.session_id is None
+            assert deleted_sessions == ["sess_cancel"]
+    finally:
+        await server.close()
