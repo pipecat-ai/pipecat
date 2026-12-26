@@ -630,7 +630,10 @@ class RTVIProcessor(FrameProcessor):
         await self.pipeline_worker.flush_pipeline()
         await self.push_frame(LLMConfigureOutputFrame(skip_tts=should_skip_tts))
         await self.push_frame(LLMRunFrame())
-        await self.push_frame(LLMConfigureOutputFrame(skip_tts=cur_llm_skip_tts))
+        # Interrupting the reply must not drop this, or the LLM keeps skipping the TTS.
+        restore_frame = LLMConfigureOutputFrame(skip_tts=cur_llm_skip_tts)
+        restore_frame.interruptible = False
+        await self.push_frame(restore_frame)
 
     async def _handle_client_message(self, msg_id: str, data: RTVI.RawClientMessageData):
         """Handle a client message frame."""

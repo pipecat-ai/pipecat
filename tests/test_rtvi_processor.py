@@ -443,11 +443,13 @@ class TestRTVISendFile(_ClientTestCase):
 class _ReplyingLLM(LLMService):
     """Answers each context, and keeps the context's messages and the text it answered with."""
 
-    def __init__(self):
+    def __init__(self, *, stall_first: bool = False):
         super().__init__(settings=LLMSettings(model="test-model"))
         self.messages: list[list] = []
         self.texts: list[LLMTextFrame] = []
+        self.stalled = asyncio.Event()
         self.replied = asyncio.Event()
+        self._stall_first = stall_first
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -455,6 +457,9 @@ class _ReplyingLLM(LLMService):
             await self.push_frame(frame, direction)
             return
         self.messages.append(list(frame.context.get_messages()))
+        if self._stall_first and len(self.messages) == 1:
+            self.stalled.set()
+            await asyncio.Event().wait()
         await self.push_frame(LLMFullResponseStartFrame())
         text = LLMTextFrame("It's a cat.")
         self.texts.append(text)
@@ -464,9 +469,15 @@ class _ReplyingLLM(LLMService):
 
 
 class TestRTVISendFileReply(unittest.IsolatedAsyncioTestCase):
-    async def _reply_to_file(self, source: dict, **options) -> _ReplyingLLM:
-        """Send a file to a bot, and wait for its reply."""
-        llm = _ReplyingLLM()
+    async def _reply_to_file(
+        self, source: dict, *, interrupted_options: dict | None = None, **options
+    ) -> _ReplyingLLM:
+        """Send a file to a bot, and wait for its reply.
+
+        With ``interrupted_options``, the file is first sent with those options,
+        and sent again while the bot is still working on its reply.
+        """
+        llm = _ReplyingLLM(stall_first=interrupted_options is not None)
         aggregators = LLMContextAggregatorPair(LLMContext())
         worker = PipelineWorker(
             Pipeline([aggregators.user(), llm, aggregators.assistant()]),
@@ -484,17 +495,24 @@ class TestRTVISendFileReply(unittest.IsolatedAsyncioTestCase):
         running = asyncio.create_task(runner.run())
         try:
             await asyncio.wait_for(started.wait(), timeout=5)
-            message = {
-                "label": RTVI.MESSAGE_LABEL,
-                "type": "send-file",
-                "id": "msg-1",
-                "data": {
-                    "content": "What is this?",
-                    "file": {"format": "image/png", "source": source},
-                    "options": options,
-                },
-            }
-            await worker.queue_frame(InputTransportMessageFrame(message=message))
+
+            async def send_file(file_options: dict):
+                message = {
+                    "label": RTVI.MESSAGE_LABEL,
+                    "type": "send-file",
+                    "id": "msg-1",
+                    "data": {
+                        "content": "What is this?",
+                        "file": {"format": "image/png", "source": source},
+                        "options": file_options,
+                    },
+                }
+                await worker.queue_frame(InputTransportMessageFrame(message=message))
+
+            if interrupted_options is not None:
+                await send_file(interrupted_options)
+                await asyncio.wait_for(llm.stalled.wait(), timeout=5)
+            await send_file(options)
             await asyncio.wait_for(llm.replied.wait(), timeout=5)
         finally:
             await worker.queue_frame(EndFrame())
@@ -520,6 +538,16 @@ class TestRTVISendFileReply(unittest.IsolatedAsyncioTestCase):
         (text,) = llm.texts
         self.assertFalse(text.skip_tts)
         self.assertEqual(len(llm.messages), 1)
+
+    async def test_a_reply_is_spoken_after_an_interrupted_text_only_one(self):
+        llm = await self._reply_to_file(
+            {"type": "url", "url": "https://example.com/cat.png"},
+            interrupted_options={"audio_response": False},
+        )
+
+        self.assertEqual(len(llm.messages), 2)
+        (text,) = llm.texts
+        self.assertFalse(text.skip_tts)
 
 
 @dataclass
