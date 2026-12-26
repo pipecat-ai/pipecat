@@ -2862,7 +2862,8 @@ class InterruptibleTTSService(WebsocketTTSService):
         # _bot_speaking so this early, unconfirmed marker never makes a turn
         # that produces no audio look like one that played.
         self._tts_started: bool = False
-        # Whether the interruption being processed has to reconnect.
+        # True from an interruption that has to reconnect until the old connection
+        # is closed. Audio it still delivers belongs to no context.
         self._reconnect_after_interruption: bool = False
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
@@ -2879,8 +2880,21 @@ class InterruptibleTTSService(WebsocketTTSService):
         keep_connection = bool(contexts) and all(not c.interruptible for c in contexts)
         self._bot_speaking = False
         self._tts_started = False
-        self._reconnect_after_interruption = should_reconnect and not keep_connection
+        self._reconnect_after_interruption = (
+            should_reconnect and not keep_connection and self._connection_settled()
+        )
         await super()._handle_interruption(frame, direction)
+
+    def get_active_audio_context_id(self) -> str | None:
+        """Get the audio context that incoming audio belongs to.
+
+        Returns:
+            The active context ID, or None if there is none or the connection
+            still delivers the audio of an interrupted turn.
+        """
+        if self._reconnect_after_interruption:
+            return None
+        return super().get_active_audio_context_id()
 
     def _connection_settled(self) -> bool:
         """Whether the connection is open and not being reconnected.
@@ -2912,16 +2926,23 @@ class InterruptibleTTSService(WebsocketTTSService):
             frame: The frame to process.
             direction: The direction of frame processing.
         """
+        if isinstance(frame, InterruptionFrame):
+            try:
+                await super().process_frame(frame, direction)
+                # The output transport plays the interrupted turn until the
+                # interruption reaches it, so reconnecting comes after passing it
+                # on. Frames that arrive meanwhile wait for this call to return.
+                if self._reconnect_after_interruption and self._connection_settled():
+                    await self._disconnect()
+                    self._reconnect_after_interruption = False
+                    await self._connect()
+            finally:
+                self._reconnect_after_interruption = False
+            return
+
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, InterruptionFrame):
-            # The output transport plays the interrupted turn until the
-            # interruption reaches it, so reconnecting comes after passing it on.
-            # Frames that arrive meanwhile wait for this call to return.
-            if self._reconnect_after_interruption and self._connection_settled():
-                await self._disconnect()
-                await self._connect()
-        elif isinstance(frame, BotStartedSpeakingFrame):
+        if isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
         elif isinstance(frame, BotStoppedSpeakingFrame):
             # The turn ended normally; nothing left to reconnect for.

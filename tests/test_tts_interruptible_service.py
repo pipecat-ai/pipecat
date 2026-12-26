@@ -28,6 +28,7 @@ signal into _bot_speaking would let a turn that produces zero audio look
 
 import asyncio
 import contextlib
+import itertools
 import unittest
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
@@ -52,7 +53,9 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import InterruptibleTTSService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
+from pipecat.transports.base_output import BaseOutputTransport
+from pipecat.transports.base_transport import TransportParams
 
 _SAMPLE_RATE = 16000
 
@@ -311,6 +314,79 @@ async def test_interrupted_reply_stays_interruptible_behind_uninterruptible_spee
     audio = [f for f in down if isinstance(f, TTSAudioRawFrame)]
     assert audio
     assert all(f.interruptible for f in audio)
+
+
+@pytest.mark.asyncio
+async def test_late_audio_of_an_interrupted_reply_is_not_played_as_uninterruptible_speech():
+    """The old connection keeps delivering the reply while the interruption is passed on."""
+
+    class SpeaksForLong(FakeStreamingInterruptibleTTSService):
+        """Every byte of a request's audio is the request's number, from 1."""
+
+        async def _stream(self):
+            for number in itertools.count(1):
+                await self._requests.get()
+                for _ in range(100):
+                    await asyncio.sleep(0.01)
+                    context_id = self.get_active_audio_context_id()
+                    audio = TTSAudioRawFrame(
+                        bytes([number]) * 320, _SAMPLE_RATE, 1, context_id=context_id
+                    )
+                    await self.append_to_audio_context(context_id, audio)
+
+    class Transport(BaseOutputTransport):
+        """Records the audio written before and after the interruption."""
+
+        def __init__(self):
+            super().__init__(
+                TransportParams(
+                    audio_out_enabled=True,
+                    audio_out_sample_rate=_SAMPLE_RATE,
+                    audio_out_10ms_chunks=1,
+                )
+            )
+            self.written: list[bytes] = []
+            self.written_after: list[bytes] = []
+
+        async def start(self, frame: StartFrame):
+            await super().start(frame)
+            await self.set_transport_ready(frame)
+
+        async def process_frame(self, frame: Frame, direction: FrameDirection):
+            await super().process_frame(frame, direction)
+            if isinstance(frame, InterruptionFrame):
+                self.written = self.written_after
+
+        async def write_audio_frame(self, frame) -> bool:
+            self.written.append(frame.audio)
+            return True
+
+    tts, transport = SpeaksForLong(), Transport()
+
+    @tts.event_handler("on_after_push_frame")
+    async def slow_handler(tts, frame):
+        if isinstance(frame, InterruptionFrame):
+            await asyncio.sleep(0.1)
+
+    speech = TTSSpeakFrame("One moment.", append_to_context=False)
+    speech.interruptible = False
+    await asyncio.wait_for(
+        run_test(
+            Pipeline([tts, transport]),
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                TextFrame("Hello there. "),
+                TextFrame("How"),
+                speech,
+                WaitUntilFrame(condition=lambda: len(transport.written) > 5),
+                InterruptionFrame(),
+                SleepFrame(sleep=0.3),
+            ],
+        ),
+        timeout=5,
+    )
+
+    assert not any(1 in audio for audio in transport.written_after)
 
 
 class FakeReconnectingTTSService(FakeStreamingInterruptibleTTSService):
