@@ -7,6 +7,7 @@
 """Shared handling of how an amount is written, for the number-like transforms."""
 
 import re
+import unicodedata
 from collections.abc import Iterable
 
 
@@ -75,23 +76,38 @@ def missing_zero(amount_end: str, decimal: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![\w{d}])(?={d}\d+{amount_end})")
 
 
-_WORD_AFTER = re.compile(r"\s+([^\W\d_]+)")
+def _in_word(char: str) -> bool:
+    """Whether a character is part of a word: a letter, or a mark on one.
+
+    Hindi and other scripts write most vowels as marks, and join letters with invisible
+    ones, which a regular expression does not count as word characters.
+    """
+    return char.isalpha() or unicodedata.category(char)[0] == "M" or char in "\u200c\u200d"
 
 
 def word_after(text: str, pos: int) -> str | None:
     """The word that follows *pos* after whitespace ("away" in "5-10 km away"), if one does."""
-    found = _WORD_AFTER.match(text, pos)
-    return found[1] if found else None
-
-
-_WORD_BEFORE = re.compile(r"([^\W\d_]+)\s+\Z")
+    start = pos
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if start == pos or not text[start : start + 1].isalpha():
+        return None
+    end = start
+    while end < len(text) and _in_word(text[end]):
+        end += 1
+    return text[start:end]
 
 
 def word_before(text: str, pos: int) -> str | None:
     """The word that precedes *pos* before whitespace ("at" in "at 9:05"), if one does."""
-    # A word and its space fit in the last 40 characters, so only those are searched.
-    found = _WORD_BEFORE.search(text, max(0, pos - 40), pos)
-    return found[1] if found else None
+    end = pos
+    while end and text[end - 1].isspace():
+        end -= 1
+    start = end
+    while start and _in_word(text[start - 1]):
+        start -= 1
+    word = text[start:end]
+    return word if end < pos and word[:1].isalpha() else None
 
 
 SPACES = "[ \u00a0\u202f]"

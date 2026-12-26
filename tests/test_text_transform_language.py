@@ -741,6 +741,45 @@ def test_registering_checks_the_new_categories(category, attributes, problem):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("written", "before", "after"),
+    [
+        ("कीमत 5% ज़्यादा है", "कीमत", "ज़्यादा"),
+        ("વ્યાજ 5% લાખથી", "વ્યાજ", "લાખથી"),
+        # A vowel sign written as a letter and a combining accent.
+        ("cafe\u0301 5% de\u0301but", "cafe\u0301", "de\u0301but"),
+        ("up 5% now, x5 5%", "up", "now"),
+        ("5%", None, None),
+        ("a,5% -b", None, None),
+    ],
+)
+async def test_a_language_is_given_the_whole_words_around_a_match(written, before, after):
+    contexts: list[Context] = []
+
+    class _Recording(SpokenLanguage):
+        language = Language.HI
+        categories = frozenset({TransformCategory.PERCENTAGES})
+        decimal, group = ".", ","
+        point, minus, to, percent = "<point>", "<minus>", "<to>", "<percent>"
+
+        def cardinal(self, n):
+            return str(n)
+
+        def is_sure(self, category, context):
+            contexts.append(context)
+            return True
+
+    register_language(_Recording)
+    try:
+        contexts.clear()
+        await expand_percentages()(written, "*", Language.HI)
+    finally:
+        unregister_language(_Recording)
+
+    assert (contexts[0].before, contexts[0].after) == (before, after)
+
+
+@pytest.mark.asyncio
 async def test_a_duration_takes_a_languages_own_abbreviations():
     class _Abbreviating(Spanish):
         unit_abbreviations = {"std": Unit.HOUR, "sek": Unit.SECOND}
