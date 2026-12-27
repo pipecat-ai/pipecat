@@ -1280,6 +1280,32 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_currency("-Rsvp now", "*"), "-Rsvp now")
         self.assertEqual(await expand_currency("-RS 500", "*"), "-RS 500")
 
+    async def test_slash_dash_after_amount_is_not_said(self):
+        # Indian bills end an amount with "/-" so no digits can be added to it.
+        cases = {
+            "Pay Rs. 500/- only.": "Pay five hundred rupees only.",
+            "Your bill is ₹1,500/-.": "Your bill is one thousand, five hundred rupees.",
+            "₹42.50/-": "forty-two rupees and fifty paise",
+            "₹5 lakh/- and ₹2cr/-": "five lakh rupees and two crore rupees",
+            "Rs 10-20/-": "ten rupees to twenty rupees",
+            "Rs 10/- - Rs 20/-": "ten rupees to twenty rupees",
+        }
+        for text, spoken in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), spoken)
+
+    async def test_slash_after_amount_is_kept(self):
+        # Only a "/-" that ends the amount is dropped.
+        cases = {
+            "₹500/month": "five hundred rupees/month",
+            "₹500/-5": "five hundred rupees/-5",
+            "₹500/--": "five hundred rupees/--",
+            "500/-": "500/-",
+        }
+        for text, spoken in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), spoken)
+
 
 class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
     async def test_iso_date(self):
