@@ -1464,19 +1464,29 @@ class BaseWorker(BaseObject, BusSubscriber):
     ) -> None:
         """Handle a job response and track group completion."""
         self._mark_worker_terminated(message.job_id, message.source)
-        await self.on_job_response(message)
-        await self._call_event_handler("on_job_response", message)
+        try:
+            await self.on_job_response(message)
+            await self._call_event_handler("on_job_response", message)
+        finally:
+            # Forwarding a terminal response to a client can fail. The group
+            # still owns the worker's response and must release its waiters.
+            await self._settle_job_response(message)
 
+    async def _settle_job_response(
+        self, message: BusJobResponseMessage | BusJobResponseUrgentMessage
+    ) -> None:
         # Auto-cancel the group on error/failed if cancel_on_error is set
         if message.status in (JobStatus.ERROR, JobStatus.FAILED):
             group = self._job_groups.get(message.job_id)
             if group and group.cancel_on_error:
                 group.responses[message.source] = message.response or {}
-                await self.on_job_error(message)
-                await self._call_event_handler("on_job_error", message)
-                await self.cancel_job_group(
-                    message.job_id, reason=f"worker '{message.source}' errored"
-                )
+                try:
+                    await self.on_job_error(message)
+                    await self._call_event_handler("on_job_error", message)
+                finally:
+                    await self.cancel_job_group(
+                        message.job_id, reason=f"worker '{message.source}' errored"
+                    )
                 return
 
         await self._track_job_group_response(message.job_id, message.source, message.response)
@@ -1547,12 +1557,15 @@ class BaseWorker(BaseObject, BusSubscriber):
     async def _handle_job_stream_end(self, message: BusJobStreamEndMessage) -> None:
         """Handle the end of a streaming job response."""
         self._mark_worker_terminated(message.job_id, message.source)
-        await self.on_job_stream_end(message)
-        await self._call_event_handler("on_job_stream_end", message)
-        self._push_job_group_event(
-            message.job_id, JobGroupEvent(JobGroupEvent.STREAM_END, message.source, message.data)
-        )
-        await self._track_job_group_response(message.job_id, message.source, message.data)
+        try:
+            await self.on_job_stream_end(message)
+            await self._call_event_handler("on_job_stream_end", message)
+        finally:
+            self._push_job_group_event(
+                message.job_id,
+                JobGroupEvent(JobGroupEvent.STREAM_END, message.source, message.data),
+            )
+            await self._track_job_group_response(message.job_id, message.source, message.data)
 
     def _create_job_group(
         self,
@@ -1643,9 +1656,11 @@ class BaseWorker(BaseObject, BusSubscriber):
                     await self.cancel_task(group.timeout_task)
                 del self._job_groups[job_id]
                 result = JobGroupResponse(job_id=job_id, responses=group.responses)
-                await self.on_job_completed(result)
-                await self._call_event_handler("on_job_completed", result)
-                group.complete()
+                try:
+                    await self.on_job_completed(result)
+                    await self._call_event_handler("on_job_completed", result)
+                finally:
+                    group.complete()
 
     def _print_dangling_tasks(self) -> None:
         """Warn about tasks left running on the task manager this worker owns."""

@@ -194,6 +194,57 @@ class TestJobGroupContext(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(tg.responses, {"w1": {"a": 1}, "w2": {"b": 2}})
 
+    async def test_raising_response_hook_preserves_job_results(self):
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(self.bus, self.registry, JobWorkerTask("w1", response={"answer": 42}))
+
+        for hook in ("on_job_response", "on_job_completed"):
+            with self.subTest(hook=hook):
+                with patch.object(
+                    parent, hook, side_effect=ConnectionError("UI offline")
+                ) as notify:
+                    async with asyncio.timeout(2):
+                        async with parent.job_group("w1") as group:
+                            pass
+                notify.assert_awaited_once()
+                self.assertEqual(group.responses, {"w1": {"answer": 42}})
+                self.assertEqual(parent.job_groups, {})
+
+    async def test_raising_stream_end_hook_still_ends_iteration(self):
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+        await setup_task(
+            self.bus, self.registry, StreamingWorkerTask("w1", chunks=[], response={"answer": 42})
+        )
+
+        with patch.object(parent, "on_job_stream_end", side_effect=ConnectionError("UI offline")):
+            async with asyncio.timeout(2):
+                async with parent.job_group("w1") as group:
+                    events = [event async for event in group]
+
+        self.assertEqual(events[-1].type, JobGroupEvent.STREAM_END)
+        self.assertEqual(events[-1].data, {"answer": 42})
+        self.assertEqual(group.responses, {"w1": {"answer": 42}})
+
+    async def test_raising_error_hook_still_cancels_siblings(self):
+        parent = StubTask("parent")
+        await setup_task(self.bus, self.registry, parent)
+        worker = JobWorkerTask("w1", response={"error": "failed"}, status=JobStatus.ERROR)
+        await setup_task(self.bus, self.registry, worker)
+        await setup_task(self.bus, self.registry, StubTask("w2"))
+        sent = capture_bus(self.bus)
+
+        with patch.object(parent, "on_job_error", side_effect=ConnectionError("UI offline")):
+            async with asyncio.timeout(2):
+                with self.assertRaisesRegex(JobGroupError, "w1"):
+                    async with parent.job_group("w1", "w2") as group:
+                        pass
+
+        self.assertEqual(group.responses, {"w1": {"error": "failed"}})
+        self.assertTrue(any(isinstance(m, BusJobCancelMessage) and m.target == "w2" for m in sent))
+        self.assertEqual(parent.job_groups, {})
+
     async def test_job_group_sends_request(self):
         """job_group() sends BusJobRequestMessage to each task."""
         sent = capture_bus(self.bus)
