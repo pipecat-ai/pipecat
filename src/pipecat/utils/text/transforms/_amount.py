@@ -106,8 +106,10 @@ def word_before(text: str, pos: int) -> str | None:
     start = end
     while start and _in_word(text[start - 1]):
         start -= 1
-    word = text[start:end]
-    return word if end < pos and word[:1].isalpha() else None
+    # A mark before the first letter belongs to something else, such as an emoji.
+    while start < end and not text[start].isalpha():
+        start += 1
+    return text[start:end] if start < end < pos else None
 
 
 SPACES = "[ \u00a0\u202f]"

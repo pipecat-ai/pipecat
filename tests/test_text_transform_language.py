@@ -749,6 +749,8 @@ def test_registering_checks_the_new_categories(category, attributes, problem):
         # A vowel sign written as a letter and a combining accent.
         ("cafe\u0301 5% de\u0301but", "cafe\u0301", "de\u0301but"),
         ("up 5% now, x5 5%", "up", "now"),
+        # The heart ends in a variation selector, which is a mark.
+        ("\u2764\ufe0fup 5% now", "up", "now"),
         ("5%", None, None),
         ("a,5% -b", None, None),
     ],
