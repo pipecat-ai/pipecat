@@ -52,6 +52,12 @@ class TestDetectSpeechOnset:
         assert onset is not None
         assert onset / SAMPLE_RATE < 0.01
 
+    @pytest.mark.parametrize("frame_ms", [10.0, 10.0625])  # 160 or 161 samples
+    def test_strong_onset_at_minimum_duration(self, frame_ms):
+        tone = _tone(0.05)
+        assert detect_speech_onset(tone[:-2], SAMPLE_RATE, frame_ms=frame_ms) is None
+        assert detect_speech_onset(tone, SAMPLE_RATE, frame_ms=frame_ms) == 0
+
     def test_all_silence_returns_none(self):
         assert detect_speech_onset(_silence(0.3), SAMPLE_RATE) is None
 
@@ -125,6 +131,25 @@ class TestTTFAMetrics:
         assert data.ttfb == pytest.approx(0.2, abs=1e-3)
         assert data.leading_silence == pytest.approx(0.4, abs=0.02)
         assert data.ttfa == pytest.approx(data.ttfb + data.leading_silence)
+
+    @pytest.mark.asyncio
+    async def test_ttfa_ignores_chunk_boundary_during_onset_confirmation(self):
+        # Repeating the last sample of this quiet burst would extend its active run.
+        first = _silence(0.049) + _tone(0.051, amplitude=600)
+        rest = _silence(0.4) + _tone(0.1)
+
+        whole = self._make_metrics()
+        await self._measure_ttfb(whole, 0.2)
+        expected = await self._process(whole, first + rest)
+        assert expected is not None
+        assert expected.data[0].leading_silence == pytest.approx(0.5, abs=0.01)
+
+        streamed = self._make_metrics()
+        await self._measure_ttfb(streamed, 0.2)
+        assert await self._process(streamed, first) is None
+        actual = await self._process(streamed, rest)
+        assert actual is not None
+        assert actual.data[0].leading_silence == expected.data[0].leading_silence
 
     @pytest.mark.asyncio
     async def test_ttfa_reported_once_per_response(self):
