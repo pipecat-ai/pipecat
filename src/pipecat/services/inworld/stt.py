@@ -31,7 +31,7 @@ from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
-from pipecat.utils.types import NOT_GIVEN, NotGiven
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 USER_AGENT = f"pipecat/{pipecat_version()}"
 
@@ -442,7 +442,7 @@ class InworldSTTService(WebsocketSTTService):
 
     async def _handle_transcription_result(self, transcription: dict[str, Any], data: dict):
         text = transcription.get("transcript", "")
-        language = self._frame_language()
+        language = self._frame_language(assert_given(self._settings.language))
 
         if not transcription.get("isFinal"):
             if text:
@@ -472,15 +472,6 @@ class InworldSTTService(WebsocketSTTService):
         await self.emit_stt_usage_metrics()
         await self._push_transcription_runs(runs, language=language, result=data)
         await self._handle_transcription(text, True, language)
-
-    def _frame_language(self) -> Language | None:
-        language = self._settings.language
-        if not language:
-            return None
-        try:
-            return Language(language)
-        except ValueError:
-            return None
 
     @traced_stt
     async def _handle_transcription(

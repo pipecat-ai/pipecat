@@ -29,13 +29,6 @@ from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 
-def _frame_language(language: str | None) -> Language | None:
-    try:
-        return Language(language)
-    except ValueError:
-        return None
-
-
 @dataclass
 class BaseWhisperSTTSettings(STTSettings):
     """Settings for BaseWhisperSTTService.
@@ -308,7 +301,7 @@ class BaseWhisperSTTService(SegmentedSTTService):
                 logger.debug(f"Transcription: [{text}]")
                 timestamp = time_now_iso8601()
                 runs = self._diarized_runs(text, self._speaker_words(response))
-                frame_language = _frame_language(language)
+                frame_language = self._frame_language(language)
                 for speaker, run_text in runs:
                     yield TranscriptionFrame(
                         run_text,

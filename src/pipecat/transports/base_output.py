@@ -1356,8 +1356,11 @@ class BaseOutputTransport(FrameProcessor):
             if abs(delay_time) > self._video_frame_reset:
                 self._video_start_time = time.time()
                 self._video_frame_index = 0
-            elif delay_time > 0:
-                await asyncio.sleep(delay_time)
+            else:
+                # A late image is drawn right away but still takes its slot, so
+                # the images after it keep to the frame rate.
+                if delay_time > 0:
+                    await asyncio.sleep(delay_time)
                 self._video_frame_index += 1
 
             # Render image

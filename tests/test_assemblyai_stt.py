@@ -1227,6 +1227,49 @@ def test_update_settings_over_limit_language_codes_still_reconnects_for_other_fi
     assert server.query["language_codes"] == [json.dumps(["es"])]
 
 
+def test_update_settings_keyterms_prompt_only_sends_without_reconnect():
+    service = AssemblyAISTTService(
+        api_key="test-key",
+        settings=AssemblyAISTTService.Settings(model="universal-streaming-english"),
+    )
+
+    server, _, _ = _run(service, _update(keyterms_prompt=["Pipecat", "AssemblyAI"]))
+
+    assert server.configuration_updates == [{"keyterms_prompt": ["Pipecat", "AssemblyAI"]}]
+    assert server.reconnects == 0
+
+
+def test_update_settings_keyterms_prompt_none_clears_the_list():
+    service = AssemblyAISTTService(
+        api_key="test-key",
+        settings=AssemblyAISTTService.Settings(keyterms_prompt=["Pipecat"]),
+    )
+
+    server, _, _ = _run(service, _update(keyterms_prompt=None))
+
+    assert server.configuration_updates == [{"keyterms_prompt": []}]
+    assert server.reconnects == 0
+
+
+def test_update_settings_keyterms_prompt_over_limit_leaves_settings_intact():
+    service = AssemblyAISTTService(
+        api_key="test-key",
+        settings=AssemblyAISTTService.Settings(keyterms_prompt=["Pipecat"]),
+    )
+
+    with _warnings() as warnings:
+        server, _, _ = _run(
+            service,
+            _update(keyterms_prompt=[f"term {i}" for i in range(101)]),
+            _update(vad_threshold=0.5),
+        )
+
+    assert server.configuration_updates == []
+    assert server.reconnects == 1
+    assert server.query["keyterms_prompt"] == [json.dumps(["Pipecat"])]
+    assert "at most 100 keyterms" in warnings.getvalue()
+
+
 def test_update_settings_mixed_delta_reconnects_without_update_configuration():
     service = AssemblyAISTTService(api_key="test-key")
 

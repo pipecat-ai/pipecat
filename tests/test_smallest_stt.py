@@ -277,3 +277,15 @@ async def test_speaker_format_update_does_not_reconnect(monkeypatch):
 
     assert service.settings.speaker_format == "{speaker}: {text}"
     assert len(connections) == 1
+
+
+@pytest.mark.asyncio
+async def test_unset_language_is_omitted_from_url(monkeypatch):
+    connections = _patch_server(monkeypatch)
+    service = SmallestSTTService(
+        api_key="test-key", settings=SmallestSTTService.Settings(language=None)
+    )
+
+    await run_test(service, frames_to_send=[])
+
+    assert "language" not in connections[0].query

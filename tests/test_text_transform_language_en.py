@@ -90,6 +90,8 @@ CASES = {
         (Language.EN, "Within +/-1 km", "Within +/-1 kilometer"),
         (Language.EN, "Run 5km at 100kph", "Run 5 kilometers at 100 kilometers per hour"),
         (Language.EN, "It's 25°C", "It's 25 degrees Celsius"),
+        (Language.EN, "It takes 1h 30m", "It takes 1 hour 30 minutes"),
+        (Language.EN, "The call took 5m 30sec", "The call took 5 minutes 30 seconds"),
     ],
     "email_to_speech": [
         (Language.EN, "Write to ana@example.com", "Write to ana at example dot com"),
@@ -105,6 +107,7 @@ CASES = {
         (Language.EN, "The call is at 9:05", "The call is at nine oh five"),
         (Language.EN, "Open 9:00 to 14:30", "Open nine o'clock to fourteen thirty"),
         (Language.EN, "Lands at 14:00", "Lands at fourteen hundred"),
+        (Language.EN, "Closes at 00:00", "Closes at midnight"),
         # Not "nine o'clock am".
         (Language.EN, "Open 9:00 am to 5:00 PM", "Open 9:00 am to 5:00 PM"),
         (Language.EN, "Call at 9:00 a.m.", "Call at 9:00 a.m."),
@@ -119,6 +122,7 @@ CASES = {
         (Language.EN, "It takes about 1:30 hours", "It takes about 1:30 hours"),
         (Language.EN, "Doors open 7:30 pm", "Doors open seven thirty pm"),
         (Language.EN, "Open 9:00-17:30", "Open nine o'clock to seventeen thirty"),
+        (Language.EN, "Open 18:00-00:00", "Open eighteen hundred to midnight"),
     ],
     "expand_ordinals": [
         (Language.EN, "She finished 3rd", "She finished third"),
@@ -165,6 +169,11 @@ EVERYDAY = [
         "The pool is 5m-10m.",
         "The pool is 5 meters to 10 meters.",
         "The pool is five meters to ten meters.",
+    ),
+    (
+        "Your flight takes 1h 30m.",
+        "Your flight takes 1 hour 30 minutes.",
+        "Your flight takes one hour thirty minutes.",
     ),
     ("Add 5g of salt.", "Add 5 grams of salt.", "Add five grams of salt."),
     (

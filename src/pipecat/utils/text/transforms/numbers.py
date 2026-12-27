@@ -15,6 +15,7 @@ from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import (
     NOT_AFTER_SPACE_GROUP,
     NOT_BEFORE_SPACE_GROUP,
+    alternation,
     minus_before,
     missing_zero,
     say_minus,
@@ -51,6 +52,7 @@ class _NumberPatterns:
     number: re.Pattern[str]
     range: re.Pattern[str]
     missing_zero: re.Pattern[str]
+    ordinal_mark: re.Pattern[str]
 
 
 @cache
@@ -67,6 +69,7 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
         rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?\b"
         rf"(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
     )
+    marks = alternation(m for m in spoken.ordinal_marks if not m.endswith("."))
     return _NumberPatterns(
         # An integer or a decimal, with the language's grouping ("1,000,000", and
         # in English also lakh/crore grouping, "1,00,000").
@@ -78,6 +81,9 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
             rf"(?=({spoken.grouped_digits})(?![\w%\-–]|[{joined}]\d))"
         ),
         missing_zero=missing_zero(rf"\b(?![{joined}]\d)", spoken.decimal),
+        # A number before an ordinal mark that doesn't end in a period and ends the word ("3.º",
+        # not "2.ºB") is left whole for expand_ordinals; the mark's period can't end a sentence.
+        ordinal_mark=re.compile(rf"(?:{marks})(?!\w)"),
     )
 
 
@@ -176,7 +182,10 @@ def expand_numbers(
 
         def _say(match: re.Match) -> str:
             is_left = any(start <= match.start() < end for start, end in left_whole)
-            is_ordinal = not match.group(2) and is_period_ordinal(spoken, text, match.end())
+            is_ordinal = not match.group(2) and (
+                is_period_ordinal(spoken, text, match.end())
+                or patterns.ordinal_mark.match(text, match.end()) is not None
+            )
             return match.group(0) if is_left or is_ordinal else _num_to_words(match, spoken)
 
         return say_matches(
