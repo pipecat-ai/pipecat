@@ -5,6 +5,7 @@
 #
 
 import locale
+import re
 import unittest
 
 from pipecat.utils.text.alnum_utils import alnum_only
@@ -328,6 +329,16 @@ class TestNormalizeAcronyms(unittest.IsolatedAsyncioTestCase):
 
 
 class TestReplaceText(unittest.IsolatedAsyncioTestCase):
+    def test_invalid_replacement_rejected_at_construction(self):
+        with self.assertRaises(re.error):
+            replace_text([(r"(Dr)\.", r"\2")])
+        with self.assertRaises(IndexError):
+            VoiceFormatter(custom_replacements=[(r"(?P<word>Dr)\.", r"\g<missing>")])
+
+    async def test_valid_group_references(self):
+        transform = replace_text([(r"(?P<first>\w+) (\w+)", r"\2, \g<first>")])
+        self.assertEqual(await transform("Ada Lovelace", "*"), "Lovelace, Ada")
+
     async def test_exact_match(self):
         transform = replace_text([(r"\bDr\.", "Doctor")])
         result = await transform("Dr. Smith", "*")
