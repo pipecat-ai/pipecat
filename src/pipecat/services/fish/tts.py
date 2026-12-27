@@ -232,6 +232,8 @@ class FishAudioTTSService(InterruptibleTTSService):
         self._s2_expression_adapter = FishAudioS2ExpressionAdapter()
         self._websocket = None
         self._receive_task = None
+        # Whether the next _disconnect() drops the connection instead of closing it.
+        self._drop_connection = False
 
         # Init-only audio format config (not runtime-updatable).
         self._fish_sample_rate = 0  # Set in start()
@@ -311,14 +313,22 @@ class FishAudioTTSService(InterruptibleTTSService):
         if self._websocket:
             self._start_receive_task()
 
+    def _connection_settled(self) -> bool:
+        # The base class asks this last before an interruption's own reconnect, and
+        # calls _disconnect() next with no await in between, so no other task or
+        # handler can disconnect first and take the flag.
+        self._drop_connection = super()._connection_settled()
+        return self._drop_connection
+
     async def _disconnect(self):
+        drop, self._drop_connection = self._drop_connection, False
         await super()._disconnect()
 
         if self._receive_task:
             await self.cancel_task(self._receive_task)
             self._receive_task = None
 
-        await self._disconnect_websocket()
+        await self._disconnect_websocket(drop=drop)
 
     async def _connect_websocket(self):
         try:
@@ -377,10 +387,12 @@ class FishAudioTTSService(InterruptibleTTSService):
             self._websocket = None
             await self._call_event_handler("on_connection_error", f"{e}")
 
-    async def _disconnect_websocket(self):
+    async def _disconnect_websocket(self, *, drop: bool = False):
         try:
             await self.stop_all_metrics()
-            if self._websocket:
+            # The bot plays on until an interruption is handled, so that doesn't wait
+            # for a closing handshake: clearing the connection below aborts it.
+            if self._websocket and not drop:
                 logger.debug("Disconnecting from Fish Audio")
                 # Send stop event with ormsgpack
                 stop_message = {"event": "stop"}

@@ -7,11 +7,13 @@
 """Unit tests for Fish Audio TTS."""
 
 import asyncio
+import contextlib
 
 import ormsgpack
 import pytest
 from websockets.asyncio.client import connect as websocket_connect
 from websockets.asyncio.server import serve
+from websockets.exceptions import ConnectionClosedError
 from websockets.protocol import State
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
@@ -22,6 +24,7 @@ from pipecat.frames.frames import (
     InterruptionFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.services.fish.tts import FishAudioTTSService
 from pipecat.tests.utils import run_test
@@ -247,6 +250,89 @@ async def test_interruption_during_a_reconnect_keeps_waiting_uninterruptible_tex
 
     assert handshakes == 2
     assert text_per_connection == [["One."], ["Two."]]
+
+
+@contextlib.asynccontextmanager
+async def _recording_server(monkeypatch):
+    """A server that speaks each text, and records each connection's events and then its close code.
+
+    Flushes are left out.
+    """
+    connections: list[list[str | int | None]] = []
+
+    async def handle(websocket):
+        record: list[str | int | None] = []
+        connections.append(record)
+        try:
+            async for data in websocket:
+                event = ormsgpack.unpackb(data)["event"]
+                if event != "flush":
+                    record.append(event)
+                if event == "text":
+                    audio = {"event": "audio", "audio": b"\x01\x00" * 160}
+                    await websocket.send(ormsgpack.packb(audio))
+        except ConnectionClosedError:
+            pass
+        record.append(websocket.protocol.close_code)
+
+    async with serve(handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(
+            "pipecat.services.websocket_service.websocket_connect",
+            lambda uri, **kwargs: websocket_connect(f"ws://127.0.0.1:{port}", **kwargs),
+        )
+        yield connections
+        await wait_until(
+            lambda: all(record and isinstance(record[-1], int) for record in connections),
+            "every connection to close",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame, ending",
+    [
+        (InterruptionFrame(), [1006]),
+        (
+            TTSUpdateSettingsFrame(delta=FishAudioTTSService.Settings(voice="two")),
+            ["stop", 1000],
+        ),
+    ],
+)
+async def test_only_an_interruption_skips_the_closing_handshake(frame, ending, monkeypatch):
+    """Ending the session closes cleanly too."""
+    async with _recording_server(monkeypatch) as connections:
+        async with ServiceRun(FishAudioTTSService(api_key="key")).running() as run:
+            await run.worker.queue_frame(TTSSpeakFrame("One."))
+            await run.worker.queue_frame(BotStartedSpeakingFrame())
+            await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "audio")
+
+            await run.worker.queue_frame(frame)
+            await wait_until(lambda: len(connections) == 2, "the next connection")
+            await run.worker.queue_frame(TTSSpeakFrame("Two."))
+            await wait_until(lambda: len(run.downstream.of_type(TTSAudioRawFrame)) == 2, "audio")
+
+    said = ["start", "text"]
+    assert connections == [said + ending, said + ["stop", 1000]]
+
+
+@pytest.mark.asyncio
+async def test_settings_change_during_an_idle_interruption_closes_cleanly(monkeypatch):
+    """An interruption with nothing to cut needs no new connection, and leaves that one alone."""
+    async with _recording_server(monkeypatch) as connections:
+        async with ServiceRun(FishAudioTTSService(api_key="key")).running() as run:
+
+            @run.service.event_handler("on_before_process_frame")
+            async def on_before_process_frame(service, frame):
+                if isinstance(frame, TTSUpdateSettingsFrame):
+                    await service.queue_frame(InterruptionFrame())
+
+            delta = FishAudioTTSService.Settings(voice="two")
+            await run.worker.queue_frame(TTSUpdateSettingsFrame(delta=delta))
+            await wait_until(lambda: run.downstream.of_type(InterruptionFrame), "the interruption")
+            await wait_until(lambda: len(connections) == 2 and connections[1], "the new voice")
+
+    assert connections == [["start", "stop", 1000], ["start", "stop", 1000]]
 
 
 class TestS2ExpressionAdapter:
