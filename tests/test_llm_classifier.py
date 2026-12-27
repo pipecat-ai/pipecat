@@ -171,6 +171,17 @@ async def test_the_question_is_rendered_with_its_options_and_the_reply_shape():
 
 
 @pytest.mark.asyncio
+async def test_non_ascii_text_in_structured_data_is_written_as_is():
+    classifier, llm = _classifier('{"q": {"probability": 0.9}}')
+    question = YesNoQuestion(instructions={"question": "क्या बुकिंग हो गई?"})
+    await classifier.yes_no({"user": "六点的餐桌"}, {"q": question})
+
+    message, _ = llm.requests[0]
+    assert "六点的餐桌" in message
+    assert "क्या बुकिंग हो गई?" in message
+
+
+@pytest.mark.asyncio
 async def test_yes_and_no_meanings_are_written_into_the_question():
     classifier, llm = _classifier('{"q": {"probability": 0.1}}')
     await classifier.yes_no(

@@ -208,6 +208,21 @@ async def test_a_yes_no_question_without_criteria_sends_none():
 
 
 @pytest.mark.asyncio
+async def test_non_ascii_text_in_a_structured_question_is_sent_as_written():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(_request_json(request))
+        return _reply({"hesitant": ANSWERS["hesitant"]})
+
+    classifier = HumeAudioClassifier(client=_client(handler))
+    question = YesNoQuestion(instructions={"ask": "说话人犹豫吗？"})
+    await classifier.ask("A caller.", {"hesitant": question}, inputs=[_clip()])
+
+    assert seen[0]["questions"]["hesitant"]["instructions"] == '{"ask": "说话人犹豫吗？"}'
+
+
+@pytest.mark.asyncio
 async def test_answers_become_typed_results():
     classifier = HumeAudioClassifier(client=_client(lambda request: _reply(ANSWERS)))
 
@@ -311,7 +326,9 @@ async def test_two_clips_are_refused_without_a_request():
     [
         ("A caller.", "A caller."),
         ({"assistant": "What's your order number?"}, '{"assistant": "What\'s your order number?"}'),
+        ({"user": "六点的餐桌"}, '{"user": "六点的餐桌"}'),
         ("x" * 500 + "y" * 1000, "y" * 1000),
+        (["好" * 900], '["' + "好" * 900 + '"]'),
         ({}, None),
     ],
 )

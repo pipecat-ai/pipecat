@@ -13,7 +13,6 @@ Questions and answers are converted to and from Zoom's format by
 """
 
 import base64
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -38,6 +37,7 @@ from pipecat.classifiers.zoom.decisions.client import (
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.services.zoom_ai.decisions import questions_to_wire, result_from_wire
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
+from pipecat.utils.string import json_text
 
 #: The most questions the Decisions API takes in one request.
 ZOOM_DECISIONS_MAX_QUESTIONS = 10
@@ -203,7 +203,7 @@ class ZoomDecisionsClassifier(BaseClassifier):
         self, state: str | dict[str, Any] | list[Any], images: Sequence[ClassifierImage]
     ) -> str | list[dict[str, Any]]:
         """The request's input: the state as text, or a user message with any images first."""
-        text = state if isinstance(state, str) else json.dumps(state, indent=2)
+        text = state if isinstance(state, str) else json_text(state, indent=2)
         if not images:
             return text
         content: list[dict[str, Any]] = [

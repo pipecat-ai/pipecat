@@ -606,6 +606,22 @@ class TestNemotronDecisionClassifier:
         await classifier.client.close()
 
     @pytest.mark.asyncio
+    async def test_non_ascii_text_in_structured_data_is_sent_as_written(self):
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["body"] = json.loads(request.content)
+            return _reply({"q": _noul(0.5)})
+
+        classifier = NemotronDecisionClassifier(client=_client(handler))
+        question = YesNoQuestion(instructions={"question": "क्या बुकिंग हो गई?"})
+        await classifier.yes_no({"user": "六点的餐桌"}, {"q": question})
+
+        assert "六点的餐桌" in seen["body"]["state"]
+        assert "क्या बुकिंग हो गई?" in seen["body"]["questions"]["q"]["instructions"]
+        await classifier.client.close()
+
+    @pytest.mark.asyncio
     async def test_choice(self):
         seen = {}
 

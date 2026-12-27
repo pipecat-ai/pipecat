@@ -93,6 +93,13 @@ class TestSimulationJudge(unittest.IsolatedAsyncioTestCase):
         # A judge passed in is its owner's to close.
         self.assertFalse(judge.closed)
 
+    async def test_the_judge_reads_a_calls_non_ascii_arguments_as_written(self):
+        judge = _FakeJudge()
+        call = {"role": "tool_call", "name": "book", "arguments": {"name": "李雷"}}
+        messages = [{**call, "cancelled": False}, {"role": "assistant", "content": "好的。"}]
+        await EvalSimulationJudge(_simulation([]), judge=judge).judge(messages)  # type: ignore[arg-type]
+        self.assertEqual(judge.transcript[0], {"role": "tool", "content": 'book({"name": "李雷"})'})
+
     async def test_without_a_judge_each_conversation_gets_one_built_and_closed(self):
         configs: list[dict] = []
         built: list[_FakeJudge] = []

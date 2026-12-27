@@ -12,7 +12,6 @@ each reply into a result, through a
 """
 
 import base64
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -41,6 +40,7 @@ from pipecat.classifiers.google.decisions.client import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
+from pipecat.utils.string import json_text
 
 #: The most options the Decisions API takes in one choice question.
 GOOGLE_DECISIONS_MAX_CHOICE_OPTIONS = 255
@@ -286,7 +286,7 @@ class GoogleDecisionsClassifier(BaseClassifier):
 
     def _text(self, value: Any) -> str:
         """Text for the Decisions API: a string as is, structured data as JSON."""
-        return value if isinstance(value, str) else json.dumps(value)
+        return value if isinstance(value, str) else json_text(value)
 
     def _number(self, answer: Any, field: str) -> float:
         """The number the API gave as ``field``, or a ClassifierError if it gave none."""

@@ -11,7 +11,6 @@ each reply into a result, through a
 :class:`~pipecat.classifiers.nvidia.nemotron_decision.client.NemotronDecisionClient`.
 """
 
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -39,6 +38,7 @@ from pipecat.classifiers.nvidia.nemotron_decision.client import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
+from pipecat.utils.string import json_text
 
 #: The most questions Nemotron Decision takes in one request.
 NEMOTRON_DECISION_MAX_QUESTIONS = 512
@@ -249,7 +249,7 @@ class NemotronDecisionClassifier(BaseClassifier):
 
     def _text(self, value: Any) -> str:
         """Text for the model: a string as is, structured data as JSON."""
-        return value if isinstance(value, str) else json.dumps(value, indent=2)
+        return value if isinstance(value, str) else json_text(value, indent=2)
 
     def _number(self, answer: dict[str, Any], key: str) -> float:
         """The number the model gave under ``key``, or a ClassifierError if it did not."""

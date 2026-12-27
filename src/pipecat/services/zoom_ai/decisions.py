@@ -16,7 +16,6 @@ the Zoom Decisions API, for everything in Pipecat that asks it.
 See https://developers.zoom.us/docs/ai-services/decisions/
 """
 
-import json
 from collections.abc import Mapping
 from typing import Any
 
@@ -31,6 +30,7 @@ from pipecat.classifiers.base_classifier import (
     YesNoQuestion,
     YesNoResult,
 )
+from pipecat.utils.string import json_text
 
 
 def questions_to_wire(questions: Mapping[str, ClassifierQuestion]) -> list[dict[str, Any]]:
@@ -136,7 +136,7 @@ def result_from_wire(
 
 def _text(value: Any) -> str:
     """Text for Zoom: a string as is, structured data as JSON."""
-    return value if isinstance(value, str) else json.dumps(value, indent=2)
+    return value if isinstance(value, str) else json_text(value, indent=2)
 
 
 def _number(answer: Mapping[str, Any], key: str) -> float:
