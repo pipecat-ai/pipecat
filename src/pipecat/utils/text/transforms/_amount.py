@@ -80,8 +80,11 @@ def _in_word(char: str) -> bool:
     """Whether a character is part of a word: a letter, or a mark on one.
 
     Hindi and other scripts write most vowels as marks, and join letters with invisible
-    ones, which a regular expression does not count as word characters.
+    ones, which a regular expression does not count as word characters. The mark that shows
+    a character as an emoji ends one instead.
     """
+    if char == "\ufe0f":
+        return False
     return char.isalpha() or unicodedata.category(char)[0] == "M" or char in "\u200c\u200d"
 
 

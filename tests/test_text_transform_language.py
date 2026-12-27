@@ -751,6 +751,10 @@ def test_registering_checks_the_new_categories(category, attributes, problem):
         ("up 5% now, x5 5%", "up", "now"),
         # The heart ends in a variation selector, which is a mark.
         ("\u2764\ufe0fup 5% now", "up", "now"),
+        # The information sign counts as a letter, but not when shown as an emoji.
+        ("\u2139\ufe0fup 5% now", "up", "now"),
+        # Invisible joiners stay in the word.
+        ("क्\u200dष 5% क्\u200cष", "क्\u200dष", "क्\u200cष"),
         ("5%", None, None),
         ("a,5% -b", None, None),
     ],
