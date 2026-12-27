@@ -2148,7 +2148,7 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             frames_to_send=frames_to_send,
             expected_down_frames=[],
         )
-        assert context.messages[-1]["content"] == async_tool_messages.INTERRUPTED_TOOL_RESULT
+        assert context.messages[-1]["content"] == async_tool_messages.STOPPED_TOOL_RESULT
         assert not aggregator.has_function_calls_in_progress
 
     async def test_function_call_cancel_result_says_outcome_unknown(self):
@@ -2174,7 +2174,9 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         assert message["role"] == "tool"
         assert message["tool_call_id"] == "1"
         assert message["content"] != "CANCELLED"
-        assert "interrupted" in message["content"]
+        # A timeout records the same result, so it doesn't claim an interruption.
+        assert "stopped before it returned a result" in message["content"]
+        assert "interrupted" not in message["content"].lower()
         assert "may already have taken effect" in message["content"]
         assert "unknown" in message["content"]
 
@@ -3103,7 +3105,7 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(
             tool_results,
-            {"1": async_tool_messages.INTERRUPTED_TOOL_RESULT, "2": '{"name": "Pasta Place"}'},
+            {"1": async_tool_messages.STOPPED_TOOL_RESULT, "2": '{"name": "Pasta Place"}'},
         )
 
     async def test_cancel_overtaking_in_progress_holds_the_group_until_it_lands(self):
@@ -3208,7 +3210,7 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(
             tool_results,
-            {"1": '{"conditions": "sunny"}', "2": async_tool_messages.INTERRUPTED_TOOL_RESULT},
+            {"1": '{"conditions": "sunny"}', "2": async_tool_messages.STOPPED_TOOL_RESULT},
         )
 
     async def test_ungrouped_function_call_results_run_inference_each(self):

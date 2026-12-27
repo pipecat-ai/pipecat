@@ -2809,7 +2809,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             self._update_function_call_result(
                 frame.function_name,
                 frame.tool_call_id,
-                async_tool_messages.INTERRUPTED_TOOL_RESULT,
+                async_tool_messages.STOPPED_TOOL_RESULT,
             )
         else:
             self._context.add_message(

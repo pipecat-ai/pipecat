@@ -113,14 +113,14 @@ async def test_an_empty_context_has_no_instructions(adapter):
 
 
 @pytest.mark.asyncio
-async def test_an_interrupted_call_is_sent_as_cancelled(adapter):
+async def test_a_stopped_call_is_sent_as_cancelled(adapter):
     context = LLMContext(
         [
             _tool_call_message("call_1"),
             {
                 "role": "tool",
                 "tool_call_id": "call_1",
-                "content": async_tool_messages.INTERRUPTED_TOOL_RESULT,
+                "content": async_tool_messages.STOPPED_TOOL_RESULT,
             },
         ]
     )

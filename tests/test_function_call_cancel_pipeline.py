@@ -158,7 +158,7 @@ class TestFunctionCallCancelPipeline(unittest.IsolatedAsyncioTestCase):
         )
         assert not aggregator.has_function_calls_in_progress
         self.assertEqual(
-            _tool_results(context), {"call_1": async_tool_messages.INTERRUPTED_TOOL_RESULT}
+            _tool_results(context), {"call_1": async_tool_messages.STOPPED_TOOL_RESULT}
         )
 
     async def test_timeout_during_the_speech_before_a_call_is_recorded(self):
@@ -186,7 +186,7 @@ class TestFunctionCallCancelPipeline(unittest.IsolatedAsyncioTestCase):
         )
         assert not aggregator.has_function_calls_in_progress
         self.assertEqual(
-            _tool_results(context), {"call_1": async_tool_messages.INTERRUPTED_TOOL_RESULT}
+            _tool_results(context), {"call_1": async_tool_messages.STOPPED_TOOL_RESULT}
         )
 
     async def test_interruption_keeps_the_result_of_a_call_still_cleaning_up(self):

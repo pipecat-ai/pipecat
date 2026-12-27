@@ -200,7 +200,7 @@ class SonioxOmnioLLMAdapter(BaseLLMAdapter[SonioxOmnioLLMInvocationParams]):
         if content == "IN_PROGRESS":
             return []
         item = {"type": "tool_result", "call_id": message.get("tool_call_id")}
-        if content in ("CANCELLED", async_tool_messages.INTERRUPTED_TOOL_RESULT):
+        if content in ("CANCELLED", async_tool_messages.STOPPED_TOOL_RESULT):
             return [{**item, "output": "", "status": "cancelled"}]
         output = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
         return [{**item, "output": output, "status": "ok"}]
