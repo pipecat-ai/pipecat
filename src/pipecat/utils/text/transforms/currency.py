@@ -189,8 +189,8 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     to = rf"{SPACES}+{re.escape(spoken.to)}{SPACES}+"
     shared_scale_range = re.compile(
         rf"({amount.pattern})(?P<joiner>(?:[-–]|\s[-–]\s)(?={start})|{to})"
-        rf"(?:(?P<symbol>{start})\s*)?(?P<whole>{whole})(?:{point}(?P<fraction>\d+))?"
-        rf"(?P<scale>{second_scale})(?={_name_after(spoken)})",
+        rf"(?:(?P<symbol>{start})\s*)?(?P<whole>{whole}|(?={d}\d))"
+        rf"(?:{point}(?P<fraction>\d+))?(?P<scale>{second_scale})(?={_name_after(spoken)})",
         re.IGNORECASE,
     )
 

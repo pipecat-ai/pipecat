@@ -1258,6 +1258,8 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "Seed: $2 to 3 million\nTeam: 4": (
                 "Seed: two million dollars to three million dollars\nTeam: 4"
             ),
+            "$.2 to $.3 million": "zero point two million dollars to zero point three million dollars",
+            "$.2 to .3 million": "zero point two million dollars to zero point three million dollars",
             "Rs. 2 to Rs 3 lakh crore": "two lakh crore rupees to three lakh crore rupees",
             "-$2 to 3 million": "minus two million dollars to three million dollars",
             # Without a symbol of its own, the last number may count what follows it.
