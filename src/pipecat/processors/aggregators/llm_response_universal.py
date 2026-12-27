@@ -21,7 +21,7 @@ from typing import Any, Literal, cast
 from loguru import logger
 
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.audio.vad.vad_analyzer import VADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VAD_START_SECS, VADAnalyzer
 from pipecat.audio.vad.vad_controller import VADController
 from pipecat.expressive.formatter import strip_expression_tags
 from pipecat.expressive.perception import (
@@ -83,6 +83,7 @@ from pipecat.frames.frames import (
     TranslationFrame,
     TTSStartedFrame,
     TTSTextFrame,
+    UserAudioRawFrame,
     UserBackchannelFrame,
     UserFileRawFrame,
     UserImageRawFrame,
@@ -123,6 +124,7 @@ from pipecat.turns.user_start import (
 )
 from pipecat.turns.user_stop import (
     BaseUserTurnStopStrategy,
+    SpeechTimeoutUserTurnStopStrategy,
     UserTurnStoppedParams,
 )
 from pipecat.turns.user_turn_completion import UserTurnCompletionConfig
@@ -144,6 +146,92 @@ from pipecat.utils.text.speakers import speaker_index, speaker_tag
 from pipecat.utils.time import time_now_iso8601
 
 
+@dataclass(frozen=True)
+class UserTurnAudioConfig:
+    """Send untranscribed speech to a cascade LLM that accepts audio messages.
+
+    The WAV stays in the shared conversation and can be sent with later
+    requests. Use this only when the application can retain microphone audio.
+    A turn must come from one source. Separate participants before mixing:
+    an anonymous track carries no information about who spoke.
+
+    Parameters:
+        pre_speech_secs: Seconds of audio to keep before the turn starts, to
+            include the speech VAD used to confirm its decision.
+        max_turn_secs: Maximum duration of one message including pre-speech
+            audio and the silence that ends the turn. A longer turn is discarded.
+    """
+
+    pre_speech_secs: float = VAD_START_SECS
+    max_turn_secs: float = 60.0
+
+    def __post_init__(self):
+        if not 0 <= self.pre_speech_secs < self.max_turn_secs < float("inf"):
+            raise ValueError("Expected 0 <= pre_speech_secs < max_turn_secs < infinity")
+
+
+class _UserTurnAudio:
+    """Keep a bounded PCM prefix until a user turn opens, then collect that turn."""
+
+    def __init__(self, config: UserTurnAudioConfig):
+        self.config = config
+        self.generation = 0
+        self.reset()
+
+    def start(self):
+        """Retain the prefix and supersede an unfinished encoding."""
+        self.generation += 1
+        self.started = True
+
+    def reset(self):
+        """Forget both speech and pre-speech audio."""
+        self.generation += 1
+        self.started = False
+        self.discarded = False
+        self.pcm = bytearray()
+        self.source: tuple[int, int, str | None, str | None] | None = None
+
+    def append(self, frame: InputAudioRawFrame):
+        """Keep PCM from a single participant, track and format."""
+        if self.discarded or not frame.audio:
+            return
+
+        user_id = frame.user_id if isinstance(frame, UserAudioRawFrame) else None
+        source = (frame.sample_rate, frame.num_channels, frame.transport_source, user_id)
+        if self.pcm and self.source != source:
+            if self.started:
+                self.discarded = True
+                self.pcm.clear()
+                logger.warning("Audio source or format changed during a turn, discarding audio")
+                return
+            self.pcm.clear()
+        self.source = source
+        sample_bytes = 2 * frame.num_channels
+        if self.started:
+            limit = int(frame.sample_rate * self.config.max_turn_secs) * sample_bytes
+            if len(self.pcm) + len(frame.audio) > limit:
+                self.discarded = True
+                self.pcm.clear()
+                logger.warning("User turn exceeded max_turn_secs, discarding its audio")
+                return
+        self.pcm.extend(frame.audio)
+        if not self.started:
+            keep = int(frame.sample_rate * self.config.pre_speech_secs) * sample_bytes
+            if len(self.pcm) > keep:
+                del self.pcm[: len(self.pcm) - keep]
+
+    def finish(self) -> InputAudioRawFrame | None:
+        """Detach the audio before the context encoder yields to another turn."""
+        frame = None
+        if self.started and self.source and self.pcm.count(0) < len(self.pcm):
+            rate, channels, _, _ = self.source
+            frame = InputAudioRawFrame(
+                audio=bytes(self.pcm), sample_rate=rate, num_channels=channels
+            )
+        self.reset()
+        return frame
+
+
 @dataclass
 class LLMUserAggregatorParams:
     """Parameters for configuring LLM user aggregation behavior.
@@ -161,6 +249,12 @@ class LLMUserAggregatorParams:
             (LLM-specific) tools are ignored. When using
             ``LLMContextAggregatorPair``, prefer setting this via its
             ``add_tool_change_messages`` argument instead. Defaults to False.
+        audio_turns: Opt into sending a WAV user message for a spoken turn
+            without a transcript. For cascade models with audio input, in
+            place of STT. The default stop strategy in this mode uses VAD
+            and a speech timeout. Custom strategies must be able to end
+            turns without a transcript. Silent or discarded turns do not
+            trigger an empty-turn prompt. Defaults to None (text only).
         audio_idle_timeout: Timeout in seconds to force speech stop when
             no audio frames are received while in SPEAKING state (e.g. user mutes
             mic mid-speech). Set to 0 to disable. Defaults to 1.0.
@@ -231,6 +325,7 @@ class LLMUserAggregatorParams:
     empty_user_turn: EmptyUserTurnConfig | None = field(default_factory=EmptyUserTurnConfig)
     filter_incomplete_user_turns: bool = False
     user_turn_completion_config: UserTurnCompletionConfig | None = None
+    audio_turns: UserTurnAudioConfig | None = None
 
     def __post_init__(self):
         if self.filter_incomplete_user_turns:
@@ -341,7 +436,7 @@ class UserTurnStoppedMessage:
     the aggregated transcript that is then used in the context.
 
     Parameters:
-        content: The message content/text. ``None`` in realtime mode
+        content: The message content/text. ``None`` for a WAV-only turn or in realtime mode
             (``realtime_service_mode=True``) when fired from a
             user-turn-stop frame: in realtime mode the user message
             isn't finalized until the assistant response start acts as
@@ -861,7 +956,16 @@ class LLMUserAggregator(LLMContextAggregator):
             LLMServiceKind.REALTIME if _realtime_service_mode else LLMServiceKind.CASCADE
         )
 
-        user_turn_strategies = self._params.user_turn_strategies or UserTurnStrategies()
+        self._turn_audio = _UserTurnAudio(params.audio_turns) if params.audio_turns else None
+        user_turn_strategies = self._params.user_turn_strategies
+        if user_turn_strategies is None:
+            user_turn_strategies = (
+                UserTurnStrategies(
+                    stop=[SpeechTimeoutUserTurnStopStrategy(wait_for_transcript=False)]
+                )
+                if self._turn_audio
+                else UserTurnStrategies()
+            )
 
         # Deprecated path: translate filter_incomplete_user_turns into
         # the equivalent FilterIncompleteUserTurnStrategies wiring. The
@@ -1013,6 +1117,8 @@ class LLMUserAggregator(LLMContextAggregator):
         await super().cleanup()
 
         await self._cancel_realtime_handoff_flush_task()
+        if self._turn_audio:
+            self._turn_audio.reset()
 
         if self._vad_controller:
             await self._vad_controller.cleanup()
@@ -1034,6 +1140,18 @@ class LLMUserAggregator(LLMContextAggregator):
 
         if await self._maybe_mute_frame(frame):
             return
+
+        if self._turn_audio and isinstance(frame, (EndFrame, CancelFrame, LLMMessagesUpdateFrame)):
+            self._turn_audio.reset()
+
+        if (
+            self._turn_audio
+            and self._llm_kind is LLMServiceKind.CASCADE
+            and not self._user_is_muted
+            and direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, InputAudioRawFrame)
+        ):
+            self._turn_audio.append(frame)
 
         if isinstance(frame, StartFrame):
             await self.push_frame(frame, direction)
@@ -1426,6 +1544,8 @@ class LLMUserAggregator(LLMContextAggregator):
 
         if self._realtime_service_mode is None:
             self._llm_kind = frame.kind
+            if self._turn_audio:
+                self._turn_audio.reset()
 
         if self._llm_kind.keeps_own_conversation_history:
             await self.push_frame(LLMContextRealtimeAttachFrame(context=self._context))
@@ -1589,6 +1709,8 @@ class LLMUserAggregator(LLMContextAggregator):
 
             # Emit mute state change events
             if self._user_is_muted:
+                if self._turn_audio:
+                    self._turn_audio.reset()
                 await self._call_event_handler("on_user_mute_started")
                 await self.broadcast_frame(UserMuteStartedFrame)
             else:
@@ -1730,6 +1852,8 @@ class LLMUserAggregator(LLMContextAggregator):
     ):
         logger.debug(f"{self}: User started speaking (strategy: {strategy})")
 
+        if self._turn_audio and self._llm_kind is LLMServiceKind.CASCADE:
+            self._turn_audio.start()
         self._user_turn_start_timestamp = time_now_iso8601()
         self._full_user_turn_aggregation = None
         self._user_turn_answer_voided = False
@@ -1879,6 +2003,8 @@ class LLMUserAggregator(LLMContextAggregator):
     ):
         logger.debug(f"{self}: Resetting aggregation (strategy: {strategy})")
         await self.reset()
+        if self._turn_audio:
+            self._turn_audio.reset()
         self._turn_perception = None
 
     async def _on_user_turn_stop_timeout(self, controller):
@@ -1912,6 +2038,8 @@ class LLMUserAggregator(LLMContextAggregator):
                 (avoids duplicate events when session ends).
             run_llm: Whether the context write should run inference.
         """
+        audio = self._turn_audio.finish() if self._turn_audio else None
+        generation = self._turn_audio.generation if self._turn_audio else None
         # Like an empty turn, a voided answer isn't recovered when the session ends.
         if on_session_end:
             self._user_turn_answer_voided = False
@@ -1927,9 +2055,24 @@ class LLMUserAggregator(LLMContextAggregator):
         perception = self._turn_perception
         self._turn_perception = None
 
+        # Commit only at the final boundary. A transcript already written by
+        # an earlier inference owns the turn, as does a confirmed speculation.
+        sent_audio = False
+        if audio is not None and not content and run_llm and not on_session_end:
+            audio_message = await LLMContext.create_audio_message(audio_frames=[audio])
+            # WAV encoding yields to the event loop. A mute, shutdown, service
+            # change or new turn during encoding invalidates the detached audio.
+            if not self._turn_audio or generation != self._turn_audio.generation:
+                return
+            self._context.add_message(audio_message)
+            await self._run_llm()
+            sent_audio = True
+
         if not on_session_end or content:
             message = UserTurnStoppedMessage(
-                content=content, timestamp=self._user_turn_start_timestamp, perception=perception
+                content=None if sent_audio else content,
+                timestamp=self._user_turn_start_timestamp,
+                perception=perception,
             )
             await self._call_event_handler("on_user_turn_stopped", strategy, message)
             self._user_turn_start_timestamp = ""
@@ -1937,7 +2080,7 @@ class LLMUserAggregator(LLMContextAggregator):
         interrupted_bot = self._user_turn_interrupted_bot
         self._user_turn_interrupted_bot = False
 
-        if content:
+        if content or sent_audio:
             self._consecutive_empty_user_turn_recoveries = 0
         elif not on_session_end:
             # An empty turn doesn't run the LLM, so the bot stays silent unless
@@ -1964,7 +2107,7 @@ class LLMUserAggregator(LLMContextAggregator):
             Whether the LLM was asked to respond.
         """
         config = self._params.empty_user_turn
-        if not config:
+        if self._turn_audio or not config:
             return False
 
         prompt = config.interrupted_prompt if interrupted_bot else config.idle_prompt
