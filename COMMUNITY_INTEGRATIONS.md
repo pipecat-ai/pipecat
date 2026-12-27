@@ -51,7 +51,7 @@ Community integrations are documented alongside the core services on the [Suppor
    - **Service** — your service name, linked to your new service page (see next step)
    - **Setup** — the install command (e.g. `uv add pipecat-yourservice`)
    - **Maintainer** — `Community`
-3. **Add a service page.** Create `api-reference/server/services/<category>/<your-service>.mdx`. The easiest path is to copy an existing community page (e.g. `image-generation/replicate.mdx`) and adapt it. Each page should include:
+3. **Add a service page.** Create `api-reference/server/services/<category>/<your-service>.mdx`. The easiest path is to copy an existing community page (e.g. `llm/greenpt.mdx`) and adapt it. Each page should include:
    - The **community-maintained badge** at the top, via the shared snippet:
      ```mdx
      import { CommunityMaintained } from "/snippets/community-maintained.mdx";
