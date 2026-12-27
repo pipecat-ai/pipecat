@@ -2474,6 +2474,9 @@ class LLMService(AIService, Generic[TAdapter]):
             # This task is only started when one of the two is set.
             assert effective_timeout is not None
             await asyncio.sleep(effective_timeout)
+            # A cancelled handler can still be unwinding when its deadline expires.
+            if runner_item.settled:
+                return
             logger.warning(
                 f"{self} Function call [{runner_item.function_name}:{runner_item.tool_call_id}] timed out after {effective_timeout} seconds and is being cancelled."
                 f" You can increase this timeout by passing `timeout_secs` to `register_function()`,"
@@ -2637,7 +2640,6 @@ class LLMService(AIService, Generic[TAdapter]):
         predicate: Callable[[FunctionCallRunnerItem], bool],
         *,
         reason: str,
-        run_llm: bool = False,
     ) -> list[FunctionCallFromLLM]:
         """Cancel the in-flight function calls selected by a predicate.
 
@@ -2650,20 +2652,17 @@ class LLMService(AIService, Generic[TAdapter]):
             predicate: Selects which in-flight calls to cancel.
             reason: Short description of what triggered the cancellation,
                 included in the log messages.
-            run_llm: Whether inference should run once the cancelled calls are
-                settled in the context.
 
         Returns:
             The function calls that were cancelled.
         """
-        cancelled_tasks = set()
         cancelled_items = []
+        interrupted: asyncio.CancelledError | None = None
         # Snapshot first: cancel_task awaits, during which done callbacks may
         # mutate _function_call_tasks.
         for task, runner_item in list(self._function_call_tasks.items()):
-            # A call that reported its final result is over for the pipeline,
-            # though its handler may still be running (e.g. cleaning up).
-            if runner_item.result_delivered or not predicate(runner_item):
+            # Another canceller may be awaiting the same handler's cleanup.
+            if runner_item.settled or not predicate(runner_item):
                 continue
 
             name = runner_item.function_name
@@ -2676,27 +2675,31 @@ class LLMService(AIService, Generic[TAdapter]):
             # able to reopen a call the pipeline has stopped tracking.
             runner_item.settled = True
 
-            if task:
-                # We remove the callback because we are going to cancel the
-                # task next, otherwise we will be removing it from the set
-                # while we are iterating.
-                task.remove_done_callback(self._function_call_task_finished)
-                await self.cancel_task(task)
-                cancelled_tasks.add(task)
-
-            cancelled_items.append(
-                await self._broadcast_function_call_cancelled(runner_item, run_llm=run_llm)
-            )
+            try:
+                await self._cancel_function_call_task(task)
+            except asyncio.CancelledError as exc:
+                # The caller was cancelled while waiting for the handler. Finish
+                # the calls we already claimed before propagating cancellation.
+                interrupted = exc
+            cancelled_items.append(await self._broadcast_function_call_cancelled(runner_item))
+            if interrupted is not None:
+                break
             logger.debug(f"{self} Function call [{name}:{tool_call_id}] has been cancelled")
-
-        # Remove all cancelled tasks from our set.
-        for task in cancelled_tasks:
-            self._function_call_task_finished(task)
 
         if cancelled_items:
             await self._call_event_handler("on_function_calls_cancelled", cancelled_items)
 
+        if interrupted is not None:
+            raise interrupted
         return cancelled_items
+
+    async def _cancel_function_call_task(self, task: asyncio.Task):
+        """Stop the handler of a call already settled by cancellation or timeout."""
+        task.remove_done_callback(self._function_call_task_finished)
+        try:
+            await self.cancel_task(task)
+        finally:
+            self._function_call_task_finished(task)
 
     async def _broadcast_function_call_cancelled(
         self, runner_item: FunctionCallRunnerItem, *, run_llm: bool = False
@@ -2752,13 +2755,11 @@ class LLMService(AIService, Generic[TAdapter]):
         Args:
             runner_item: The function call that timed out.
         """
-        cancelled = await self._cancel_function_call_tasks(
-            lambda item: item.tool_call_id == runner_item.tool_call_id,
-            reason="timeout",
-            run_llm=True,
-        )
-        if cancelled:
-            return
+        # The deadline already settled this invocation before scheduling us.
+        for task, running in list(self._function_call_tasks.items()):
+            if running is runner_item:
+                await self._cancel_function_call_task(task)
+                break
 
         item = await self._broadcast_function_call_cancelled(runner_item, run_llm=True)
         await self._call_event_handler("on_function_calls_cancelled", [item])
