@@ -46,6 +46,9 @@ _DOLLAR_SIGN_CURRENCIES = frozenset({Currency.DOLLAR, Currency.PESO})
 # The word between two amounts ("$10 y $20").
 _ONE_WORD = re.compile(r"\s+([^\W\d_]+)\s+")
 
+# Where a phrase ends, so no noun follows: closing punctuation, or the end of the line.
+_PHRASE_END = re.compile(r"[.,;:!?)\]…/”\"]|\s*(?:\n|\Z)")
+
 
 @dataclass(frozen=True)
 class _CurrencyPatterns:
@@ -53,6 +56,7 @@ class _CurrencyPatterns:
     amount_named: re.Pattern[str]
     range: re.Pattern[str]
     shared_symbol_range: re.Pattern[str]
+    shared_scale_range: re.Pattern[str]
     negative: re.Pattern[str]
     amount_after: re.Pattern[str] | None
     range_after: re.Pattern[str] | None
@@ -179,11 +183,30 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
         re.IGNORECASE,
     )
 
+    # Amounts joined by a word, or with a symbol each, may also write the scale only on
+    # the last one ("$2 to 3 million", "$2-$3 million"). A name after it is captured, not
+    # matched.
+    to = rf"{SPACES}+{re.escape(spoken.to)}{SPACES}+"
+    shared_scale_range = re.compile(
+        rf"({amount.pattern})(?P<joiner>(?:[-–]|\s[-–]\s)(?={start})|{to})"
+        rf"(?:(?P<symbol>{start})\s*)?(?P<whole>{whole})(?:{point}(?P<fraction>\d+))?"
+        rf"(?P<scale>{second_scale})(?={_name_after(spoken)})",
+        re.IGNORECASE,
+    )
+
     negative = minus_before(rf"{start}\s*{d}?\d")
 
     if not spoken.symbol_after:
         return _CurrencyPatterns(
-            amount, amount_named, range_, shared_symbol_range, negative, None, None, None
+            amount,
+            amount_named,
+            range_,
+            shared_symbol_range,
+            shared_scale_range,
+            negative,
+            None,
+            None,
+            None,
         )
 
     # An amount written before its symbol or code ("42,50 €", "42,50€", "500 US$"),
@@ -211,6 +234,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
         amount_named,
         range_,
         shared_symbol_range,
+        shared_scale_range,
         negative,
         amount_after,
         range_after,
@@ -309,6 +333,34 @@ def _repeat_symbol(match: re.Match, spoken: SpokenLanguage) -> str:
     return f"{first} {word} {symbol}{second}{second_scale}"
 
 
+def _repeat_scale(match: re.Match, spoken: SpokenLanguage) -> str:
+    """Write a range with one scale ("$2 to 3 million") in full ("$2 million to $3 million")."""
+    first, symbol, whole, fraction = match.group(1, 2, 3, 4)
+    has_scale = match.group(5) or match.group(6)
+    if has_scale or may_be_thousands(spoken, whole, fraction):
+        return match.group(0)
+    # A range goes up: "$500 to $1 million" starts at five hundred dollars.
+    low, high = (
+        float(f"{ungroup(w, spoken.group) or '0'}.{f or '0'}")
+        for w, f in ((whole, fraction), match.group("whole", "fraction"))
+    )
+    if not 0 < low < high:
+        return match.group(0)
+    if match["symbol"]:
+        is_price = _currency_of(spoken, match["symbol"]) is _currency_of(spoken, symbol)
+    else:
+        # The last number may count a noun after it: "gave $2 to 3 million people".
+        is_price = _PHRASE_END.match(match.string, match.end()) or _currency_named(
+            spoken, symbol, match["whole"], match["name"]
+        )
+    if not is_price or not is_sure_at(
+        spoken, TransformCategory.CURRENCY, match.string, *match.span(), is_range=True
+    ):
+        return match.group(0)
+    last = match.string[match.start("whole") : match.end()]
+    return f"{first}{match['scale']}{match['joiner']}{match['symbol'] or symbol}{last}"
+
+
 def _keep_code_apart(match: re.Match, spoken: str) -> str:
     """Keep a currency code written directly before the symbol apart from *spoken*.
 
@@ -374,6 +426,7 @@ def _write_currency(spoken: SpokenLanguage, text: str) -> str:
         return say_named(match, written, whole, fraction, scale)
 
     text = patterns.shared_symbol_range.sub(lambda m: _repeat_symbol(m, spoken), text)
+    text = patterns.shared_scale_range.sub(lambda m: _repeat_scale(m, spoken), text)
 
     def range_word(match: re.Match) -> str:
         # The word after the range follows the second amount, which starts at the

@@ -1246,6 +1246,44 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "It costs ten dollars to twenty dollars a month",
         )
 
+    async def test_range_with_one_scale(self):
+        # A scale written only on a range's last amount applies to both.
+        cases = {
+            "$2-$3 million": "two million dollars to three million dollars",
+            "$2 - $3 million": "two million dollars to three million dollars",
+            "$2 to $3 million homes": "two million dollars to three million dollars homes",
+            "$2 to 3 million": "two million dollars to three million dollars",
+            "$2 to 3 million dollars a year": "two million dollars to three million dollars a year",
+            "$1.5 to 2bn, or more": "one point five billion dollars to two billion dollars, or more",
+            "Seed: $2 to 3 million\nTeam: 4": (
+                "Seed: two million dollars to three million dollars\nTeam: 4"
+            ),
+            "Rs. 2 to Rs 3 lakh crore": "two lakh crore rupees to three lakh crore rupees",
+            "-$2 to 3 million": "minus two million dollars to three million dollars",
+            # Without a symbol of its own, the last number may count what follows it.
+            "$2 to 3 million people": "two dollars to 3 million people",
+            "$2 to 3 million at-risk children": "two dollars to 3 million at-risk children",
+            "$5 to 10 million 18-year-olds": "five dollars to 10 million 18-year-olds",
+            "$5 to 10 million (mostly rural) homes": "five dollars to 10 million (mostly rural) homes",
+            "$2 to 3 million pounds of food": "two dollars to 3 million pounds of food",
+            # The first amount has its own scale, or the range doesn't go up from it.
+            "$500k to $1 million": "five hundred thousand dollars to one million dollars",
+            "$500 to $1 million": "five hundred dollars to one million dollars",
+            "$1 to $1 million": "one dollar to one million dollars",
+            "$0 to $1 million": "zero dollars to one million dollars",
+            # Two currencies, no scale, or a last amount that isn't read whole.
+            "$2 to €3 million": "two dollars to three million euros",
+            "$10 to 20": "ten dollars to 20",
+            "$1.5 to 3,5k": "one dollar and fifty cents to 3,5k",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter()("It costs $2 to 3 million.", "*"),
+            "It costs two million dollars to three million dollars.",
+        )
+
     async def test_currency_codes(self):
         # "Rs" is how Indian amounts are written when no symbol is available.
         self.assertEqual(await expand_currency("Rs 500", "*"), "five hundred rupees")
