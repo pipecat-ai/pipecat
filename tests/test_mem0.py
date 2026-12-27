@@ -35,11 +35,13 @@ class FakeMemoryClient:
         self.added.append(kwargs)
 
 
-def make_service(results: list[dict]) -> Mem0MemoryService:
+def make_service(
+    results: list[dict], params: Mem0MemoryService.InputParams | None = None
+) -> Mem0MemoryService:
     """Build a Mem0MemoryService whose cloud client is a FakeMemoryClient."""
     with patch("pipecat.services.mem0.memory.MemoryClient", FakeMemoryClient):
         FakeMemoryClient.results = results
-        return Mem0MemoryService(api_key="key", user_id="u1")
+        return Mem0MemoryService(api_key="key", user_id="u1", params=params)
 
 
 async def run_context(svc: Mem0MemoryService, messages: list[dict]) -> list:
@@ -85,6 +87,38 @@ class TestMem0EnhanceContext(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(injected[0]["role"], "developer")
         self.assertIn("User likes coffee", injected[0]["content"])
         self.assertIn("User is in Lisbon", injected[0]["content"])
+
+
+class TestMem0UserRoleMemories(unittest.IsolatedAsyncioTestCase):
+    """Memories added with the "user" role are not taken for the user's words."""
+
+    def setUp(self):
+        self.svc = make_service(
+            [{"memory": "User likes coffee"}],
+            Mem0MemoryService.InputParams(add_as_system_message=False),
+        )
+
+    async def test_memories_are_not_stored_again(self):
+        first_turn = await run_context(self.svc, [{"role": "user", "content": "hello"}])
+        self.assertEqual([m["role"] for m in first_turn], ["user", "user"])
+
+        reply = {"role": "assistant", "content": "Hi!"}
+        question = {"role": "user", "content": "What do I like?"}
+        await run_context(self.svc, [*first_turn, reply, question])
+
+        self.assertEqual(
+            self.svc.memory_client.added[-1]["messages"],
+            [{"role": "user", "content": "hello"}, reply, question],
+        )
+
+    async def test_memories_are_not_used_as_the_query(self):
+        first_run = await run_context(self.svc, [{"role": "user", "content": "hello"}])
+
+        # The same turn runs again, as it does with the result of a function call.
+        second_run = await run_context(self.svc, first_run)
+
+        self.assertEqual([s["query"] for s in self.svc.memory_client.searches], ["hello"])
+        self.assertEqual(second_run, first_run)
 
 
 if __name__ == "__main__":
