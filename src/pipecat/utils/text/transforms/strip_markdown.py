@@ -74,15 +74,17 @@ class StripMarkdown:
         codes: list[str] = []
 
         def _hold(m: re.Match) -> str:
+            if m.lastindex is None:
+                return m.group(0)
             codes.append(m.group(2) or m.group(3))
             return f"{_CODE_OPEN}{len(codes) - 1}{_CODE_CLOSE}"
 
         # Match whole runs of one or two backticks, with an equally long closer.
         # A different-length run inside the span is literal code content.
-        # Match escapes in the same pass: an escaped backtick can't open a span,
-        # and a backslash inside an open span stays part of the code.
+        # Consume unmatched runs whole so a suffix can't open a span. An escaped
+        # backtick is consumed separately and may be followed by a real opener.
         text = re.sub(
-            r"(?<!`)(`{1,2})(?!`)(.+?)(?<!`)\1(?!`)|\\([!-/:-@\[-`{-~])",
+            r"(`{1,2})(?!`)(.+?)(?<!`)\1(?!`)|\\([!-/:-@\[-`{-~])|`+",
             _hold,
             text,
             flags=re.DOTALL,

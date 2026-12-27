@@ -82,6 +82,7 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
             "``one ` two`` and `three`": "one ` two and three",
             "**bold ``a ` b``** end": "bold a ` b end",
             "``first\nsecond``": "first\nsecond",
+            "``unmatched`": "``unmatched`",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
@@ -183,6 +184,9 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
             "A \\\\ backslash": "A \\ backslash",
             "Code `a\\_b` stays": "Code a\\_b stays",
             "Use \\`name\\` here": "Use `name` here",
+            "\\``x`": "`x",
+            "`x`\\`": "x`",
+            "\\``__init__`": "`__init__",
             "Type \\` before `__init__`": "Type ` before __init__",
             "A \\\\`name`": "A \\name",
             "C:\\Users\\me": "C:\\Users\\me",
