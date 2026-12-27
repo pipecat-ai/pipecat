@@ -396,7 +396,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     # The shared conversation context lives in the main worker. Both the router
     # and the reservation worker speak into this same history via the bus.
     context = LLMContext()
-    # Silero VAD and smart turn detection are on by default.
     aggregators = LLMContextAggregatorPair(context)
 
     # The main bridge sends user-side context to the active worker and brings
@@ -472,7 +471,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

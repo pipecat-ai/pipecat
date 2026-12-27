@@ -56,7 +56,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
     )
 
     context = LLMContext()
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
     pipeline = Pipeline(
         [
@@ -93,7 +92,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments) -> Non
 
 async def bot(runner_args: RunnerArguments):
     """Create the selected transport and run the bot."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

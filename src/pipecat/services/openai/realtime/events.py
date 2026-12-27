@@ -188,7 +188,7 @@ class AudioConfiguration(BaseModel):
 
 
 class Reasoning(BaseModel):
-    """Reasoning configuration for reasoning-capable Realtime models (e.g. ``gpt-realtime-2``).
+    """Reasoning configuration for reasoning-capable Realtime models (e.g. ``gpt-realtime-2.1``).
 
     Parameters:
         effort: How much reasoning effort the model should apply. ``None``
@@ -263,7 +263,7 @@ class SessionProperties(BaseModel):
         expires_at: Session expiration timestamp.
         include: Additional fields to include in server outputs.
         reasoning: Reasoning configuration. Only supported by reasoning-capable
-            Realtime models such as ``gpt-realtime-2``.
+            Realtime models such as ``gpt-realtime-2.1``.
         truncation: What the server does once the conversation outgrows the
             model's input token limit, which only long sessions reach.
             ``"auto"`` (the server's default) drops the oldest messages, only

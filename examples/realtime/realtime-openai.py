@@ -191,7 +191,7 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
         # )
 
         # Reasoning effort can be changed at runtime too. Only
-        # reasoning-capable Realtime models (e.g. gpt-realtime-2) support this.
+        # reasoning-capable Realtime models (e.g. gpt-realtime-2.1) support this.
         # await worker.queue_frames(
         #     [
         #         LLMUpdateSettingsFrame(
@@ -242,7 +242,6 @@ Remember, your responses should be short. Just one or two sentences, usually. Re
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

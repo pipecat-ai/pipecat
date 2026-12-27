@@ -42,8 +42,8 @@ def _message_models() -> dict[str, type[BaseModel]]:
 
 
 def _handled_types() -> set[str]:
-    """The message types RTVIProcessor._handle_message has a case for."""
-    tree = ast.parse(inspect.getsource(rtvi_processor.RTVIProcessor._handle_message).strip())
+    """The message types RTVIProcessor has a ``match message.type`` case for."""
+    tree = ast.parse(inspect.getsource(rtvi_processor.RTVIProcessor))
     types = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Match) and ast.unparse(node.subject) == "message.type":
@@ -174,7 +174,7 @@ class TestRTVISpec(unittest.TestCase):
 
     def test_every_handled_client_message_is_in_the_spec(self):
         # A message RTVIProcessor handles needs its entry in MESSAGES, and a
-        # message the specification lists needs its case in _handle_message.
+        # message the specification lists needs its case in the processor.
         handled = _handled_types()
         self.assertTrue(handled)
         clients = {spec.type for spec in MESSAGES if spec.direction == "client-to-server"}

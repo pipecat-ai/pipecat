@@ -13,13 +13,13 @@ from loguru import logger
 
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -184,7 +184,7 @@ class JambonzFrameSerializer(FrameSerializer):
         """The full preamble, for fields this class does not expose."""
         return dict(self._call_meta)
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serialize a Pipecat frame to the jambonz WebSocket format.
 
         Audio is returned as ``bytes``; a ``str`` would be delivered as a text
@@ -194,8 +194,8 @@ class JambonzFrameSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Raw PCM bytes for audio, a JSON string for commands, or None when
-            there is nothing to send.
+            Raw PCM bytes for audio, a JSON string for commands, or an empty
+            list when there is nothing to send.
         """
         if (
             self._params.disconnect_on_end
@@ -203,31 +203,31 @@ class JambonzFrameSerializer(FrameSerializer):
             and isinstance(frame, (EndFrame, CancelFrame))
         ):
             self._disconnect_sent = True
-            return json.dumps({"type": "disconnect"})
+            return [json.dumps({"type": "disconnect"})]
 
         if isinstance(frame, InterruptionFrame):
             await self._reset_audio_out()
-            return json.dumps({"type": "killAudio"})
+            return [json.dumps({"type": "killAudio"})]
 
-        if isinstance(frame, AudioRawFrame):
+        if isinstance(frame, OutputAudioRawFrame):
             if self.audio_out_sample_rate is None:
                 logger.warning("Dropping audio: no jambonz audio preamble has arrived yet.")
-                return None
+                return []
 
             data = await self._resample_audio_out(frame)
             if not data:
                 # Ignoring in case we don't have audio
-                return None
-            return data
+                return []
+            return [data]
 
         if isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
-            return json.dumps(frame.message)
+                return []
+            return [json.dumps(frame.message)]
 
-        return None
+        return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserialize jambonz WebSocket data to Pipecat frames.
 
         The first text frame is the preamble, which carries the negotiated
@@ -240,8 +240,8 @@ class JambonzFrameSerializer(FrameSerializer):
 
         Returns:
             An InputAudioRawFrame for audio, an InputDTMFFrame for a digit, or
-            None for the preamble, for events this does not handle, and for
-            audio that cannot yet be interpreted.
+            an empty list for the preamble, for events this does not handle,
+            and for audio that cannot yet be interpreted.
         """
         if isinstance(data, str):
             if not self._preamble_seen:
@@ -249,12 +249,13 @@ class JambonzFrameSerializer(FrameSerializer):
                 # it is this frame, so a later event must never be read as one.
                 self._preamble_seen = True
                 self._handle_preamble(data)
-                return None
-            return self._handle_event(data)
+                return []
+            frame = self._handle_event(data)
+            return [frame] if frame else []
 
         if self.audio_in_sample_rate is None:
             logger.warning("Dropping audio: no jambonz audio preamble has arrived yet.")
-            return None
+            return []
 
         if self._mix_type is not None and self._mix_type != "mono":
             if not self._warned_mix_type:
@@ -272,14 +273,14 @@ class JambonzFrameSerializer(FrameSerializer):
                     f"Dropping audio: jambonz is sending mixType={self._mix_type!r} and {why}. "
                     "Set mixType to 'mono' on the listen verb."
                 )
-            return None
+            return []
 
         audio = await self._resample_audio_in(data)
         if not audio:
             # Ignoring in case we don't have audio
-            return None
+            return []
 
-        return InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)
+        return [InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)]
 
     def _handle_event(self, raw: str) -> Frame | None:
         """Read a text frame that arrived after the preamble."""

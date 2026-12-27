@@ -42,7 +42,7 @@ async def main():
                 audio_in_enabled=True,
                 audio_out_enabled=True,
                 microphone_out_enabled=False,
-                audio_out_faster_than_realtime=True,
+                audio_out_skip_pacing=True,
             ),
         )
 
@@ -65,7 +65,6 @@ async def main():
         )
 
         context = LLMContext()
-        # Silero VAD and smart turn detection are on by default.
         user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
         pipeline = Pipeline(

@@ -143,7 +143,7 @@ class TavusVideoService(AIService):
             params=TavusParams(
                 audio_in_enabled=True,
                 video_in_enabled=True,
-                audio_out_faster_than_realtime=True,
+                audio_out_skip_pacing=True,
                 initial_receive_bitrate=self._initial_receive_bitrate,
             ),
         )

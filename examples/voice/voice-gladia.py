@@ -35,12 +35,10 @@ load_dotenv(override=True)
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    region = os.getenv("GLADIA_REGION", "us-west")
-    assert region in ("us-west", "eu-west"), f"Invalid GLADIA_REGION: {region}"
-
     stt = GladiaSTTService(
         api_key=os.environ["GLADIA_API_KEY"],
-        region=region,
+        # US accounts use https://us.api.gladia.io/v2/live
+        url=os.getenv("GLADIA_URL", "https://eu.api.gladia.io/v2/live"),
         settings=GladiaSTTService.Settings(
             language_config=LanguageConfig(
                 languages=[Language.EN],
@@ -109,7 +107,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

@@ -151,7 +151,7 @@ class WhatsAppClient:
         if mode != "subscribe":
             raise ValueError(f"Invalid hub mode: expected 'subscribe', got '{mode}'")
 
-        if verify_token != expected_verification_token:
+        if not hmac.compare_digest(verify_token.encode(), expected_verification_token.encode()):
             raise ValueError("Webhook verification token mismatch")
 
         return int(challenge)

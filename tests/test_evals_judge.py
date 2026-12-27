@@ -7,6 +7,7 @@
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from pipecat.classifiers.base_classifier import (
     BaseClassifier,
@@ -19,9 +20,7 @@ from pipecat.evals.judge import (
     EXPLAIN_SYSTEM_INSTRUCTION,
     EvalJudge,
     JudgeVerdict,
-    _Explainer,
 )
-from pipecat.utils.deprecation import _warned_sites
 
 REPLY_OPTIONS = ("yes", "no", "continue")
 TURN_OPTIONS = ("meets", "fails", "not_applicable")
@@ -62,7 +61,7 @@ class _FakeLLMService:
     ) -> str:
         self.calls.append(
             {
-                "ask": context._messages[-1]["content"],
+                "ask": context.get_messages()[-1]["content"],
                 "system_instruction": system_instruction,
                 "max_tokens": max_tokens,
                 "response_schema": response_schema,
@@ -100,58 +99,95 @@ def _judge(answers, explainer=None, **kwargs) -> tuple[EvalJudge, _FakeClassifie
     return EvalJudge(classifier, explainer=explainer, **kwargs), classifier
 
 
-def _asked(*turns: int) -> dict[int, JudgeVerdict]:
-    """The turn verdicts a run asks the explainer about, by turn number."""
-    return {turn: JudgeVerdict(verdict="no", reason="", raw_response="") for turn in turns}
+# The reasons a verdict carries when the explainer gives none: its probabilities.
+GOAL_PROBABILITIES = "P(yes)=0.90"
+TURN_PROBABILITIES = "P(meets)=0.90, P(fails)=0.10, P(not_applicable)=0.00"
 
 
-class TestParseRunReasons(unittest.TestCase):
-    def test_the_goals_reason_and_each_asked_turns(self):
-        out = _Explainer._parse_run_reasons(
-            '{"goal": "Berlin was named.", '
-            '"turns": {"Politeness": {"2": "curt"}, "brevity": {"1": "short"}}}',
-            {"politeness": _asked(2), "brevity": _asked(1)},
+class TestRunReasons(unittest.IsolatedAsyncioTestCase):
+    """How the explainer's answer for a run becomes the reasons of its verdicts."""
+
+    async def _reasons(self, criteria: tuple[str, ...], *answers: str):
+        """A two-turn run's goal reason and turn reasons, every verdict explained by ``answers``."""
+        llm = _FakeLLMService(list(answers))
+        judge, _ = _judge(
+            lambda state, questions: (
+                {"answer": YesNoResult(probability=0.9)}
+                if "latest_bot_reply" not in state
+                else {name: _turn(0.9) for name in questions}
+            ),
+            explainer=llm,
+            explain_below=2,
         )
-        self.assertEqual(out.goal, "Berlin was named.")
-        self.assertEqual(out.turns, {"politeness": {2: "curt"}, "brevity": {1: "short"}})
+        judge.add_user_message("Book a table.")
+        judge.add_assistant_message("Sure.")
+        judge.add_user_message("Thanks.")
+        judge.add_assistant_message("Bye.")
+        verdicts = await judge.evaluate_run({name: "is fine" for name in criteria}, "booked")
+        turns = {name: [v.reason for v in by_turn] for name, by_turn in verdicts.turns.items()}
+        return verdicts.goal.reason, turns
 
-    def test_a_turn_is_the_number_in_its_key(self):
-        out = _Explainer._parse_run_reasons(
-            '{"turns": {"politeness": {"bot turn 1": "warm", "Turn 2": "curt"}}}',
-            {"politeness": _asked(1, 2)},
+    async def test_the_goals_reason_and_each_asked_turns(self):
+        reasons = await self._reasons(
+            ("politeness", "brevity"),
+            '{"goal": "Berlin was named.", "turns": {"Politeness": {"1": "warm", "2": "curt"}, '
+            '"brevity": {"1": "short", "2": "long"}}}',
         )
-        self.assertEqual(out.turns, {"politeness": {1: "warm", 2: "curt"}})
-
-    def test_a_reason_not_given_is_empty(self):
-        out = _Explainer._parse_run_reasons(
-            '```json\n{"turns": {"politeness": {"1": "warm"}}}\n```',
-            {"politeness": _asked(1, 2)},
-        )
-        self.assertEqual(out.goal, "")
-        self.assertEqual(out.turns, {"politeness": {1: "warm", 2: ""}})
-
-    def test_no_json_gives_no_reasons(self):
-        out = _Explainer._parse_run_reasons("no json here", {"politeness": _asked(1)})
-        self.assertEqual((out.goal, out.turns), ("", {"politeness": {1: ""}}))
-
-
-class TestParseReason(unittest.TestCase):
-    def test_the_json_reason(self):
         self.assertEqual(
-            _Explainer._parse_reason('{"reason": "It mentions weather."}'), "It mentions weather."
+            reasons,
+            ("Berlin was named.", {"politeness": ["warm", "curt"], "brevity": ["short", "long"]}),
         )
 
-    def test_fenced_or_surrounded_json(self):
+    async def test_a_turn_is_the_number_in_its_key(self):
+        reasons = await self._reasons(
+            ("politeness",),
+            '{"goal": "booked", "turns": {"politeness": {"bot turn 1": "warm", "Turn 2": "curt"}}}',
+        )
+        self.assertEqual(reasons, ("booked", {"politeness": ["warm", "curt"]}))
+
+    async def test_a_reason_not_given_leaves_the_probabilities(self):
+        reasons = await self._reasons(
+            ("politeness",),
+            '```json\n{"turns": {"politeness": {"1": "warm"}}}\n```',
+            "no json here",
+        )
+        self.assertEqual(
+            reasons, (GOAL_PROBABILITIES, {"politeness": ["warm", TURN_PROBABILITIES]})
+        )
+
+    async def test_no_json_gives_no_reasons(self):
+        reasons = await self._reasons(("politeness",), "no json here", "no json here")
+        self.assertEqual(
+            reasons,
+            (GOAL_PROBABILITIES, {"politeness": [TURN_PROBABILITIES, TURN_PROBABILITIES]}),
+        )
+
+
+class TestReplyReason(unittest.IsolatedAsyncioTestCase):
+    """How the explainer's answer for a reply becomes the verdict's reason."""
+
+    async def _reason(self, answer: str) -> str:
+        llm = _FakeLLMService([answer])
+        judge, _ = _judge([{"verdict": _choice("no")}], explainer=llm)
+        judge.add_assistant_message("Hello.")
+        return (await judge.evaluate("mentions weather")).reason
+
+    async def test_the_json_reason(self):
+        self.assertEqual(
+            await self._reason('{"reason": "It mentions weather."}'), "It mentions weather."
+        )
+
+    async def test_fenced_or_surrounded_json(self):
         for response in (
             '```json\n{"reason": "ok"}\n```',
             'Sure: {"reason": "ok"}\n\nLet me know if you need more!',
         ):
             with self.subTest(response=response):
-                self.assertEqual(_Explainer._parse_reason(response), "ok")
+                self.assertEqual(await self._reason(response), "ok")
 
-    def test_a_plain_answer_is_the_reason(self):
+    async def test_a_plain_answer_is_the_reason(self):
         self.assertEqual(
-            _Explainer._parse_reason("  It never mentions rain.\n"), "It never mentions rain."
+            await self._reason("  It never mentions rain.\n"), "It never mentions rain."
         )
 
 
@@ -585,22 +621,27 @@ class TestJudgeEvaluateRun(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_a_transcript_passed_in_is_deprecated_and_judged_in_place_of_the_kept_one(self):
+        given = [{"role": "assistant", "content": "given"}]
+        # A deprecation warns once per calling line, so each form is called from its own.
+        judge, classifier = self._kept_and_given()
+        with self.assertWarns(DeprecationWarning):
+            verdicts = await judge.evaluate_run(given, {"polite": "is polite"}, "done")
+        self._assert_given_was_judged(verdicts, classifier)
+        judge, classifier = self._kept_and_given()
+        with self.assertWarns(DeprecationWarning):
+            verdicts = await judge.evaluate_run({"polite": "is polite"}, "done", transcript=given)
+        self._assert_given_was_judged(verdicts, classifier)
+
+    def _kept_and_given(self) -> tuple[EvalJudge, _FakeClassifier]:
         judge, classifier = _judge(self._answer(0.9, {"given": 0.9}))
         judge.add_assistant_message("kept")
-        given = [{"role": "assistant", "content": "given"}]
-        for call in (
-            lambda: judge.evaluate_run(given, {"polite": "is polite"}, "done"),
-            lambda: judge.evaluate_run({"polite": "is polite"}, "done", transcript=given),
-        ):
-            # Both calls warn from the line awaiting them, so start each from an
-            # empty record of warned sites.
-            _warned_sites.clear()
-            with self.assertWarns(DeprecationWarning):
-                verdicts = await call()
-            self.assertTrue(verdicts.goal.passed)
-            replies = [a["state"].get("latest_bot_reply") for a in classifier.asked]
-            self.assertIn("given", replies)
-            self.assertNotIn("kept", replies)
+        return judge, classifier
+
+    def _assert_given_was_judged(self, verdicts, classifier: _FakeClassifier):
+        self.assertTrue(verdicts.goal.passed)
+        replies = [a["state"].get("latest_bot_reply") for a in classifier.asked]
+        self.assertIn("given", replies)
+        self.assertNotIn("kept", replies)
 
 
 class TestJudgeOverAnLLM(unittest.IsolatedAsyncioTestCase):
@@ -765,26 +806,75 @@ class TestJudgeExplainerPrompts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._explain_run(), 300)
 
 
+def _classifying_llm(choice: str) -> _FakeLLMService:
+    """An LLM that classifies a reply once, as ``choice``, and then has nothing to say."""
+    return _FakeLLMService(
+        [json.dumps({"verdict": {"choice": choice, "probabilities": {choice: 0.6}}})]
+    )
+
+
 class TestJudgeConfig(unittest.IsolatedAsyncioTestCase):
-    def test_the_default_judge_classifies_and_explains_with_one_llm(self):
-        judge = EvalJudge.from_config(None)
-        self.assertIsInstance(judge.classifier, LLMClassifier)
-        self.assertIs(judge._explainer.service, judge.classifier.llm)
+    """The judge a config builds, over LLMs the services module would build."""
 
-    def test_an_explainer_block_names_the_llm_that_gives_the_reasons(self):
-        judge = EvalJudge.from_config(
-            {"service": "ollama", "model": "a", "explainer": {"service": "ollama", "model": "b"}}
+    async def _evaluate(self, config: dict | None, judging: _FakeLLMService, explaining=None):
+        """Build a judge from ``config`` over the given LLMs, and have it judge one reply."""
+        with (
+            patch(
+                "pipecat.evals.judge.classifier_from_config",
+                return_value=LLMClassifier(llm=judging),  # type: ignore[arg-type]
+            ),
+            patch(
+                "pipecat.evals.judge.llm_service_from_config", return_value=explaining
+            ) as build_llm,
+        ):
+            judge = EvalJudge.from_config(config)
+        judge.add_assistant_message("Hello.")
+        return await judge.evaluate("mentions weather"), build_llm
+
+    def test_the_default_judge_classifies_with_an_llm(self):
+        self.assertIsInstance(EvalJudge.from_config(None).classifier, LLMClassifier)
+
+    async def test_the_default_judge_classifies_and_explains_with_one_llm(self):
+        llm = _FakeLLMService(
+            [
+                json.dumps({"verdict": {"choice": "no", "probabilities": {"no": 0.6}}}),
+                '{"reason": "never mentions rain"}',
+            ]
         )
-        self.assertEqual(judge.classifier.llm.settings.model, "a")
-        self.assertEqual(judge._explainer.service.settings.model, "b")
+        verdict, _ = await self._evaluate(None, llm)
+        self.assertEqual(verdict.reason, "never mentions rain")
+        self.assertEqual(len(llm.calls), 2)
 
-    def test_explainer_false_builds_no_explainer(self):
-        judge = EvalJudge.from_config({"service": "ollama", "explainer": False})
-        self.assertIsNone(judge._explainer)
+    async def test_an_explainer_block_names_the_llm_that_gives_the_reasons(self):
+        judging = _classifying_llm("no")
+        explaining = _FakeLLMService(['{"reason": "never mentions rain"}'])
+        config = {
+            "service": "ollama",
+            "model": "a",
+            "explainer": {"service": "ollama", "model": "b"},
+        }
+        verdict, build_llm = await self._evaluate(config, judging, explaining)
+        build_llm.assert_called_once_with(
+            {"service": "ollama", "model": "b"}, where="judge.eval.explainer"
+        )
+        self.assertEqual(verdict.reason, "never mentions rain")
+        self.assertEqual((len(judging.calls), len(explaining.calls)), (1, 1))
 
-    def test_allow_continue_false_is_read_from_the_config(self):
-        judge = EvalJudge.from_config({"service": "ollama", "allow_continue": False})
-        self.assertNotIn("continue", judge._reply_outcomes)
+    async def test_explainer_false_builds_no_explainer(self):
+        judging = _classifying_llm("no")
+        verdict, build_llm = await self._evaluate(
+            {"service": "ollama", "explainer": False}, judging
+        )
+        build_llm.assert_not_called()
+        self.assertEqual(verdict.reason, "P(yes)=0.00, P(no)=0.60, P(continue)=0.00")
+        self.assertEqual(len(judging.calls), 1)
+
+    async def test_allow_continue_false_is_read_from_the_config(self):
+        judging = _classifying_llm("yes")
+        await self._evaluate({"service": "ollama", "allow_continue": False}, judging)
+        ask = judging.calls[0]["ask"]
+        self.assertIn("- yes:", ask)
+        self.assertNotIn("- continue:", ask)
 
 
 class TestJudgeVerdictDataclass(unittest.TestCase):

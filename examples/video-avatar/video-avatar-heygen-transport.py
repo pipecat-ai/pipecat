@@ -67,7 +67,6 @@ async def main():
         )
 
         context = LLMContext()
-        # Silero VAD and smart turn detection are on by default.
         user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
         pipeline = Pipeline(
@@ -90,6 +89,12 @@ async def main():
         runner = WorkerRunner()
 
         await runner.add_workers(worker)
+
+        @transport.event_handler("on_connected")
+        async def on_connected(transport):
+            # The link carries the session's access token. Printed here for
+            # local development only.
+            print(f"Join the avatar session: {transport.join_url}")
 
         @transport.event_handler("on_client_connected")
         async def on_client_connected(transport, client):

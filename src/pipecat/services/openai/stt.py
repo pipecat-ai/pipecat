@@ -179,8 +179,6 @@ class OpenAISTTService(BaseWhisperSTTService):
         self._prob_metrics_warned_model: str | None = None
 
     async def _transcribe(self, audio: bytes) -> Transcription:
-        assert self._settings.language is not None
-
         model = assert_given(self._settings.model)
         assert model is not None
 
@@ -188,8 +186,11 @@ class OpenAISTTService(BaseWhisperSTTService):
         kwargs = {
             "file": ("audio.wav", audio, "audio/wav"),
             "model": model,
-            "language": self._settings.language,
         }
+
+        # With no language, the API detects it from the audio.
+        if self._settings.language:
+            kwargs["language"] = self._settings.language
 
         if _is_diarization_model(model):
             # Speakers come back only in "diarized_json", and diarization models

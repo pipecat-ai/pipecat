@@ -41,11 +41,10 @@ async def test_audio_is_resampled_to_a_pipeline_rate_other_than_24khz():
     not labeled 16 kHz and played slow."""
     # 0.1s of 24 kHz audio.
     audio_24k = b"\x00\x00" * 2400
-    service = OpenAITTSService(api_key="test-key")
-    service._client = unittest.mock.MagicMock()
-    service._client.audio.speech.with_streaming_response.create.return_value = _SpeechResponse(
-        audio_24k
-    )
+    client = unittest.mock.MagicMock()
+    client.audio.speech.with_streaming_response.create.return_value = _SpeechResponse(audio_24k)
+    with unittest.mock.patch("pipecat.services.openai.tts.AsyncOpenAI", return_value=client):
+        service = OpenAITTSService(api_key="test-key")
 
     down, _ = await run_test(
         service,

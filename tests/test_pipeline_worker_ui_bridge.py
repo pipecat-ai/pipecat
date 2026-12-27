@@ -17,7 +17,7 @@ when RTVI is enabled.
 import asyncio
 import unittest
 
-from pipecat.bus import BusTTSSpeakMessage
+from pipecat.bus import AsyncQueueBus, BusTTSSpeakMessage
 from pipecat.bus.ui.messages import (
     UI_CANCEL_JOB_GROUP_EVENT_NAME,
     UI_SNAPSHOT_EVENT_NAME,
@@ -28,22 +28,15 @@ from pipecat.bus.ui.messages import (
     BusUIJobGroupStartedMessage,
     BusUIJobUpdateMessage,
 )
-from pipecat.frames.frames import TTSSpeakFrame
+from pipecat.frames.frames import EndFrame, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.frameworks.rtvi.frames import RTVIUICommandFrame, RTVIUIJobGroupFrame
-from pipecat.processors.frameworks.rtvi.models import (
-    A11yNode,
-    A11ySnapshot,
-    UICancelJobGroupData,
-    UICancelJobGroupMessage,
-    UIEventData,
-    UIEventMessage,
-    UISnapshotData,
-    UISnapshotMessage,
-)
+from pipecat.processors.frameworks.rtvi.models import A11yNode, A11ySnapshot, Message
+from pipecat.processors.frameworks.rtvi.processor import RTVIProcessor
+from pipecat.workers.runner import WorkerRunner
 
 
 def _make_root(*, enable_rtvi=True):
@@ -68,24 +61,50 @@ def _make_root(*, enable_rtvi=True):
     return worker, sent, frames
 
 
-async def _fire_ui_message(worker, message):
-    """Fire the RTVI processor's ``on_ui_message`` event and drain it."""
-    await worker.rtvi._call_event_handler("on_ui_message", message)
-    tasks = [t for (_name, t) in list(worker.rtvi._event_tasks)]
-    if tasks:
-        await asyncio.gather(*tasks)
+class CaptureBus(AsyncQueueBus):
+    """A bus that records every message sent on it."""
+
+    def __init__(self):
+        super().__init__()
+        self.sent = []
+
+    async def send(self, message):
+        self.sent.append(message)
+        await super().send(message)
+
+
+async def _republished(*messages: Message) -> list[BusUIEventMessage]:
+    """Send client messages to a running worker; return the UI events it republishes."""
+    bus = CaptureBus()
+    worker = PipelineWorker(Pipeline([IdentityFilter()]), name="root", cancel_on_idle_timeout=False)
+    runner = WorkerRunner(bus=bus, handle_sigint=False)
+    await runner.add_workers(worker)
+
+    def events():
+        return [m for m in bus.sent if isinstance(m, BusUIEventMessage)]
+
+    @worker.event_handler("on_pipeline_started")
+    async def on_pipeline_started(worker, frame):
+        # The last event shows that everything sent before it has been handled.
+        done = Message(type="ui-event", id="done", data={"event": "done"})
+        for message in (*messages, done):
+            await worker.rtvi.handle_message(message)
+        while not any(e.event_name == "done" for e in events()):
+            await asyncio.sleep(0.01)
+        await worker.queue_frame(EndFrame())
+
+    await asyncio.wait_for(runner.run(), timeout=5.0)
+    return [e for e in events() if e.event_name != "done"]
 
 
 class TestUIBridgeInbound(unittest.IsolatedAsyncioTestCase):
     async def test_republishes_ui_event_as_broadcast_bus_message(self):
-        worker, sent, _frames = _make_root()
-
-        await _fire_ui_message(
-            worker,
-            UIEventMessage(id="m1", data=UIEventData(event="nav_click", payload={"view": "home"})),
+        events = await _republished(
+            Message(
+                type="ui-event", id="m1", data={"event": "nav_click", "payload": {"view": "home"}}
+            )
         )
 
-        events = [m for m in sent if isinstance(m, BusUIEventMessage)]
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0].source, "root")
         self.assertIsNone(events[0].target)
@@ -93,44 +112,35 @@ class TestUIBridgeInbound(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0].payload, {"view": "home"})
 
     async def test_snapshot_message_routes_to_internal_event_name(self):
-        worker, sent, _frames = _make_root()
         tree = A11ySnapshot(root=A11yNode(ref="root", role="document"), captured_at=1)
 
-        await _fire_ui_message(worker, UISnapshotMessage(id="m2", data=UISnapshotData(tree=tree)))
+        events = await _republished(
+            Message(type="ui-snapshot", id="m2", data={"tree": tree.model_dump(exclude_none=True)})
+        )
 
-        events = [m for m in sent if isinstance(m, BusUIEventMessage)]
         self.assertEqual(events[0].event_name, UI_SNAPSHOT_EVENT_NAME)
         self.assertEqual(events[0].payload, tree.model_dump(exclude_none=True))
 
     async def test_cancel_task_message_routes_to_internal_event_name(self):
-        worker, sent, _frames = _make_root()
-
-        await _fire_ui_message(
-            worker,
-            UICancelJobGroupMessage(
-                id="m3", data=UICancelJobGroupData(job_id="t-1", reason="user")
-            ),
+        events = await _republished(
+            Message(type="ui-cancel-job-group", id="m3", data={"job_id": "t-1", "reason": "user"})
         )
 
-        events = [m for m in sent if isinstance(m, BusUIEventMessage)]
         self.assertEqual(events[0].event_name, UI_CANCEL_JOB_GROUP_EVENT_NAME)
         self.assertEqual(events[0].payload, {"job_id": "t-1", "reason": "user"})
 
     async def test_missing_payload_becomes_none(self):
-        worker, sent, _frames = _make_root()
+        events = await _republished(Message(type="ui-event", id="m1", data={"event": "hello"}))
 
-        await _fire_ui_message(worker, UIEventMessage(id="m1", data=UIEventData(event="hello")))
-
-        events = [m for m in sent if isinstance(m, BusUIEventMessage)]
         self.assertEqual(events[0].event_name, "hello")
         self.assertIsNone(events[0].payload)
 
-    async def test_unknown_message_type_is_ignored(self):
-        worker, sent, _frames = _make_root()
+    async def test_other_client_messages_are_not_republished(self):
+        events = await _republished(
+            Message(type="client-message", id="m1", data={"t": "hello", "d": {}})
+        )
 
-        await _fire_ui_message(worker, object())
-
-        self.assertEqual([m for m in sent if isinstance(m, BusUIEventMessage)], [])
+        self.assertEqual(events, [])
 
 
 class TestUIBridgeOutbound(unittest.IsolatedAsyncioTestCase):
@@ -240,7 +250,6 @@ class TestUIBridgeOutbound(unittest.IsolatedAsyncioTestCase):
 
     async def test_worker_without_rtvi_does_not_translate(self):
         worker, _sent, frames = _make_root(enable_rtvi=False)
-        self.assertIsNone(worker._rtvi)
 
         await worker.on_bus_message(
             BusUICommandMessage(source="ui", target=None, command_name="toast", payload={})
@@ -264,7 +273,6 @@ class TestUISpeakBridge(unittest.IsolatedAsyncioTestCase):
     async def test_speak_message_works_without_rtvi(self):
         # TTS does not require RTVI; the speak branch must run regardless.
         worker, _sent, frames = _make_root(enable_rtvi=False)
-        self.assertIsNone(worker._rtvi)
 
         await worker.on_bus_message(
             BusTTSSpeakMessage(source="ui", target="root", text="hello there")
@@ -297,11 +305,13 @@ class TestRTVIDefault(unittest.TestCase):
         )
 
     def test_an_unbridged_worker_has_rtvi(self):
-        self.assertIsNotNone(self._worker()._rtvi)
+        self.assertIsInstance(self._worker().rtvi, RTVIProcessor)
 
     def test_a_bridged_worker_has_no_rtvi(self):
-        self.assertIsNone(self._worker(bridged=())._rtvi)
+        with self.assertRaisesRegex(Exception, "RTVI is not enabled"):
+            _ = self._worker(bridged=()).rtvi
 
     def test_an_explicit_choice_wins(self):
-        self.assertIsNotNone(self._worker(bridged=(), enable_rtvi=True)._rtvi)
-        self.assertIsNone(self._worker(enable_rtvi=False)._rtvi)
+        self.assertIsInstance(self._worker(bridged=(), enable_rtvi=True).rtvi, RTVIProcessor)
+        with self.assertRaisesRegex(Exception, "RTVI is not enabled"):
+            _ = self._worker(enable_rtvi=False).rtvi

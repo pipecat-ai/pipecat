@@ -468,8 +468,8 @@ class OpenAIRealtimeTTSService(WebsocketTTSService):
         """Connect to the Realtime API and start receiving."""
         await super()._connect()
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Disconnect and clean up background tasks."""
@@ -741,8 +741,6 @@ class OpenAIRealtimeTTSService(WebsocketTTSService):
             None, as audio is delivered by the receive task.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
             await self._send_response_create(text, context_id)
             await self.start_tts_usage_metrics(text)
             yield None

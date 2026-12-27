@@ -14,10 +14,11 @@ from google.genai import types
 
 import pipecat.services.google.utils
 from pipecat.services.google.utils import (
-    _vertex_credentials,
     gemini_api_http_options,
     update_google_client_http_options,
 )
+from pipecat.services.google.vertex.llm import GoogleVertexLLMService
+from tests.google_llm_helpers import service_account_credentials
 
 MOCKED_VERSION = "0.0.0-test"
 
@@ -101,12 +102,14 @@ class TestVertexCredentials(unittest.TestCase):
     def test_service_account_json(self):
         """Test credentials loaded from service account JSON, scoped and refreshed."""
         info = {"type": "service_account", "project_id": "p"}
-        with patch(
-            "google.oauth2.service_account.Credentials.from_service_account_info"
-        ) as from_info:
-            creds = _vertex_credentials(json.dumps(info), None)
+        with (
+            service_account_credentials() as from_info,
+            patch("pipecat.services.google.vertex.llm.Client") as client,
+        ):
+            GoogleVertexLLMService(project_id="p", credentials=json.dumps(info))
 
-        self.assertIs(creds, from_info.return_value)
+        creds = from_info.return_value
+        self.assertIs(client.call_args.kwargs["credentials"], creds)
         self.assertEqual(from_info.call_args.args[0], info)
         self.assertEqual(
             from_info.call_args.kwargs["scopes"],
@@ -118,7 +121,7 @@ class TestVertexCredentials(unittest.TestCase):
         """Test a clear error when no credentials are given and none are found."""
         with patch("google.auth.default", side_effect=DefaultCredentialsError("none")):
             with self.assertRaisesRegex(ValueError, "No valid credentials provided"):
-                _vertex_credentials(None, None)
+                GoogleVertexLLMService(project_id="p")
 
 
 if __name__ == "__main__":

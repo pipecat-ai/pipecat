@@ -4,23 +4,55 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from websockets.protocol import State
 
 from pipecat.services.together.tts import TogetherTTSService
+from pipecat.tests.utils import run_test
 from pipecat.transcriptions.language import Language
 
 
-def _service(**settings) -> TogetherTTSService:
-    return TogetherTTSService(
+class _FakeWebsocket:
+    def __init__(self):
+        self.state = State.OPEN
+
+    async def send(self, data):
+        pass
+
+    async def close(self):
+        self.state = State.CLOSED
+
+    async def __aiter__(self):
+        await asyncio.Event().wait()
+        yield
+
+
+async def _connected_url(monkeypatch, **settings) -> str:
+    """Run the service and return the URL it connected to."""
+    urls = []
+
+    async def fake_websocket_connect(url, **kwargs):
+        urls.append(url)
+        return _FakeWebsocket()
+
+    monkeypatch.setattr(
+        "pipecat.services.websocket_service.websocket_connect", fake_websocket_connect
+    )
+    service = TogetherTTSService(
         api_key="test-key",
         settings=TogetherTTSService.Settings(**settings) if settings else None,
     )
+    await run_test(service, frames_to_send=[])
+    assert len(urls) == 1
+    return urls[0]
 
 
-def test_websocket_url_sends_default_language():
-    query = parse_qs(urlsplit(_service()._build_websocket_url()).query)
+@pytest.mark.asyncio
+async def test_websocket_url_sends_default_language(monkeypatch):
+    query = parse_qs(urlsplit(await _connected_url(monkeypatch)).query)
 
     assert query["model"] == ["hexgrad/Kokoro-82M"]
     assert query["voice"] == ["af_heart"]
@@ -28,13 +60,15 @@ def test_websocket_url_sends_default_language():
     assert "max_partial_length" not in query
 
 
-def test_websocket_url_escapes_blended_voice():
-    url = _service(voice="af_bella(2)+af_heart(1)")._build_websocket_url()
+@pytest.mark.asyncio
+async def test_websocket_url_escapes_blended_voice(monkeypatch):
+    url = await _connected_url(monkeypatch, voice="af_bella(2)+af_heart(1)")
 
     assert "voice=af_bella%282%29%2Baf_heart%281%29" in url
     assert "model=hexgrad/Kokoro-82M" in url
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "language,expected",
     [
@@ -44,13 +78,14 @@ def test_websocket_url_escapes_blended_voice():
         ("pt-BR", "pt"),
     ],
 )
-def test_language_resolves_to_together_code(language, expected):
-    query = parse_qs(urlsplit(_service(language=language)._build_websocket_url()).query)
+async def test_language_resolves_to_together_code(monkeypatch, language, expected):
+    query = parse_qs(urlsplit(await _connected_url(monkeypatch, language=language)).query)
 
     assert query["language"] == [expected]
 
 
-def test_language_none_is_omitted():
-    query = parse_qs(urlsplit(_service(language=None)._build_websocket_url()).query)
+@pytest.mark.asyncio
+async def test_language_none_is_omitted(monkeypatch):
+    query = parse_qs(urlsplit(await _connected_url(monkeypatch, language=None)).query)
 
     assert "language" not in query

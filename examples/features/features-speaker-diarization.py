@@ -81,6 +81,13 @@ def create_stt(name: str) -> STTService:
                 show_speaker_label=True, speaker_format=SPEAKER_FORMAT
             ),
         )
+    if name == "inworld":
+        from pipecat.services.inworld.stt import InworldSTTService
+
+        return InworldSTTService(
+            api_key=os.environ["INWORLD_API_KEY"],
+            settings=InworldSTTService.Settings(diarize=True, speaker_format=SPEAKER_FORMAT),
+        )
     if name == "meta":
         from pipecat.services.meta.stt import MetaSTTService
 
@@ -237,7 +244,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

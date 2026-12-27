@@ -79,7 +79,6 @@ Your output will be spoken aloud, so avoid emojis, URLs, bullet points, or other
     search = KeenableWebSearch(api_key=os.getenv("KEENABLE_API_KEY"))
 
     context = LLMContext(tools=await search.tools())
-    # Silero VAD and smart turn detection are on by default.
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
@@ -122,7 +121,6 @@ Your output will be spoken aloud, so avoid emojis, URLs, bullet points, or other
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

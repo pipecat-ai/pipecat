@@ -1448,6 +1448,14 @@ class BaseWorker(BaseObject, BusSubscriber):
                 await handler(message)
         except asyncio.CancelledError:
             pass
+        except Exception as e:
+            if job_id in self._active_jobs:
+                await self.send_job_response(
+                    job_id,
+                    response={"error": str(e)},
+                    status=JobStatus.ERROR,
+                )
+            raise
         finally:
             self._job_handler_tasks.pop(job_id, None)
 
@@ -1620,7 +1628,7 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     def _push_job_group_event(self, job_id: str, event: JobGroupEvent) -> None:
         group = self._job_groups.get(job_id)
-        if group and group.event_queue:
+        if group:
             group.event_queue.put_nowait(event)
 
     async def _track_job_group_response(

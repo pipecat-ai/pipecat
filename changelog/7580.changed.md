@@ -1,0 +1,1 @@
+- `GoogleImageGenService` now defaults to `gemini-nano-banana-3`, Google's replacement for the deprecated `gemini-3.1-flash-image`.

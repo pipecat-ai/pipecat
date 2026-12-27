@@ -50,7 +50,11 @@ class FakePubSub:
 
     def __init__(self):
         self._subscriptions: dict[str, asyncio.Queue] = {}
-        self._closed = False
+        self.closed = False
+
+    @property
+    def channels(self) -> list[str]:
+        return list(self._subscriptions)
 
     async def subscribe(self, channel: str):
         self._subscriptions[channel] = asyncio.Queue()
@@ -59,7 +63,7 @@ class FakePubSub:
         self._subscriptions.pop(channel, None)
 
     async def close(self):
-        self._closed = True
+        self.closed = True
 
     async def listen(self):
         """Yield messages from the subscription queue."""
@@ -82,18 +86,18 @@ class FakeRedis:
     """In-memory fake Redis client for testing."""
 
     def __init__(self):
-        self._pubsubs: list[FakePubSub] = []
-        self._published: list[tuple[str, bytes]] = []
+        self.pubsubs: list[FakePubSub] = []
+        self.published: list[tuple[str, bytes]] = []
 
     def pubsub(self):
         ps = FakePubSub()
-        self._pubsubs.append(ps)
+        self.pubsubs.append(ps)
         return ps
 
     async def publish(self, channel: str, data: bytes):
-        self._published.append((channel, data))
+        self.published.append((channel, data))
         # Fan out to all pubsub instances
-        for ps in self._pubsubs:
+        for ps in self.pubsubs:
             ps.inject(channel, data)
 
 
@@ -116,8 +120,8 @@ class TestRedisBus(unittest.IsolatedAsyncioTestCase):
         msg = BusDataMessage(source="task_a", target="task_b")
         await self.bus.send(msg)
 
-        self.assertEqual(len(self.redis._published), 1)
-        channel, data = self.redis._published[0]
+        self.assertEqual(len(self.redis.published), 1)
+        channel, data = self.redis.published[0]
         self.assertEqual(channel, "test:bus")
         self.assertIsInstance(data, bytes)
 
@@ -140,7 +144,7 @@ class TestRedisBus(unittest.IsolatedAsyncioTestCase):
         await self.bus.stop()
 
         # Not published to Redis
-        self.assertEqual(len(self.redis._published), 0)
+        self.assertEqual(len(self.redis.published), 0)
         # But delivered locally
         self.assertEqual(len(received), 1)
         self.assertIsInstance(received[0], BusAddWorkerMessage)
@@ -235,17 +239,19 @@ class TestRedisBus(unittest.IsolatedAsyncioTestCase):
             channel="custom:channel",
         )
         await bus.send(BusDataMessage(source="a"))
-        self.assertEqual(self.redis._published[0][0], "custom:channel")
+        self.assertEqual(self.redis.published[0][0], "custom:channel")
 
     async def test_stop_cleans_up(self):
         """stop() cancels the reader worker and unsubscribes from Redis."""
         await self.bus.start()
-        self.assertIsNotNone(self.bus._pubsub)
-        self.assertIsNotNone(self.bus._reader_task)
+        (pubsub,) = self.redis.pubsubs
+        self.assertEqual(pubsub.channels, ["test:bus"])
+        self.assertTrue(self.bus.task_manager.current_tasks())
 
         await self.bus.stop()
-        self.assertIsNone(self.bus._pubsub)
-        self.assertIsNone(self.bus._reader_task)
+        self.assertEqual(pubsub.channels, [])
+        self.assertTrue(pubsub.closed)
+        self.assertFalse(self.bus.task_manager.current_tasks())
 
 
 if __name__ == "__main__":

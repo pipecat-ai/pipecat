@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""OpenAI Live (gpt-live-1) with an app deciding what the user hears from its backend.
+"""OpenAI Live (gpt-live-1.1) with an app deciding what the user hears from its backend.
 
 A ``BackendLLMWorker``'s model decides which of what it writes the user hears:
 it speaks up for a result, a question it cannot proceed without, and news the
@@ -236,7 +236,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    # Audio in and out are enabled on every transport by default.
     transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 

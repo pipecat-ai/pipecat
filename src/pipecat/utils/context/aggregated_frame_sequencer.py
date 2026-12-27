@@ -17,6 +17,7 @@ from pipecat.frames.frames import (
     AggregatedTextProgressFrame,
     Frame,
     TextType,
+    TranscriptionSpeaker,
     TTSTextFrame,
 )
 from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
@@ -573,16 +574,19 @@ class AggregatedFrameSequencer:
         emit_context_id = active.context_id if active else context_id
 
         frames: list[Frame] = []
-        if frame_text:
+        # Text that is only markup has nothing to show, but the LLM's text it
+        # covers still reaches the context.
+        if frame_text or (raw_text and raw_text.strip()):
             frames.append(
                 self._build_word_frame(
-                    frame_text,
+                    frame_text or "",
                     pts,
                     emit_context_id,
                     segment_id=active.frame.id if active else None,
                     raw_text=raw_text,
                     suppress_in_context=suppress,
                     includes_inter_frame_spaces=slot_ifs,
+                    speaker=active.frame.speaker if active else None,
                 )
             )
 
@@ -723,14 +727,17 @@ class AggregatedFrameSequencer:
                             f"{self._name} force-completing slot with remaining text "
                             f"{repr(remaining_text)}"
                         )
+                        # The service's <...> markup is never spoken, so it isn't
+                        # emitted as words either.
                         frames.append(
                             self._build_word_frame(
-                                remaining_text,
+                                strip_complete_markup(remaining_text).rstrip(),
                                 last_word_pts,
                                 slot.context_id,
                                 segment_id=slot.frame.id,
                                 raw_text=raw_remaining,
                                 includes_inter_frame_spaces=slot.includes_inter_frame_spaces,
+                                speaker=slot.frame.speaker,
                             )
                         )
                         # That frame carries the rest of the text, so the progress view
@@ -960,6 +967,7 @@ class AggregatedFrameSequencer:
             text_type=slot.frame.text_type,
             accumulated_text=slot.tracker.get_accumulated_user_facing_text(),
             remaining_text=slot.tracker.get_remaining_user_facing_text(strip=False),
+            speaker=slot.frame.speaker,
         )
         frame.pts = pts
         return frame
@@ -973,9 +981,10 @@ class AggregatedFrameSequencer:
         raw_text: str | None = None,
         suppress_in_context: bool = False,
         includes_inter_frame_spaces: bool = False,
+        speaker: TranscriptionSpeaker | None = None,
     ) -> Frame:
         """Build a TTSTextFrame with all standard word-timestamp attributes set."""
-        frame = TTSTextFrame(text, text_type=TextType.WORD, segment_id=segment_id)
+        frame = TTSTextFrame(text, text_type=TextType.WORD, segment_id=segment_id, speaker=speaker)
         frame.pts = pts
         frame.context_id = context_id
         if suppress_in_context:

@@ -133,13 +133,13 @@ class EvalSessionParams(BaseModel):
             warn_deprecated(
                 "`EvalSessionParams.stop_bot` is deprecated since 1.13.0 and will be removed "
                 "in 2.0.0. No replacement.",
-                stacklevel=2,
+                stacklevel=3,
             )
         if self.trigger_disconnect:
             warn_deprecated(
                 "`EvalSessionParams.trigger_disconnect` is deprecated since 1.13.0 and will be "
                 "removed in 2.0.0. No replacement.",
-                stacklevel=2,
+                stacklevel=3,
             )
         return self
 

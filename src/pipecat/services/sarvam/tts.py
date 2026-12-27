@@ -18,7 +18,8 @@ Indian languages:
     - Preprocessing is always enabled
     - Speakers: shubh (default), aditya, ritu, priya, neha, rahul, pooja, rohan,
       simran, kavya, amit, dev, ishita, shreya, ratan, varun, manan, sumit, roopa,
-      kabir, aayan, ashutosh, advait
+      kabir, aayan, ashutosh, advait, anand, tanya, tarun, sunny, mani, gokul,
+      vijay, shruti, suhani, mohit, kavitha, rehan, soham, rupali
 
 - **bulbul:v4-flash** (default): The TTS model Sarvam recommends
     - Supports: pace (0.5-2.0), pitch (-0.5-0.5), loudness (0.1-2.5),
@@ -138,6 +139,20 @@ class SarvamTTSSpeakerV3(StrEnum):
     SHUBH = "shubh"
     ASHUTOSH = "ashutosh"
     ADVAIT = "advait"
+    ANAND = "anand"
+    TANYA = "tanya"
+    TARUN = "tarun"
+    SUNNY = "sunny"
+    MANI = "mani"
+    GOKUL = "gokul"
+    VIJAY = "vijay"
+    SHRUTI = "shruti"
+    SUHANI = "suhani"
+    MOHIT = "mohit"
+    KAVITHA = "kavitha"
+    REHAN = "rehan"
+    SOHAM = "soham"
+    RUPALI = "rupali"
     AMELIA = "amelia"
     SOPHIA = "sophia"
 
@@ -355,7 +370,8 @@ class SarvamHttpTTSService(TTSService):
         - Preprocessing is always enabled
         - Speakers: shubh, aditya, ritu, priya, neha, rahul, pooja, rohan, simran,
           kavya, amit, dev, ishita, shreya, ratan, varun, manan, sumit, roopa,
-          kabir, aayan, ashutosh, advait
+          kabir, aayan, ashutosh, advait, anand, tanya, tarun, sunny, mani, gokul,
+          vijay, shruti, suhani, mohit, kavitha, rehan, soham, rupali
 
     - **bulbul:v4-flash** (default):
         - Supports: the same four controls as bulbul:v3, over the same ranges
@@ -732,7 +748,8 @@ class SarvamTTSService(InterruptibleTTSService):
         - Preprocessing is always enabled
         - Speakers: shubh, aditya, ritu, priya, neha, rahul, pooja, rohan, simran,
           kavya, amit, dev, ishita, shreya, ratan, varun, manan, sumit, roopa,
-          kabir, aayan, ashutosh, advait
+          kabir, aayan, ashutosh, advait, anand, tanya, tarun, sunny, mani, gokul,
+          vijay, shruti, suhani, mohit, kavitha, rehan, soham, rupali
 
     - **bulbul:v4-flash** (default):
         - Supports: the same four controls as bulbul:v3, over the same ranges
@@ -811,7 +828,9 @@ class SarvamTTSService(InterruptibleTTSService):
         bulbul:v3:
             - shubh (default), aditya, ritu, priya, neha, rahul, pooja, rohan,
               simran, kavya, amit, dev, ishita, shreya, ratan, varun, manan,
-              sumit, roopa, kabir, aayan, ashutosh, advait
+              sumit, roopa, kabir, aayan, ashutosh, advait, anand, tanya, tarun,
+              sunny, mani, gokul, vijay, shruti, suhani, mohit, kavitha, rehan,
+              soham, rupali
 
         bulbul:v2:
             - Female: anushka (default), manisha, vidya, arya
@@ -1126,8 +1145,8 @@ class SarvamTTSService(InterruptibleTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
         if self._websocket:
             self._create_keepalive_task(interval=20)
@@ -1291,9 +1310,6 @@ class SarvamTTSService(InterruptibleTTSService):
             Frame objects including TTSStartedFrame, TTSAudioRawFrame(s, context_id=context_id), or TTSStoppedFrame.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 await self._send_text(text)
                 await self.start_tts_usage_metrics(text)

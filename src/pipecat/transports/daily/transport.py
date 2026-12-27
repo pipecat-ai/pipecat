@@ -22,12 +22,14 @@ import aiohttp
 from loguru import logger
 from pydantic import BaseModel
 
+from pipecat import version as pipecat_version
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
 from pipecat.frames.frames import (
     BotConnectedFrame,
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     DataFrame,
     EndFrame,
     Frame,
@@ -926,6 +928,8 @@ class DailyTransportClient(EventHandler):
         microphone_enabled = self._params.audio_out_enabled and self._params.microphone_out_enabled
 
         client_settings: dict[str, Any] = {
+            # Attributes the session to Pipecat in Daily's call logs.
+            "aboutClient": {"library": "pipecat-ai", "library_version": pipecat_version()},
             "inputs": {
                 "camera": {
                     "isEnabled": camera_enabled,
@@ -2333,7 +2337,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         await self._client.leave()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message to participants.
@@ -2367,7 +2371,34 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         await self._client.register_audio_destination(destination)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames, transport messages and DTMF to the Daily call.
+
+        SIP transfer, SIP refer and remote participant update frames are carried
+        out once the audio before them has been sent.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            await self._write_dtmf(frame)
+            written = True
+        else:
+            await self._write_transport_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the Daily call.
 
         Args:
@@ -2378,7 +2409,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_audio_frame(frame)
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the Daily call.
 
         Args:
@@ -2389,7 +2420,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_video_frame(frame)
 
-    async def write_transport_frame(self, frame: Frame):
+    async def _write_transport_frame(self, frame: Frame):
         """Handle queued SIP frames after preceding audio has been sent.
 
         Args:
@@ -2416,7 +2447,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return True
 
-    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+    async def _write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Use Daily's native send_dtmf method for telephone events.
 
         Args:
@@ -3240,6 +3271,7 @@ class DailyTransport(BaseTransport):
         id = participant["id"]
         logger.info(f"Participant left {id}")
         if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame, client_id=id)
             await self._input.remove_participant_video(id)
         await self._call_event_handler("on_participant_left", participant, reason)
         # Also call on_client_disconnected for compatibility with other transports
