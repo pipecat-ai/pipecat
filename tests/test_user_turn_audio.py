@@ -351,3 +351,99 @@ async def test_mute_during_wav_encoding_discards_the_pending_message():
         )
     assert not context.messages
     assert not any(isinstance(frame, LLMContextFrame) for frame in frames)
+
+
+@pytest.mark.asyncio
+async def test_audio_turn_runs_before_the_incomplete_turn_watchdog():
+    context = LLMContext()
+    requests = []
+    timeouts = []
+    user = LLMUserAggregator(
+        context,
+        params=LLMUserAggregatorParams(
+            audio_turns=UserTurnAudioConfig(),
+            filter_incomplete_user_turns=True,
+        ),
+    )
+    user.add_event_handler("on_user_turn_stop_timeout", lambda *args: timeouts.append(True))
+
+    async def create(**kwargs):
+        requests.append(kwargs["messages"])
+        return _stream("● Hello.")
+
+    await run_test(
+        Pipeline([user, _model(create)]),
+        pipeline_params=PipelineParams(audio_in_sample_rate=RATE),
+        frames_to_send=[
+            *_turn(FIRST),
+            # The ordinary speech timeout is 0.6 s. The stop watchdog is 5 s.
+            WaitUntilFrame(condition=lambda: bool(requests), timeout=3.0),
+        ],
+    )
+    assert not timeouts
+    assert len(requests) == 1
+    assert _pcm(requests[0][-1]) == FIRST
+    assert [_pcm(message) for message in context.messages] == [FIRST]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_encoding", [False, True])
+async def test_late_transcript_cannot_become_the_next_audio_turn(during_encoding):
+    from pipecat.frames.frames import TranscriptionFrame
+    from pipecat.turns.user_start import VADUserTurnStartStrategy
+
+    context = LLMContext()
+    encoding = asyncio.Event()
+    received = asyncio.Event()
+    stops = []
+
+    class ObservedUser(LLMUserAggregator):
+        async def process_frame(self, frame, direction):
+            await super().process_frame(frame, direction)
+            if isinstance(frame, TranscriptionFrame):
+                received.set()
+
+    user = ObservedUser(
+        context,
+        params=LLMUserAggregatorParams(
+            audio_turns=UserTurnAudioConfig(),
+            user_turn_strategies=UserTurnStrategies(
+                start=[VADUserTurnStartStrategy()],
+                stop=[
+                    SpeechTimeoutUserTurnStopStrategy(
+                        user_speech_timeout=0, wait_for_transcript=False
+                    )
+                ],
+            ),
+        ),
+    )
+    user.add_event_handler("on_user_turn_stopped", lambda *args: stops.append(True))
+    create = LLMContext.create_audio_message
+
+    async def encode(**kwargs):
+        message = await create(**kwargs)
+        if during_encoding and not encoding.is_set():
+            encoding.set()
+            await received.wait()
+        return message
+
+    with patch.object(LLMContext, "create_audio_message", side_effect=encode):
+        frames, _ = await run_test(
+            user,
+            pipeline_params=PipelineParams(audio_in_sample_rate=RATE),
+            frames_to_send=[
+                *_turn(FIRST),
+                WaitUntilFrame(
+                    condition=encoding.is_set if during_encoding else lambda: len(stops) == 1
+                ),
+                TranscriptionFrame(text="late first turn", user_id="", timestamp="now"),
+                WaitUntilFrame(condition=lambda: received.is_set() and len(stops) == 1),
+                *_turn(SECOND),
+                WaitUntilFrame(condition=lambda: len(stops) == 2),
+            ],
+        )
+
+    assert sum(isinstance(frame, LLMContextFrame) for frame in frames) == 2
+    messages = [message for message in context.messages if message["role"] == "user"]
+    assert len(messages) == 2
+    assert _pcm(messages[1]) == SECOND

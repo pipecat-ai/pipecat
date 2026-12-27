@@ -150,6 +150,10 @@ from pipecat.utils.time import time_now_iso8601
 class UserTurnAudioConfig:
     """Send untranscribed speech to a cascade LLM that accepts audio messages.
 
+    Use a speech-based turn start (such as VAD). A transcript available
+    before inference takes precedence. After a WAV is selected, late STT
+    frames are ignored until the next speech boundary.
+
     The WAV stays in the shared conversation and can be sent with later
     requests. Use this only when the application can retain microphone audio.
     A turn must come from one source. Separate participants before mixing:
@@ -182,11 +186,13 @@ class _UserTurnAudio:
         """Retain the prefix and supersede an unfinished encoding."""
         self.generation += 1
         self.started = True
+        self.sealed = False
 
     def reset(self):
         """Forget both speech and pre-speech audio."""
         self.generation += 1
         self.started = False
+        self.sealed = False
         self.discarded = False
         self.pcm = bytearray()
         self.source: tuple[int, int, str | None, str | None] | None = None
@@ -1141,6 +1147,23 @@ class LLMUserAggregator(LLMContextAggregator):
         if await self._maybe_mute_frame(frame):
             return
 
+        if (
+            self._turn_audio
+            and self._turn_audio.sealed
+            and isinstance(
+                frame,
+                (
+                    TranscriptionFrame,
+                    InterimTranscriptionFrame,
+                    EagerTranscriptionFrame,
+                    TranscriptionFinalizedFrame,
+                ),
+            )
+        ):
+            # The WAV already owns this turn. Feeding late STT to either the
+            # text buffer or the start strategies can create a phantom turn.
+            return
+
         if self._turn_audio and isinstance(frame, (EndFrame, CancelFrame, LLMMessagesUpdateFrame)):
             self._turn_audio.reset()
 
@@ -1812,6 +1835,8 @@ class LLMUserAggregator(LLMContextAggregator):
     async def _on_user_turn_resumed(self, controller, params: UserTurnResumedParams):
         if not params.inference_triggered:
             return
+        if self._turn_audio and self._turn_audio.sealed:
+            self._turn_audio.start()
 
         # The user is still talking, so the answer started for the turn so far
         # is void. An interruption stops it wherever it got to. A turn that
@@ -1915,8 +1940,31 @@ class LLMUserAggregator(LLMContextAggregator):
                 )
             else:
                 self._full_user_turn_aggregation = segment
+        elif self._turn_audio and not self._full_user_turn_aggregation:
+            # Completion-based stop strategies wait for this inference to
+            # decide whether the turn can end.
+            await self._submit_turn_audio()
 
         await self._call_event_handler("on_user_turn_inference_triggered", strategy)
+
+    async def _submit_turn_audio(self) -> bool:
+        """Submit a WAV once, before a completion gate or at finalization."""
+        capture = self._turn_audio
+        if not capture or capture.sealed:
+            return True
+        audio = capture.finish()
+        if audio is None:
+            return True
+        # Seal before the encoder yields. Only a new speech boundary or a
+        # reset can admit another transcript or recording.
+        capture.sealed = True
+        generation = capture.generation
+        message = await LLMContext.create_audio_message(audio_frames=[audio])
+        if generation != capture.generation:
+            return False
+        self._context.add_message(message)
+        await self._run_llm()
+        return True
 
     async def _run_speculative_inference(self, speculation: UserTurnSpeculation):
         """Run an inference for a turn that hasn't ended yet.
@@ -2038,8 +2086,6 @@ class LLMUserAggregator(LLMContextAggregator):
                 (avoids duplicate events when session ends).
             run_llm: Whether the context write should run inference.
         """
-        audio = self._turn_audio.finish() if self._turn_audio else None
-        generation = self._turn_audio.generation if self._turn_audio else None
         # Like an empty turn, a voided answer isn't recovered when the session ends.
         if on_session_end:
             self._user_turn_answer_voided = False
@@ -2055,18 +2101,12 @@ class LLMUserAggregator(LLMContextAggregator):
         perception = self._turn_perception
         self._turn_perception = None
 
-        # Commit only at the final boundary. A transcript already written by
-        # an earlier inference owns the turn, as does a confirmed speculation.
-        sent_audio = False
-        if audio is not None and not content and run_llm and not on_session_end:
-            audio_message = await LLMContext.create_audio_message(audio_frames=[audio])
-            # WAV encoding yields to the event loop. A mute, shutdown, service
-            # change or new turn during encoding invalidates the detached audio.
-            if not self._turn_audio or generation != self._turn_audio.generation:
+        if self._turn_audio and not self._turn_audio.sealed:
+            if content or not run_llm or on_session_end:
+                self._turn_audio.reset()
+            elif not await self._submit_turn_audio():
                 return
-            self._context.add_message(audio_message)
-            await self._run_llm()
-            sent_audio = True
+        sent_audio = self._turn_audio is not None and self._turn_audio.sealed
 
         if not on_session_end or content:
             message = UserTurnStoppedMessage(
