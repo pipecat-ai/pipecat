@@ -136,7 +136,6 @@ _TIME_CUES = frozenset({"saat", "saati", "saatte"})
 _AFTER_TIME = frozenset({"saatinde", "saatlerinde"})
 # "'yı" follows a verse or a score as well as a time ("Yuhanna 3:16'yı oku").
 _ACCUSATIVE = frozenset({"ı", "i", "u", "ü", "yı", "yi", "yu", "yü"})
-_DATE_CUES = frozenset({"tarih", "tarihi", "tarihinde", "tarihine"})
 # The nouns an ordinal is written before ("3. taksit"), with the case endings they
 # carry there ("katında", "sırada").
 _ORDINAL_NOUNS = (
@@ -336,12 +335,12 @@ class Turkish(SpokenLanguage):
 
         A time ("14:30", "14.30") needs "saat" before it, a suffix other than the
         accusative ("14.30'da", not "3:16'yı") or "saatinde" after it, or to be in a
-        range written with colons, and a day-first date a "tarih" cue before or after it
-        or a suffix, an ordinal ("3.") one of the nouns ordinals are written before ("3.
-        taksit"; capitalized, only where the ordinal starts the sentence, since "3." may
-        also end one), and a range of plain numbers one of the nouns such ranges count
-        ("2-3 gün"). An amount whose currency is named again in other words ("₺500
-        liraya") is left as written, and so is the "1" of "1 bin", which is said "bin".
+        range written with colons, an ordinal ("3.") one of the nouns ordinals are
+        written before ("3. taksit"; capitalized, only where the ordinal starts the
+        sentence, since "3." may also end one), and a range of plain numbers one of the
+        nouns such ranges count ("2-3 gün"). An amount whose currency is named again in
+        other words ("₺500 liraya") is left as written, and so is the "1" of "1 bin",
+        which is said "bin".
         """
         before = _lower(context.before or "")
         if category is TransformCategory.TIMES:
@@ -352,9 +351,6 @@ class Turkish(SpokenLanguage):
             return has_suffix or is_range or before in _TIME_CUES or after in _AFTER_TIME
         if category is TransformCategory.CURRENCY:
             return not _lower(context.after or "").startswith(_CURRENCY_WORDS)
-        if category is TransformCategory.DATES and not context.written[:4].isdigit():
-            after = _lower(context.after or "")
-            return context.suffix is not None or before in _DATE_CUES or after in _DATE_CUES
         if category is TransformCategory.ORDINALS and context.written.endswith("."):
             starts_sentence = context.before is None
             return _is_noun(context.after, _ORDINAL_NOUNS) and (

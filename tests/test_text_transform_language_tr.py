@@ -157,7 +157,15 @@ CASES = {
     ],
     "normalize_dates": [
         (TR, "Son ödeme tarihi 05.03.2026", "Son ödeme tarihi beş Mart iki bin yirmi altı"),
-        (TR, "Son ödeme 05.03.2026", "Son ödeme 05.03.2026"),
+        (TR, "Son ödeme: 05.03.2026", "Son ödeme: beş Mart iki bin yirmi altı"),
+        (
+            TR,
+            "05.03.2026 ile 15.07.2026 tarihleri arasında",
+            "beş Mart iki bin yirmi altı ile on beş Temmuz iki bin yirmi altı tarihleri arasında",
+        ),
+        (TR, "Son ödeme 05/03/2026", "Son ödeme beş Mart iki bin yirmi altı"),
+        (TR, "Dosya no 12.05.2024/118", "Dosya no 12.05.2024/118"),
+        (TR, "10.10.12.2024", "10.10.12.2024"),
         (TR, "Teslim 15.07.2026 tarihinde", "Teslim on beş Temmuz iki bin yirmi altı tarihinde"),
         (TR, "15.07.2026 TARİHİNDE", "on beş Temmuz iki bin yirmi altı TARİHİNDE"),
         (TR, "05.03.2026'da", "beş Mart iki bin yirmi altıda"),

@@ -102,6 +102,7 @@ CASES = {
         (Language.EN_IN, "Due 05/10/2023", "Due October 5th, twenty twenty-three"),
         (Language.EN, "On 05/10/2023", "On May 10th, twenty twenty-three"),
         (Language.EN, "On 2023-05-10", "On May 10th, twenty twenty-three"),
+        (Language.EN, "File 05/10/2023/118", "File 05/10/2023/118"),
     ],
     "normalize_times": [
         (Language.EN, "The call is at 9:05", "The call is at nine oh five"),

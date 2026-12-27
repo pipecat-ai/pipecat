@@ -29,10 +29,11 @@ def _numeric_date(separators: str) -> re.Pattern[str]:
     """Numeric dates such as 05/10/2023, written with the language's separators.
 
     Month or day first by language; not matched by ISO because ISO has the 4-digit
-    year first.
+    year first. One that more digits join with a "." or "/" is left as written: it is
+    part of a longer number ("12.05.2024/118").
     """
     sep = f"[{re.escape(separators)}]"
-    return re.compile(rf"\b(\d{{1,2}}){sep}(\d{{1,2}}){sep}(\d{{4}})\b")
+    return re.compile(rf"(?<!\d[./])\b(\d{{1,2}}){sep}(\d{{1,2}}){sep}(\d{{4}})\b(?![./]\d)")
 
 
 def _replace(say: Callable[[datetime], str], year: str, month: str, day: str) -> str | None:
