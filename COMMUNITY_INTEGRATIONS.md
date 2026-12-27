@@ -68,8 +68,8 @@ Community integrations are documented alongside the core services on the [Suppor
    - **Configuration** — constructor parameters and runtime `Settings`
    - A minimal **usage** example showing the service in a pipeline
    - A **compatibility** note with the last tested Pipecat version
-4. **Register the page in navigation.** Add the page path to `docs.json` under the matching `navigation` group, and add a redirect entry following the existing pattern.
-5. Include a link to your demo video (approx 30-60 seconds) in your PR description showing:
+4. **Register the page in navigation.** Add the page path to `docs.json` under the matching `navigation` group. A new page doesn't need a redirect.
+5. Include a link to your demo video (approx 30-60 seconds) in your PR description. It must show your integration running against the real service: a screen recording, or a replay of a recorded live session if you say that's what it is. Simulated or mocked responses don't count, and a CI check fails without a link. The video should show:
    - Core functionality of your integration
    - Handling of an interruption (if applicable to service type)
 6. Submit your pull request
