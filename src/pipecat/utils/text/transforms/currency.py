@@ -303,7 +303,7 @@ def _repeat_symbol(match: re.Match, spoken: SpokenLanguage) -> str:
         high = ungroup(second, spoken.group).replace(spoken.decimal, ".")
         if float(high) <= low:
             return match.group(0)
-        first += second_scale
+        first = first.removesuffix("/-") + second_scale
     elif not second_scale:
         return match.group(0)
     word = spoken.range_word(word_after(match.string, match.end()))

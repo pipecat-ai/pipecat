@@ -1288,6 +1288,7 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "₹42.50/-": "forty-two rupees and fifty paise",
             "₹5 lakh/- and ₹2cr/-": "five lakh rupees and two crore rupees",
             "Rs 10-20/-": "ten rupees to twenty rupees",
+            "₹10/-–20 lakh": "ten lakh rupees to twenty lakh rupees",
             "Rs 10/- - Rs 20/-": "ten rupees to twenty rupees",
         }
         for text, spoken in cases.items():
