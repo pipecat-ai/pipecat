@@ -6,6 +6,7 @@
 
 """The LLM extension that teaches the model about its asynchronous tools and lets it cancel them."""
 
+import asyncio
 import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -161,8 +162,19 @@ class AsyncToolLLMExtension(BaseLLMExtension):
             match = candidates[0]
 
         logger.debug(f"{self}: cancelling [{match.function_name}:{match.tool_call_id}]")
-        await params.llm.cancel_function_call(match.tool_call_id, reason="User request")
+        if match.timeout_cancellation is not None:
+            # An interruption may cancel this tool, but not the deadline's cleanup.
+            match.cancel_tool_waiters += 1
+            try:
+                await asyncio.shield(match.timeout_cancellation)
+            finally:
+                match.cancel_tool_waiters -= 1
+        else:
+            await params.llm.cancel_function_call(match.tool_call_id, reason="User request")
         await params.result_callback(
             {"cancelled": match.tool_call_id, "function_name": match.function_name},
-            properties=FunctionCallResultProperties(run_llm=True),
+            # Cancel tools joining the same deadline share their group's follow-up.
+            properties=FunctionCallResultProperties(
+                run_llm=None if match.timeout_cancellation is not None else True
+            ),
         )

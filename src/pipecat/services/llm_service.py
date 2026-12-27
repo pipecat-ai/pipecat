@@ -260,6 +260,9 @@ class FunctionCallRunnerItem:
         result_delivered: Whether the handler has reported its final result.
             Such a call is over for the pipeline and is no longer cancelled,
             even while its handler is still running.
+        timeout_cancellation: Task settling the call after its deadline expires.
+        cancel_tool_waiters: Model-requested cancel tools waiting for that
+            settlement. Their results take care of the next inference.
     """
 
     registry_item: FunctionCallRegistryItem
@@ -272,6 +275,8 @@ class FunctionCallRunnerItem:
     settled: bool = False
     in_progress_sent: bool = False
     result_delivered: bool = False
+    timeout_cancellation: asyncio.Task | None = None
+    cancel_tool_waiters: int = 0
 
 
 # `default=BaseLLMAdapter` (PEP 696) so that unparameterized subclasses
@@ -2487,7 +2492,9 @@ class LLMService(AIService, Generic[TAdapter]):
             runner_item.settled = True
             # Cancelling goes through a detached task because it awaits the
             # function call task this handler runs inside of.
-            self.create_task(self._timeout_function_call(runner_item))
+            runner_item.timeout_cancellation = self.create_task(
+                self._timeout_function_call(runner_item)
+            )
 
         if item.timeout_secs or self._function_call_timeout_secs:
             timeout_task = self.create_task(timeout_handler())
@@ -2748,9 +2755,8 @@ class LLMService(AIService, Generic[TAdapter]):
         settled the call, so its result is rejected — the pipeline is told the
         call is over regardless, or it waits on a result that can never arrive.
 
-        A deadline is the one cancellation nothing else follows up on, so it
-        asks for inference: without it the LLM never learns the call is over and
-        the user is left waiting on an answer that never comes.
+        A deadline asks for inference unless a cancel tool is waiting to
+        report the same cancellation to the model.
 
         Args:
             runner_item: The function call that timed out.
@@ -2761,7 +2767,9 @@ class LLMService(AIService, Generic[TAdapter]):
                 await self._cancel_function_call_task(task)
                 break
 
-        item = await self._broadcast_function_call_cancelled(runner_item, run_llm=True)
+        item = await self._broadcast_function_call_cancelled(
+            runner_item, run_llm=not runner_item.cancel_tool_waiters
+        )
         await self._call_event_handler("on_function_calls_cancelled", [item])
 
     async def cancel_function_calls(

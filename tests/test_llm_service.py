@@ -1553,6 +1553,69 @@ class TestCancellationToolBehaviour(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         return results[0].result
 
+    async def test_cancel_tool_waits_for_a_timeout_already_stopping_the_call(self):
+        await self._cancel_during_timeout(interrupt_cancel_tool=False)
+
+    async def test_interrupted_cancel_tool_leaves_the_deadline_in_charge(self):
+        await self._cancel_during_timeout(interrupt_cancel_tool=True)
+
+    async def _cancel_during_timeout(self, *, interrupt_cancel_tool: bool):
+        service, frames = await self._service()
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+
+        async def write_report(params: FunctionCallParams):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        service.register_function(
+            "write_report",
+            write_report,
+            cancel_on_interruption=False,
+            cancellable_by_llm=True,
+            timeout_secs=0.05,
+        )
+        await self._start_calls(service, ("write_report", "call-1"))
+        await asyncio.wait_for(cleaning.wait(), timeout=5)
+        try:
+            await self._start_calls(service, (cancel_tool_name("write_report"), "stop"))
+            await _wait_until(
+                lambda: any(
+                    isinstance(f, FunctionCallInProgressFrame) and f.tool_call_id == "stop"
+                    for f in frames
+                )
+            )
+            self.assertFalse(any(isinstance(f, FunctionCallResultFrame) for f in frames))
+            if interrupt_cancel_tool:
+                await service.cancel_function_call("stop")
+        finally:
+            release.set()
+
+        if interrupt_cancel_tool:
+            await _wait_until(
+                lambda: any(isinstance(f, BackgroundWorkFinishedFrame) for f in frames)
+            )
+            cancelled = [f for f in frames if isinstance(f, FunctionCallCancelFrame)]
+            self.assertEqual(
+                [(f.tool_call_id, f.run_llm) for f in cancelled],
+                [("stop", False), ("call-1", True)],
+            )
+            self.assertFalse(any(isinstance(f, FunctionCallResultFrame) for f in frames))
+            return
+
+        await _wait_until(lambda: any(isinstance(f, FunctionCallResultFrame) for f in frames))
+        self.assertEqual(
+            [type(f) for f in frames[-3:]],
+            [FunctionCallCancelFrame, BackgroundWorkFinishedFrame, FunctionCallResultFrame],
+        )
+        cancel, _, result = frames[-3:]
+        self.assertFalse(cancel.run_llm)
+        self.assertIsNone(result.properties.run_llm)
+        self.assertEqual(result.result["cancelled"], "call-1")
+
     async def test_cancelling_falls_back_to_the_only_running_call(self):
         # Omitting tool_call_id with one call running means that call, which is
         # why the schema doesn't ask for it.
