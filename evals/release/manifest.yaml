@@ -224,6 +224,8 @@ suite:
     scenarios:
       - scripted/weather_function_call
       - scripted/weather_and_restaurant
+  - bot: function-calling/function-calling-ainestra.py
+    scenarios: [scripted/weather_function_call]
   - bot: function-calling/function-calling-anthropic.py
     scenarios:
       - scripted/weather_function_call

@@ -240,6 +240,7 @@ def _compat(name: str, env: str) -> _Case:
 
 
 _COMPAT_CLASSES = {
+    "ainestra": "AinestraLLMService",
     "baseten": "BasetenLLMService",
     "cerebras": "CerebrasLLMService",
     "crusoe": "CrusoeLLMService",

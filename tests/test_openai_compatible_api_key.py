@@ -14,6 +14,7 @@ import pytest
 from openai import AsyncOpenAI
 
 import pipecat.services
+from pipecat.services.ainestra.llm import AinestraLLMService
 from pipecat.services.azure.llm import AzureLLMService
 from pipecat.services.baseten.llm import BasetenLLMService
 from pipecat.services.cerebras.llm import CerebrasLLMService
@@ -43,6 +44,7 @@ from pipecat.services.whisper.base_stt import BaseWhisperSTTService
 from pipecat.services.xai.llm import GrokLLMService
 
 PROVIDER_SERVICES = [
+    AinestraLLMService,
     BasetenLLMService,
     CerebrasLLMService,
     CrusoeLLMService,

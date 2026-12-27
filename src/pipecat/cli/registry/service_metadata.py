@@ -571,6 +571,15 @@ class ServiceRegistry:
     # Large Language Model Services
     LLM_SERVICES: list[ServiceDefinition] = [
         ServiceDefinition(
+            value="ainestra_llm",
+            label="Ainestra Cloud",
+            package="pipecat-ai[ainestra]",
+            class_name=["AinestraLLMService"],
+            env_prefix="AINESTRA",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+        ),
+        ServiceDefinition(
             value="anthropic_llm",
             label="Anthropic Claude",
             package="pipecat-ai[anthropic]",
