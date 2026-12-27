@@ -701,6 +701,10 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                     ):
                         state["segment_start_time"] = frame.timestamp - frame.start_secs
                         state["turn_ended"] = False
+                elif isinstance(frame, UserStartedSpeakingFrame):
+                    # The previous turn's stop can arrive after this turn's
+                    # first speech. The anchor belongs to this turn.
+                    state["turn_ended"] = False
                 elif isinstance(frame, TranscriptionFrame) and state["span"] is None:
                     open_span(service, state)
 

@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     TranscriptionFrame,
+    UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
 )
@@ -101,3 +102,17 @@ async def test_span_starts_with_the_first_speech_of_a_turn(span_exporter):
     await _run(_speech_at(1000.0), _speech_at(1003.0), UserStoppedSpeakingFrame(), _transcript())
 
     assert _stt_span(span_exporter).start_time == 999_500_000_000
+
+
+@pytest.mark.asyncio
+async def test_late_stop_of_the_previous_turn_keeps_the_start(span_exporter):
+    """The previous turn's stop can arrive once the next turn's speech has begun."""
+    await _run(
+        _speech_at(1060.0),
+        UserStoppedSpeakingFrame(),
+        UserStartedSpeakingFrame(),
+        _speech_at(1063.0),
+        _transcript(),
+    )
+
+    assert _stt_span(span_exporter).start_time == 1_059_500_000_000
