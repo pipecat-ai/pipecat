@@ -71,7 +71,7 @@ def format_pts(pts: int | None):
     Args:
         pts: Presentation timestamp in nanoseconds, or None if not set.
     """
-    return nanoseconds_to_str(pts) if pts else None
+    return nanoseconds_to_str(pts) if pts is not None else None
 
 
 @dataclass
