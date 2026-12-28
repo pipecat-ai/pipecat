@@ -14,9 +14,12 @@ class TranscriptionUserTurnStartStrategy(BaseUserTurnStartStrategy):
     """User turn start strategy based on transcriptions.
 
     This strategy signals the start of a user turn when a transcription is
-    received while the bot is speaking. It is useful as a fallback in scenarios
-    where VAD-based detection fails (for example, when the user speaks very
-    softly) but the STT service still produces transcriptions.
+    received, whether or not the bot is speaking. It is useful as a fallback in
+    scenarios where VAD-based detection fails (for example, when the user speaks
+    very softly) but the STT service still produces transcriptions.
+
+    A transcription that arrives after its turn has ended also starts a new
+    turn, which by default interrupts a response that is being generated.
 
     """
 
