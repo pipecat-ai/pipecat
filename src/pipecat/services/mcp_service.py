@@ -669,7 +669,7 @@ class MCPClient(BaseObject):
                     )
             structured = getattr(results, "structured_content", None)
             if not text and structured is not None:
-                text = json.dumps(structured)
+                text = json.dumps(structured, ensure_ascii=False)
             if not results.content and structured is None:
                 logger.error(f"Error getting content from {function_name} results.")
         return text
