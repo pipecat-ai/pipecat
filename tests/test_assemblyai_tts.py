@@ -30,6 +30,7 @@ from pipecat.frames.frames import (
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.services.assemblyai import tts as assemblyai_tts
 from pipecat.services.assemblyai.tts import AssemblyAITTSService
@@ -323,6 +324,7 @@ def _server(
     expires_in: float = 3600,
     split_words=str.split,
     drop_after_flush: int = 0,
+    pause: float = 0,
 ):
     """Build a fake server following the documented Streaming TTS protocol.
 
@@ -336,7 +338,8 @@ def _server(
     Begin's configuration, and ``expires_in`` sets the first session's
     expires_at; later sessions last an hour. ``split_words`` splits a request's
     text into the units WordBoundaries lists. The first ``drop_after_flush``
-    sessions are dropped once they have answered a Flush.
+    sessions are dropped once they have answered a Flush. ``pause`` is how many
+    seconds pass between the two Audio frames of a request.
     """
 
     async def handler(ws):
@@ -390,6 +393,7 @@ def _server(
                         buffer = ""
                         continue
                     await ws.send(json.dumps(frame))
+                    await asyncio.sleep(pause)
                     await ws.send(json.dumps(frame))
                     duration = 2 * CHUNK_MS
                     await ws.send(
@@ -678,6 +682,113 @@ async def test_interruption_after_synthesis_finished_sends_no_cancel():
         )
 
     assert not _sent(captured, "Cancel")
+
+
+def _change_voice(voice: str = "aai-jane") -> TTSUpdateSettingsFrame:
+    return TTSUpdateSettingsFrame(delta=AssemblyAITTSService.Settings(voice=voice))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [TextAggregationMode.SENTENCE, TextAggregationMode.TOKEN])
+async def test_voice_change_mid_turn_keeps_the_text_before_it(mode):
+    """The text sent before the change is spoken and recorded in full."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, pause=0.1), "127.0.0.1", 0) as server:
+        down_frames, up_frames = await run_test(
+            _service(server, text_aggregation_mode=mode),
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text="Hi there! "),
+                LLMTextFrame(text="My "),
+                _change_voice(),
+                LLMTextFrame(text="turn."),
+                LLMFullResponseEndFrame(),
+                SleepFrame(sleep=0.6),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    assert captured["connections"] == 2
+    assert parse_qs(urlparse(captured["path"]).query)["voice_id"] == ["aai-jane"]
+    audio = b"".join(f.audio for f in down_frames if isinstance(f, TTSAudioRawFrame))
+    assert audio == AUDIO_CHUNK * 4
+    words = [f.text for f in down_frames if isinstance(f, TTSTextFrame)]
+    assert words == ["Hi", "there!", "My", "turn."]
+    assert not any(isinstance(f, ErrorFrame) for f in up_frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [TextAggregationMode.SENTENCE, TextAggregationMode.TOKEN])
+async def test_every_voice_change_of_a_turn_keeps_the_text_before_it(mode):
+    """The text and the next change can wait behind a change, and then follow it at once."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, pause=0.1), "127.0.0.1", 0) as server:
+        down_frames, up_frames = await run_test(
+            _service(server, text_aggregation_mode=mode),
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text="Hi there! "),
+                LLMTextFrame(text="My "),
+                _change_voice("aai-jane"),
+                LLMTextFrame(text="turn. "),
+                LLMTextFrame(text="Your "),
+                _change_voice("aai-montgomery"),
+                LLMTextFrame(text="turn."),
+                LLMFullResponseEndFrame(),
+                SleepFrame(sleep=1.2),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    assert captured["connections"] == 3
+    words = [f.text for f in down_frames if isinstance(f, TTSTextFrame)]
+    assert words == ["Hi", "there!", "My", "turn.", "Your", "turn."]
+    assert not any(isinstance(f, ErrorFrame) for f in up_frames)
+
+
+@pytest.mark.asyncio
+async def test_voice_changes_when_the_audio_before_it_never_comes():
+    """A server that stops answering holds back the change for a limited time only."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, stall_first_flush=True), "127.0.0.1", 0) as server:
+        service = _service(server, stop_frame_timeout_s=0.2)
+        async with ServiceRun(service).running() as run:
+            await run.worker.queue_frame(LLMFullResponseStartFrame())
+            await run.worker.queue_frame(LLMTextFrame(text="Never finished. Next "))
+            await run.worker.queue_frame(_change_voice())
+            await run.worker.queue_frame(LLMTextFrame(text="sentence."))
+            await run.worker.queue_frame(LLMFullResponseEndFrame())
+            await wait_until(
+                lambda: len(run.downstream.of_type(TTSAudioRawFrame)) == 2, "the next sentence"
+            )
+
+    assert captured["connections"] == 2
+
+
+@pytest.mark.asyncio
+async def test_interruption_during_a_voice_change():
+    """The interrupted reply isn't waited for, and the next one has the new voice."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, stall_first_flush=True), "127.0.0.1", 0) as server:
+        # Far longer than wait_until allows.
+        service = _service(server, stop_frame_timeout_s=60)
+        async with ServiceRun(service).running() as run:
+            await run.worker.queue_frame(LLMFullResponseStartFrame())
+            await run.worker.queue_frame(LLMTextFrame(text="This reply gets cut off. It "))
+            await run.worker.queue_frame(_change_voice())
+            await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "the first audio")
+            await run.worker.queue_frame(InterruptionFrame())
+            await run.worker.queue_frame(TTSSpeakFrame(text="Go ahead."))
+            await wait_until(
+                lambda: len(run.downstream.of_type(TTSAudioRawFrame)) == 2, "the next reply"
+            )
+
+    assert captured["connections"] == 2
+    assert parse_qs(urlparse(captured["path"]).query)["voice_id"] == ["aai-jane"]
+    assert captured["messages"][-2:] == [
+        {"type": "Generate", "text": "Go ahead."},
+        {"type": "Flush"},
+    ]
 
 
 def _error(code: int, error_type: str | None, text: str, **fields) -> dict:

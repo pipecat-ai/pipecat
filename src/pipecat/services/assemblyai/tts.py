@@ -261,6 +261,8 @@ class AssemblyAITTSService(WebsocketTTSService):
         self._contexts: dict[str, _ContextState] = {}
         # Flush ID -> context, for the WordBoundaries that follows a FlushDone.
         self._word_contexts: dict[int, str] = {}
+        # Set by every message of the server.
+        self._message_received = asyncio.Event()
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -296,6 +298,9 @@ class AssemblyAITTSService(WebsocketTTSService):
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
         """Apply a settings delta, reconnecting if the session's configuration changed.
 
+        The text sent before the change is spoken with the old settings, so its
+        audio is received before the session is replaced.
+
         Args:
             delta: A :class:`TTSSettings` (or ``AssemblyAITTSService.Settings``) delta.
 
@@ -304,11 +309,37 @@ class AssemblyAITTSService(WebsocketTTSService):
         """
         changed = await super()._update_settings(delta)
         if changed.keys() & {"voice", "language", "model"}:
+            await self._finish_requests()
             await self._disconnect()
             await self._connect()
         else:
             self._warn_unhandled_updated_settings(changed)
         return changed
+
+    async def _finish_requests(self):
+        """Wait for the audio and words of the text sent so far.
+
+        Gives up once the server has sent nothing for stop_frame_timeout_s.
+        """
+        context_id = self._turn_context_id
+        if context_id and self.audio_context_available(context_id):
+            # The rest of the turn is spoken in another context, so this one ends
+            # here, with the sentence whose tokens were still coming in.
+            await self._push_sequencer_frames(
+                await self._aggregated_frame_sequencer.finalize(context_id), context_id
+            )
+            await self.flush_audio(context_id)
+        # A receive task created a moment ago may not have run yet, which
+        # _receive_loop_active can't tell from one that has ended.
+        receive_task = self._receive_task
+        while receive_task and not receive_task.done() and (self._requests or self._word_contexts):
+            timeout = self._stop_frame_timeout_s if self._requests else _WORD_BOUNDARIES_GRACE_S
+            self._message_received.clear()
+            try:
+                await asyncio.wait_for(self._message_received.wait(), timeout)
+            except TimeoutError:
+                logger.warning(f"{self}: no answer to the text sent for {timeout} s")
+                return
 
     def _build_websocket_url(self) -> str:
         """Build the connect URL, which carries the whole session configuration."""
@@ -580,6 +611,7 @@ class AssemblyAITTSService(WebsocketTTSService):
                 logger.warning(f"{self}: invalid JSON message: {message}")
                 continue
 
+            self._message_received.set()
             msg_type = msg.get("type")
             if msg_type in ("Audio", "FlushDone") and not self._follow_server_flush_id(msg):
                 continue
