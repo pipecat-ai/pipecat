@@ -8,7 +8,7 @@
 
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from google.genai.types import (
@@ -19,17 +19,16 @@ from google.genai.types import (
     Part,
 )
 
-from pipecat.frames.frames import MetricsFrame
+from pipecat.frames.frames import LLMContextFrame, LLMTextFrame, MetricsFrame
 from pipecat.metrics.metrics import TTFATMetricsData, TTFBMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.processors.metrics.frame_processor_metrics import FrameProcessorMetrics
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
 from pipecat.services.google.llm import GoogleLLMService
+from pipecat.tests.utils import run_test
 from pipecat.turns.user_stop.llm_turn_completion.llm_extension import LLMTurnCompletionLLMExtension
-from pipecat.utils.asyncio.task_manager import TaskManager
-from tests.frame_processor_helpers import frame_processor_setup
 
 
 def _google_chunk(text: str) -> GenerateContentResponse:
@@ -51,6 +50,42 @@ def _google_chunk_with_function_call(name: str) -> GenerateContentResponse:
             )
         ]
     )
+
+
+def _stream(chunks):
+    """An API call that returns the chunks as a stream."""
+
+    async def generator():
+        for chunk in chunks:
+            yield chunk
+
+    return AsyncMock(side_effect=lambda **kwargs: generator())
+
+
+class StreamingGoogleLLMService(GoogleLLMService):
+    """A Google LLM service whose client streams canned chunks."""
+
+    def __init__(self, chunks, **kwargs):
+        self.chunks = chunks
+        super().__init__(api_key="test-key", **kwargs)
+
+    def create_client(self):
+        self._client = MagicMock()
+        self._client.aio.models.generate_content_stream = _stream(self.chunks)
+        self._client.aio.aclose = AsyncMock()
+
+
+def _anthropic_service(events) -> AnthropicLLMService:
+    """An Anthropic LLM service whose client streams canned events."""
+    client = MagicMock()
+    client.beta.messages.create = _stream(events)
+    return AnthropicLLMService(api_key="test-key", client=client)
+
+
+async def _run_context(service, **kwargs):
+    """Run one LLM response and return the frames pushed downstream."""
+    down, _ = await run_test(service, frames_to_send=[LLMContextFrame(LLMContext())], **kwargs)
+    return down
 
 
 class TestTTFATMetrics:
@@ -174,52 +209,26 @@ class TestTTFATServiceReporting:
         Turn-completion filtering can hold a response's text back or drop it, so
         recording TTFAT downstream of that would time the filter instead.
         """
-        service = GoogleLLMService(api_key="test-key")
-        # Holds the text back until a marker appears.
+        # The incomplete marker opens the response, so none of its text is spoken.
+        service = StreamingGoogleLLMService([_google_chunk("○ Hello")])
         service.add_extension(LLMTurnCompletionLLMExtension())
 
-        recorded = []
-        pushed = []
+        with patch.object(service, "stop_ttfat_metrics", AsyncMock()) as stop_ttfat:
+            down = await _run_context(service)
 
-        async def fake_stop_ttfat(**kwargs):
-            recorded.append(True)
-
-        async def capture_frame(self, frame, direction=None):
-            pushed.append(frame)
-
-        with (
-            patch.object(service, "stop_ttfat_metrics", fake_stop_ttfat),
-            patch.object(FrameProcessor, "push_frame", capture_frame),
-        ):
-            await service._push_llm_text("Hello")
-
-        assert recorded, "TTFAT should be recorded when the model produces the token"
-        assert not pushed, "no text reaches the pipeline in this state"
+        assert stop_ttfat.await_count, "TTFAT should be recorded when the model produces the token"
+        assert not [f for f in down if isinstance(f, LLMTextFrame)], "no text reaches the pipeline"
 
     @pytest.mark.asyncio
     async def test_streamed_response_pushes_a_ttfat_frame(self):
         """The full path: a streamed response emits TTFAT alongside TTFB."""
-        service = GoogleLLMService(api_key="test-key")
-        await service.setup(frame_processor_setup(TaskManager(), enable_metrics=True))
+        service = StreamingGoogleLLMService([_google_chunk("Hello")])
 
-        frames = []
+        down = await _run_context(service, pipeline_params=PipelineParams(enable_metrics=True))
 
-        async def capture_frame(frame, direction=None):
-            frames.append(frame)
-
-        async def fake_stream(context):
-            async def generator():
-                yield _google_chunk("Hello")
-
-            return generator()
-
-        with (
-            patch.object(service, "push_frame", capture_frame),
-            patch.object(service, "_stream_content", fake_stream),
-        ):
-            await service._process_context(LLMContext())
-
-        metrics = [d for f in frames if isinstance(f, MetricsFrame) for d in f.data]
+        # The worker reports zeroed metrics on start.
+        _, *reported = [f for f in down if isinstance(f, MetricsFrame)]
+        metrics = [d for f in reported for d in f.data]
         ttfat = [d for d in metrics if isinstance(d, TTFATMetricsData)]
         ttfb = [d for d in metrics if isinstance(d, TTFBMetricsData)]
         assert len(ttfb) == 1, "TTFB is still reported on its own"
@@ -231,7 +240,7 @@ class TestTTFATServiceReporting:
 class TestTTFATToolCalls:
     """A tool-only turn ends TTFAT at its first tool call, not at end of stream."""
 
-    async def _stop_index(self, service, patch_stream, chunks) -> int | None:
+    async def _stop_index(self, make_service, chunks) -> int | None:
         """Stream canned chunks and report which one ended TTFAT."""
         state = {"index": -1, "stopped_at": None}
 
@@ -239,52 +248,32 @@ class TestTTFATToolCalls:
             if state["stopped_at"] is None:
                 state["stopped_at"] = state["index"]
 
-        async def generator():
+        def indexed():
             for index, chunk in enumerate(chunks):
                 state["index"] = index
                 yield chunk
 
-        async def capture_frame(frame, direction=None):
-            pass
-
+        service = make_service(indexed())
         with (
-            patch.object(service, "push_frame", capture_frame),
             patch.object(service, "stop_ttfat_metrics", fake_stop_ttfat),
             patch.object(service, "run_function_calls", AsyncMock()),
-            patch_stream(service, generator),
         ):
-            await service._process_context(LLMContext())
+            await _run_context(service)
 
         return state["stopped_at"]
 
     @pytest.mark.asyncio
     async def test_google_stops_at_the_tool_call_not_end_of_stream(self):
-        service = GoogleLLMService(api_key="test-key")
-
-        def patch_stream(svc, generator):
-            async def fake_stream(context):
-                return generator()
-
-            return patch.object(svc, "_stream_content", fake_stream)
-
         chunks = [
             _google_chunk_with_function_call("get_weather"),
             # Trailing chunks the model streams before the response ends.
             _google_chunk(""),
             _google_chunk(""),
         ]
-        assert await self._stop_index(service, patch_stream, chunks) == 0
+        assert await self._stop_index(StreamingGoogleLLMService, chunks) == 0
 
     @pytest.mark.asyncio
     async def test_anthropic_stops_at_the_tool_call_not_end_of_stream(self):
-        service = AnthropicLLMService(api_key="test-key")
-
-        def patch_stream(svc, generator):
-            async def fake_stream(api_call, params):
-                return generator()
-
-            return patch.object(svc, "_create_message_stream", fake_stream)
-
         events = [
             SimpleNamespace(type="message_start", message=SimpleNamespace(usage=None)),
             SimpleNamespace(
@@ -299,21 +288,13 @@ class TestTTFATToolCalls:
                 type="content_block_delta", delta=SimpleNamespace(partial_json='"Paris"}')
             ),
         ]
-        assert await self._stop_index(service, patch_stream, events) == 1
+        assert await self._stop_index(_anthropic_service, events) == 1
 
     @pytest.mark.asyncio
     async def test_answer_text_before_a_tool_call_wins(self):
         """Text and tool calls share one measurement; whichever comes first ends it."""
-        service = GoogleLLMService(api_key="test-key")
-
-        def patch_stream(svc, generator):
-            async def fake_stream(context):
-                return generator()
-
-            return patch.object(svc, "_stream_content", fake_stream)
-
         chunks = [
             _google_chunk("Let me look that up."),
             _google_chunk_with_function_call("get_weather"),
         ]
-        assert await self._stop_index(service, patch_stream, chunks) == 0
+        assert await self._stop_index(StreamingGoogleLLMService, chunks) == 0

@@ -8,7 +8,8 @@
 
 Some debug output grows with the length of a session, such as the LLM context
 logged on every inference. The settings here choose how much of it to write,
-and each is read from an environment variable once, on first use.
+and each is read from an environment variable once, on first use;
+``reset_llm_context_log_mode()`` makes the next use read it again.
 
 - ``PIPECAT_LOG_LLM_CONTEXT``: how much of the context LLM services include
   in their DEBUG log lines. ``full`` (the default) logs every message;
@@ -65,6 +66,12 @@ def _get_llm_context_log_mode() -> _LLMContextLogMode:
     if _llm_context_log_mode is None:
         _llm_context_log_mode = _llm_context_log_mode_from_env()
     return _llm_context_log_mode
+
+
+def reset_llm_context_log_mode():
+    """Forget the LLM context log mode, so its next use reads ``PIPECAT_LOG_LLM_CONTEXT`` again."""
+    global _llm_context_log_mode
+    _llm_context_log_mode = None
 
 
 def _llm_context_log_mode_from_env() -> _LLMContextLogMode:

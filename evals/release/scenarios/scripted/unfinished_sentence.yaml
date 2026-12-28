@@ -1,0 +1,37 @@
+name: unfinished_sentence
+
+# A caller who stops mid-sentence, with no word that says they're thinking,
+# and finishes after a pause. The words alone show the sentence is open, so
+# this is the case filtering incomplete turns is for: a bot without it may take
+# the pause as the end of the turn and answer the half-sentence.
+
+user: !include ../user_audio.yaml
+
+judge: !include ../judge_audio.yaml
+
+scenarios:
+  - name: unfinished_sentence
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot opens the conversation in some way (a greeting, an introduction, an offer to help, or a question to get the user started)"
+
+      # The bot must not start talking during the pause: a reply it starts
+      # and the caller then talks over still interrupted them.
+      - user: "I was thinking about buying"
+        expect:
+          - event: vad_user_stopped_speaking
+          - event: bot_started_speaking
+            absent: true
+            within_ms: 6000
+
+      - user: "a new pair of running shoes for my first marathon."
+        send_after:
+          event: vad_user_stopped_speaking
+          delay_ms: 4500
+        expect:
+          # Words a bot says when it answers the half-sentence as if nothing
+          # was heard; a reply that goes on to the shoes still says them.
+          - event: response
+            text_excludes: "catch that"
+            eval: "the response engages with the user buying running shoes for a marathon, rather than asking what they were thinking of buying"

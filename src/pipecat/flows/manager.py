@@ -116,13 +116,17 @@ class FlowManager(BaseObject):
     The manager coordinates all aspects of a conversation including LLM context
     management, function registration, state transitions, and action execution.
 
-    A node's prompts may refer to ``state`` with ``{{ key }}`` placeholders, in
-    ``role_message``, ``task_messages`` content, and ``tts_say`` text. They are
-    filled in each time the node is entered, so a value a handler stored
-    earlier in the conversation can appear in a later prompt, including after
-    a context reset. ``{{ order.size }}`` walks into a stored mapping, a
-    key that is missing raises :class:`~pipecat.flows.FlowError` on entry,
-    and ``\{{ key }}`` is left as the literal ``{{ key }}``.
+    A node with ``render_placeholders`` set may refer to ``state`` with
+    ``{{ key }}`` placeholders, in ``role_message``, ``task_messages`` content,
+    and ``tts_say`` text. They are filled in each time the node is entered, so
+    a value a handler stored earlier in the conversation can appear in a later
+    prompt, including after a context reset. ``{{ order.size }}`` walks into a
+    stored mapping, a key that is missing raises
+    :class:`~pipecat.flows.FlowError` on entry, and ``\{{ key }}`` is left as
+    the literal ``{{ key }}``. :class:`~pipecat.flows.Flow` sets
+    ``render_placeholders`` on the nodes it builds. Any other node is sent as
+    written, so text a handler builds from caller or LLM input is never read as
+    a placeholder.
 
     Event handlers available:
 
@@ -694,14 +698,20 @@ class FlowManager(BaseObject):
             parent=entered.parent,
         )
 
-    def _render_node(self, node_id: str, node_config: NodeConfig) -> NodeConfig:
-        r"""Fill ``{{ key }}`` placeholders in the node's prompts from ``self.state``.
+    def _prepare_node(self, node_id: str, node_config: NodeConfig) -> NodeConfig:
+        r"""Copy the node for one entry, filling placeholders if it asks for it.
 
-        Placeholders are rendered in ``role_message``, each ``task_messages``
-        content, and ``tts_say`` action text. ``{{ order.size }}`` walks into
-        a stored mapping, and ``\{{ key }}`` is left as the literal
-        ``{{ key }}``. Rendering happens on every entry, so a prompt sees
-        whatever handlers have stored by then.
+        Every ``task_messages`` entry and action is copied, so the context and
+        deferred post-actions never hold the application's own dicts and lists:
+        an in-place edit to them can't change a node that is entered again or
+        shared by other conversations.
+
+        With ``render_placeholders`` set, ``{{ key }}`` placeholders are filled
+        from ``self.state`` in ``role_message``, each ``task_messages`` content,
+        and ``tts_say`` action text. ``{{ order.size }}`` walks into a stored
+        mapping, and ``\{{ key }}`` is left as the literal ``{{ key }}``. This
+        happens on every entry, so a prompt sees whatever handlers have stored
+        by then.
 
         Raises:
             ~pipecat.flows.FlowError: If a placeholder names a key that is
@@ -718,32 +728,34 @@ class FlowManager(BaseObject):
                 current = current[part]
             return str(current)
 
-        def render(text: str) -> str:
-            def substitute(match: re.Match) -> str:
-                if match.group(1):
-                    return match.group(0)[1:]
-                return value(match.group(2))
+        def substitute(match: re.Match) -> str:
+            if match.group(1):
+                return match.group(0)[1:]
+            return value(match.group(2))
 
-            return _PLACEHOLDER.sub(substitute, text)
+        def render(text: Any) -> Any:
+            if node_config.get("render_placeholders") and isinstance(text, str):
+                return _PLACEHOLDER.sub(substitute, text)
+            return text
 
-        rendered = dict(node_config)
+        prepared = dict(node_config)
         if role_message := node_config.get("role_message"):
-            rendered["role_message"] = render(role_message)
-        rendered["task_messages"] = [
+            prepared["role_message"] = render(role_message)
+        prepared["task_messages"] = [
             {**message, "content": render(message["content"])}
-            if isinstance(message.get("content"), str)
-            else message
+            if "content" in message
+            else dict(message)
             for message in node_config["task_messages"]
         ]
         for key in ("pre_actions", "post_actions"):
             if actions := node_config.get(key):
-                rendered[key] = [
+                prepared[key] = [
                     {**action, "text": render(action["text"])}
-                    if action.get("type") == "tts_say" and isinstance(action.get("text"), str)
-                    else action
+                    if action.get("type") == "tts_say" and "text" in action
+                    else dict(action)
                     for action in actions
                 ]
-        return cast(NodeConfig, rendered)
+        return cast(NodeConfig, prepared)
 
     async def _set_node(
         self, node_id: str, node_config: NodeConfig, *, via: str | None = None
@@ -772,6 +784,9 @@ class FlowManager(BaseObject):
         if not self._initialized:
             raise FlowTransitionError(f"{self.__class__.__name__} must be initialized first")
 
+        previous_node = self._current_node
+        previous_post_actions: list[ActionConfig] = []
+        took_over = False
         try:
             # Clear any pending transition state when starting a new node
             # This ensures clean state regardless of how we arrived here:
@@ -780,11 +795,12 @@ class FlowManager(BaseObject):
             self._pending_transition = None
 
             self._validate_node_config(node_id, node_config)
-            node_config = self._render_node(node_id, node_config)
+            node_config = self._prepare_node(node_id, node_config)
             logger.debug(f"Setting node: {node_id}")
 
-            # Clear any deferred post-actions from previous node
-            self._action_manager.clear_deferred_post_actions()
+            # Set aside the previous node's deferred post-actions, so they can't
+            # run while this node is set up, and are back if setup fails.
+            previous_post_actions = self._action_manager.clear_deferred_post_actions()
 
             # Register action handlers from config
             for action_list in [
@@ -863,6 +879,7 @@ class FlowManager(BaseObject):
                 parent=node_config.get("parent"),
             )
             self._current_node = node_id
+            took_over = True
             self._current_functions = new_functions
             self._current_function_metadata = new_function_metadata
 
@@ -887,6 +904,10 @@ class FlowManager(BaseObject):
             logger.debug(f"Successfully set node: {node_id}")
 
         except Exception as e:
+            # A pre-action may itself have moved the flow on; the previous
+            # node's post-actions only come back if it is still current.
+            if not took_over and self._current_node == previous_node and previous_post_actions:
+                self._schedule_deferred_post_actions(post_actions=previous_post_actions)
             logger.error(f"Error setting node {node_id}: {str(e)}")
             raise FlowError(f"Failed to set node {node_id}: {str(e)}") from e
 

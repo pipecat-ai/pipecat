@@ -40,6 +40,13 @@ from pipecat.evals.tts import CachingTTSService
 from pipecat.services.stt_service import STTService
 from pipecat.utils.deprecation import warn_deprecated
 
+_REPORT_LEVELS = (None, "name", "arguments", "full")
+
+
+def _most_detailed(*levels: str | None) -> str | None:
+    """The function-call report level that covers each of ``levels``."""
+    return max(levels, key=_REPORT_LEVELS.index)
+
 
 class EvalScriptSession(EvalSession[EvalScriptResult]):
     """Runs one :class:`~pipecat.evals.script.EvalScriptScenario` against a bot.
@@ -93,9 +100,6 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
         self._stream = EvalEventStream(bot_audio=scenario.bot_audio, trace=self._trace)
         # The connection to the bot: the eval pipeline and the user's sends,
         # asking the bot for what the scenario's assertions need.
-        report_level = scenario.required_report_level()
-        if self._params.capture_conversation and report_level != "full":
-            report_level = "arguments"
         self._client = EvalClient(
             bot_url,
             params=EvalClientParams(
@@ -104,10 +108,15 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
                 user_speech=scenario.user_speech,
                 capture_bot_audio=scenario.wants_response(),
                 capture_bot_images=scenario.needs_bot_images(),
-                report_level=report_level,
+                report_level=_most_detailed(
+                    scenario.required_report_level(),
+                    self._params.function_call_report_level,
+                    "arguments" if self._params.capture_conversation else None,
+                ),
                 vad_events=scenario.needs_vad_events(),
                 marker_events=scenario.needs_marker_events(),
                 context=list(scenario.context or []),
+                client_functions=dict(scenario.client_functions),
                 trigger_disconnect=scenario.trigger_disconnect,
             ),
             session_params=self._params,

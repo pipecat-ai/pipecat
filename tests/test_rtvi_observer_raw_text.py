@@ -8,12 +8,14 @@
 
 import unittest
 import warnings
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat.frames.frames import (
     AggregatedTextFrame,
+    BotStartedSpeakingFrame,
     InterimTranscriptionFrame,
     LLMTextFrame,
     TranscriptionFrame,
@@ -29,19 +31,24 @@ from pipecat.utils.text.base_text_aggregator import TextType
 RAW_TEXT_MESSAGES = (RTVI.STTRawTextMessage, RTVI.LLMRawTextMessage, RTVI.TTSRawTextMessage)
 
 
+_RAW_TEXT_PARAMS = RTVIObserverParams(
+    stt_raw_text_enabled=True,
+    llm_raw_text_enabled=True,
+    tts_raw_text_enabled=True,
+)
+
+
 class TestRTVIObserverRawText(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.observer = RTVIObserver(
-            params=RTVIObserverParams(
-                stt_raw_text_enabled=True,
-                llm_raw_text_enabled=True,
-                tts_raw_text_enabled=True,
-            )
-        )
-        self.observer.send_rtvi_message = AsyncMock()
-        # The bot is speaking, so text is sent right away instead of queued.
-        self.observer._bot_is_speaking = True
+    async def asyncSetUp(self):
         self.transport = BaseOutputTransport(TransportParams())
+        await self._use_observer(_RAW_TEXT_PARAMS)
+
+    async def _use_observer(self, params: RTVIObserverParams, rtvi=None):
+        """Observe with a new observer, the bot speaking so text is sent right away."""
+        self.observer = RTVIObserver(rtvi, params=params)
+        self.observer.send_rtvi_message = AsyncMock()
+        await self._push(BotStartedSpeakingFrame())
+        self.observer.send_rtvi_message.reset_mock()
 
     async def _push(self, frame):
         await self.observer.on_push_frame(
@@ -72,7 +79,7 @@ class TestRTVIObserverRawText(unittest.IsolatedAsyncioTestCase):
         return [m for m in self._sent_messages() if isinstance(m, RAW_TEXT_MESSAGES)]
 
     async def test_raw_text_is_kept_from_the_client_by_default(self):
-        self.observer._params = RTVIObserverParams()
+        await self._use_observer(RTVIObserverParams())
         await self._push_one_of_each()
 
         self.assertEqual(self._sent_raw_text(), [])
@@ -111,7 +118,7 @@ class TestRTVIObserverRawText(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[0].data.text, "Hi")
 
     async def test_llm_text_is_only_sent_as_llm_raw_text_without_bot_llm_messages(self):
-        self.observer._params.bot_llm_enabled = False
+        await self._use_observer(replace(_RAW_TEXT_PARAMS, bot_llm_enabled=False))
         await self._push(LLMTextFrame(text="Hi there."))
 
         self.assertEqual([type(m) for m in self._sent_messages()], [RTVI.LLMRawTextMessage])
@@ -130,8 +137,9 @@ class TestRTVIObserverRawText(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tts_messages[0].data.text, "Hi")
 
     async def test_spoken_text_is_only_sent_as_tts_raw_text_without_bot_output_or_tts(self):
-        self.observer._params.bot_output_enabled = False
-        self.observer._params.bot_tts_enabled = False
+        await self._use_observer(
+            replace(_RAW_TEXT_PARAMS, bot_output_enabled=False, bot_tts_enabled=False)
+        )
         segment = AggregatedTextFrame("Hi there.", TextType.SENTENCE, context_id="turn")
         segment.will_be_spoken = True
         await self._push(segment)
@@ -142,7 +150,7 @@ class TestRTVIObserverRawText(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([type(m) for m in self._sent_messages()], [RTVI.TTSRawTextMessage])
 
     async def test_tts_raw_text_leaves_out_skipped_text_types(self):
-        self.observer._params.skip_text_types = ["status"]
+        await self._use_observer(replace(_RAW_TEXT_PARAMS, skip_text_types=["status"]))
         segment = AggregatedTextFrame("Looking that up.", "status", context_id="turn")
         segment.will_be_spoken = True
         await self._push(segment)
@@ -155,7 +163,8 @@ class TestRTVIObserverRawText(unittest.IsolatedAsyncioTestCase):
     async def test_raw_text_is_kept_from_older_clients(self):
         for version in ([2, 1, 0], [1, 4, 0]):
             with self.subTest(version=version):
-                self.observer._rtvi = SimpleNamespace(client_version=version, client_ready=True)
+                client = SimpleNamespace(client_version=version, client_ready=True)
+                await self._use_observer(_RAW_TEXT_PARAMS, rtvi=client)
                 await self._push_one_of_each()
 
                 self.assertEqual(self._sent_raw_text(), [])

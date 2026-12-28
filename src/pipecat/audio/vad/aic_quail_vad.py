@@ -19,8 +19,8 @@ from pathlib import Path
 
 import numpy as np
 from aic_sdk import (
+    AudioConfig,
     Model,
-    ProcessorConfig,
     Vad,
     VadContext,
     # Exported at runtime but absent from aic-sdk's type stub.
@@ -208,7 +208,7 @@ class AICQuailVADAnalyzer(VADAnalyzer):
         assert self._model is not None
 
         block_size = self._model.get_optimal_block_size(sample_rate)
-        config = ProcessorConfig(
+        config = AudioConfig(
             sample_rate=sample_rate,
             block_size=block_size,
         )

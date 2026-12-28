@@ -1,0 +1,51 @@
+name: interruption_spoken_text
+
+# After a barge-in, the bot's context must hold only the words the user heard.
+# The bot counts to 60 in one sentence and is interrupted a few seconds in; the
+# number it then says it said last shows what its context kept. Kept the whole
+# sentence, it answers 60; kept what played, a small number. The count is in
+# words because Flux reports the words played, and a list without spaces is one
+# word until it ends. The text scenario barges in with send-text, which runs the
+# LLM right after the interruption; the audio one barges in by voice.
+
+context:
+  - role: user
+    content: >-
+      Rules for this conversation. When asked to introduce yourself, say only
+      "Hello." When I ask you to count, say every number as a word, all in one
+      single sentence, each followed by a comma and a space, with nothing before
+      or after it. When I ask which number you said last, reply with only that
+      number, in digits.
+  - role: assistant
+    content: Understood.
+
+judge: !include ../judge_audio.yaml
+
+turns:
+  # Wait for the on-connect greeting, so the barge-in below anchors on the
+  # count's bot_started_speaking.
+  - expect:
+      - event: bot_stopped_speaking
+
+  - user: "Count from 1 to 60."
+    expect:
+      - event: bot_started_speaking
+
+  - user: "Stop. Which number did you say last?"
+    send_after:
+      event: bot_started_speaking
+      delay_ms: 4000
+    expect:
+      - event: bot_interrupted
+      # A number from the start of the count, in digits or words; none from the
+      # forties on, which the user never heard.
+      - event: llm_response
+        text_matches:
+          - '(?i)\b([1-9]|[1-3][0-9]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty)\b'
+          - '(?i)^(?![\s\S]*\b([4-6][0-9]|forty|fifty|sixty)\b)'
+
+scenarios:
+  - name: text
+
+  - name: audio
+    user: !include ../user_audio.yaml

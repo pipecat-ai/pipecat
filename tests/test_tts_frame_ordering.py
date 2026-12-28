@@ -758,7 +758,7 @@ async def test_http_word_timestamps_verbatim_tokens():
     tts_text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
     audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
 
-    assert [f.text for f in tts_text_frames] == ["hello", "world"]
+    assert [f.text for f in tts_text_frames] == ["hello", " world"]
 
     pts_values = [f.pts for f in tts_text_frames]
     assert pts_values == sorted(pts_values) and len(set(pts_values)) == len(pts_values), (
@@ -844,7 +844,7 @@ async def test_websocket_word_timestamps_verbatim_tokens():
     tts_text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
     audio_frames = [f for f in down if isinstance(f, TTSAudioRawFrame)]
 
-    assert [f.text for f in tts_text_frames] == ["hello", "world"]
+    assert [f.text for f in tts_text_frames] == ["hello", " world"]
 
     pts_values = [f.pts for f in tts_text_frames]
     assert pts_values == sorted(pts_values) and len(set(pts_values)) == len(pts_values), (
@@ -2636,7 +2636,15 @@ async def test_sentence_inline_tts_markup_tracks_word_by_word():
     only be committed whole. The words around it are byte-identical on both sides
     and must still advance progress one at a time.
     """
-    tts = _MockPerCallWordTimestampWSTTSService(
+
+    class _SpellTTSService(_MockPerCallWordTimestampWSTTSService):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._text_aggregator = SkipTagsAggregator(
+                [("<spell>", "</spell>")], aggregation_type=TextAggregationMode.SENTENCE
+            )
+
+    tts = _SpellTTSService(
         # One run_tts call carries the whole sentence, so all of its words arrive
         # from this single word-time list.
         # Cartesia echoes the tag block as one token; the service strips it to "1234.".
@@ -2644,9 +2652,6 @@ async def test_sentence_inline_tts_markup_tracks_word_by_word():
             [("I", 0.0), ("love", 0.2), ("to", 0.4), ("count", 0.6), ("1234.", 0.8)],
         ],
         text_aggregation_mode=TextAggregationMode.SENTENCE,
-    )
-    tts._text_aggregator = SkipTagsAggregator(
-        [("<spell>", "</spell>")], aggregation_type=TextAggregationMode.SENTENCE
     )
     frames_received = await run_test(
         tts,
@@ -2696,7 +2701,15 @@ async def test_token_inline_tts_markup_tracks_word_by_word():
     it. The result must match SENTENCE mode: only the tagged span is committed
     whole, every other word advancing progress on its own.
     """
-    tts = _MockTokenStreamingWSTTSService(
+
+    class _SpellTTSService(_MockTokenStreamingWSTTSService):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self._text_aggregator = SkipTagsAggregator(
+                [("<spell>", "</spell>")], aggregation_type=TextAggregationMode.TOKEN
+            )
+
+    tts = _SpellTTSService(
         # One run_tts call per token, each with its own word-time list.
         # Cartesia echoes the tag block as one token; the service strips it to "1234.".
         word_times_per_call=[
@@ -2705,9 +2718,6 @@ async def test_token_inline_tts_markup_tracks_word_by_word():
             [("to", 0.4), ("count", 0.6), ("1234.", 0.8)],
         ],
         text_aggregation_mode=TextAggregationMode.TOKEN,
-    )
-    tts._text_aggregator = SkipTagsAggregator(
-        [("<spell>", "</spell>")], aggregation_type=TextAggregationMode.TOKEN
     )
     frames_received = await run_test(
         tts,

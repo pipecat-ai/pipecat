@@ -15,11 +15,11 @@ import pytest
 # it isn't installed.
 pytest.importorskip("mcp")
 
-from pipecat.services.keenable.search import (  # noqa: E402
-    _SERVER_SEARCH_TOOL,
-    _SERVER_URL,
-    KeenableWebSearch,
-)
+from pipecat.services.keenable.search import KeenableWebSearch  # noqa: E402
+
+# Keenable's MCP server, and the tool on it that searches the web.
+SERVER_URL = "https://api.keenable.ai/mcp"
+SERVER_SEARCH_TOOL = "search_web_pages"
 
 
 class _FakeStreamableHttpParameters:
@@ -64,38 +64,38 @@ class TestKeenableWebSearchConfig(unittest.TestCase):
 
     def test_wires_mcp_client_for_keenable_server(self):
         search, client = self._build()
-        self.assertEqual(client.server_params.url, _SERVER_URL)
+        self.assertEqual(client.server_params.url, SERVER_URL)
         # Every tool the server advertises is exposed.
         self.assertNotIn("tools_filter", client.client_kwargs)
 
     def test_mode_pinned_via_tools_arguments(self):
         search, client = self._build(api_key="k", mode="realtime")
         self.assertEqual(
-            client.client_kwargs["tools_arguments"], {_SERVER_SEARCH_TOOL: {"mode": "realtime"}}
+            client.client_kwargs["tools_arguments"], {SERVER_SEARCH_TOOL: {"mode": "realtime"}}
         )
 
     def test_default_mode_pro_when_keyless(self):
         search, client = self._build()
         self.assertEqual(
-            client.client_kwargs["tools_arguments"], {_SERVER_SEARCH_TOOL: {"mode": "pro"}}
+            client.client_kwargs["tools_arguments"], {SERVER_SEARCH_TOOL: {"mode": "pro"}}
         )
 
     def test_default_mode_realtime_when_keyed(self):
         search, client = self._build(api_key="k")
         self.assertEqual(
-            client.client_kwargs["tools_arguments"], {_SERVER_SEARCH_TOOL: {"mode": "realtime"}}
+            client.client_kwargs["tools_arguments"], {SERVER_SEARCH_TOOL: {"mode": "realtime"}}
         )
 
     def test_explicit_mode_overrides_keyed_default(self):
         search, client = self._build(api_key="k", mode="pro")
         self.assertEqual(
-            client.client_kwargs["tools_arguments"], {_SERVER_SEARCH_TOOL: {"mode": "pro"}}
+            client.client_kwargs["tools_arguments"], {SERVER_SEARCH_TOOL: {"mode": "pro"}}
         )
 
     def test_explicit_mode_honored_when_keyless(self):
         search, client = self._build(mode="realtime")
         self.assertEqual(
-            client.client_kwargs["tools_arguments"], {_SERVER_SEARCH_TOOL: {"mode": "realtime"}}
+            client.client_kwargs["tools_arguments"], {SERVER_SEARCH_TOOL: {"mode": "realtime"}}
         )
 
     def test_headers_keyless(self):

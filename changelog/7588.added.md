@@ -1,0 +1,1 @@
+- Added `speech_eagerness` to `OpenAILiveLLMService.Settings`, OpenAI Live's startup control over how readily the model starts speaking during a pause (`low`, `medium` or `high`).

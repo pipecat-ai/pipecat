@@ -32,6 +32,20 @@ class DeepSeekThinkingConfig(BaseModel):
     type: Literal["enabled", "disabled"] | str
 
 
+class DeepSeekSafetyCheckConfig(BaseModel):
+    """Configuration for DeepSeek's safety check.
+
+    Parameters:
+        level: Risk review level. "high" reviews the request's input and the
+            model's output and returns a refusal marker, as ordinary assistant
+            text, in place of an answer it considers risky. "low" is what
+            DeepSeek applies when no safety check is sent.
+    """
+
+    # `| str` keeps the field usable if DeepSeek adds further levels.
+    level: Literal["low", "high"] | str
+
+
 @dataclass
 class DeepSeekLLMSettings(BaseOpenAILLMService.Settings):
     """Settings for DeepSeekLLMService.
@@ -42,14 +56,23 @@ class DeepSeekLLMSettings(BaseOpenAILLMService.Settings):
             every answer, which delays the first spoken token. Set
             ``DeepSeekThinkingConfig(type="enabled")`` to turn it on, or
             ``None`` to leave the choice to DeepSeek's own default.
+        safety_check: Safety check configuration. Defaults to ``None``, which
+            sends no safety check and so asks for no risk review; set
+            ``DeepSeekSafetyCheckConfig(level="high")`` to have DeepSeek review
+            the request's input and the model's output.
     """
 
     thinking: DeepSeekThinkingConfig | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    safety_check: DeepSeekSafetyCheckConfig | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
 
     def __post_init__(self):
-        """Coerce a plain ``thinking`` dict to a :class:`DeepSeekThinkingConfig`."""
+        """Coerce plain ``thinking`` and ``safety_check`` dicts to their config classes."""
         if isinstance(self.thinking, dict):
             self.thinking = DeepSeekThinkingConfig(**self.thinking)
+        if isinstance(self.safety_check, dict):
+            self.safety_check = DeepSeekSafetyCheckConfig(**self.safety_check)
 
 
 class DeepSeekLLMService(OpenAILLMService):
@@ -70,6 +93,7 @@ class DeepSeekLLMService(OpenAILLMService):
 
     Settings = DeepSeekLLMSettings
     ThinkingConfig = DeepSeekThinkingConfig
+    SafetyCheckConfig = DeepSeekSafetyCheckConfig
     _settings: Settings
     _requires_api_key = True
 
@@ -99,7 +123,9 @@ class DeepSeekLLMService(OpenAILLMService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="deepseek-flash", thinking=DeepSeekThinkingConfig(type="disabled")
+            model="deepseek-flash",
+            thinking=DeepSeekThinkingConfig(type="disabled"),
+            safety_check=None,
         )
 
         # 2. Apply direct init arg overrides (deprecated)
@@ -161,5 +187,11 @@ class DeepSeekLLMService(OpenAILLMService):
         thinking = assert_given(self._settings.thinking)
         if thinking is not None:
             self._merge_extra_body(params, {"thinking": thinking.model_dump(exclude_none=True)})
+
+        safety_check = assert_given(self._settings.safety_check)
+        if safety_check is not None:
+            self._merge_extra_body(
+                params, {"safety_check": safety_check.model_dump(exclude_none=True)}
+            )
 
         return params

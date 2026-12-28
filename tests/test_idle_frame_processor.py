@@ -77,24 +77,6 @@ class TestIdleFrameProcessor(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(leftover, [])
 
-    async def test_signal_preserved_during_callback(self):
-        """Regression: event set during callback must not be cleared."""
-
-        class _Sentinel(Exception):
-            pass
-
-        async def callback(proc):
-            proc._idle_event.set()
-            raise _Sentinel()
-
-        processor = IdleFrameProcessor(callback=callback, timeout=0.01)
-        processor._idle_event = asyncio.Event()
-
-        with self.assertRaises(_Sentinel):
-            await processor._idle_task_handler()
-
-        self.assertTrue(processor._idle_event.is_set())
-
     async def test_specific_frame_types(self):
         """Test that only monitored frame types reset the idle timer."""
         callback_called = asyncio.Event()

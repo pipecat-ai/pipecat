@@ -50,7 +50,7 @@ class NovitaLLMService(OpenAILLMService):
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
         """
         default_settings = self.Settings(
-            model="moonshotai/kimi-k2.5",
+            model="deepseek/deepseek-v4.1-flash",
         )
 
         if settings is not None:

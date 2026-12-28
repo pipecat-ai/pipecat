@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from loguru import logger
 
+from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
 
@@ -90,3 +91,22 @@ class OLLamaLLMService(OpenAILLMService):
         """
         logger.debug(f"Creating Ollama client with api {base_url}")
         return super().create_client(base_url=base_url, **kwargs)
+
+    def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
+        """Build parameters for an Ollama chat completion request.
+
+        Ollama caps a reply only with ``max_tokens`` and ignores
+        ``max_completion_tokens``, so the request leaves the latter out and
+        ``run_inference(max_tokens=...)`` sets ``max_tokens``.
+
+        Args:
+            params_from_context: Parameters, derived from the LLM context, to
+                use for the chat completion. Contains messages, tools, and tool
+                choice.
+
+        Returns:
+            Dictionary of parameters for the chat completion request.
+        """
+        params = super().build_chat_completion_params(params_from_context)
+        params.pop("max_completion_tokens", None)
+        return params

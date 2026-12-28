@@ -21,6 +21,7 @@ from loguru import logger
 from pydantic import BaseModel
 
 from pipecat.classifiers.base_classifier import ClassifierError
+from pipecat.services.google.utils import update_google_client_http_options
 
 try:
     import google.genai as genai
@@ -104,15 +105,17 @@ class GoogleDecisionsClient:
         )
         self._genai = genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(
-                # The Decisions API is served on v1beta only.
-                api_version="v1beta",
-                httpx_async_client=self._http,
-                timeout=int(timeout * 1000),
-                # The attempts count the first request too.
-                retry_options=types.HttpRetryOptions(
-                    attempts=max_retries + 1, initial_delay=0.25, max_delay=2.0
-                ),
+            http_options=update_google_client_http_options(
+                types.HttpOptions(
+                    # The Decisions API is served on v1beta only.
+                    api_version="v1beta",
+                    httpx_async_client=self._http,
+                    timeout=int(timeout * 1000),
+                    # The attempts count the first request too.
+                    retry_options=types.HttpRetryOptions(
+                        attempts=max_retries + 1, initial_delay=0.25, max_delay=2.0
+                    ),
+                )
             ),
         )
 

@@ -506,3 +506,42 @@ def test_a_universal_name_keeps_its_kind_in_the_other_brackets():
         words(" Hi. ", ("warm",)),
         ("sound", "laugh"),
     ]
+
+
+class ReactingAdapter(DeclaredAdapter):
+    """A service for several voices, where a listener can react."""
+
+    def capabilities(self):
+        return ExpressionCapabilities(reactions=True)
+
+    def format_reaction(self, words):
+        return f" <react {words}> "
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "adapter, sent",
+    [
+        (ReactingAdapter(), "I tried it, <react oh! really?> twice."),
+        # A service that can't voice another speaker leaves the reaction out.
+        (BaseExpressionAdapter(), "I tried it, twice."),
+    ],
+)
+async def test_a_reaction_is_left_out_of_the_shown_text_and_sent_where_performed(adapter, sent):
+    expression = ExpressionFormatter(lambda: adapter, owner="tts")
+    segments = expression.parse("I tried it,[[react: oh! really?]] twice.")
+
+    request = await expression.format(segments, TextType.SENTENCE, same, lambda words: words)
+
+    assert ExpressionFormatter.shown_text(segments, TextType.SENTENCE) == "I tried it, twice."
+    assert request.text == sent
+    # The service reports a reaction as it is said, so it has no span.
+    assert all(span.sound is None for span in request.spans)
+
+
+def test_a_reaction_with_no_words_is_left_out():
+    expression = ExpressionFormatter(lambda: ReactingAdapter(), owner="tts")
+
+    assert ExpressionFormatter.shown_text(expression.parse("Hi [[react:]] there."), "sentence") == (
+        "Hi there."
+    )

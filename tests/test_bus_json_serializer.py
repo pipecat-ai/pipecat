@@ -10,6 +10,7 @@ import json
 import unittest
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -39,6 +40,13 @@ class NullableMessage(BusDataMessage):
     value: str | None = "default"
     values: list[str] | None = field(default_factory=list)
     callback: Callable[[], None] | None = None
+
+
+@dataclass
+class ValueMessage(BusDataMessage):
+    """Message carrying any value the serializer has to restore."""
+
+    value: Any = None
 
 
 class NullableModel(BaseModel):
@@ -196,14 +204,17 @@ class TestToolsSchemaCustomToolsRoundTrip(unittest.TestCase):
             required=["location"],
         )
 
+    def round_trip(self, value):
+        message = ValueMessage(source="controller", value=value)
+        return self.serializer.deserialize(self.serializer.serialize(message)).value
+
     def test_tools_schema_preserves_custom_tools(self):
         tools = ToolsSchema(
             standard_tools=[self.standard_tool],
             custom_tools={AdapterType.GEMINI: [{"google_search": {}}]},
         )
 
-        data = self.serializer._serialize_value(tools)
-        restored = self.serializer._deserialize_value(data)
+        restored = self.round_trip(tools)
 
         self.assertIsInstance(restored, ToolsSchema)
         self.assertEqual(len(restored.standard_tools), 1)
@@ -213,8 +224,7 @@ class TestToolsSchemaCustomToolsRoundTrip(unittest.TestCase):
     def test_tools_schema_without_custom_tools_round_trips_to_none(self):
         tools = ToolsSchema(standard_tools=[self.standard_tool])
 
-        data = self.serializer._serialize_value(tools)
-        restored = self.serializer._deserialize_value(data)
+        restored = self.round_trip(tools)
 
         self.assertIsNone(restored.custom_tools)
 
@@ -225,8 +235,7 @@ class TestToolsSchemaCustomToolsRoundTrip(unittest.TestCase):
         )
         context = LLMContext(messages=[{"role": "user", "content": "hi"}], tools=tools)
 
-        data = self.serializer._serialize_value(context)
-        restored = self.serializer._deserialize_value(data)
+        restored = self.round_trip(context)
 
         self.assertIsInstance(restored, LLMContext)
         self.assertEqual(

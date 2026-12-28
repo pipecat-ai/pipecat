@@ -183,6 +183,5 @@ class SoundfileMixer(BaseAudioMixer):
 
         sound_np = sound[start_pos:end_pos]
 
-        mixed_audio = np.clip(audio_np + sound_np * self._volume, -32768, 32767).astype(np.int16)
-
-        return mixed_audio.astype(np.int16).tobytes()
+        mixed_audio = audio_np + sound_np * float(self._volume)
+        return np.clip(mixed_audio, -32768, 32767).astype(np.int16).tobytes()

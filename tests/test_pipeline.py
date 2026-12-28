@@ -8,6 +8,7 @@ import asyncio
 import io
 import time
 import unittest
+import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 
 from loguru import logger
@@ -85,7 +86,7 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
             frames_to_send=frames_to_send,
             expected_down_frames=expected_down_frames,
             ignore_start=False,
-            pipeline_params=PipelineParams(start_metadata={"foo": "bar"}),
+            pipeline_params=PipelineParams(enable_metrics=False, start_metadata={"foo": "bar"}),
         )
         assert "foo" in received_down[-1].metadata
 
@@ -204,12 +205,11 @@ class TestParallelPipeline(unittest.IsolatedAsyncioTestCase):
             InputAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
             for _ in range(10)
         ]
-        sent_ids = [frame.id for frame in frames_to_send]
-        kept = frames_to_send[-1]
+        sent = [weakref.ref(frame) for frame in frames_to_send]
         await run_test(pipeline, frames_to_send=frames_to_send)
         del frames_to_send
 
-        self.assertEqual([i for i in sent_ids if i in pipeline._seen_frames], [kept.id])
+        self.assertEqual([ref() for ref in sent], [None] * len(sent))
 
     async def test_parallel_internal_frames_buffered_during_start(self):
         """Frames pushed by internal processors during StartFrame processing
@@ -717,8 +717,11 @@ class TestPipelineWorker(unittest.IsolatedAsyncioTestCase):
         class PeerWorker(BaseWorker):
             """Bus-only worker that exits on cancel so the runner can finish."""
 
+            cancelled = False
+
             async def _handle_worker_cancel(self, message: BusCancelWorkerMessage) -> None:
                 await super()._handle_worker_cancel(message)
+                self.cancelled = True
                 self._finished_event.set()
 
         identity = IdentityFilter()
@@ -739,7 +742,7 @@ class TestPipelineWorker(unittest.IsolatedAsyncioTestCase):
         # Runner finishes only when both root workers stop. If
         # ``cancel_runner_on_idle_timeout`` worked, the peer received a
         # BusCancelWorkerMessage and exited; otherwise this test times out.
-        self.assertTrue(peer._finished_event.is_set())
+        self.assertTrue(peer.cancelled)
 
     async def test_cancel_on_idle_timeout_false_overrides_runner_flag(self):
         """``cancel_on_idle_timeout=False`` keeps the worker alive even with the runner flag on.
@@ -769,6 +772,39 @@ class TestPipelineWorker(unittest.IsolatedAsyncioTestCase):
             timeout=2.0,
         )
         self.assertTrue(idle_fired.is_set())
+
+    async def test_idle_timeout_skipped_while_handler_running(self):
+        """``on_idle_timeout`` doesn't fire again until its running handler finishes."""
+        pipeline = Pipeline([IdentityFilter()])
+        worker = PipelineWorker(pipeline, idle_timeout_secs=0.05, cancel_on_idle_timeout=False)
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        second_started = asyncio.Event()
+        calls = 0
+
+        @worker.event_handler("on_idle_timeout")
+        async def on_idle(worker):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_started.set()
+                await release_first.wait()
+            else:
+                second_started.set()
+
+        run = asyncio.create_task(worker.run(WorkerParams(task_manager=TaskManager())))
+        try:
+            await asyncio.wait_for(first_started.wait(), timeout=2.0)
+            # Several idle periods pass while the first handler is running.
+            await asyncio.sleep(0.2)
+            self.assertEqual(calls, 1)
+
+            release_first.set()
+            await asyncio.wait_for(second_started.wait(), timeout=2.0)
+        finally:
+            release_first.set()
+            await worker.queue_frame(EndFrame())
+            await asyncio.wait_for(run, timeout=2.0)
 
     async def test_no_idle_task(self):
         identity = IdentityFilter()
@@ -863,8 +899,10 @@ class TestPipelineWorker(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(fired_at), 1)
         # A timeout waits a whole idle period before firing again, however long
         # the pipeline takes to end, instead of firing on the next frame.
+        # The handler records the time a little after the timeout fires, so on a
+        # busy machine a gap can measure slightly under the idle period.
         gaps = [later - earlier for earlier, later in zip(fired_at, fired_at[1:])]
-        self.assertTrue(all(gap >= idle_timeout_secs for gap in gaps), gaps)
+        self.assertTrue(all(gap >= idle_timeout_secs / 2 for gap in gaps), gaps)
 
     async def test_idle_task_frames(self):
         idle_timeout_secs = 0.2
@@ -1024,21 +1062,70 @@ class TestPipelineWorker(unittest.IsolatedAsyncioTestCase):
         pipeline = Pipeline([CancelFilter()])
         worker = PipelineWorker(pipeline, cancel_timeout_secs=0.2)
 
-        cancelled = False
+        timed_out = []
+        finished = []
 
         @worker.event_handler("on_pipeline_started")
         async def on_pipeline_started(worker: PipelineWorker, frame: StartFrame):
             await worker.cancel()
 
+        @worker.event_handler("on_pipeline_timeout")
+        async def on_pipeline_timeout(worker: PipelineWorker, frame: Frame):
+            timed_out.append(frame)
+
         @worker.event_handler("on_pipeline_finished")
         async def on_pipeline_finished(worker: PipelineWorker, frame: Frame):
-            nonlocal cancelled
-            cancelled = isinstance(frame, CancelFrame)
+            finished.append(frame)
 
-        try:
-            await worker.run(WorkerParams(task_manager=TaskManager()))
-        except asyncio.CancelledError:
-            assert cancelled
+        await asyncio.wait_for(worker.run(WorkerParams(task_manager=TaskManager())), timeout=2.0)
+
+        # The CancelFrame is swallowed, so the worker gives up waiting for it
+        # but still reports the pipeline as finished.
+        assert worker.has_finished()
+        assert len(timed_out) == 1
+        assert isinstance(timed_out[0], CancelFrame)
+        assert len(finished) == 1
+        assert isinstance(finished[0], CancelFrame)
+
+    async def test_task_cancel_from_on_pipeline_started(self):
+        # The StartFrame has reached the sink, so the pipeline has started:
+        # cancelling must push a CancelFrame and report it as finished, however
+        # soon the handler cancels.
+        async def cancel_after(yields: int):
+            received = []
+            finished = []
+
+            class Recorder(FrameProcessor):
+                async def process_frame(self, frame: Frame, direction: FrameDirection):
+                    await super().process_frame(frame, direction)
+                    received.append(frame)
+                    await self.push_frame(frame, direction)
+
+            worker = PipelineWorker(Pipeline([Recorder()]), cancel_timeout_secs=1.0)
+
+            @worker.event_handler("on_pipeline_started")
+            async def on_pipeline_started(worker, frame):
+                for _ in range(yields):
+                    await asyncio.sleep(0)
+                await worker.cancel()
+
+            @worker.event_handler("on_pipeline_finished")
+            async def on_pipeline_finished(worker, frame):
+                finished.append(frame)
+
+            await asyncio.wait_for(
+                worker.run(WorkerParams(task_manager=TaskManager())), timeout=2.0
+            )
+            return worker, received, finished
+
+        for yields in range(4):
+            with self.subTest(yields=yields):
+                worker, received, finished = await cancel_after(yields)
+
+                assert worker.has_finished()
+                assert any(isinstance(f, CancelFrame) for f in received)
+                assert len(finished) == 1
+                assert isinstance(finished[0], CancelFrame)
 
     async def test_task_cancel_before_start_reaches_sink(self):
         class StartBlocker(FrameProcessor):

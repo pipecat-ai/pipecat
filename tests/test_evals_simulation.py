@@ -7,6 +7,7 @@
 """Tests for the simulation file format and the persona."""
 
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -17,11 +18,9 @@ from pipecat.evals.scenario import (
     EvalScenarioFile,
     EvalScriptScenario,
     EvalSimulationScenario,
-    _load_mapping,
     describe_simulation,
 )
 from pipecat.evals.script import EvalFunctionCall
-from pipecat.evals.simulation import _parse_simulation
 
 # A simulation's own mapping, as EvalSimulationScenario parses it.
 MINIMAL = """
@@ -52,14 +51,24 @@ def _write(yaml_text: str) -> Path:
 
 
 def _load_simulation(path: Path) -> EvalSimulationScenario:
-    """Parse a file holding one simulation's own keys at its top level."""
-    return _parse_simulation(_load_mapping(path), path)
+    """Load a file holding one simulation's own keys at its top level.
+
+    The keys become the one entry of a ``scenarios:`` list in a file named ``t``,
+    written beside the original so relative paths resolve the same.
+    """
+    lines = textwrap.dedent(path.read_text(encoding="utf-8")).strip("\n").splitlines()
+    entry = "\n".join([f"  - {lines[0]}", *(f"    {line}" for line in lines[1:])])
+    group = path.with_name(f"{path.stem}.group.yaml")
+    group.write_text(f"name: t\nscenarios:\n{entry}\n", encoding="utf-8")
+    scenario = EvalScenarioFile.load(group).scenarios[0]
+    assert isinstance(scenario, EvalSimulationScenario)
+    return scenario
 
 
 class TestSimulationLoader(unittest.TestCase):
     def test_minimal_has_defaults(self):
         s = _load_simulation(_write(MINIMAL))
-        self.assertEqual(s.name, "capital_curious")
+        self.assertEqual(s.name, "t/capital_curious")
         self.assertEqual(s.persona, "A curious traveler.")
         self.assertEqual(s.goal, "Learn the capital of Germany.")
         self.assertEqual(s.simulator, {"service": "openai", "model": "gpt-4o-mini"})
@@ -166,8 +175,12 @@ judge:
         self.assertIn("user.speech", str(cm.exception))
 
     def test_required_fields(self):
+        # A blank persona still marks the scenario a simulation, so it reaches the check.
         for missing in ("persona", "goal", "success"):
-            text = "\n".join(line for line in MINIMAL.splitlines() if not line.startswith(missing))
+            text = "\n".join(
+                f'{missing}: ""' if line.startswith(missing) else line
+                for line in MINIMAL.splitlines()
+            )
             with self.assertRaises(ValueError, msg=missing) as cm:
                 _load_simulation(_write(text))
             self.assertIn(missing, str(cm.exception))
@@ -221,6 +234,13 @@ metrics:
             _load_simulation(_write(MINIMAL + "max_turns: 0\n"))
         with self.assertRaises(ValueError):
             _load_simulation(_write(MINIMAL + "max_duration_s: -1\n"))
+
+    def test_timeout_caps_must_be_finite(self):
+        for field in ("max_duration_s", "max_silence_s"):
+            for value in (".nan", ".inf", "-.inf"):
+                with self.subTest(field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, field):
+                        _load_simulation(_write(MINIMAL + f"{field}: {value}\n"))
 
     def test_describe(self):
         text = describe_simulation(_load_simulation(_write(MINIMAL)))
@@ -282,6 +302,7 @@ class TestSimulationRunResult(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 import asyncio  # noqa: E402
+import dataclasses  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 
 import pipecat.processors.frameworks.rtvi.models as RTVI  # noqa: E402
@@ -289,21 +310,13 @@ from pipecat.evals.client import (  # noqa: E402
     BOT_ENDED_EVENT,
     HARNESS_ERROR_EVENT,
     PERSONA_TURN_EVENT,
-    _PersonaTurnRelay,
 )
 from pipecat.evals.events import EvalEventStream  # noqa: E402
 from pipecat.evals.judge import JudgeVerdict, RunVerdicts  # noqa: E402
 from pipecat.evals.results import EvalAssertionFailure, EvalTrace  # noqa: E402
 from pipecat.evals.scenario import EvalSimulationMetric  # noqa: E402
 from pipecat.evals.simulation_driver import END_CALL_EVENT, EvalSimulationDriver  # noqa: E402
-from pipecat.frames.frames import (  # noqa: E402
-    LLMFullResponseEndFrame,
-    LLMFullResponseStartFrame,
-    TextType,
-    TTSTextFrame,
-)
 from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor  # noqa: E402
 from pipecat.services.llm_service import FunctionCallParams  # noqa: E402
 
 
@@ -363,20 +376,18 @@ class _FakePersonaLLM:
         self.handlers[name] = handler
 
 
-class _Discard(FrameProcessor):
-    """Takes what the processor before it pushes, without a running pipeline."""
-
-    async def queue_frame(self, frame, direction=FrameDirection.DOWNSTREAM, callback=None):
-        pass
-
-
 class _FakeClient:
     def __init__(self, stream: EvalEventStream):
         self.hung_up = False
+        # Whether the run's end found a persona reply still owed, to cut off.
+        self.cut_off = False
         self._stream = stream
 
     async def hang_up(self):
         self.hung_up = True
+
+    async def cut_off_persona(self):
+        self.cut_off = self._stream.persona_asked_at is not None
 
     async def report_end_call(self, event: dict):
         await self._stream.append(event)
@@ -1041,28 +1052,37 @@ class TestReplyLatency(unittest.IsolatedAsyncioTestCase):
         for user_audio, bot_audio, events, value, reason in self.CASES:
             with self.subTest(user_audio=user_audio, bot_audio=bot_audio):
                 simulation = _simulation(user_audio=user_audio, bot_audio=bot_audio)
-                driver, stream, _, _ = _driver(simulation, _FakeConversationJudge(["yes"]))
-                await stream.append({"type": "llm_response", "text": "Hi.", "at": 0.5})
-                for event in events:
-                    await stream.append(event)
-                self.assertEqual(driver._measurement("latency"), (value, reason))
+                greeting = {"type": "llm_response", "text": "Hi.", "at": 0.5}
+                latency = await self._latency(simulation, [greeting, *events])
+                self.assertEqual((latency.value, latency.reason), (value, f"{reason}, at most 9"))
 
     async def test_a_spoken_turn_the_bot_ends_twice_is_timed_from_the_later_end(self):
         # A pause mid-line makes the bot end the persona's turn once too early.
-        simulation = _simulation(user_audio=True)
-        driver, stream, _, _ = _driver(simulation, _FakeConversationJudge(["yes"]))
-        for event in [
-            {"type": PERSONA_TURN_EVENT, "text": "A table for two, at seven.", "at": 1.0},
-            {"type": "user_stopped_speaking", "at": 2.0},
-            {"type": "user_started_speaking", "at": 2.2},
-            {"type": "user_stopped_speaking", "at": 3.0},
-            {"type": "llm_response", "text": "Done.", "at": 4.0, "started_at": 3.5},
-        ]:
-            await stream.append(event)
-        self.assertEqual(
-            driver._measurement("latency"),
-            (0.5, "slowest reply 0.50 s from the persona stopping to the first token"),
+        latency = await self._latency(
+            _simulation(user_audio=True),
+            [
+                {"type": PERSONA_TURN_EVENT, "text": "A table for two, at seven.", "at": 1.0},
+                {"type": "user_stopped_speaking", "at": 2.0},
+                {"type": "user_started_speaking", "at": 2.2},
+                {"type": "user_stopped_speaking", "at": 3.0},
+                {"type": "llm_response", "text": "Done.", "at": 4.0, "started_at": 3.5},
+            ],
         )
+        self.assertEqual(
+            (latency.value, latency.reason),
+            (0.5, "slowest reply 0.50 s from the persona stopping to the first token, at most 9"),
+        )
+
+    async def _latency(self, simulation: EvalSimulationScenario, events: list[dict]):
+        """The latency metric of a run of ``events`` the bot then ends."""
+        metric = EvalSimulationMetric("latency", measure="latency", max_value=9)
+        simulation = dataclasses.replace(simulation, metrics=[metric])
+        driver, stream, _, _ = _driver(simulation, _FakeConversationJudge(["yes"]))
+        for event in [*events, {"type": BOT_ENDED_EVENT}]:
+            await stream.append(event)
+        await driver.run()
+        result = driver.result(failures=[], duration_ms=0, events_seen=[], debug_log=[])
+        return {m.name: m for m in result.metrics}["latency"]
 
     async def _run_ending_with_an_unanswered_turn(self, bot_audio: bool, *, hang_up: bool):
         """A reply in 0.05 s, then a turn the bot answers only with a function call."""
@@ -1123,22 +1143,22 @@ class TestClosingTurn(unittest.IsolatedAsyncioTestCase):
         # spoken the line the call came with.
         judge = _FakeConversationJudge(["yes"])
         driver, stream, llm, client = _driver(simulation, judge)
-        relay = _PersonaTurnRelay(lambda text: {}, EvalTrace(), stream)
-        relay.link(_Discard())
-        client.report_end_call = relay.end_call
+        # The client holds the end_call event until the line it came with has gone out.
+        held: list[dict] = []
+
+        async def hold_end_call(event: dict):
+            held.append(event)
+
+        client.report_end_call = hold_end_call
 
         async def conversation():
             await stream.append({"type": "response", "text": "Anything else?"})
-            await relay.process_frame(LLMFullResponseStartFrame(), FrameDirection.DOWNSTREAM)
             await _end_call(llm, success=True, reason="done")
             self.assertTrue(client.hung_up)
             # Speaking the line takes a while.
             await asyncio.sleep(0.1)
-            for frame in (
-                TTSTextFrame(text="No, goodbye!", text_type=TextType.SENTENCE),
-                LLMFullResponseEndFrame(),
-            ):
-                await relay.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "No, goodbye!"})
+            await stream.append(held.pop())
             await asyncio.sleep(0.1)
             await stream.append({"type": "response", "text": "Goodbye!"})
 
@@ -1272,6 +1292,150 @@ class TestClosingTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.ended_by, "end_call")
 
 
+async def _bot(stream: EvalEventStream, *messages: str | tuple[str, dict]):
+    """Feed the bot's RTVI messages to the stream as the client's sink does: a type, or a type and its data."""
+    for message in messages:
+        msg_type, data = message if isinstance(message, tuple) else (message, None)
+        event = stream.rtvi_message_to_event(
+            {"label": RTVI.MESSAGE_LABEL, "type": msg_type, "data": data}
+        )
+        if event is not None:
+            await stream.append(event)
+
+
+async def _bot_says(stream: EvalEventStream, text: str, *, cut_by: tuple[str, ...] = ()):
+    """The bot speaks a new response, which ``cut_by``, the bot's reports, interrupt.
+
+    The harness's turn of the bot's speech starts as the bot speaks and ends
+    once it is silent, after any interruption.
+    """
+    await _bot(stream, "bot-llm-started", "bot-started-speaking")
+    stream.bot_turn_started()
+    await _bot(stream, *cut_by, "bot-stopped-speaking")
+    await stream.bot_turn_stopped(text)
+
+
+# What the bot reports when its own turn detection starts a user turn while
+# nobody speaks, or the caller talks over it: either way it stops speaking.
+_INTERRUPTED = ("user-started-speaking", "bot-interrupted")
+
+
+class TestInterruptedBotTurn(unittest.IsolatedAsyncioTestCase):
+    """What the bot said before an interruption cut it short is judged: the persona heard it."""
+
+    async def _judged(self, conversation) -> tuple[list[dict], EvalEventStream]:
+        """What the judge saw of a spoken conversation, and the stream it was played to."""
+        judge = _FakeConversationJudge(["yes"])
+        driver, stream, llm, _ = _driver(_simulation(bot_audio=True), judge)
+
+        async def play():
+            await conversation(stream)
+            await _end_call(llm, success=True, reason="done")
+
+        task = asyncio.create_task(play())
+        await driver.run()
+        await task
+        return judge.transcript, stream
+
+    async def test_a_line_the_bots_own_interruption_cut_short_is_judged(self):
+        async def conversation(stream):
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "Open late on Fridays?"})
+            await _bot_says(
+                stream, "Yes, on Fridays we're open a bit later, from", cut_by=_INTERRUPTED
+            )
+            await _bot(stream, "user-stopped-speaking")
+            await _bot_says(stream, "Sorry, I missed that. On Fridays we're open until eleven.")
+
+        transcript, _ = await self._judged(conversation)
+        self.assertEqual(
+            transcript,
+            [
+                {"role": "user", "content": "Open late on Fridays?"},
+                {
+                    "role": "assistant",
+                    "content": "Yes, on Fridays we're open a bit later, from "
+                    "Sorry, I missed that. On Fridays we're open until eleven.",
+                },
+            ],
+        )
+
+    async def test_a_line_the_caller_talked_over_is_judged(self):
+        async def conversation(stream):
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "What are your hours?"})
+            await _bot_says(stream, "We're open Monday to Friday, nine to", cut_by=_INTERRUPTED)
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "Just the weekend, please."})
+            await _bot(stream, "user-stopped-speaking")
+            await _bot_says(stream, "On weekends we're open ten to four.")
+
+        transcript, _ = await self._judged(conversation)
+        self.assertEqual(
+            transcript,
+            [
+                {"role": "user", "content": "What are your hours?"},
+                {"role": "assistant", "content": "We're open Monday to Friday, nine to"},
+                {"role": "user", "content": "Just the weekend, please."},
+                {"role": "assistant", "content": "On weekends we're open ten to four."},
+            ],
+        )
+
+    async def test_a_reply_cut_before_it_was_spoken_leaves_nothing(self):
+        async def conversation(stream):
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "What are your hours?"})
+            await _bot(
+                stream,
+                "bot-llm-started",
+                ("bot-llm-text", {"text": "We're open"}),
+                *_INTERRUPTED,
+                "bot-llm-stopped",
+                "user-stopped-speaking",
+            )
+            await _bot_says(stream, "Sorry, could you say that again?")
+
+        transcript, stream = await self._judged(conversation)
+        self.assertEqual(
+            transcript,
+            [
+                {"role": "user", "content": "What are your hours?"},
+                {"role": "assistant", "content": "Sorry, could you say that again?"},
+            ],
+        )
+        self.assertEqual([e for e in stream.events_seen if e["type"] == "llm_response"], [])
+
+    async def test_a_closing_reply_cut_short_waits_for_the_one_the_bot_starts_over(self):
+        # The bot's turn detection cuts off its reply to the persona's goodbye:
+        # the run ends on the reply it starts over, which the judge sees whole.
+        judge = _FakeConversationJudge(["yes"])
+        driver, stream, llm, _ = _driver(_simulation(bot_audio=True), judge)
+
+        async def conversation():
+            await _bot_says(stream, "Your table is booked.")
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "Great, bye!"})
+            await _end_call(llm, success=True, reason="done")
+            await asyncio.sleep(0.1)
+            await _bot_says(stream, "You're welcome! Your table for four is", cut_by=_INTERRUPTED)
+            await _bot(stream, "user-stopped-speaking")
+            await asyncio.sleep(0.1)
+            await _bot_says(stream, "Sorry about that. See you Friday at seven!")
+
+        task = asyncio.create_task(conversation())
+        await driver.run()
+        await task
+        result = driver.result(failures=[], duration_ms=0, events_seen=[], debug_log=[])
+        self.assertEqual(result.ended_by, "end_call")
+        self.assertEqual(
+            judge.transcript,
+            [
+                {"role": "assistant", "content": "Your table is booked."},
+                {"role": "user", "content": "Great, bye!"},
+                {
+                    "role": "assistant",
+                    "content": "You're welcome! Your table for four is "
+                    "Sorry about that. See you Friday at seven!",
+                },
+            ],
+        )
+
+
 class TestSimulationEarlyEndings(unittest.IsolatedAsyncioTestCase):
     """A lull, a harness failure, or a judge with no verdict ends the run without waiting out the caps."""
 
@@ -1310,6 +1474,44 @@ class TestSimulationEarlyEndings(unittest.IsolatedAsyncioTestCase):
         await task
         result = driver.result(failures=[], duration_ms=0, events_seen=[], debug_log=[])
         self.assertEqual(result.ended_by, "end_call")
+
+    async def test_waiting_on_the_persona_is_not_silence(self):
+        driver, stream, llm, client = _driver(
+            _simulation(max_silence_s=0.05, max_duration_s=5.0), _FakeConversationJudge(["yes"])
+        )
+
+        async def conversation():
+            await stream.append({"type": "llm_response", "text": "Berlin."})
+            # The persona's LLM takes longer than the silence cap to answer.
+            stream.persona_asked()
+            await asyncio.sleep(0.2)
+            stream.persona_answered()
+            await _end_call(llm, success=True, reason="done")
+
+        task = asyncio.create_task(conversation())
+        await driver.run()
+        await task
+        result = driver.result(failures=[], duration_ms=0, events_seen=[], debug_log=[])
+        self.assertEqual(result.ended_by, "end_call")
+        self.assertFalse(client.cut_off)
+
+    async def test_a_persona_reply_that_never_comes_is_the_runs_error(self):
+        driver, stream, _, client = _driver(
+            _simulation(max_silence_s=0.05, max_duration_s=5.0), _FakeConversationJudge(["yes"])
+        )
+        stream.persona_asked()
+        with patch("pipecat.evals.simulation_driver.PERSONA_REPLY_TIMEOUT_S", 0.2):
+            failures = await driver.run()
+        self.assertEqual(
+            [(f.kind, f.reason) for f in failures],
+            [("error", "the persona's LLM gave no reply within 0.2s")],
+        )
+        # The reply is cut off, so it can't reach the bot once it comes.
+        self.assertTrue(client.hung_up)
+        self.assertTrue(client.cut_off)
+        result = driver.result(failures=failures, duration_ms=0, events_seen=[], debug_log=[])
+        self.assertEqual(result.ended_by, "error")
+        self.assertFalse(result.passed)
 
     async def test_a_harness_pipeline_error_is_the_runs_error(self):
         driver, stream, _, client = _driver(_simulation(), _FakeConversationJudge(["yes"]))

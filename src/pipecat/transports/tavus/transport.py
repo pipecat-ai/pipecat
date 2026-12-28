@@ -23,7 +23,7 @@ from typing import Any
 import aiohttp
 from daily.daily import AudioData
 from loguru import logger
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.expressive.expression import (
@@ -60,6 +60,7 @@ from pipecat.transports.daily.transport import (
     DailyTransportClient,
 )
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
+from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.shared import acquires, releases
 
 
@@ -231,18 +232,38 @@ class TavusParams(DailyParams):
         audio_in_enabled: Whether to enable audio input from participants.
         audio_out_enabled: Whether to enable audio output to participants.
         microphone_out_enabled: Whether to enable microphone output track.
+        audio_out_skip_pacing: Whether to send bot audio app messages as fast as possible
+            instead of paced to real playback time. Enabled by default: it hands Tavus a
+            larger rendering buffer, since TTS audio is typically generated well faster than
+            realtime and pacing it throttles delivery to 1x. Set to False when a downstream
+            processor (e.g. ``AudioBufferProcessor``) needs bot audio to arrive at the
+            pipeline at roughly real time.
         audio_out_faster_than_realtime: Whether to send bot audio app messages as fast as
-            possible instead of paced to real playback time. Enabled by default: it hands
-            Tavus a larger rendering buffer, since TTS audio is typically generated well
-            faster than realtime and pacing it throttles delivery to 1x. Set to False when a
-            downstream processor (e.g. ``AudioBufferProcessor``) needs bot audio to arrive at
-            the pipeline at roughly real time.
+            possible instead of paced to real playback time.
+
+            .. deprecated:: 1.19.0
+                Use ``audio_out_skip_pacing`` instead. Will be removed in 2.0.0.
     """
 
     audio_in_enabled: bool = True
     audio_out_enabled: bool = True
     microphone_out_enabled: bool = False
-    audio_out_faster_than_realtime: bool = True
+    audio_out_skip_pacing: bool = True
+    audio_out_faster_than_realtime: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _carry_audio_out_faster_than_realtime(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if data.get("audio_out_faster_than_realtime") is not None:
+            warn_deprecated(
+                "`TavusParams.audio_out_faster_than_realtime` is deprecated since 1.19.0 and "
+                "will be removed in 2.0.0. Use `audio_out_skip_pacing` instead.",
+                stacklevel=3,
+            )
+            data.setdefault("audio_out_skip_pacing", data["audio_out_faster_than_realtime"])
+        return data
 
 
 class TavusTransportClient:
@@ -869,7 +890,7 @@ class TavusOutputTransport(BaseOutputTransport):
         self._params = params
 
         # Pacing state used when audio isn't sent faster than realtime (see
-        # write_audio_frame/_write_audio_sleep).
+        # _write_audio_frame/_write_audio_sleep).
         self._send_interval: float = 0
         self._next_send_time: float = 0
 
@@ -914,9 +935,9 @@ class TavusOutputTransport(BaseOutputTransport):
             await self._client.update_emotion(frame.delivery)
         if direction == FrameDirection.DOWNSTREAM and isinstance(frame, BotStoppedSpeakingFrame):
             # Handle BotStoppedSpeakingFrame because, by the time it is received, the base output transport
-            # has already sent all audio frames via write_audio_frame(). At this point it is safe to mark
+            # has already sent all audio frames via write_frame(). At this point it is safe to mark
             # the utterance as done.
-            if self._params.audio_out_faster_than_realtime:
+            if self._params.audio_out_skip_pacing:
                 await self._client.queue_tts_frame(TTSStoppedFrame())
             else:
                 await self._client.end_realtime_utterance()
@@ -930,7 +951,7 @@ class TavusOutputTransport(BaseOutputTransport):
         """
         await super().start(frame)
 
-        if self._params.audio_out_faster_than_realtime:
+        if self._params.audio_out_skip_pacing:
             await self._client.start_send_task()
         else:
             bytes_per_second = self._client.out_sample_rate * self._params.audio_out_channels * 2
@@ -945,7 +966,7 @@ class TavusOutputTransport(BaseOutputTransport):
         Args:
             frame: The end frame signaling transport shutdown.
         """
-        if self._params.audio_out_faster_than_realtime:
+        if self._params.audio_out_skip_pacing:
             await self._client.cancel_send_task()
         await super().stop(frame)
         await self._client.stop()
@@ -956,12 +977,12 @@ class TavusOutputTransport(BaseOutputTransport):
         Args:
             frame: The cancel frame signaling immediate cancellation.
         """
-        if self._params.audio_out_faster_than_realtime:
+        if self._params.audio_out_skip_pacing:
             await self._client.cancel_send_task()
         await super().cancel(frame)
         await self._client.stop()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a message to participants.
@@ -984,7 +1005,7 @@ class TavusOutputTransport(BaseOutputTransport):
 
     async def _handle_interruptions(self):
         """Handle interruption events by discarding buffered audio and sending interrupt message."""
-        if self._params.audio_out_faster_than_realtime:
+        if self._params.audio_out_skip_pacing:
             await self._client.cancel_send_task()
             await self._client.send_interrupt_message()
             await self._client.start_send_task()
@@ -993,7 +1014,24 @@ class TavusOutputTransport(BaseOutputTransport):
             self._next_send_time = 0
             await self._client.send_interrupt_message()
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio frames and transport messages to Tavus.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Send an audio frame via app message.
 
         Args:
@@ -1002,7 +1040,7 @@ class TavusOutputTransport(BaseOutputTransport):
         Returns:
             True if the frame was sent (or queued) successfully.
         """
-        if self._params.audio_out_faster_than_realtime:
+        if self._params.audio_out_skip_pacing:
             return await self._client.queue_tts_frame(frame)
 
         sent = await self._client.send_realtime_audio_frame(frame)

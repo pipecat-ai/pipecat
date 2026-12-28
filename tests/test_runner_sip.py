@@ -5,12 +5,15 @@
 #
 
 import argparse
+import dataclasses
 import json
+import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from pipecat.runner.run import _run_sip
+from pipecat.runner.run import main
 from pipecat.runner.sip import (
     SIPClientConfig,
     cleanup,
@@ -19,8 +22,9 @@ from pipecat.runner.sip import (
     resolve_media_nat_params,
     sip_runner_arguments,
 )
-from pipecat.runner.types import RunnerArguments, SIPRunnerArguments
+from pipecat.runner.types import CallData, RunnerArguments, SIPRunnerArguments
 from pipecat.transports.daily.utils import DailySIPClientObject
+from pipecat.transports.sip.media_encryption import SIPMediaEncryption
 
 CLIENT = DailySIPClientObject(
     username="pipecat-abcd1234",
@@ -179,13 +183,16 @@ class TestSipRunnerArguments(unittest.TestCase):
             args.extra_params, ("medianat=stun", "stunserver=stun:stun.l.google.com:19302")
         )
         self.assertEqual(args.reg_interval, 240)
-        self.assertEqual(args.rtp_timeout, 0)
+        self.assertEqual(args.rtp_timeout, 30)
         self.assertIsNone(args.instance_id)
         self.assertEqual(args.native_log_level, "warning")
         self.assertFalse(args.sip_trace)
         self.assertIsNone(args.net_interface)
+        self.assertIsNone(args.sip_port)
         self.assertIsNone(args.jitter_buffer_mode)
         self.assertIsNone(args.jitter_buffer_ms)
+        self.assertIs(args.media_encryption, SIPMediaEncryption.NONE)
+        self.assertIsNone(args.extra_config)
         self.assertEqual(args.body, {})
         self.assertIsNone(args.session_id)
         self.assertFalse(args.handle_sigint)
@@ -202,7 +209,10 @@ class TestSipRunnerArguments(unittest.TestCase):
             "SIP_NATIVE_LOG_LEVEL": "debug",
             "SIP_TRACE": "true",
             "SIP_NET_INTERFACE": "127.0.0.1",
+            "SIP_PORT": "5060",
             "SIP_JITTER_BUFFER": "adaptive:20-100",
+            "SIP_MEDIA_ENCRYPTION": "SRTP",
+            "SIP_EXTRA_CONFIG": "sip_verify_server no; rtp_ports 20000-20100;",
         }
         with patch.dict("os.environ", env, clear=True):
             args = sip_runner_arguments(self.CONFIG)
@@ -216,26 +226,74 @@ class TestSipRunnerArguments(unittest.TestCase):
         self.assertEqual(args.native_log_level, "debug")
         self.assertTrue(args.sip_trace)
         self.assertEqual(args.net_interface, "127.0.0.1")
+        self.assertEqual(args.sip_port, 5060)
         self.assertEqual(args.jitter_buffer_mode, "adaptive")
         self.assertEqual(args.jitter_buffer_ms, (20, 100))
+        self.assertIs(args.media_encryption, SIPMediaEncryption.SRTP)
+        self.assertEqual(args.extra_config, ("sip_verify_server no", "rtp_ports 20000-20100"))
+
+    def test_without_runner_args_keeps_the_base_defaults(self):
+        with patch.dict("os.environ", {}, clear=True):
+            args = sip_runner_arguments(self.CONFIG)
+
+        defaults = RunnerArguments()
+        for f in dataclasses.fields(RunnerArguments):
+            with self.subTest(field=f.name):
+                self.assertEqual(getattr(args, f.name), getattr(defaults, f.name))
 
     def test_carries_the_session_over(self):
-        base = RunnerArguments(
-            body={"sip_client": BODY_CLIENT, "call": {"From": "+1"}}, session_id="call-1"
-        )
-        base.handle_sigint = True
-        base.handle_sigterm = True
-        base.pipeline_idle_timeout_secs = None
-        base.cli_args = argparse.Namespace(verbose=1)
+        session = {
+            "handle_sigint": True,
+            "handle_sigterm": True,
+            "pipeline_idle_timeout_secs": None,
+            "body": {"sip_client": BODY_CLIENT, "call": {"From": "+1"}},
+            "call_data": CallData(call_id="CA1"),
+            "session_id": "call-1",
+            "cli_args": argparse.Namespace(verbose=1),
+            "file_storage": MagicMock(),
+        }
+        base = RunnerArguments()
+        defaults = RunnerArguments()
+        for name, value in session.items():
+            self.assertNotEqual(value, getattr(defaults, name), name)
+            setattr(base, name, value)
         with patch.dict("os.environ", {}, clear=True):
             args = sip_runner_arguments(self.CONFIG, base)
 
-        self.assertIs(args.body, base.body)
-        self.assertEqual(args.session_id, "call-1")
-        self.assertTrue(args.handle_sigint)
-        self.assertTrue(args.handle_sigterm)
-        self.assertIsNone(args.pipeline_idle_timeout_secs)
-        self.assertIs(args.cli_args, base.cli_args)
+        for name, value in session.items():
+            with self.subTest(field=name):
+                self.assertIs(getattr(args, name), value)
+
+    def test_carries_every_base_field(self):
+        # Covers fields added to RunnerArguments later, too.
+        sentinels = {f.name: object() for f in dataclasses.fields(RunnerArguments)}
+        base = RunnerArguments()
+        for name, sentinel in sentinels.items():
+            setattr(base, name, sentinel)
+        with patch.dict("os.environ", {}, clear=True):
+            args = sip_runner_arguments(self.CONFIG, base)
+
+        for name, sentinel in sentinels.items():
+            with self.subTest(field=name):
+                self.assertIs(getattr(args, name), sentinel)
+
+    def test_sip_arguments_carry_the_session_but_not_their_account(self):
+        old = SIPRunnerArguments(
+            user="old",
+            domain="old.example",
+            password="old-secret",
+            transport="tls",
+            sip_port=5070,
+            session_id="call-9",
+        )
+        with patch.dict("os.environ", {}, clear=True):
+            args = sip_runner_arguments(self.CONFIG, old)
+
+        self.assertEqual(
+            (args.user, args.domain, args.password, args.transport, args.sip_port),
+            ("u1", "d.example", "p1", "tcp", None),
+        )
+        self.assertEqual(args.session_id, "call-9")
 
     def test_rejects_malformed_environment(self):
         with patch.dict("os.environ", {"SIP_REG_INTERVAL": "soon"}, clear=True):
@@ -246,6 +304,14 @@ class TestSipRunnerArguments(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 sip_runner_arguments(self.CONFIG)
         self.assertIn("SIP_JITTER_BUFFER", str(ctx.exception))
+        with patch.dict("os.environ", {"SIP_PORT": "five"}, clear=True):
+            with self.assertRaises(ValueError) as ctx:
+                sip_runner_arguments(self.CONFIG)
+        self.assertIn("SIP_PORT", str(ctx.exception))
+        with patch.dict("os.environ", {"SIP_MEDIA_ENCRYPTION": "dtls"}, clear=True):
+            with self.assertRaises(ValueError) as ctx:
+                sip_runner_arguments(self.CONFIG)
+        self.assertIn("SIP_MEDIA_ENCRYPTION", str(ctx.exception))
 
 
 class TestCleanup(unittest.IsolatedAsyncioTestCase):
@@ -365,8 +431,23 @@ class TestParseJitterBuffer(unittest.TestCase):
                 parse_jitter_buffer(spec)
 
 
-class TestRunSip(unittest.IsolatedAsyncioTestCase):
-    """_run_sip: env parsing and the cleanup-in-finally contract."""
+# The SIP transport's module, which a bot that uses the transport has loaded.
+SIP_TRANSPORT_MODULE = "pipecat.transports.sip.transport"
+
+
+class TestRunSip(unittest.TestCase):
+    """The runner's direct SIP mode: env parsing and the cleanup-in-finally contract."""
+
+    def setUp(self):
+        self.configure_mock = AsyncMock(return_value=PROVISIONED_CONFIG)
+        self.cleanup_mock = AsyncMock()
+
+    def _bot_module(self, bot: AsyncMock, file_storage=None) -> types.ModuleType:
+        module = types.ModuleType("bot")
+        module.bot = bot  # type: ignore[attr-defined]
+        if file_storage is not None:
+            module.create_file_storage = lambda: file_storage  # type: ignore[attr-defined]
+        return module
 
     def _session_cm(self):
         # aiohttp.ClientSession() used as an async context manager.
@@ -375,59 +456,52 @@ class TestRunSip(unittest.IsolatedAsyncioTestCase):
         cm.__aexit__ = AsyncMock(return_value=False)
         return cm
 
-    def _patches(self, env, bot):
-        return (
+    def _run_sip(self, env, bot, *, runner_body=None, file_storage=None):
+        """Run the runner's ``main()`` with ``-t sip -d``."""
+        argv = ["bot.py", "-t", "sip", "-d"]
+        if runner_body:
+            argv += ["--runner-body", runner_body]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.dict(sys.modules, {"__main__": self._bot_module(bot, file_storage)}),
             patch.dict("os.environ", env, clear=True),
             patch("pipecat.runner.run.aiohttp.ClientSession", return_value=self._session_cm()),
-            patch("pipecat.runner.sip.configure", AsyncMock(return_value=PROVISIONED_CONFIG)),
-            patch("pipecat.runner.sip.cleanup", AsyncMock()),
-            patch("pipecat.runner.run._get_bot_module", return_value=bot),
-        )
+            patch("pipecat.runner.sip.configure", self.configure_mock),
+            patch("pipecat.runner.sip.cleanup", self.cleanup_mock),
+            patch("pipecat.runner.run.logger", MagicMock()),
+            patch("pipecat.runner.run.RUNNER_FILE_STORAGE", None),
+        ):
+            main()
 
-    async def test_non_integer_reg_interval_exits(self):
-        bot = MagicMock()
-        bot.bot = AsyncMock()
-        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches(
-            {"SIP_REG_INTERVAL": "not-an-int"}, bot
-        )
-        with env_patch, session_patch, configure_patch, cleanup_patch as cleanup_mock, bot_patch:
-            with self.assertRaises(SystemExit):
-                await _run_sip(argparse.Namespace(runner_body=None))
+    def test_non_integer_reg_interval_exits(self):
+        bot = AsyncMock()
+        with self.assertRaises(SystemExit):
+            self._run_sip({"SIP_REG_INTERVAL": "not-an-int"}, bot)
 
-        bot.bot.assert_not_awaited()
-        cleanup_mock.assert_not_awaited()  # failed before provisioning's try/finally
+        bot.assert_not_awaited()
+        self.cleanup_mock.assert_not_awaited()  # failed before provisioning's try/finally
 
-    async def test_malformed_jitter_buffer_exits(self):
-        bot = MagicMock()
-        bot.bot = AsyncMock()
-        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches(
-            {"SIP_JITTER_BUFFER": "fixed:60-40"}, bot
-        )
-        with env_patch, session_patch, configure_patch, cleanup_patch as cleanup_mock, bot_patch:
-            with self.assertRaises(SystemExit):
-                await _run_sip(argparse.Namespace(runner_body=None))
+    def test_malformed_jitter_buffer_exits(self):
+        bot = AsyncMock()
+        with self.assertRaises(SystemExit):
+            self._run_sip({"SIP_JITTER_BUFFER": "fixed:60-40"}, bot)
 
-        bot.bot.assert_not_awaited()
-        cleanup_mock.assert_not_awaited()  # failed before provisioning's try/finally
+        bot.assert_not_awaited()
+        self.cleanup_mock.assert_not_awaited()  # failed before provisioning's try/finally
 
-    async def test_cleanup_runs_when_bot_raises(self):
-        bot = MagicMock()
-        bot.bot = AsyncMock(side_effect=RuntimeError("bot boom"))
-        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches(
-            {
-                "SIP_REG_INTERVAL": "900",
-                "SIP_RTP_TIMEOUT": "45",
-                "SIP_NET_INTERFACE": "127.0.0.1",
-                "SIP_JITTER_BUFFER": "adaptive:20-100",
-            },
-            bot,
-        )
-        with env_patch, session_patch, configure_patch, cleanup_patch as cleanup_mock, bot_patch:
-            with self.assertRaises(RuntimeError):
-                await _run_sip(argparse.Namespace(runner_body=None))
+    def test_cleanup_runs_when_bot_raises(self):
+        bot = AsyncMock(side_effect=RuntimeError("bot boom"))
+        env = {
+            "SIP_REG_INTERVAL": "900",
+            "SIP_RTP_TIMEOUT": "45",
+            "SIP_NET_INTERFACE": "127.0.0.1",
+            "SIP_JITTER_BUFFER": "adaptive:20-100",
+        }
+        with self.assertRaises(RuntimeError):
+            self._run_sip(env, bot)
 
-        cleanup_mock.assert_awaited_once()  # cleanup runs in finally even on bot error
-        runner_args = bot.bot.await_args.args[0]
+        self.cleanup_mock.assert_awaited_once()  # cleanup runs in finally even on bot error
+        runner_args = bot.await_args.args[0]
         self.assertEqual(runner_args.reg_interval, 900)
         self.assertEqual(runner_args.rtp_timeout, 45)
         self.assertEqual(runner_args.net_interface, "127.0.0.1")
@@ -435,17 +509,47 @@ class TestRunSip(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runner_args.jitter_buffer_ms, (20, 100))
         self.assertTrue(runner_args.handle_sigint)
 
-    async def test_runner_body_file_reaches_configure_and_the_bot(self):
-        bot = MagicMock()
-        bot.bot = AsyncMock()
+    def test_waits_for_a_transferred_call_before_cleaning_up(self):
+        events = []
+        bot = AsyncMock(side_effect=lambda runner_args: events.append("bot"))
+        wait = AsyncMock(side_effect=lambda **kwargs: events.append("wait"))
+        self.cleanup_mock.side_effect = lambda *args: events.append("cleanup")
+        with patch("pipecat.transports.sip.transport.wait_for_call_transfers", wait):
+            self._run_sip({}, bot)
+
+        self.assertEqual(events, ["bot", "wait", "cleanup"])
+        # The process's signals are its own here, so they end the call.
+        wait.assert_awaited_once_with()
+
+    def test_a_bot_that_never_loaded_the_sip_transport_has_nothing_to_wait_for(self):
+        bot = AsyncMock()
+        # Nor does the runner load it to find out.
+        loaded = []
+        self.cleanup_mock.side_effect = lambda *args: loaded.append(
+            SIP_TRANSPORT_MODULE in sys.modules
+        )
+        with patch.dict(sys.modules):
+            sys.modules.pop(SIP_TRANSPORT_MODULE, None)
+            self._run_sip({}, bot)
+
+        bot.assert_awaited_once()
+        self.assertEqual(loaded, [False])
+
+    def test_runner_body_file_reaches_configure_and_the_bot(self):
+        bot = AsyncMock()
         body = {"sip_client": BODY_CLIENT, "dialout": {"to": "sip:callee@example.com"}}
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             json.dump(body, f)
-        env_patch, session_patch, configure_patch, cleanup_patch, bot_patch = self._patches({}, bot)
-        with env_patch, session_patch, configure_patch as configure_mock, cleanup_patch, bot_patch:
-            await _run_sip(argparse.Namespace(runner_body=f.name))
+        self._run_sip({}, bot, runner_body=f.name)
 
-        self.assertEqual(configure_mock.await_args.kwargs["body"], body)
-        runner_args = bot.bot.await_args.args[0]
+        self.assertEqual(self.configure_mock.await_args.kwargs["body"], body)
+        runner_args = bot.await_args.args[0]
         self.assertEqual(runner_args.body, body)
         self.assertIsNotNone(runner_args.session_id)
+
+    def test_upload_storage_reaches_the_bot(self):
+        bot = AsyncMock()
+        storage = MagicMock()
+        self._run_sip({}, bot, file_storage=storage)
+
+        self.assertIs(bot.await_args.args[0].file_storage, storage)

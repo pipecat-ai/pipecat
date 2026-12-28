@@ -12,7 +12,6 @@ base service only does this on ``LLMContextFrame``.
 """
 
 import unittest
-from unittest.mock import AsyncMock
 
 from pipecat.frames.frames import LLMSetToolsFrame
 from pipecat.processors.frame_processor import FrameDirection
@@ -31,12 +30,8 @@ async def sample_tool(params: FunctionCallParams, query: str):
 
 class TestRealtimeToolSync(unittest.IsolatedAsyncioTestCase):
     def _service(self) -> OpenAIRealtimeLLMService:
-        service = OpenAIRealtimeLLMService(api_key="test-key")
-        # Stub the parts that would touch the network / pipeline so we can drive
-        # process_frame without a live session.
-        service._send_session_update = AsyncMock()
-        service.push_frame = AsyncMock()
-        return service
+        # Never connected, so the session update it sends goes nowhere.
+        return OpenAIRealtimeLLMService(api_key="test-key")
 
     async def test_set_tools_frame_registers_direct_function(self):
         service = self._service()
@@ -53,7 +48,7 @@ class TestRealtimeToolSync(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(service.has_function("sample_tool"))
         # Clearing the advertised tools prunes the auto-registered handler.
         await service.process_frame(LLMSetToolsFrame(tools=[]), FrameDirection.DOWNSTREAM)
-        self.assertNotIn("sample_tool", service._functions)
+        self.assertFalse(service.has_function("sample_tool"))
 
 
 if __name__ == "__main__":

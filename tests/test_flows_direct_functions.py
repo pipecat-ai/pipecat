@@ -6,6 +6,7 @@
 
 import asyncio
 import unittest
+from enum import Enum
 from typing import TypedDict
 
 from pipecat.flows.exceptions import InvalidFunctionError
@@ -237,6 +238,20 @@ class TestFlowsDirectFunction(unittest.TestCase):
 
         with self.assertRaises(InvalidFunctionError):
             FlowsDirectFunctionWrapper.validate_function(my_function_misplaced_flow_manager)
+
+    def test_invoke_turns_enum_values_into_members(self):
+        """Test that the function gets an enum's member where the LLM passed its value."""
+
+        class Mode(Enum):
+            HEAT = "heat"
+            COOL = "cool"
+
+        async def my_function(flow_manager: FlowManager, mode: Mode):
+            return {"mode": mode}, None
+
+        func = FlowsDirectFunctionWrapper(function=my_function)
+        result, _ = asyncio.run(func.invoke({"mode": "cool"}, flow_manager=None))  # type: ignore[arg-type]
+        self.assertIs(result["mode"], Mode.COOL)
 
     def test_invoke_calls_function_with_args_and_flow_manager(self):
         """Test that FlowsDirectFunction.invoke calls the function with correct args and flow_manager."""

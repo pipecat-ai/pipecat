@@ -11,7 +11,12 @@ from contextlib import asynccontextmanager
 
 from rimelabs_sdk import TranscriptionFinal
 
-from pipecat.frames.frames import InputAudioRawFrame, StartFrame, TranscriptionFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    InputAudioRawFrame,
+    StartFrame,
+    TranscriptionFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
@@ -120,10 +125,13 @@ async def harness(service, downstream=None, *, require_client=True):
     for processor in processors:
         await processor.setup(setup)
     await before.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
-    # StartFrame has a priority path even when normal processing is direct.
+    # StartFrame has a priority path even when normal processing is direct. The
+    # service creates its client before passing StartFrame on.
     async with asyncio.timeout(2):
-        while (require_client and service._client is None) or not after.frames:
+        while not after.frames:
             await asyncio.sleep(0)
+    if require_client:
+        assert not [f for f in before.frames if isinstance(f, ErrorFrame)], "no Rime client"
     try:
         yield after, before
     finally:

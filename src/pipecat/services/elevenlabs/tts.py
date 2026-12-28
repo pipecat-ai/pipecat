@@ -43,6 +43,7 @@ from pipecat.services.elevenlabs.tts_base import (
     ElevenLabsTTSBase,
     ElevenLabsTTSSettingsBase,
     _ends_in_audio_tag,
+    _output_format_sample_rate,
     _select_alignment,
     _strip_utterance_leading_spaces,
     _word_timestamps_include_inter_frame_spaces,
@@ -616,7 +617,9 @@ class ElevenLabsTTSService(ElevenLabsTTSBase):
 
             if msg.get("audio"):
                 audio = base64.b64decode(msg["audio"])
-                frame = TTSAudioRawFrame(audio, self.sample_rate, 1, context_id=received_ctx_id)
+                frame = TTSAudioRawFrame(
+                    audio, self._output_sample_rate, 1, context_id=received_ctx_id
+                )
                 await self.append_to_audio_context(received_ctx_id, frame)
 
             # An interrupted context's alignment keeps arriving after its clock
@@ -877,6 +880,9 @@ class ElevenLabsHttpTTSService(TTSService):
         self._enable_logging = enable_logging
 
         self._output_format = ""  # initialized in start()
+        # The rate ElevenLabs synthesizes at, which differs from the pipeline's
+        # when it has no output format for that rate. Initialized in setup().
+        self._output_sample_rate = 0
         self._voice_settings = self._set_voice_settings()
         if _pronunciation_dictionary_locators is not None:
             warn_deprecated(
@@ -991,6 +997,7 @@ class ElevenLabsHttpTTSService(TTSService):
         """
         await super().setup(setup)
         self._output_format = output_format_from_sample_rate(self.sample_rate)
+        self._output_sample_rate = _output_format_sample_rate(self._output_format)
         self._reset_state()
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
@@ -1163,7 +1170,7 @@ class ElevenLabsHttpTTSService(TTSService):
                             await self.stop_ttfb_metrics()
                             audio = base64.b64decode(data["audio_base64"])
                             yield TTSAudioRawFrame(
-                                audio, self.sample_rate, 1, context_id=context_id
+                                audio, self._output_sample_rate, 1, context_id=context_id
                             )
 
                         raw_alignment = data and _select_alignment(
