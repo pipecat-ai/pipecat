@@ -161,6 +161,16 @@ def _pushed(transport: BaseOutputTransport) -> list[Frame]:
     return [call.args[0] for call in transport.push_frame.call_args_list]
 
 
+def _bot_speaking(transport: BaseOutputTransport) -> bool:
+    """Whether the last bot speaking frame the transport pushed says it started."""
+    for frame in reversed(_pushed(transport)):
+        if isinstance(frame, BotStartedSpeakingFrame):
+            return True
+        if isinstance(frame, BotStoppedSpeakingFrame):
+            return False
+    return False
+
+
 async def _start_transport(transport: BaseOutputTransport) -> set[asyncio.Task]:
     """Start the transport and return the tasks it starts once it's ready to stream."""
     task_manager = TaskManager()
@@ -844,11 +854,10 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             # All of the uninterruptible audio plays. Of the rest, only what
             # shares a chunk with the end of the uninterruptible audio does.
-            sender = transport._media_senders[None]
             samples = self._samples(transport)
             expected = protected_samples * self.OUT_RATE // self.TTS_RATE
             self.assertGreaterEqual(int(np.sum(samples > 4000)), expected - 8)
-            self.assertLess(int(np.sum(samples < -4000)), sender.audio_chunk_size // 2)
+            self.assertLess(int(np.sum(samples < -4000)), transport.audio_chunk_size // 2)
         finally:
             await transport.cancel(CancelFrame())
 
@@ -861,7 +870,6 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         """
         transport = await self._make_paced_transport()
         try:
-            sender = transport._media_senders[None]
             for frame in self._protected_frames(8000, 3200):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
             # The uninterruptible speech ends before the interrupted speech
@@ -874,11 +882,11 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             # The interruption has to arrive once playback has started.
             async with asyncio.timeout(1):
-                while not sender._bot_speaking:
+                while not _bot_speaking(transport):
                     await asyncio.sleep(0)
 
             await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-            self.assertTrue(sender._bot_speaking)
+            self.assertTrue(_bot_speaking(transport))
 
             for frame in self._constant_frames(8000, 3200):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
@@ -899,11 +907,10 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         """
         transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
         try:
-            sender = transport._media_senders[None]
             for frame in self._constant_frames(20000, 96):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
             self.assertFalse(_written_audio(transport))
-            self.assertFalse(sender._bot_speaking)
+            self.assertFalse(_bot_speaking(transport))
 
             await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
 
@@ -929,7 +936,6 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         """
         transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
         try:
-            sender = transport._media_senders[None]
             for frame in self._protected_frames(8000, 3200):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
             for frame in self._constant_frames(8000, 3200):
@@ -945,7 +951,7 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             # The flag changes 1600 samples in, which reaches the output a few
             # milliseconds later: inside the sixth chunk, which is kept.
-            chunk_samples = sender.audio_chunk_size // 2
+            chunk_samples = transport.audio_chunk_size // 2
             self.assertEqual(1600 // chunk_samples, 5)
             flags = [frame.interruptible for frame in _written_audio(transport)]
             self.assertEqual(flags[:6], [False] * 6)
@@ -980,12 +986,11 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             # Of the interrupted audio, only the chunk that was playing when
             # the interruption came may play.
-            sender = transport._media_senders[None]
             samples = self._samples(transport)
             self.assertGreaterEqual(int(np.sum(samples > 4000)), 1600 - 8)
             interrupted = np.flatnonzero(samples < -4000)
             if len(interrupted):
-                self.assertLess(int(interrupted.max()), sender.audio_chunk_size // 2)
+                self.assertLess(int(interrupted.max()), transport.audio_chunk_size // 2)
         finally:
             await transport.cancel(CancelFrame())
 
@@ -998,9 +1003,8 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         """
         transport = await self._make_paced_transport()
         try:
-            sender = transport._media_senders[None]
             # 3200 samples at 16 kHz are 1600 at 8 kHz: exactly five chunks.
-            self.assertEqual(1600 % (sender.audio_chunk_size // 2), 0)
+            self.assertEqual(1600 % (transport.audio_chunk_size // 2), 0)
             for frame in self._protected_frames(8000, 3200):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
             async with asyncio.timeout(1):
