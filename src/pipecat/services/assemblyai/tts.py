@@ -26,7 +26,7 @@ from pipecat import version as pipecat_version
 from pipecat.frames.frames import ErrorFrame, Frame, TTSAudioRawFrame, TTSStoppedFrame
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.settings import TTSSettings
-from pipecat.services.tts_service import WebsocketTTSService
+from pipecat.services.tts_service import WebsocketTTSService, WordTimestamp
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.tracing.service_decorators import traced_tts
@@ -62,6 +62,10 @@ _KEEPALIVE_INTERVAL_S = 30.0
 # How long to wait, after a turn's last FlushDone, for the WordBoundaries frame
 # that trails it. It is best-effort, so the turn closes without it after this.
 _WORD_BOUNDARIES_GRACE_S = 1.0
+
+# How long a context the server owes audio may go without any. Past this, it ends
+# the next time it has been idle for stop_frame_timeout_s, by default after 9 s.
+_OVERDUE_AUDIO_TIMEOUT_S = 8.0
 
 # Retryable errors that end a session in the normal course of things.
 _ROUTINE_ERROR_TYPES = frozenset({"inactivity_timeout", "session_expired", "service_restart"})
@@ -435,6 +439,7 @@ class AssemblyAITTSService(WebsocketTTSService):
 
     async def _close_connection_contexts(self):
         """Forget the bookkeeping of the contexts a replaced connection closes."""
+        self._requests.clear()
         for context_id in list(self._contexts):
             await self._forget_context(context_id)
         await super()._close_connection_contexts()
@@ -459,6 +464,28 @@ class AssemblyAITTSService(WebsocketTTSService):
     def _context_state(self, context_id: str) -> _ContextState:
         return self._contexts.setdefault(context_id, _ContextState())
 
+    def _audio_due(self, context_id: str) -> bool:
+        """Whether the server still owes audio to a context."""
+        return context_id in self._requests.values()
+
+    async def _next_audio_context_item(self, context_id: str) -> Frame | WordTimestamp | None:
+        """Wait for the context's next item, for longer while the server owes it audio.
+
+        The network, the server, or an LLM whose tokens are streamed can pause for
+        longer than stop_frame_timeout_s, and audio that arrives after its context
+        has ended is lost.
+        """
+        deadline = time.monotonic() + _OVERDUE_AUDIO_TIMEOUT_S
+        item = await super()._next_audio_context_item(context_id)
+        while (
+            item is None
+            and self._receive_loop_active
+            and self._audio_due(context_id)
+            and time.monotonic() < deadline
+        ):
+            item = await super()._next_audio_context_item(context_id)
+        return item
+
     async def _maybe_close_context(self, context_id: str):
         """Close a context once its turn has ended and the server owes it nothing.
 
@@ -468,7 +495,7 @@ class AssemblyAITTSService(WebsocketTTSService):
         state = self._contexts.get(context_id)
         if not state or not state.turn_done:
             return
-        if context_id in self._requests.values():
+        if self._audio_due(context_id):
             return
         if state.awaiting_words:
             if not state.grace_task:

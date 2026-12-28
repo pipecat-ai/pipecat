@@ -11,6 +11,7 @@ import base64
 import json
 import re
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -323,6 +324,7 @@ def _server(
     expires_in: float = 3600,
     split_words=str.split,
     drop_after_flush: int = 0,
+    pause: float = 0,
 ):
     """Build a fake server following the documented Streaming TTS protocol.
 
@@ -336,7 +338,8 @@ def _server(
     Begin's configuration, and ``expires_in`` sets the first session's
     expires_at; later sessions last an hour. ``split_words`` splits a request's
     text into the units WordBoundaries lists. The first ``drop_after_flush``
-    sessions are dropped once they have answered a Flush.
+    sessions are dropped once they have answered a Flush. ``pause`` is how many
+    seconds pass between the two Audio frames of a request.
     """
 
     async def handler(ws):
@@ -390,6 +393,7 @@ def _server(
                         buffer = ""
                         continue
                     await ws.send(json.dumps(frame))
+                    await asyncio.sleep(pause)
                     await ws.send(json.dumps(frame))
                     duration = 2 * CHUNK_MS
                     await ws.send(
@@ -989,6 +993,77 @@ async def test_context_recreated_after_quiet_timeout_restarts_word_times():
     # The recreated context's words start again from zero.
     offsets_ms = [round(time * 1000) for _, time in word_times]
     assert offsets_ms == [0, WORD_MS, 0, WORD_MS, 2 * WORD_MS, 2 * CHUNK_MS]
+
+
+@pytest.mark.asyncio
+async def test_audio_after_a_long_pause_is_played():
+    """A context the server owes audio stays open past stop_frame_timeout_s."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, pause=0.7), "127.0.0.1", 0) as server:
+        down_frames, up_frames = await run_test(
+            _service(server, stop_frame_timeout_s=0.2),
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text="Hi there! Bye."),
+                LLMFullResponseEndFrame(),
+                SleepFrame(sleep=1.8),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    audio = b"".join(f.audio for f in down_frames if isinstance(f, TTSAudioRawFrame))
+    assert audio == AUDIO_CHUNK * 4
+    assert [f.text for f in down_frames if isinstance(f, TTSTextFrame)] == ["Hi", "there!", "Bye."]
+    assert sum(isinstance(f, TTSStoppedFrame) for f in down_frames) == 1
+    assert not any(isinstance(f, ErrorFrame) for f in up_frames)
+
+
+@pytest.mark.asyncio
+async def test_streamed_turn_survives_a_pause_of_the_llm():
+    """Text the server holds until the turn's Flush keeps its context open."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured), "127.0.0.1", 0) as server:
+        down_frames, up_frames = await run_test(
+            _service(
+                server, text_aggregation_mode=TextAggregationMode.TOKEN, stop_frame_timeout_s=0.2
+            ),
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame(text="One "),
+                SleepFrame(sleep=0.7),
+                LLMTextFrame(text="moment."),
+                LLMFullResponseEndFrame(),
+                SleepFrame(sleep=0.3),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    assert [f.text for f in down_frames if isinstance(f, TTSTextFrame)] == ["One", "moment."]
+    assert not any(isinstance(f, ErrorFrame) for f in up_frames)
+
+
+@pytest.mark.asyncio
+async def test_context_ends_when_the_audio_never_comes():
+    """A server that stops answering holds back the next reply for a limited time only."""
+    captured: dict = {"messages": []}
+    # The time without audio that ends the context passes a hundred times faster.
+    fast_time = SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() * 100)
+    with patch("pipecat.services.assemblyai.tts.time", fast_time):
+        async with serve(_server(captured, stall_first_flush=True), "127.0.0.1", 0) as server:
+            down_frames, _ = await run_test(
+                _service(server, stop_frame_timeout_s=0.2),
+                frames_to_send=[
+                    TTSSpeakFrame(text="Never finished."),
+                    TTSSpeakFrame(text="Next reply."),
+                    SleepFrame(sleep=0.8),
+                    BotStoppedSpeakingFrame(),
+                ],
+            )
+
+    assert [f.text for f in down_frames if isinstance(f, TTSTextFrame)][-2:] == ["Next", "reply."]
+    types = [type(f) for f in down_frames]
+    assert types.count(TTSStoppedFrame) == 2
+    assert types.index(BotStoppedSpeakingFrame) == len(types) - 1
 
 
 async def _connect_query(
