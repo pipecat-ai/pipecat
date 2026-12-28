@@ -28,7 +28,9 @@ def _build(supported, **settings):
     """Construct the service against a stand-in model, so nothing is downloaded."""
     with patch("pipecat.services.whisper.stt.WhisperModel") as mock_model:
         mock_model.return_value = MagicMock(supported_languages=supported)
-        return WhisperSTTService(settings=WhisperSTTService.Settings(**settings))
+        service = WhisperSTTService(settings=WhisperSTTService.Settings(**settings))
+        service._load()
+        return service
 
 
 def test_english_only_model_rejects_another_language():
