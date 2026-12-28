@@ -95,7 +95,8 @@ def extract_deepgram_probability(frame: TranscriptionFrame) -> float | None:
     """Extract probability from Deepgram TranscriptionFrame result.
 
     Args:
-        frame: TranscriptionFrame with result from DeepgramSTTService.
+        frame: TranscriptionFrame from a Deepgram STT service, whose result is
+            Deepgram's JSON response as a dict.
 
     Returns:
         Probability (0-1) if available, None otherwise.
@@ -115,22 +116,28 @@ def extract_deepgram_probability(frame: TranscriptionFrame) -> float | None:
             if prob:
                 print(f"Transcription confidence: {prob:.2%}")
     """
-    if not frame.result:
+    if not isinstance(frame.result, dict):
         return None
 
     result = frame.result
-    if hasattr(result, "channel") and result.channel:
-        if hasattr(result.channel, "alternatives") and result.channel.alternatives:
-            alt = result.channel.alternatives[0]
-            conf = getattr(alt, "confidence", None)
-            if conf is not None:
-                return float(conf)
+    if result.get("type") == "TurnInfo":
+        # A Flux turn has no alternatives: its words carry the confidences.
+        alternative = result
+    else:
+        if "results" in result:  # pre-recorded response
+            channel = next(iter(result["results"].get("channels") or []), {})
+        else:  # live result
+            channel = result.get("channel") or {}
+        alternative = next(iter(channel.get("alternatives") or []), {})
 
-            words = getattr(alt, "words", None)
-            if words:
-                word_confs = [getattr(w, "confidence", None) for w in words]
-                word_confs = [c for c in word_confs if c is not None]
-                if word_confs:
-                    return float(sum(word_confs) / len(word_confs))
+    conf = alternative.get("confidence")
+    if conf is not None:
+        return float(conf)
+
+    word_confs = [
+        w["confidence"] for w in alternative.get("words") or [] if w.get("confidence") is not None
+    ]
+    if word_confs:
+        return float(sum(word_confs) / len(word_confs))
 
     return None

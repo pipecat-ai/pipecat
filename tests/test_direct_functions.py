@@ -6,9 +6,10 @@
 
 import asyncio
 import unittest
-from typing import TypedDict
+from enum import Enum, IntEnum, StrEnum
+from typing import Any, Literal, TypedDict
 
-from pipecat.adapters.schemas.direct_function import DirectFunctionWrapper
+from pipecat.adapters.llm.schemas.direct_function import DirectFunctionWrapper
 from pipecat.services.llm_service import FunctionCallParams
 
 
@@ -126,6 +127,161 @@ class TestDirectFunction(unittest.TestCase):
             },
         )
 
+    def test_any_params_accept_any_value(self):
+        async def my_function_any_params(
+            params: FunctionCallParams,
+            value: Any,
+            tags: list[Any],
+            metadata: dict[str, Any],
+        ):
+            return {"status": "success"}, None
+
+        func = DirectFunctionWrapper(function=my_function_any_params)
+        self.assertEqual(
+            func.properties,
+            {
+                "value": {},
+                "tags": {"type": "array", "items": {}},
+                "metadata": {"type": "object", "additionalProperties": {}},
+            },
+        )
+
+    def test_literal_and_enum_params_list_their_values(self):
+        class Color(StrEnum):
+            RED = "red"
+            GREEN = "green"
+
+        async def my_function_fixed_values(
+            params: FunctionCallParams,
+            answer: Literal["yes", "no"],
+            stars: Literal[1, 2, 3],
+            mixed: Literal["any", 0],
+            time_of_day: Literal["morning", "evening"] | None,
+            color: Color,
+        ):
+            return {"status": "success"}, None
+
+        func = DirectFunctionWrapper(function=my_function_fixed_values)
+        self.assertEqual(
+            func.properties,
+            {
+                "answer": {"enum": ["yes", "no"], "type": "string"},
+                "stars": {"enum": [1, 2, 3], "type": "integer"},
+                "mixed": {"enum": ["any", 0]},
+                "time_of_day": {
+                    "anyOf": [{"enum": ["morning", "evening"], "type": "string"}, {"type": "null"}]
+                },
+                "color": {"enum": ["red", "green"], "type": "string"},
+            },
+        )
+
+    def test_enums_whose_members_equal_their_values_list_their_values(self):
+        class Size(IntEnum):
+            SMALL = 1
+            LARGE = 2
+
+        class Mode(str, Enum):  # noqa: UP042 (the older spelling of a StrEnum)
+            HEAT = "heat"
+            COOL = "cool"
+
+        class Color(StrEnum):
+            RED = "red"
+            GREEN = "green"
+
+        async def my_function_enums(
+            params: FunctionCallParams,
+            size: Size,
+            modes: list[Mode],
+            color: Literal[Color.RED, Color.GREEN],
+        ):
+            return {"status": "success"}, None
+
+        func = DirectFunctionWrapper(function=my_function_enums)
+        self.assertEqual(
+            func.properties,
+            {
+                "size": {"enum": [1, 2], "type": "integer"},
+                "modes": {"type": "array", "items": {"enum": ["heat", "cool"], "type": "string"}},
+                "color": {"enum": ["red", "green"], "type": "string"},
+            },
+        )
+
+    def test_plain_enums_list_their_values(self):
+        class Mode(Enum):
+            HEAT = "heat"
+            COOL = "cool"
+
+        async def my_function_enum(params: FunctionCallParams, mode: Mode):
+            return {"status": "success"}, None
+
+        func = DirectFunctionWrapper(function=my_function_enum)
+        self.assertEqual(func.properties, {"mode": {"enum": ["heat", "cool"], "type": "string"}})
+
+    def test_invoke_turns_enum_values_into_members(self):
+        class Mode(Enum):
+            HEAT = "heat"
+            COOL = "cool"
+
+        class Setting(TypedDict):
+            mode: Mode
+            degrees: int
+
+        received = {}
+
+        async def my_function_enums(
+            params: FunctionCallParams,
+            mode: Mode,
+            fallback: Mode | None,
+            modes: list[Mode],
+            by_room: dict[str, Mode],
+            setting: Setting,
+            literal: Literal[Mode.HEAT, "off"],
+            name: str,
+        ):
+            received.update(locals())
+
+        func = DirectFunctionWrapper(function=my_function_enums)
+        asyncio.run(
+            func.invoke(
+                args={
+                    "mode": "heat",
+                    "fallback": None,
+                    "modes": ["heat", "cool"],
+                    "by_room": {"kitchen": "cool"},
+                    "setting": {"mode": "heat", "degrees": 20},
+                    "literal": "heat",
+                    "name": "heat",
+                },
+                params=None,  # type: ignore[arg-type]
+            )
+        )
+        self.assertIs(received["mode"], Mode.HEAT)
+        self.assertIsNone(received["fallback"])
+        self.assertEqual(received["modes"], [Mode.HEAT, Mode.COOL])
+        self.assertEqual(received["by_room"], {"kitchen": Mode.COOL})
+        self.assertEqual(received["setting"], {"mode": Mode.HEAT, "degrees": 20})
+        self.assertIs(received["literal"], Mode.HEAT)
+        self.assertEqual(received["name"], "heat")
+
+    def test_invoke_refuses_a_value_outside_the_enum(self):
+        class Mode(Enum):
+            HEAT = "heat"
+            COOL = "cool"
+
+        async def my_function_enum(params: FunctionCallParams, mode: Mode):
+            return {"status": "success"}, None
+
+        func = DirectFunctionWrapper(function=my_function_enum)
+        with self.assertRaises(ValueError):
+            asyncio.run(func.invoke(args={"mode": "warm"}, params=None))  # type: ignore[arg-type]
+
+    def test_literal_values_that_json_cannot_hold_are_refused(self):
+        async def my_function_bytes(params: FunctionCallParams, data: Literal[b"on", b"off"]):
+            return {"status": "success"}, None
+
+        with self.assertRaisesRegex(TypeError, "JSON"):
+            DirectFunctionWrapper(function=my_function_bytes)
+
     def test_required_is_set_from_function(self):
         async def my_function_no_params(params: FunctionCallParams):
             return {"status": "success"}, None
@@ -151,6 +307,18 @@ class TestDirectFunction(unittest.TestCase):
 
         func = DirectFunctionWrapper(function=my_function_complex_params)
         self.assertEqual(func.required, ["address_lines"])
+
+    def test_var_args_are_not_tool_parameters(self):
+        # *args and **kwargs can't be passed by name, so the LLM must not be
+        # told they exist, let alone that they are required.
+        async def my_function_var_args(
+            params: FunctionCallParams, city: str, *args: Any, units: str = "c", **kwargs: Any
+        ):
+            return {"status": "success"}, None
+
+        func = DirectFunctionWrapper(function=my_function_var_args)
+        self.assertEqual(func.properties, {"city": {"type": "string"}, "units": {"type": "string"}})
+        self.assertEqual(func.required, ["city"])
 
     def test_property_descriptions_are_set_from_function(self):
         async def my_function(

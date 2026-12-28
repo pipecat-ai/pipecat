@@ -6,6 +6,7 @@
 
 """RTVI observer for converting pipeline frames to outgoing RTVI messages."""
 
+import copy
 import inspect
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -24,6 +25,7 @@ from pydantic import BaseModel
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat.audio.volume import AudioVolumeTracker
+from pipecat.expressive.perception import PerceptionSignal
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     AggregatedTextProgressFrame,
@@ -48,8 +50,10 @@ from pipecat.frames.frames import (
     LLMMarkerResponseFrame,
     LLMTextFrame,
     MetricsFrame,
+    PerceptionMetadataFrame,
     TextType,
     TranscriptionFrame,
+    TranscriptionSpeaker,
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
@@ -75,6 +79,7 @@ from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi.frames import (
     RTVIConfigureObserverFrame,
+    RTVIFlowNodeEnteredFrame,
     RTVISendTextFrame,
     RTVIServerMessageFrame,
     RTVIServerResponseFrame,
@@ -169,7 +174,9 @@ class RTVIObserverParams:
             and ``remove_ignored_source()``.
         skip_text_types: List of text types to skip sending as tts/output messages.
             Text of type ``backchannel`` is only sent to clients of protocol 2.2.0 or
-            later; add ``"backchannel"`` here to keep it from every client.
+            later, and expression sounds and pauses (``expression_sound``,
+            ``expression_pause``) to clients of 2.3.0 or later; add a type here to
+            keep it from every client.
             Note: if using this to avoid sending secure information, be sure to also disable
             bot_llm_enabled, and leave llm_raw_text_enabled off, to avoid leaking through
             LLM messages.
@@ -300,7 +307,11 @@ class RTVIObserver(BaseObserver):
         """
         super().__init__(**kwargs)
         self._rtvi = rtvi
-        self._params = params or RTVIObserverParams()
+        # A copy: an RTVIConfigureObserverFrame changes this observer's
+        # settings, not those of every session the caller's params serve.
+        # Not a dataclasses.replace(), which would warn about deprecated
+        # fields a second time.
+        self._params = copy.copy(params) if params else RTVIObserverParams()
 
         self._ignored_sources: set[FrameProcessor] = set(self._params.ignored_sources)
 
@@ -317,6 +328,11 @@ class RTVIObserver(BaseObserver):
         self._skipped_segment_ids: set[int] = set()
         # Whether an interruption cut off the skipped segments still remembered
         self._skipped_segments_interrupted = False
+        # Processors that read how the user spoke, from their
+        # PerceptionMetadataFrame, and the transcriptions pushed to one that
+        # haven't been read yet (see _handle_transcription_push)
+        self._perceivers: set[FrameProcessor] = set()
+        self._unread_transcription_ids: set[int] = set()
 
         self._system_logger_id: int | None = None
         if self._params.system_logs_enabled:
@@ -349,9 +365,10 @@ class RTVIObserver(BaseObserver):
 
     def _client_is_at_least(self, version: list[int]) -> bool:
         """Return True when the connected client's protocol is ``version`` or later."""
-        if not self._rtvi:
-            # No client has negotiated a version, so assume the current protocol, as
-            # _is_legacy_client does.
+        if not self._rtvi or not self._rtvi.client_ready:
+            # No client has negotiated a version yet, so assume the current
+            # protocol: a bot may speak before client-ready, as when it greets
+            # on connect.
             return True
         return self._rtvi.client_version >= version
 
@@ -359,6 +376,16 @@ class RTVIObserver(BaseObserver):
     def _client_supports_backchannels(self) -> bool:
         """Return True when the connected client supports the backchannel text type (2.2.0+)."""
         return self._client_is_at_least([2, 2, 0])
+
+    @property
+    def _client_supports_expression(self) -> bool:
+        """Return True when the connected client supports expression sounds and pauses (2.3.0+)."""
+        return self._client_is_at_least([2, 3, 0])
+
+    @property
+    def _client_supports_bot_speakers(self) -> bool:
+        """Return True when the connected client supports the speaker of bot output (2.5.0+)."""
+        return self._client_is_at_least([2, 5, 0])
 
     @property
     def _client_supports_raw_text(self) -> bool:
@@ -548,7 +575,11 @@ class RTVIObserver(BaseObserver):
                 )
         elif isinstance(frame, FunctionCallInProgressFrame):
             await self._report_function_call(
-                "in_progress", frame.function_name, frame.tool_call_id, arguments=frame.arguments
+                "in_progress",
+                frame.function_name,
+                frame.tool_call_id,
+                arguments=frame.arguments,
+                client_function=frame.client_function,
             )
         elif isinstance(frame, FunctionCallCancelFrame):
             await self._report_function_call(
@@ -586,14 +617,25 @@ class RTVIObserver(BaseObserver):
         arguments: Mapping[str, Any] | None = None,
         result: Any = None,
         cancelled: bool = False,
+        client_function: bool = False,
     ):
         """Send the function-call message for a phase, as the report level allows.
 
         The pipeline's own calls and calls reported from elsewhere (the
         ``ExternalFunctionCall*Frame`` family) go through here alike, so both
-        obey the per-function report level.
+        obey the per-function report level. The one exception is the
+        in-progress message for a call the client executes: it is how the
+        client receives the call, so it carries at least the name and
+        arguments.
         """
         report_level = self._get_function_call_report_level(function_name)
+        if (
+            phase == "in_progress"
+            and client_function
+            and report_level
+            not in (RTVIFunctionCallReportLevel.ARGUMENTS, RTVIFunctionCallReportLevel.FULL)
+        ):
+            report_level = RTVIFunctionCallReportLevel.ARGUMENTS
         if report_level == RTVIFunctionCallReportLevel.DISABLED:
             return
         named = report_level in (
@@ -627,7 +669,7 @@ class RTVIObserver(BaseObserver):
                     tool_call_id=tool_call_id,
                     cancelled=cancelled,
                     function_name=function_name if named else None,
-                    result=(result if result else None) if full and not cancelled else None,
+                    result=result if full and not cancelled else None,
                 )
             )
         await self.send_rtvi_message(message)
@@ -658,9 +700,15 @@ class RTVIObserver(BaseObserver):
         ):
             return
 
+        if isinstance(frame, PerceptionMetadataFrame) and data.first_push:
+            self._perceivers.add(src)
+        elif isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame)):
+            await self._handle_transcription_push(frame, data)
+            return
+
         # A frame is handled the first time it is pushed, except aggregated
         # text, which is handled once it has gone through the output
-        # transport and has the right timing.
+        # transport and has the right timing, and transcriptions (above).
         if not data.first_push and not isinstance(
             frame, (AggregatedTextFrame, AggregatedTextProgressFrame)
         ):
@@ -685,8 +733,6 @@ class RTVIObserver(BaseObserver):
             await self._handle_bot_speaking(frame)
         elif isinstance(frame, InterruptionFrame):
             await self._handle_bot_interrupted()
-        elif isinstance(frame, (TranscriptionFrame, InterimTranscriptionFrame)):
-            await self._handle_user_transcriptions(frame)
         elif isinstance(frame, UserBackchannelFrame) and self._params.user_input_enabled:
             await self._send_user_input(
                 frame.text,
@@ -758,6 +804,9 @@ class RTVIObserver(BaseObserver):
         elif isinstance(frame, RTVIServerMessageFrame):
             message = RTVI.ServerMessage(data=frame.data)
             await self.send_rtvi_message(message)
+        elif isinstance(frame, RTVIFlowNodeEnteredFrame):
+            if self._client_is_at_least([2, 4, 0]):
+                await self.send_rtvi_message(RTVI.FlowNodeEnteredMessage(data=frame.data))
         elif isinstance(frame, RTVIUICommandFrame):
             message = RTVI.UICommandMessage(
                 data=RTVI.UICommandData(command=frame.command, payload=frame.payload)
@@ -898,9 +947,11 @@ class RTVIObserver(BaseObserver):
                 if is_progress_aware:
                     result = await transform(text, text_type, accumulated, remaining)
                     if isinstance(result, BotOutputTransformResult):
-                        accumulated = result.accumulated_text or accumulated
-                        remaining = result.remaining_text or remaining
-                        text = result.text or text
+                        if result.accumulated_text is not None:
+                            accumulated = result.accumulated_text
+                        if result.remaining_text is not None:
+                            remaining = result.remaining_text
+                        text = result.text
                 else:
                     # The deprecated 2-parameter signature returns the text itself.
                     accumulated = cast(str, await transform(accumulated, text_type))
@@ -908,21 +959,32 @@ class RTVIObserver(BaseObserver):
                     text = cast(str, await transform(text, text_type))
 
         if self._params.bot_output_enabled:
-            spoken_status: RTVI.SpokenStatus = "completed" if remaining == "" else "in-progress"
+            # Whether speech is done comes from the frame: a transform may empty the text.
+            spoken_status: RTVI.SpokenStatus = (
+                "completed" if frame.remaining_text == "" else "in-progress"
+            )
             message = RTVI.BotOutputMessage(
                 data=RTVI.BotOutputMessageData(
                     text=text,
                     will_be_spoken=True,
-                    text_type=text_type,
+                    output_type=text_type,
                     segment_id=frame.segment_id,
                     spoken_status=spoken_status,
                     spoken_progress=RTVI.SpokenProgressData(
                         accumulated_text=accumulated,
                         remaining_text=remaining,
                     ),
+                    delivery=frame.delivery,
+                    speaker=self._bot_speaker(frame),
                 )
             )
             await self.send_rtvi_message(message)
+
+    def _bot_speaker(
+        self, frame: AggregatedTextFrame | AggregatedTextProgressFrame
+    ) -> TranscriptionSpeaker | None:
+        """The speaker who says the frame's text, for a client that supports it."""
+        return frame.speaker if self._client_supports_bot_speakers else None
 
     def _forget_interrupted_segments(self):
         """Forget the skipped segments an interruption cut off."""
@@ -937,6 +999,13 @@ class RTVIObserver(BaseObserver):
         # A client that doesn't support backchannels would show one as part of the
         # bot's response.
         if text_type == TextType.BACKCHANNEL and not self._client_supports_backchannels:
+            return True
+        # Expression sounds and pauses are part of protocol 2.3.0; an earlier client
+        # would take one for part of the bot's response.
+        if (
+            text_type in (TextType.EXPRESSION_SOUND, TextType.EXPRESSION_PAUSE)
+            and not self._client_supports_expression
+        ):
             return True
         skip_types = self._params.skip_text_types
         return bool(skip_types and text_type in skip_types)
@@ -958,6 +1027,9 @@ class RTVIObserver(BaseObserver):
     async def _send_aggregated_llm_text(self, frame: AggregatedTextFrame):
         """Send aggregated LLM text messages."""
         if self._is_skipped(frame):
+            return
+        # A unit that is only tags reaches the context, with no words to show.
+        if not frame.text.strip():
             return
 
         text_type = frame.text_type
@@ -1007,20 +1079,29 @@ class RTVIObserver(BaseObserver):
                 text=text,
                 spoken=isTTS,
                 will_be_spoken=will_be_spoken,
-                text_type=text_type,
+                output_type=text_type,
                 segment_id=segment_id,
                 spoken_status=spoken_status,
                 spoken_progress=progress,
+                delivery=frame.delivery if isinstance(frame, TTSTextFrame) else None,
+                speaker=self._bot_speaker(frame),
             )
             message = RTVI.BotOutputMessage(data=data)
             await self.send_rtvi_message(message)
 
-        if isTTS and self._params.tts_raw_text_enabled and self._client_supports_raw_text:
+        # A sound or pause isn't a word the bot spoke: bot-output alone carries
+        # it, with its text type.
+        spoken_words = isTTS and text_type not in (
+            TextType.EXPRESSION_SOUND,
+            TextType.EXPRESSION_PAUSE,
+        )
+
+        if spoken_words and self._params.tts_raw_text_enabled and self._client_supports_raw_text:
             await self.send_rtvi_message(
                 RTVI.TTSRawTextMessage(data=RTVI.TextMessageData(text=text))
             )
 
-        if isTTS and self._params.bot_tts_enabled:
+        if spoken_words and self._params.bot_tts_enabled:
             tts_message = RTVI.BotTTSTextMessage(data=RTVI.TextMessageData(text=text))
             await self.send_rtvi_message(tts_message)
 
@@ -1048,6 +1129,27 @@ class RTVIObserver(BaseObserver):
             )
             self._bot_transcription = ""
 
+    async def _handle_transcription_push(
+        self, frame: TranscriptionFrame | InterimTranscriptionFrame, data: FramePushed
+    ):
+        """Handle a transcription once every perceiver it's pushed to has read it.
+
+        A processor after the STT, such as ``PipecatToneReader``, sets the
+        reading on the transcription it passes along. Handled on the STT's
+        push, the user-input message would go out before the reader had read
+        it, without its perception. So a transcription pushed to a perceiver
+        waits until it's pushed on to a processor that isn't one.
+        """
+        if data.destination in self._perceivers:
+            if data.first_push:
+                self._unread_transcription_ids.add(frame.id)
+            return
+        if frame.id in self._unread_transcription_ids:
+            self._unread_transcription_ids.discard(frame.id)
+        elif not data.first_push:
+            return
+        await self._handle_user_transcriptions(frame)
+
     async def _handle_user_transcriptions(
         self, frame: TranscriptionFrame | InterimTranscriptionFrame
     ):
@@ -1060,6 +1162,8 @@ class RTVIObserver(BaseObserver):
                 timestamp=frame.timestamp,
                 final=final,
                 user_id=frame.user_id,
+                perception=frame.perception,
+                speaker=frame.speaker,
             )
         if self._params.stt_raw_text_enabled and self._client_supports_raw_text:
             await self.send_rtvi_message(
@@ -1069,6 +1173,7 @@ class RTVIObserver(BaseObserver):
                         user_id=frame.user_id,
                         timestamp=frame.timestamp,
                         final=final,
+                        speaker=frame.speaker,
                     )
                 )
             )
@@ -1089,8 +1194,21 @@ class RTVIObserver(BaseObserver):
         final: bool,
         user_id: str | None = None,
         msg_id: str | None = None,
+        perception: list[PerceptionSignal] | None = None,
+        speaker: TranscriptionSpeaker | None = None,
     ):
         """Send a user input message."""
+        signals = None
+        if perception:
+            signals = []
+            for signal in perception:
+                labels = [
+                    RTVI.UserPerceptionLabel(label=label, confidence=confidence)
+                    for label, confidence in signal.labels
+                ]
+                signals.append(
+                    RTVI.UserPerceptionSignal(name=signal.name, labels=labels, value=signal.value)
+                )
         message = RTVI.UserInputMessage(
             data=RTVI.UserInputMessageData(
                 text=text,
@@ -1099,6 +1217,8 @@ class RTVIObserver(BaseObserver):
                 final=final,
                 user_id=user_id,
                 msg_id=msg_id,
+                perception=signals,
+                speaker=speaker,
             )
         )
         await self.send_rtvi_message(message)

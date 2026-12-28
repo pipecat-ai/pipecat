@@ -15,13 +15,13 @@ import asyncio
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 from pydantic import BaseModel, Field
 
-from pipecat.adapters.base_llm_adapter import LLMContextConversionError
-from pipecat.adapters.services.bedrock_adapter import (
+from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
+from pipecat.adapters.llm.services.bedrock_adapter import (
     AWSBedrockLLMAdapter,
     AWSBedrockLLMInvocationParams,
 )
@@ -32,6 +32,9 @@ from pipecat.frames.frames import (
     LLMEnablePromptCachingFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMThoughtEndFrame,
+    LLMThoughtStartFrame,
+    LLMThoughtTextFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -41,6 +44,11 @@ from pipecat.services.llm_service import LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.text.tagged_llm_text_parser import (
+    TaggedLLMTextParsedOutputChunk,
+    TaggedLLMTextParsedOutputChunkKind,
+    TaggedLLMTextParser,
+)
 from pipecat.utils.tracing.service_decorators import traced_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
@@ -68,6 +76,11 @@ class AWSBedrockLLMSettings(LLMSettings):
             ``outputConfig.effort``; only reasoning models accept it, and a model
             that does not support it rejects the request. See:
             https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_OutputConfig.html
+        service_tier: Which service tier serves the request — "reserved",
+            "priority", "default" or "flex". Sent as Converse's ``serviceTier.type``;
+            a model that does not offer the tier rejects the request, and omitting
+            it serves the request on the standard tier. See:
+            https://docs.aws.amazon.com/bedrock/latest/userguide/service-tiers-inference.html
         enable_prompt_caching: Whether to enable prompt caching by adding cachePoint
             markers to system prompts and tool definitions. Can reduce TTFT by up to
             85% for multi-turn conversations. See:
@@ -78,6 +91,9 @@ class AWSBedrockLLMSettings(LLMSettings):
     stop_sequences: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     latency: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     effort: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    service_tier: Literal["reserved", "priority", "default", "flex"] | str | None | NotGiven = (
+        field(default_factory=lambda: NOT_GIVEN)
+    )
     enable_prompt_caching: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     additional_model_request_fields: dict[str, Any] | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
@@ -194,6 +210,7 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             stop_sequences=None,
             latency=None,
             effort=None,
+            service_tier=None,
             enable_prompt_caching=False,
             additional_model_request_fields={},
         )
@@ -337,6 +354,9 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         if self._settings.effort:
             request_params["outputConfig"] = {"effort": self._settings.effort}
 
+        if self._settings.service_tier:
+            request_params["serviceTier"] = {"type": self._settings.service_tier}
+
         if system:
             request_params["system"] = system
 
@@ -460,6 +480,14 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         use_completion_tokens_estimate = False
 
         using_noop_tool = False
+        # Amazon Nova (v1) models write their reasoning into a text block,
+        # wrapped in <thinking> tags, ahead of a tool call. A response can hold
+        # several such blocks, so each text block is parsed on its own.
+        thinking_parser = TaggedLLMTextParser("<thinking>", "</thinking>")
+        text_index: int | None = None
+        # The content block of the reasoning in progress, and its signature.
+        reasoning_index: int | None = None
+        reasoning_signature: str | None = None
 
         try:
             await self.push_frame(LLMFullResponseStartFrame())
@@ -531,6 +559,9 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             if self._settings.effort:
                 request_params["outputConfig"] = {"effort": self._settings.effort}
 
+            if self._settings.service_tier:
+                request_params["serviceTier"] = {"type": self._settings.service_tier}
+
             # Add cache checkpoints to system prompts and tool definitions.
             # This enables prompt caching for providers that support it (e.g.
             # Anthropic Claude on Bedrock), reducing TTFT by up to 85% on
@@ -577,7 +608,10 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                         block = event["contentBlockDelta"]
                         delta = block["delta"]
                         if "text" in delta:
-                            await self._push_llm_text(delta["text"])
+                            text_index = block["contentBlockIndex"]
+                            await self._push_thinking_chunks(
+                                thinking_parser.parse_next_chunk(delta["text"])
+                            )
                             completion_tokens_estimate += self._estimate_tokens(delta["text"])
                         elif "toolUse" in delta and "input" in delta["toolUse"]:
                             # Handle partial JSON for tool use
@@ -588,6 +622,25 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                             completion_tokens_estimate += self._estimate_tokens(
                                 delta["toolUse"]["input"]
                             )
+                        elif "reasoningContent" in delta:
+                            reasoning = delta["reasoningContent"]
+                            if reasoning_index is None and (
+                                "text" in reasoning or "signature" in reasoning
+                            ):
+                                reasoning_index = block["contentBlockIndex"]
+                                await self.push_frame(
+                                    LLMThoughtStartFrame(
+                                        append_to_context=True,
+                                        llm=self.get_llm_adapter().id_for_llm_specific_messages,
+                                    )
+                                )
+                            if "text" in reasoning:
+                                await self.push_frame(LLMThoughtTextFrame(reasoning["text"]))
+                                completion_tokens_estimate += self._estimate_tokens(
+                                    reasoning["text"]
+                                )
+                            elif "signature" in reasoning:
+                                reasoning_signature = reasoning["signature"]
 
                     # Handle tool use start
                     elif "contentBlockStart" in event:
@@ -608,6 +661,13 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                     # Handle tool use completion
                     elif "contentBlockStop" in event:
                         index = event["contentBlockStop"]["contentBlockIndex"]
+                        if index == text_index:
+                            await self._push_thinking_chunks(thinking_parser.flush())
+                            text_index = None
+                        if index == reasoning_index:
+                            await self.push_frame(LLMThoughtEndFrame(signature=reasoning_signature))
+                            reasoning_index = None
+                            reasoning_signature = None
                         tool_use_block = tool_use_blocks.pop(index, None)
                         if tool_use_block:
                             json_accumulator = json_accumulators.pop(index, "")
@@ -636,6 +696,8 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
                         completion_tokens += usage.get("outputTokens", 0)
                         cache_read_input_tokens += usage.get("cacheReadInputTokens", 0)
                         cache_creation_input_tokens += usage.get("cacheWriteInputTokens", 0)
+
+                await self._push_thinking_chunks(thinking_parser.flush())
 
             await self.run_function_calls(function_calls)
         except asyncio.CancelledError:
@@ -683,6 +745,10 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
         finally:
+            # Closes a thought left open by an interrupted or failed stream.
+            await self._push_thinking_chunks(thinking_parser.reset())
+            if reasoning_index is not None:
+                await self.push_frame(LLMThoughtEndFrame())
             await self.stop_processing_metrics()
             await self.push_frame(LLMFullResponseEndFrame())
             comp_tokens = (
@@ -716,6 +782,18 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
 
     def _estimate_tokens(self, text: str) -> int:
         return int(len(re.split(r"[^\w]+", text)) * 1.3)
+
+    async def _push_thinking_chunks(self, chunks: list[TaggedLLMTextParsedOutputChunk]):
+        """Push text as LLM text and leading ``<thinking>`` content as thoughts."""
+        for chunk in chunks:
+            if chunk.kind == TaggedLLMTextParsedOutputChunkKind.TEXT:
+                await self._push_llm_text(chunk.text)
+            elif chunk.kind == TaggedLLMTextParsedOutputChunkKind.THOUGHT_START:
+                await self.push_frame(LLMThoughtStartFrame())
+            elif chunk.kind == TaggedLLMTextParsedOutputChunkKind.THOUGHT_TEXT:
+                await self.push_frame(LLMThoughtTextFrame(chunk.text))
+            elif chunk.kind == TaggedLLMTextParsedOutputChunkKind.THOUGHT_END:
+                await self.push_frame(LLMThoughtEndFrame())
 
     async def _report_usage_metrics(
         self,

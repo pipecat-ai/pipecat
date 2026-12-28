@@ -111,15 +111,40 @@ class SmallestTTSSettings(TTSSettings):
         content_filter: Check the text against Smallest's profanity word list
             before synthesis, taking this action on a match: ``"reject"`` fails
             the request with a ``CONTENT_FILTER_BLOCKED`` error and synthesizes
-            nothing; ``"flag"`` synthesizes normally and records the match. The
-            text is never rewritten. If None, the API default (off) applies.
+            nothing; ``"flag"`` synthesizes normally and records the match;
+            ``"redact"`` drops the matched term and speaks the rest, failing
+            like ``"reject"`` when nothing is left to speak. If None, the API
+            default (off) applies.
+        date_format: Order to read all-numeric dates in, independent of the
+            synthesis voice: ``"EU"`` reads ``05/03/2024`` day-first ("fifth
+            March, twenty twenty four"), ``"US"`` month-first ("May third,
+            twenty twenty four"). If None, the API default (``"US"``) applies.
+        number_pronunciation_language: Language used to read numerals, currency,
+            times and dates, independent of the synthesis language. If None, the
+            API reads them in the synthesis language.
+        complete_backoff_ms: How long, in milliseconds (0–10000), the server waits
+            after the last audio chunk before sending the ``complete`` status that
+            ends the generation; the service stops its metrics on that status. If
+            None, the API default (4000ms) applies.
+        pronunciation_dicts: IDs of the pronunciation dictionaries to apply to the
+            text, as returned by ``POST /waves/v1/pronunciation-dicts``. Each
+            dictionary spells out how specific words — names, brands, acronyms —
+            are said. If None, no dictionary is applied.
     """
 
     speed: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     math_notation: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
-    content_filter: Literal["reject", "flag"] | str | None | NotGiven = field(
+    content_filter: Literal["reject", "flag", "redact"] | str | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+    date_format: Literal["EU", "US"] | str | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    number_pronunciation_language: Language | str | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    complete_backoff_ms: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    pronunciation_dicts: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class SmallestTTSService(InterruptibleTTSService):
@@ -199,6 +224,10 @@ class SmallestTTSService(InterruptibleTTSService):
             speed=None,
             math_notation=None,
             content_filter=None,
+            date_format=None,
+            number_pronunciation_language=None,
+            complete_backoff_ms=None,
+            pronunciation_dicts=None,
         )
 
         if settings is not None:
@@ -231,7 +260,7 @@ class SmallestTTSService(InterruptibleTTSService):
         # are detected by a change in the message ``request_id`` (Smallest emits a
         # single ``complete`` for the whole turn, not one per request). Reset per
         # turn in on_turn_context_created(). This mirrors the cumulative-offset
-        # pattern used by the Rime, Inworld, and Hume TTS services.
+        # pattern used by the Rime and Inworld TTS services.
         self._cumulative_time: float = 0.0  # offset from prior requests in the turn
         self._request_end_time: float = 0.0  # max word end seen in the in-flight request
         self._wt_request_id: str | None = None  # request_id of the in-flight request
@@ -303,6 +332,23 @@ class SmallestTTSService(InterruptibleTTSService):
         if self._settings.content_filter is not None:
             msg["content_filter"] = {"enabled": True, "action": self._settings.content_filter}
 
+        if self._settings.date_format is not None:
+            msg["date_format"] = self._settings.date_format
+
+        npl = self._settings.number_pronunciation_language
+        if npl is not None:
+            # Unlike `language`, which the base class converts on write, this
+            # field is service-specific and is mapped here.
+            msg["number_pronunciation_language"] = (
+                self.language_to_service_language(npl) if isinstance(npl, Language) else npl
+            )
+
+        if self._settings.complete_backoff_ms is not None:
+            msg["complete_backoff_ms"] = self._settings.complete_backoff_ms
+
+        if self._settings.pronunciation_dicts is not None:
+            msg["pronunciation_dicts"] = self._settings.pronunciation_dicts
+
         if self._word_timestamps:
             msg["word_timestamps"] = True
 
@@ -347,8 +393,10 @@ class SmallestTTSService(InterruptibleTTSService):
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
         """Apply a settings delta.
 
-        All fields (model, speed, math_notation, content_filter, voice, language)
-        take effect on the next ``_build_msg`` call without reconnecting.
+        All fields (model, speed, math_notation, content_filter, date_format,
+        number_pronunciation_language, complete_backoff_ms, pronunciation_dicts,
+        voice, language) take effect on the next ``_build_msg`` call without
+        reconnecting.
         """
         return await super()._update_settings(delta)
 
@@ -358,8 +406,8 @@ class SmallestTTSService(InterruptibleTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
         if self._websocket:
             self._create_keepalive_task(interval=30)
@@ -524,9 +572,6 @@ class SmallestTTSService(InterruptibleTTSService):
             Frame: Audio arrives via WebSocket receive task.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 msg = self._build_msg(text=text, context_id=context_id)
                 await self._get_websocket().send(json.dumps(msg))

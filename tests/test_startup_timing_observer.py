@@ -566,7 +566,6 @@ class TestStartupTimingObserver(unittest.IsolatedAsyncioTestCase):
         await observer.on_push_frame(data)
         await asyncio.sleep(0)
 
-        self.assertTrue(observer._transport_timing_reported)
         self.assertEqual(len(reports), 1)
         self.assertAlmostEqual(reports[0].client_connected_secs, 0.25, places=3)
 

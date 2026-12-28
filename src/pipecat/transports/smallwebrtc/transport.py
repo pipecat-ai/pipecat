@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from pipecat.frames.frames import (
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
@@ -146,6 +147,15 @@ class RawAudioTrack(AudioStreamTrack):
 
         return future
 
+    def stop(self):
+        """Stop the track, and end the writes waiting on audio it will never send."""
+        for _chunk, future in self._chunk_queue:
+            if future is not None and not future.done():
+                future.set_result(False)
+
+        self._chunk_queue.clear()
+        super().stop()
+
     async def recv(self):
         """Return the next audio frame for WebRTC transmission.
 
@@ -248,6 +258,7 @@ class SmallWebRTCClient:
         """
         self._webrtc_connection = webrtc_connection
         self._closing = False
+        self._client_connected = False
         self._callbacks = callbacks
 
         self._audio_output_track = None
@@ -597,13 +608,18 @@ class SmallWebRTCClient:
             )
             self._webrtc_connection.replace_video_track(self._video_output_track)
 
-        await self._callbacks.on_client_connected(self._webrtc_connection)
+        # A `restart_pc` reconnect needs the tracks above but isn't a new client.
+        if not self._client_connected:
+            self._client_connected = True
+            await self._callbacks.on_client_connected(self._webrtc_connection)
 
     async def _handle_peer_disconnected(self):
         """Handle peer disconnection cleanup."""
         self._audio_input_track = None
         self._video_input_track = None
         self._screen_video_track = None
+        if self._audio_output_track:
+            self._audio_output_track.stop()
         self._audio_output_track = None
         self._video_output_track = None
 
@@ -612,6 +628,8 @@ class SmallWebRTCClient:
         self._audio_input_track = None
         self._video_input_track = None
         self._screen_video_track = None
+        if self._audio_output_track:
+            self._audio_output_track.stop()
         self._audio_output_track = None
         self._video_output_track = None
 
@@ -991,7 +1009,7 @@ class SmallWebRTCOutputTransport(BaseOutputTransport):
         await super().cancel(frame)
         await self._teardown()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message through the WebRTC connection.
@@ -1001,7 +1019,26 @@ class SmallWebRTCOutputTransport(BaseOutputTransport):
         """
         await self._client.send_message(frame)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames and transport messages to the WebRTC connection.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebRTC connection.
 
         Args:
@@ -1012,7 +1049,7 @@ class SmallWebRTCOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_audio_frame(frame)
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the WebRTC connection.
 
         Args:
@@ -1157,6 +1194,7 @@ class SmallWebRTCTransport(BaseTransport):
     async def _on_client_disconnected(self, webrtc_connection):
         """Handle client disconnection events."""
         if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame)
             await self._input.remove_all_video()
         await self._call_event_handler("on_client_disconnected", webrtc_connection)
 

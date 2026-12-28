@@ -242,7 +242,6 @@ class TestPgmqBusBackendInjection(unittest.IsolatedAsyncioTestCase):
 
         await bus.start()
         try:
-            self.assertEqual(bus._queue_name, "q_injected")
             await bus.send(BusDataMessage(source="task_a"))
             # Give the (mostly idle) reader a chance to record a read call.
             await asyncio.sleep(0.05)

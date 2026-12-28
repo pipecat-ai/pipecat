@@ -12,14 +12,12 @@ import aiohttp
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import LLMRunFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContext,
     LLMContextAggregatorPair,
-    LLMUserAggregatorParams,
 )
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
@@ -47,7 +45,7 @@ async def main():
             session_request=LiveAvatarNewSessionRequest(
                 is_sandbox=True,
                 # Sandbox mode only works with this specific avatar
-                # https://docs.liveavatar.com/docs/developing-in-sandbox-mode#sandbox-mode-behaviors
+                # https://docs.liveavatar.com/docs/sandbox-mode
                 avatar_id="dd73ea75-1218-4ef3-92ce-606d5f7fbc0a",
             ),
         )
@@ -69,10 +67,7 @@ async def main():
         )
 
         context = LLMContext()
-        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-            context,
-            user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
-        )
+        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
 
         pipeline = Pipeline(
             [
@@ -88,16 +83,18 @@ async def main():
 
         worker = PipelineWorker(
             pipeline,
-            params=PipelineParams(
-                enable_metrics=True,
-                enable_usage_metrics=True,
-            ),
             processor_unusable_policy=ProcessorUnusablePolicy.END,
         )
 
         runner = WorkerRunner()
 
         await runner.add_workers(worker)
+
+        @transport.event_handler("on_connected")
+        async def on_connected(transport):
+            # The link carries the session's access token. Printed here for
+            # local development only.
+            print(f"Join the avatar session: {transport.join_url}")
 
         @transport.event_handler("on_client_connected")
         async def on_client_connected(transport, client):

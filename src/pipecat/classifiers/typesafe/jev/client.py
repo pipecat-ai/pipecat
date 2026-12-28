@@ -44,7 +44,7 @@ _IMAGES_HEADER = "TypeSafe-Danger-Zone-Images"
 #: Where the API is served.
 DEFAULT_BASE_URL = "https://api.typesafe.ai"
 #: The Jev model to ask. Pinned so thresholds tuned against it hold.
-DEFAULT_MODEL = "jev-1.13.0"
+DEFAULT_MODEL = "jev-1.16.0"
 #: Seconds to wait for a reply before giving up.
 DEFAULT_TIMEOUT = 10.0
 
@@ -136,7 +136,8 @@ class JevClient:
                 return
             try:
                 response = await self._http.get("/v1/models")
-            except httpx.HTTPError as e:
+            except (httpx.HTTPError, OSError) as e:
+                # A broken TLS connection can come through as an ssl.SSLError.
                 raise ClassifierError(f"could not connect to Jev: {e}") from e
             if response.status_code != 200:
                 raise ClassifierError(f"Jev refused the connection: HTTP {response.status_code}")
@@ -184,8 +185,9 @@ class JevClient:
             attempt += 1
             try:
                 response = await self._http.post("/v1/systemone", json=body, headers=headers)
-            except httpx.HTTPError as e:
-                # Some httpx errors, such as a timeout, carry no message.
+            except (httpx.HTTPError, OSError) as e:
+                # Some httpx errors, such as a timeout, carry no message, and a
+                # broken TLS connection can come through as an ssl.SSLError.
                 raise ClassifierError(f"Jev request failed: {e!r}") from e
             if response.status_code in (_TOO_MANY_REQUESTS, _OVERLOADED):
                 if attempt > self._max_retries:

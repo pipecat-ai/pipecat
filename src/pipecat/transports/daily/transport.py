@@ -22,12 +22,14 @@ import aiohttp
 from loguru import logger
 from pydantic import BaseModel
 
+from pipecat import version as pipecat_version
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams
 from pipecat.frames.frames import (
     BotConnectedFrame,
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     DataFrame,
     EndFrame,
     Frame,
@@ -422,7 +424,7 @@ class DailyCallbacks(BaseModel):
     on_client_connected: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_client_disconnected: Callable[[Mapping[str, Any]], Awaitable[None]]
     on_dialin_connected: Callable[[Any], Awaitable[None]]
-    on_dialin_ready: Callable[[str], Awaitable[None]]
+    on_dialin_ready: Callable[[Mapping[str, Any] | str], Awaitable[None]]
     on_dialin_stopped: Callable[[Any], Awaitable[None]]
     on_dialin_error: Callable[[Any], Awaitable[None]]
     on_dialin_warning: Callable[[Any], Awaitable[None]]
@@ -926,6 +928,8 @@ class DailyTransportClient(EventHandler):
         microphone_enabled = self._params.audio_out_enabled and self._params.microphone_out_enabled
 
         client_settings: dict[str, Any] = {
+            # Attributes the session to Pipecat in Daily's call logs.
+            "aboutClient": {"library": "pipecat-ai", "library_version": pipecat_version()},
             "inputs": {
                 "camera": {
                     "isEnabled": camera_enabled,
@@ -1088,8 +1092,7 @@ class DailyTransportClient(EventHandler):
         if not session_id:
             return "Can't send DTMF if 'sessionId' is not set"
 
-        # Update 'sessionId' field.
-        settings["sessionId"] = session_id
+        settings = {**settings, "sessionId": session_id}
 
         future = self._get_event_loop().create_future()
         self._client.send_dtmf(settings, completion=completion_callback(future))
@@ -1110,8 +1113,7 @@ class DailyTransportClient(EventHandler):
         if not session_id:
             return "Can't transfer SIP call if 'sessionId' is not set"
 
-        # Update 'sessionId' field.
-        settings["sessionId"] = session_id
+        settings = {**settings, "sessionId": session_id}
 
         future = self._get_event_loop().create_future()
         self._client.sip_call_transfer(settings, completion=completion_callback(future))
@@ -1132,7 +1134,7 @@ class DailyTransportClient(EventHandler):
         if not session_id:
             return "Can't perform SIP REFER if 'sessionId' is not set"
 
-        settings["sessionId"] = session_id
+        settings = {**settings, "sessionId": session_id}
 
         future = self._get_event_loop().create_future()
         self._client.sip_refer(settings, completion=completion_callback(future))
@@ -1613,13 +1615,15 @@ class DailyTransportClient(EventHandler):
         self._dial_in_session_id = data["sessionId"] if "sessionId" in data else ""
         self._call_event_callback(self._callbacks.on_dialin_connected, data)
 
-    def on_dialin_ready(self, sip_endpoint: str):
+    def on_dialin_ready(self, data: Mapping[str, Any] | str):
         """Handle dial-in ready events.
 
         Args:
-            sip_endpoint: The SIP endpoint for dial-in.
+            data: The dial-in ready data. Newer `daily-python` versions send a
+                mapping with a `sipEndpoint` key, older ones send the SIP
+                endpoint string.
         """
-        self._call_event_callback(self._callbacks.on_dialin_ready, sip_endpoint)
+        self._call_event_callback(self._callbacks.on_dialin_ready, data)
 
     def on_dialin_stopped(self, data: Any):
         """Handle dial-in stopped events.
@@ -1860,8 +1864,14 @@ class DailyTransportClient(EventHandler):
             # Wait to process any callback until we are joined.
             await self._joined_event.wait()
             (callback, *args) = await queue.get()
-            await callback(*args)
-            queue.task_done()
+            # A failing callback must not end this task, or every later
+            # callback on this queue would be dropped.
+            try:
+                await callback(*args)
+            except Exception:
+                logger.exception(f"{self} uncaught exception in callback {callback.__name__}")
+            finally:
+                queue.task_done()
 
     async def _flush_join_messages(self):
         """Send any messages that were queued before join completed."""
@@ -2327,7 +2337,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         await self._client.leave()
 
-    async def send_message(
+    async def _send_message(
         self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
     ):
         """Send a transport message to participants.
@@ -2358,13 +2368,37 @@ class DailyOutputTransport(BaseOutputTransport):
 
         Args:
             destination: The destination identifier to register.
-
-        Returns:
-            True if the audio frame was written successfully, False otherwise.
         """
         await self._client.register_audio_destination(destination)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write audio and video frames, transport messages and DTMF to the Daily call.
+
+        SIP transfer, SIP refer and remote participant update frames are carried
+        out once the audio before them has been sent.
+
+        Args:
+            frame: The frame to write.
+
+        Returns:
+            Whether the transport took the frame.
+        """
+        written = False
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        elif isinstance(frame, OutputImageRawFrame):
+            written = await self._write_video_frame(frame)
+        elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
+            await self._send_message(frame)
+            written = True
+        elif isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame)):
+            await self._write_dtmf(frame)
+            written = True
+        else:
+            await self._write_transport_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the Daily call.
 
         Args:
@@ -2375,7 +2409,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_audio_frame(frame)
 
-    async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
+    async def _write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the Daily call.
 
         Args:
@@ -2386,7 +2420,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return await self._client.write_video_frame(frame)
 
-    async def write_transport_frame(self, frame: Frame):
+    async def _write_transport_frame(self, frame: Frame):
         """Handle queued SIP frames after preceding audio has been sent.
 
         Args:
@@ -2413,7 +2447,7 @@ class DailyOutputTransport(BaseOutputTransport):
         """
         return True
 
-    async def _write_dtmf_native(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
+    async def _write_dtmf(self, frame: OutputDTMFFrame | OutputDTMFUrgentFrame):
         """Use Daily's native send_dtmf method for telephone events.
 
         Args:
@@ -2721,6 +2755,10 @@ class DailyTransport(BaseTransport):
     async def send_dtmf(self, settings) -> CallClientError | None:
         """Send DTMF tones during a call.
 
+        Sends at once, ahead of audio still queued in the pipeline. To send the
+        tones after queued audio has played, push a :class:`DailyOutputDTMFFrame`
+        instead.
+
         Args:
             settings: DTMF settings including tones and target session.
 
@@ -2769,6 +2807,10 @@ class DailyTransport(BaseTransport):
     async def sip_call_transfer(self, settings) -> CallClientError | None:
         """Transfer a SIP call to another destination.
 
+        Transfers at once, ahead of audio still queued in the pipeline, so the
+        caller can miss the end of what the bot is saying. To transfer after
+        queued audio has played, push a :class:`DailySIPTransferFrame` instead.
+
         Args:
             settings: SIP call transfer settings.
 
@@ -2784,6 +2826,10 @@ class DailyTransport(BaseTransport):
 
     async def sip_refer(self, settings) -> CallClientError | None:
         """Send a SIP REFER request.
+
+        Sends at once, ahead of audio still queued in the pipeline, so the
+        caller can miss the end of what the bot is saying. To send it after
+        queued audio has played, push a :class:`DailySIPReferFrame` instead.
 
         Args:
             settings: SIP REFER settings.
@@ -2983,6 +3029,10 @@ class DailyTransport(BaseTransport):
     ) -> CallClientError | None:
         """Update settings for remote participants.
 
+        Applies at once, ahead of audio still queued in the pipeline. To apply
+        the update after queued audio has played, push a
+        :class:`DailyUpdateRemoteParticipantsFrame` instead.
+
         Args:
             remote_participants: Remote participant configuration settings.
 
@@ -3116,9 +3166,15 @@ class DailyTransport(BaseTransport):
         logger.debug(f"{self} dial-in connected: {data}")
         await self._call_event_handler("on_dialin_connected", data)
 
-    async def _on_dialin_ready(self, sip_endpoint):
+    async def _on_dialin_ready(self, data: Mapping[str, Any] | str):
         """Handle dial-in ready events."""
-        logger.debug(f"{self} dial-in ready: {sip_endpoint}")
+        logger.debug(f"{self} dial-in ready: {data}")
+        # Newer `daily-python` versions send a mapping with the SIP endpoint,
+        # older ones send the SIP endpoint string.
+        sip_endpoint = data.get("sipEndpoint", "") if isinstance(data, Mapping) else data
+        if not sip_endpoint:
+            await self._on_error(f"Dial-in ready event has no SIP endpoint: {data}")
+            return
         if self._params.dialin_settings:
             await self._handle_dialin_ready(sip_endpoint)
         await self._call_event_handler("on_dialin_ready", sip_endpoint)
@@ -3168,9 +3224,16 @@ class DailyTransport(BaseTransport):
         logger.debug(f"{self} DTMF event: {data}")
         await self._call_event_handler("on_dtmf_event", data)
 
-        if self._input:
-            frame = InputDTMFFrame(button=KeypadEntry(data["tone"]))
-            await self._input.push_frame(frame)
+        if not self._input:
+            return
+
+        try:
+            button = KeypadEntry(data["tone"])
+        except ValueError:
+            logger.warning(f"{self} Ignoring unsupported DTMF tone: {data['tone']!r}")
+            return
+
+        await self._input.push_frame(InputDTMFFrame(button=button))
 
     async def _on_participant_joined(self, participant):
         """Handle participant joined events."""
@@ -3208,6 +3271,7 @@ class DailyTransport(BaseTransport):
         id = participant["id"]
         logger.info(f"Participant left {id}")
         if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame, client_id=id)
             await self._input.remove_participant_video(id)
         await self._call_event_handler("on_participant_left", participant, reason)
         # Also call on_client_disconnected for compatibility with other transports

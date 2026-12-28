@@ -6,7 +6,6 @@
 
 """Deepgram Flux speech-to-text service implementation (WebSocket transport)."""
 
-import asyncio
 import json
 import time
 from collections.abc import AsyncGenerator
@@ -15,10 +14,12 @@ from loguru import logger
 from pydantic import BaseModel
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
 )
+from pipecat.services.deepgram._errors import describe_refusal
 from pipecat.services.deepgram.flux.stt_base import (
     DeepgramFluxSTTBase,
     DeepgramFluxSTTSettings,
@@ -27,6 +28,8 @@ from pipecat.services.deepgram.flux.stt_base import (
 )
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.utils.deprecation import deprecated
+
+USER_AGENT = f"pipecat/{pipecat_version()}"
 
 # Re-export for backward compatibility
 __all__ = [
@@ -54,12 +57,20 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
     detect-then-lock flow). ``TranscriptionFrame.language`` reflects whichever
     language Flux detected for each turn.
 
+    A bare model name (``flux-general-en``, ``flux-general-multi``) gets the
+    version Deepgram currently serves for it; a versioned name such as
+    ``flux-general-multi-v1.5`` pins one.
+
     Event handlers available (in addition to base events):
 
     - on_start_of_turn(service, transcript): Deepgram detected start of speech
     - on_end_of_turn(service, transcript): Deepgram detected end of turn (EOT)
     - on_eager_end_of_turn(service, transcript): Deepgram predicted end of turn (EagerEOT)
     - on_turn_resumed(service): User resumed speaking after EagerEOT
+
+    The turn events follow Flux's turns. With ``vad_force_turn_endpoint=True``
+    those aren't the pipeline's turns: ``on_end_of_turn`` fires on every Flux
+    finalization, so possibly several times per user turn.
 
     Example::
 
@@ -119,8 +130,10 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
         tag: list | None = None,
         params: InputParams | None = None,
         should_interrupt: bool = True,
+        vad_force_turn_endpoint: bool = False,
         watchdog_min_timeout: float = 0.5,
         enable_eager_end_of_turn: bool = False,
+        connection_timeout: float = 10.0,
         settings: Settings | None = None,
         **kwargs,
     ):
@@ -152,7 +165,12 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
                 the user is speaking. Passed along to the user turn strategies
                 this service recommends, which own the interruption; a
                 user-supplied ``user_turn_strategies`` overrides the
-                recommendation and this setting with it.
+                recommendation and this setting with it. Ignored with
+                ``vad_force_turn_endpoint=True``.
+            vad_force_turn_endpoint: Whether the pipeline's user turn strategies
+                decide when user turns end, instead of Flux. Each
+                ``VADUserStoppedSpeakingFrame`` then asks Flux to finalize the
+                audio sent so far. Defaults to False.
             watchdog_min_timeout: Minimum silence duration in seconds before the watchdog
                 sends silence to prevent dangling turns. Defaults to 0.5.
             enable_eager_end_of_turn: Whether to answer Flux's predicted end
@@ -164,9 +182,15 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
                 withdraws. Turning it on sets ``eager_eot_threshold`` to 0.5
                 when the settings leave it unset, since Flux reports no
                 prediction without it.
+            connection_timeout: Seconds to wait for Flux to confirm a new
+                connection before treating it as failed. Defaults to 10.0.
             settings: Runtime-updatable settings. When provided alongside deprecated
                 parameters, ``settings`` values take precedence.
             **kwargs: Additional arguments passed to the parent classes.
+
+        Raises:
+            ValueError: If ``enable_eager_end_of_turn`` and
+                ``vad_force_turn_endpoint`` are both set.
 
         Examples:
             Basic usage with default parameters::
@@ -208,6 +232,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             numerals=None,
             profanity_filter=None,
             redact=None,
+            redact_usage=None,
             language_hints=None,
         )
 
@@ -240,23 +265,19 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             mip_opt_out=mip_opt_out,
             tag=tag,
             should_interrupt=should_interrupt,
+            vad_force_turn_endpoint=vad_force_turn_endpoint,
             watchdog_min_timeout=watchdog_min_timeout,
             enable_eager_end_of_turn=enable_eager_end_of_turn,
+            connection_timeout=connection_timeout,
             settings=default_settings,
             sample_rate=sample_rate,
             **kwargs,
         )
-        WebsocketService.__init__(self)
+        WebsocketService.__init__(self, **kwargs)
 
         self._api_key = api_key
         self._url = url
-        self._websocket_url = None
         self._receive_task = None
-
-    @property
-    def supports_ttfs(self) -> bool:
-        """TTFS doesn't apply: Flux defines turn boundaries directly."""
-        return False
 
     # ------------------------------------------------------------------
     # Transport interface implementation
@@ -294,7 +315,6 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
         # `DeepgramFluxSTTBase._connect` is abstract and doesn't chain on, so
         # call the websocket side directly.
         await WebsocketService._connect(self)
-        self._websocket_url = f"{self._url}?{self._build_query_string()}"
         await self._connect_websocket()
         if not self._receive_task:
             self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
@@ -327,12 +347,10 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
 
             self._connection_established_event.clear()
             self._user_is_speaking = False
-            # `_connect` sets `_websocket_url` before calling us; the assert
-            # narrows for pyright.
-            assert self._websocket_url is not None
             websocket = await self._websocket_connect(
-                self._websocket_url,
+                f"{self._url}?{self._build_query_string()}",
                 additional_headers={"Authorization": f"Token {self._api_key}"},
+                user_agent_header=USER_AGENT,
             )
             self._websocket = websocket
 
@@ -342,9 +360,10 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             headers = {k: v for k, v in response_headers.items() if k.startswith("dg-")}
             logger.debug(f'{self}: Websocket connection initialized: {{"headers": {headers}}}')
         except Exception as e:
-            await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
+            refusal = describe_refusal(e)
+            await self.push_error(error_msg=refusal or f"Unknown error occurred: {e}", exception=e)
             self._websocket = None
-            await self._call_event_handler("on_connection_error", f"{e}")
+            await self._call_event_handler("on_connection_error", refusal or f"{e}")
 
     async def _disconnect_websocket(self):
         """Close the WebSocket connection and reset connection state.
@@ -429,26 +448,19 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
 
         Raises:
             ConnectionError: If ``Connected`` doesn't arrive within
-                ``_CONNECTION_TIMEOUT``. Flux refuses unsupported settings with
+                ``connection_timeout``. Flux refuses unsupported settings with
                 an HTTP 400 during the handshake, so a connection that opens
                 but never confirms is retried like a dropped one.
         """
         messages = aiter(self._get_websocket())
-        try:
-            async with asyncio.timeout(self._CONNECTION_TIMEOUT):
-                while not self._connection_established_event.is_set():
-                    await self._process_message(await anext(messages))
-        except StopAsyncIteration:
+        if not await self._receive_until_confirmed(
+            messages,
+            self._connection_established_event,
+            self._process_message,
+            self._connection_timeout,
+        ):
             # Closed before confirming; the receive loop treats it as a drop.
             return
-        except TimeoutError:
-            # The connection never carried a session, so it counts as failing
-            # right after connecting, and the receive loop gives up after a
-            # few in a row rather than retrying forever.
-            self._last_connect_time = time.monotonic()
-            raise ConnectionError(
-                f"Flux did not confirm the connection within {self._CONNECTION_TIMEOUT}s"
-            ) from None
 
         await self._call_event_handler("on_connected")
         # The watchdog stops when its connection closes, so each confirmed
