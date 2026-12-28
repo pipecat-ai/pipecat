@@ -1046,17 +1046,20 @@ async def test_streamed_turn_survives_a_pause_of_the_llm():
 async def test_context_ends_when_the_audio_never_comes():
     """A server that stops answering holds back the next reply for a limited time only."""
     captured: dict = {"messages": []}
-    # The time without audio that ends the context passes a hundred times faster.
+    # The time without audio that ends the first context passes a hundred times faster.
     fast_time = SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() * 100)
-    with patch("pipecat.services.assemblyai.tts.time", fast_time):
-        async with serve(_server(captured, stall_first_flush=True), "127.0.0.1", 0) as server:
-            service = _service(server, stop_frame_timeout_s=0.2)
-            async with ServiceRun(service).running() as run:
+    async with serve(_server(captured, stall_first_flush=True), "127.0.0.1", 0) as server:
+        service = _service(server, stop_frame_timeout_s=0.2)
+        async with ServiceRun(service).running() as run:
+            with patch("pipecat.services.assemblyai.tts.time", fast_time):
                 await run.worker.queue_frame(TTSSpeakFrame(text="Never finished."))
                 await run.worker.queue_frame(TTSSpeakFrame(text="Next reply."))
                 await wait_until(
-                    lambda: len(run.downstream.of_type(TTSStoppedFrame)) == 2, "both replies' end"
+                    lambda: run.downstream.of_type(TTSStoppedFrame), "the first reply's end"
                 )
+            await wait_until(
+                lambda: len(run.downstream.of_type(TTSStoppedFrame)) == 2, "the next reply's end"
+            )
 
     words = [f.text for f in run.downstream.of_type(TTSTextFrame)]
     assert words[-2:] == ["Next", "reply."]
