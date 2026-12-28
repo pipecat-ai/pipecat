@@ -7,6 +7,7 @@
 """Expand unit abbreviations into their spoken form for TTS."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 
@@ -252,6 +253,19 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
     patterns = _patterns(spoken)
     units, rates = _written_units(spoken)
     names = spoken.unit_names
+    noun_first = not spoken.with_noun("1", "km").startswith("1")
+
+    def _say(
+        pattern: re.Pattern[str], say: Callable[[re.Match], tuple[str, Noun | None]], text: str
+    ) -> str:
+        def _unless_split(match: re.Match) -> tuple[str, Noun | None]:
+            # A noun said first would land inside a longer number or time ("1,500 km",
+            # "2:30 min").
+            if noun_first and _continues(match.string, match.start(1)):
+                return match.group(0), None
+            return say(match)
+
+        return say_matches(pattern, _unless_split, text, spoken, TransformCategory.UNITS)
 
     def _quantity(match: re.Match, noun: Noun) -> tuple[str, Noun]:
         # Only a bare one takes the singular; a decimal such as "1.0" reads as
@@ -332,10 +346,10 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
     text = patterns.missing_zero.sub("0", text)
     text = patterns.range.sub(_replace_range, text)
     text = say_minus(patterns.negative, text, spoken.minus)
-    text = say_matches(patterns.degree, _replace_degrees, text, spoken, TransformCategory.UNITS)
-    text = say_matches(patterns.rate, _replace_rate, text, spoken, TransformCategory.UNITS)
-    text = say_matches(patterns.unit, _replace, text, spoken, TransformCategory.UNITS)
-    return say_matches(patterns.ambiguous_unit, _replace, text, spoken, TransformCategory.UNITS)
+    text = _say(patterns.degree, _replace_degrees, text)
+    text = _say(patterns.rate, _replace_rate, text)
+    text = _say(patterns.unit, _replace, text)
+    return _say(patterns.ambiguous_unit, _replace, text)
 
 
 async def expand_units(

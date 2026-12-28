@@ -43,6 +43,8 @@ CASES = {
         (Language.SW, "Siku ya 1 na ya 2", "Siku ya 1 na ya 2"),
         (Language.SW, "Siku ya 3 na ya 10", "Siku ya tatu na ya kumi"),
         (Language.SW, "Umbali ni 1,500 km", "Umbali ni 1,500 km"),
+        (Language.SW, "Umbali ni 1,500 mi", "Umbali ni 1,500 mi"),
+        (Language.SW, "Uzito ni 1,500 lbs", "Uzito ni 1,500 lbs"),
         (Language.SW, "Toleo 1.2.3", "Toleo 1.2.3"),
         (Language.SW, "Namba ya siri 004512", "Namba ya siri 004512"),
         (Language.SW, "Kurasa 2-3", "Kurasa mbili-tatu"),
@@ -58,7 +60,10 @@ CASES = {
         (Language.SW, "Imeshuka -3%", "Imeshuka kasoro asilimia tatu"),
         (Language.SW, "Kati ya 5-10%", "Kati ya asilimia tano hadi kumi"),
         # The word isn't said twice.
-        (Language.SW, "Asilimia 15% ya watu", "Asilimia 15% ya watu"),
+        (Language.SW, "Asilimia 15% ya watu", "asilimia kumi na tano ya watu"),
+        (Language.SW, "Ni asilimia 5-10% tu", "Ni asilimia tano hadi kumi tu"),
+        (Language.SW, "Ni asilimia -5%", "Ni kasoro asilimia tano"),
+        (Language.SW, "Asilimia 5 au 10%", "Asilimia 5 au asilimia kumi"),
     ],
     "expand_percentages(read_trailing_zeros=True)": [
         (Language.SW, "Imepanda 1.10%", "Imepanda asilimia moja nukta moja sifuri"),
@@ -75,6 +80,7 @@ CASES = {
         # Another country's shilling keeps the code that tells them apart.
         (Language.SW_KE, "TSh 500 au KSh 500", "TSh 500 au shilingi mia tano"),
         (Language.SW_TZ, "TSh 500 au KSh 500", "shilingi mia tano au KSh 500"),
+        (Language.SW_RW, "TSh 500 au KSh 500", "TSh 500 au KSh 500"),
         (Language.SW, "Bei ni $42.50", "Bei ni dola arobaini na mbili na senti hamsini"),
         (Language.SW, "Bei ni US$5 au €1", "Bei ni dola tano au yuro moja"),
         (Language.SW, "Bei ni £3 au ₹4", "Bei ni pauni tatu au rupia nne"),
@@ -99,8 +105,18 @@ CASES = {
         (Language.SW, "Geuka 90°", "Geuka digrii tisini"),
         (Language.SW, "Safari ya 1h 30m", "Safari ya saa moja dakika thelathini"),
         (Language.SW, "Umbali wa 200 km", "Umbali wa kilomita mia mbili"),
+        (Language.SW, "100 km", "kilomita mia moja"),
+        (
+            Language.SW,
+            "Umbali: 100 km (250 kg)",
+            "Umbali: kilomita mia moja (kilogramu mia mbili na hamsini)",
+        ),
         # The unit would be said in the middle of the number.
         (Language.SW, "Umbali ni 1,500 km", "Umbali ni 1,500 km"),
+        (Language.SW, "Kasi ni 1,500 km/h", "Kasi ni 1,500 km/h"),
+        (Language.SW, "Joto ni 1,500°C", "Joto ni 1,500°C"),
+        (Language.SW, "Eneo la 1,500 m²", "Eneo la 1,500 m²"),
+        (Language.SW, "Muda ni 2:30 min", "Muda ni 2:30 min"),
         (Language.SW, "Umeme wa 5 kWh", "Umeme wa 5 kWh"),
     ],
     "normalize_dates": [

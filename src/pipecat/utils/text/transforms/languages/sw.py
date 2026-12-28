@@ -88,10 +88,12 @@ _NOT_AGREEING = frozenset(
      "milioni", "kilomita", "kilogramu", "kilobaiti", "kilohezi", "kilowati"}
 )  # fmt: skip
 
-# Three digits before a unit, which may be the end of a grouped number ("1,500 km").
-_THREE_DIGITS = re.compile(r"\d{3}(?!\d)")
-# The abbreviations such a quantity keeps, whose number is then left with them.
-_UNREAD_UNITS = frozenset({"km", "cm", "mm", "kg", "mg", "ml", "mb", "gb", "kw", "kwh"})
+# The abbreviations left after a grouped number ("1,500 km"), which is then left with them.
+_UNREAD_UNITS = frozenset(
+    {"km", "kms", "m", "cm", "mm", "mi", "ft", "in", "yd", "kg", "kgs", "g", "mg", "lb", "lbs",
+     "oz", "l", "ml", "mph", "kph", "kmh", "kb", "mb", "gb", "tb", "hz", "khz", "mhz", "ghz",
+     "hr", "hrs", "min", "mins", "sec", "secs", "ms", "v", "kw", "kwh"}
+)  # fmt: skip
 
 
 class Swahili(SpokenLanguage):
@@ -212,9 +214,9 @@ class Swahili(SpokenLanguage):
         """
         super().__init__(region)
         # Each country's text reads only its own shilling, so another's keeps the code
-        # that tells them apart ("TSh 500" in Kenya).
-        countries = [region] if region in _SHILLING_CODES else _SHILLING_CODES
-        own = [code for country in countries for code in _SHILLING_CODES[country]]
+        # that tells them apart ("TSh 500" in Kenya). Text of no country reads them all.
+        countries = _SHILLING_CODES if region == Language.SW else (region,)
+        own = [code for country in countries for code in _SHILLING_CODES.get(country, ())]
         self.currency_codes = {
             code: Currency.SHILLING for code in (*own, *_SHARED_SHILLING_CODES)
         } | {"US$": Currency.DOLLAR, "USD": Currency.DOLLAR}
@@ -224,9 +226,7 @@ class Swahili(SpokenLanguage):
 
         It isn't for a number that changes with the noun before it ("watu 5" is "watu
         watano"), for "1" and "2" where they may be ordinals ("siku ya 1" is "siku ya
-        kwanza"), for a percentage that already has its word ("asilimia 5%"), or for a
-        quantity that may be the end of a grouped number ("1,500 km"), since the unit
-        would be said in the middle of it.
+        kwanza"), or for the number of a quantity left as written ("1,500 km").
         """
         before = (context.before or "").lower()
         if category is TransformCategory.NUMBERS and not context.is_range:
@@ -235,10 +235,6 @@ class Swahili(SpokenLanguage):
             if (context.after or "").lower() in _UNREAD_UNITS:
                 return False
             return not self._agrees(before, context.written)
-        if category is TransformCategory.PERCENTAGES:
-            return before != self.percent
-        if category is TransformCategory.UNITS and not context.is_range:
-            return bool(before) or not _THREE_DIGITS.match(context.written)
         return super().is_sure(category, context)
 
     def _agrees(self, before: str, written: str) -> bool:

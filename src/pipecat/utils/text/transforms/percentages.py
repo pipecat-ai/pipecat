@@ -45,6 +45,17 @@ class _PercentPatterns:
 
 
 @cache
+def _written_word(spoken: SpokenLanguage) -> re.Pattern[str] | None:
+    """The percent word before a percentage ("asilimia 5%"), if the language says it there."""
+    if not spoken.say_percent(1, "").startswith(f"{spoken.percent} "):
+        return None
+    number = _patterns(spoken.decimal, spoken.group).number.pattern
+    last = rf"(?:{number})(?:(?:\s*%)?(?:[-–]|\s[-–]\s)(?:{number}))?\s*%"
+    first = rf"%{SPACES}?\d"
+    return re.compile(rf"\b{re.escape(spoken.percent)}\s+(?=[-−]?(?:{first}|{last}))", re.I)
+
+
+@cache
 def _patterns(decimal: str, group: str) -> _PercentPatterns:
     """Build the patterns for numbers written with these separators."""
     d, g = re.escape(decimal), re.escape(group)
@@ -221,6 +232,9 @@ def _percent_transform(
     def _write(spoken: SpokenLanguage, text: str) -> str:
         patterns = _patterns(spoken.decimal, spoken.group)
         text = patterns.missing_zero.sub("0", text)
+        # The sign is said as that word, which would otherwise be said twice.
+        if written_word := _written_word(spoken):
+            text = written_word.sub("", text)
         if spoken.percent_before:
             text = say_minus(patterns.negative_first, text, spoken.minus)
         text = _write_ranges(spoken, patterns, text)
