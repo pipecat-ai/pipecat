@@ -333,7 +333,7 @@ class OpenAIProtocolIntermediateResultsTests(OpenAIProtocolHarness):
 
         (item,) = self._items()
         self.assertEqual(item["type"], "function_call_output")
-        self.assertEqual(item["output"], async_tool_messages.CANCELLED_CALL_RESULT)
+        self.assertEqual(item["output"], async_tool_messages.CANCELLED_ASYNC_CALL_RESULT)
 
     async def test_a_cancelled_call_is_settled_with_what_the_handler_reported(self):
         await self.service.push_frame(
@@ -578,7 +578,9 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
 
         (response,) = self.session.tool_responses
         self.assertEqual(response.id, "call_1")
-        self.assertEqual(response.response["value"], async_tool_messages.CANCELLED_CALL_RESULT)
+        self.assertEqual(
+            response.response["value"], async_tool_messages.CANCELLED_ASYNC_CALL_RESULT
+        )
 
     async def test_a_call_cancelled_by_an_interruption_is_left_without_a_result(self):
         # An interruption cancels the calls of tools that aren't async. Gemini
@@ -595,7 +597,9 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         await self.service.push_frame(_cancel())
 
         (response,) = self.session.tool_responses
-        self.assertEqual(response.response["value"], async_tool_messages.CANCELLED_CALL_RESULT)
+        self.assertEqual(
+            response.response["value"], async_tool_messages.CANCELLED_ASYNC_CALL_RESULT
+        )
         self.assertEqual(response.scheduling, "SILENT")
         self.assertFalse(response.will_continue)
 

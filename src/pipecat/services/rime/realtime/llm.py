@@ -1450,7 +1450,11 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             message = self._function_call_history_message(
                 tool,
                 async_tool_messages.build_cancelled_message(call_id)
-                if result == async_tool_messages.CANCELLED_CALL_RESULT
+                if result
+                in (
+                    async_tool_messages.CANCELLED_ASYNC_CALL_RESULT,
+                    async_tool_messages.CANCELLED_CALL_RESULT,
+                )
                 else async_tool_messages.build_final_result_message(call_id, result),
             )
         await self._enqueue_tool_update(tool, output=result, message=message, final=True)

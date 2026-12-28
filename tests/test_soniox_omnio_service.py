@@ -1811,6 +1811,36 @@ async def test_a_call_cancelled_in_the_pipeline_is_answered_with_an_error():
 
 
 @pytest.mark.asyncio
+async def test_a_cancelled_call_is_answered_with_what_its_handler_reported():
+    async def get_weather(params: FunctionCallParams):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            await params.result_callback({"status": "submitted"})
+            raise
+
+    captured: dict = {}
+    async with serve(
+        _server(captured, after_create=[_tool_call("call_1")]), "127.0.0.1", 0
+    ) as server:
+        service = _service(server)
+        service.register_function("get_weather", get_weather, cancel_on_interruption=True)
+        await run_test(
+            service,
+            frames_to_send=[
+                LLMContextFrame(context=_context()),
+                SleepFrame(sleep=0.3),
+                InterruptionFrame(),
+                SleepFrame(sleep=0.1),
+            ],
+        )
+
+    assert _tool_results(captured) == [
+        {"type": "tool_result", "call_id": "call_1", "result": '{"status": "submitted"}'}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_server_tool_cancel_cancels_the_call_and_nothing_more_is_sent():
     cancelled = asyncio.Event()
 

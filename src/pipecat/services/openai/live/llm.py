@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     FunctionCallCancelFrame,
+    FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
@@ -396,6 +397,9 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         # responses they belong to, by response id.
         self._open_function_calls: dict[str, str] = {}
         self._pending_responses: dict[str, _PendingResponse] = {}
+        # The running calls of async tools (cancel_on_interruption=False),
+        # whose cancellation the context records with the async notice.
+        self._async_function_calls: set[str] = set()
 
         # Client delegation: the conversation not yet sent to the backend,
         # whether the backend has run before, the session with it, the
@@ -582,7 +586,10 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             direction: The direction of frame pushing.
         """
         if direction == FrameDirection.DOWNSTREAM:
-            if isinstance(frame, FunctionCallResultFrame):
+            if isinstance(frame, FunctionCallInProgressFrame):
+                if not frame.cancel_on_interruption:
+                    self._async_function_calls.add(frame.tool_call_id)
+            elif isinstance(frame, FunctionCallResultFrame):
                 await self._handle_function_call_result(frame)
             elif isinstance(frame, FunctionCallCancelFrame):
                 await self._handle_function_call_cancel(frame)
@@ -747,6 +754,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             self._sent_tools_snapshot = None
             self._open_function_calls.clear()
             self._pending_responses.clear()
+            self._async_function_calls.clear()
         except Exception as e:
             await self.push_error(error_msg=f"Error disconnecting: {e}", exception=e)
         finally:
@@ -1308,9 +1316,11 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         await self.send_client_event(events.ResponseCreateEvent())
 
     async def _handle_function_call_result(self, frame: FunctionCallResultFrame):
+        is_final = frame.properties.is_final if frame.properties else True
+        if is_final:
+            self._async_function_calls.discard(frame.tool_call_id)
         if frame.tool_call_id not in self._open_function_calls:
             return
-        is_final = frame.properties.is_final if frame.properties else True
         if not is_final:
             logger.warning(
                 f"{self}: the Live API accepts one output per function call; dropping "
@@ -1326,10 +1336,13 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         await self._send_function_call_output(frame.tool_call_id, output)
 
     async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
+        async_call = frame.tool_call_id in self._async_function_calls
+        self._async_function_calls.discard(frame.tool_call_id)
         if frame.tool_call_id not in self._open_function_calls:
             return
         await self._send_function_call_output(
-            frame.tool_call_id, async_tool_messages.cancelled_call_result(frame.result)
+            frame.tool_call_id,
+            async_tool_messages.cancelled_call_result(frame.result, async_call=async_call),
         )
 
     async def _send_function_call_output(self, call_id: str, output: str):

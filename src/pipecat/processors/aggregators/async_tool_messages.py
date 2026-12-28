@@ -91,7 +91,7 @@ _INTERMEDIATE_DESCRIPTION = (
 # call as the thing that was cancelled: a bare "CANCELLED" reads as a statement
 # about whatever the tool looks up, and a model relaying it will tell the user
 # their flight, order, or booking was cancelled.
-_CANCELLED_RESULT = "CANCELLED: this tool call was cancelled before it returned a result"
+CANCELLED_ASYNC_CALL_RESULT = "CANCELLED: this tool call was cancelled before it returned a result"
 
 # Description shipped on the message that settles a cancelled task.
 _CANCELLED_DESCRIPTION = (
@@ -310,25 +310,29 @@ def build_cancelled_message(tool_call_id: str) -> LLMStandardMessage:
             tool_call_id=tool_call_id,
             status=_STATUS_FINISHED,
             description=_CANCELLED_DESCRIPTION,
-            result=_CANCELLED_RESULT,
+            result=CANCELLED_ASYNC_CALL_RESULT,
         )
     )
 
 
-def cancelled_call_result(reported: Any = None) -> str:
-    """Build the result that settles a synchronous call cancelled before it returned.
+def cancelled_call_result(reported: Any = None, *, async_call: bool = False) -> str:
+    """Build the result that settles a call cancelled before it returned.
 
     Args:
         reported: What the handler reported while it was being cancelled (see
             ``FunctionCallCancelFrame.result``), or None if it reported nothing.
+        async_call: Whether the call is an async tool's
+            (``cancel_on_interruption=False``).
 
     Returns:
-        The reported result, JSON-encoded, or :data:`CANCELLED_CALL_RESULT` when
-        the handler reported nothing and the call's outcome is unknown.
+        The reported result, JSON-encoded. When the handler reported nothing,
+        :data:`CANCELLED_CALL_RESULT` for a synchronous call, whose outcome is
+        unknown, or :data:`CANCELLED_ASYNC_CALL_RESULT` for an async one, the
+        result :func:`build_cancelled_message` carries.
     """
-    if reported is None:
-        return CANCELLED_CALL_RESULT
-    return json.dumps(reported, ensure_ascii=False)
+    if reported is not None:
+        return json.dumps(reported, ensure_ascii=False)
+    return CANCELLED_ASYNC_CALL_RESULT if async_call else CANCELLED_CALL_RESULT
 
 
 # --- Parsing -----------------------------------------------------------------

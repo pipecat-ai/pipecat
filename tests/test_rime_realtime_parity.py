@@ -377,7 +377,7 @@ async def test_tool_failure_settles_once_without_repeat_execution(mode):
             )
             items = [e["item"] for e in sent(peer, "conversation.item.create")]
             assert [item.get("output") for item in items if item["type"] != "message"] == [
-                async_tool_messages.CANCELLED_CALL_RESULT
+                async_tool_messages.CANCELLED_ASYNC_CALL_RESULT
             ]
             settled = json.loads(items[-1]["text"])
             assert settled["result"].startswith("CANCELLED: this tool call was cancelled")

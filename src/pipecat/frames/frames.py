@@ -2059,7 +2059,10 @@ class FunctionCallCancelFrame(SystemFrame):
             if it reported nothing. A handler that catches its
             ``asyncio.CancelledError`` can report how far it got (for example,
             that its request had already been sent), and the call is settled
-            with that in place of a notice that its outcome is unknown.
+            with that in place of a notice that its outcome is unknown. A
+            handler that reports None is reported as ``"COMPLETED"``. Only a
+            report made within ``LLMService.FUNCTION_CALL_CANCEL_TIMEOUT_SECS``
+            of the cancellation is carried.
     """
 
     function_name: str

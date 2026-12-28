@@ -1275,8 +1275,13 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
         await self._send_tool_result(frame.tool_call_id, result=result)
 
     async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
-        """Send a cancelled call as a ``tool_result`` error."""
+        """Send a cancelled call as a ``tool_result`` error, or with what its handler reported."""
         if frame.tool_call_id not in self._open_function_calls:
+            return
+        if frame.result is not None:
+            await self._send_tool_result(
+                frame.tool_call_id, result=async_tool_messages.cancelled_call_result(frame.result)
+            )
             return
         await self._send_tool_result(
             frame.tool_call_id,

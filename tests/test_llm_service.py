@@ -840,7 +840,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(completed, ["call_2"])
 
     @staticmethod
-    def _reporting_handler(report: dict):
+    def _reporting_handler(report: dict | None):
         """A handler that, when cancelled, reports how far it got."""
 
         async def handler(params: FunctionCallParams):
@@ -852,7 +852,7 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
 
         return handler
 
-    def _assert_settled_by_cancellation_with(self, frames: list, report: dict | None):
+    def _assert_settled_by_cancellation_with(self, frames: list, report: dict | str | None):
         # The report doesn't reopen the call as a result: it travels with the
         # cancellation that settles it.
         self.assertFalse(any(isinstance(frame, FunctionCallResultFrame) for frame in frames))
@@ -878,6 +878,137 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(self.SETTLE)
 
         self._assert_settled_by_cancellation_with(frames, {"status": "not_sent"})
+
+    async def test_a_handler_that_fails_after_reporting_keeps_its_report(self):
+        """An error while cleaning up after the report doesn't replace it."""
+        service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
+
+        async def refund(params: FunctionCallParams):
+            try:
+                await asyncio.sleep(self.HANDLER_DURATION)
+            except asyncio.CancelledError:
+                await params.result_callback({"status": "submitted"})
+                raise RuntimeError("cleanup failed")
+
+        service.register_function("refund", refund)
+        await self._run_call(service, "refund")
+        await asyncio.sleep(self.SETTLE)
+
+        self._assert_settled_by_cancellation_with(frames, {"status": "submitted"})
+
+    async def test_a_handler_that_fails_while_cancelled_leaves_the_outcome_unknown(self):
+        """A cancelled call whose handler raises is not reported as having failed."""
+        service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
+
+        async def refund(params: FunctionCallParams):
+            try:
+                await asyncio.sleep(self.HANDLER_DURATION)
+            except asyncio.CancelledError:
+                raise RuntimeError("cleanup failed")
+
+        service.register_function("refund", refund)
+        await self._run_call(service, "refund")
+        await asyncio.sleep(self.SETTLE)
+
+        self._assert_settled_by_cancellation_with(frames, None)
+
+    async def test_a_handler_that_reports_none_while_cancelled_settles_as_completed(self):
+        service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
+        service.register_function("refund", self._reporting_handler(None))
+
+        await self._run_call(service, "refund")
+        await asyncio.sleep(self.SETTLE)
+
+        self._assert_settled_by_cancellation_with(frames, "COMPLETED")
+
+    async def test_a_handler_still_unwinding_after_the_cancel_timeout_is_cancelled_again(self):
+        """A slow lookup after the cancellation can't hold the call open."""
+        service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
+        service.FUNCTION_CALL_CANCEL_TIMEOUT_SECS = self.TIMEOUT
+        lookup_cut_short = asyncio.Event()
+
+        async def refund(params: FunctionCallParams):
+            try:
+                await asyncio.sleep(self.HANDLER_DURATION)
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.sleep(self.HANDLER_DURATION)
+                except asyncio.CancelledError:
+                    lookup_cut_short.set()
+                    raise
+                await params.result_callback({"status": "submitted"})
+                raise
+
+        service.register_function("refund", refund)
+        await self._run_call(service, "refund")
+        await asyncio.wait_for(lookup_cut_short.wait(), timeout=5)
+        await asyncio.sleep(self.SETTLE)
+
+        self._assert_settled_by_cancellation_with(frames, None)
+
+    async def test_a_handler_that_ignores_its_cancellation_cant_hold_the_call(self):
+        """A handler that won't stop is left behind, and its late report rejected."""
+        service, frames = await self._service(function_call_timeout_secs=self.TIMEOUT)
+        service.FUNCTION_CALL_CANCEL_TIMEOUT_SECS = self.TIMEOUT
+        reported = asyncio.Event()
+        settled_before_the_report = []
+
+        async def refund(params: FunctionCallParams):
+            try:
+                await asyncio.sleep(self.HANDLER_DURATION)
+            except asyncio.CancelledError:
+                for _ in range(2):
+                    try:
+                        await asyncio.sleep(self.TIMEOUT * 3)
+                    except asyncio.CancelledError:
+                        pass
+                settled_before_the_report.append(
+                    any(isinstance(frame, FunctionCallCancelFrame) for frame in frames)
+                )
+                await params.result_callback({"status": "submitted"})
+                reported.set()
+                raise
+
+        service.register_function("refund", refund)
+        await self._run_call(service, "refund")
+        await asyncio.wait_for(reported.wait(), timeout=5)
+        await asyncio.sleep(self.SETTLE)
+
+        self.assertEqual(settled_before_the_report, [True])
+        self._assert_settled_by_cancellation_with(frames, None)
+
+    async def test_a_report_after_an_abandoned_cancellation_is_rejected(self):
+        """A cancellation cut short doesn't leave the call taking reports silently."""
+        service, frames = await self._service()
+        callbacks = []
+        unwinding = asyncio.Event()
+        warnings_logged = []
+        sink = logger.add(lambda m: warnings_logged.append(m.record["message"]), level="WARNING")
+        self.addCleanup(logger.remove, sink)
+
+        async def refund(params: FunctionCallParams):
+            callbacks.append(params.result_callback)
+            try:
+                await asyncio.sleep(self.HANDLER_DURATION)
+            except asyncio.CancelledError:
+                unwinding.set()
+                await asyncio.sleep(self.HANDLER_DURATION)
+                raise
+
+        service.register_function("refund", refund)
+        await self._run_call(service, "refund")
+        await asyncio.sleep(self.TIMEOUT)
+        cancelling = asyncio.create_task(
+            service.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        )
+        await asyncio.wait_for(unwinding.wait(), timeout=5)
+        cancelling.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await cancelling
+        await callbacks[0]({"too": "late"})
+
+        self.assertFalse(any(isinstance(frame, FunctionCallCancelFrame) for frame in frames))
+        self.assertTrue(any("Ignoring result" in message for message in warnings_logged))
 
     async def test_a_cancelled_handler_that_reports_nothing_leaves_the_outcome_unknown(self):
         service, frames = await self._service()
