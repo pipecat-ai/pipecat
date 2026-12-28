@@ -610,7 +610,8 @@ class Language(StrEnum):
     ZH_TW = "zh-TW"
 
     # Xhosa
-    XH = "xh-ZA"
+    XH = "xh"
+    XH_ZA = "xh-ZA"
 
     # Zulu
     ZU = "zu"

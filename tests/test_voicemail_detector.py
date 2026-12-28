@@ -8,7 +8,6 @@ import unittest
 import warnings
 
 from pipecat.classifiers.base_classifier import BaseClassifier, ChoiceResult, ClassifierError
-from pipecat.classifiers.llm.classifier import LLMClassifier
 from pipecat.extensions.voicemail.voicemail_detector import (
     VoicemailDetector,
 )
@@ -112,7 +111,7 @@ class TestVoicemailDetectorVerdicts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(classifier.asked, ["Hi, you've reached Sam."])
 
     async def test_each_classification_pushes_its_metrics(self):
-        detector, _ = _detector(("conversation", 0.9))
+        detector, classifier = _detector(("conversation", 0.9))
 
         down, _ = await run_test(
             detector,
@@ -124,7 +123,7 @@ class TestVoicemailDetectorVerdicts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(metrics), 1)
         (processing,) = metrics[0].data
         self.assertIsInstance(processing, ProcessingMetricsData)
-        self.assertEqual(processing.processor, detector._classifier.name)
+        self.assertEqual(processing.processor, classifier.name)
 
     async def test_conversation_verdict_fires_handler(self):
         detector, _ = _detector(("conversation", 0.9))
@@ -277,9 +276,13 @@ class TestVoicemailDetectorFallback(unittest.IsolatedAsyncioTestCase):
 
         @detector.event_handler("on_voicemail_detected")
         async def _on_voicemail(processor):
-            fired.append(processor)
+            fired.append(("voicemail", processor))
 
-        await run_test(
+        @detector.event_handler("on_conversation_detected")
+        async def _on_conversation(processor):
+            fired.append(("conversation", processor))
+
+        down, _ = await run_test(
             detector,
             frames_to_send=[
                 _said("Hi, this is Sam."),
@@ -291,7 +294,12 @@ class TestVoicemailDetectorFallback(unittest.IsolatedAsyncioTestCase):
             start_timeout=5.0,
         )
         self.assertEqual(fired, [])
-        self.assertIsNone(detector._decision)
+        # No verdict: a voicemail one would interrupt, a conversation one fire its handler.
+        # The speaking frames are system frames, so they can overtake the transcription.
+        self.assertEqual(
+            sorted(_names(f for f in down if not isinstance(f, MetricsFrame))),
+            ["TranscriptionFrame", "UserStartedSpeakingFrame", "UserStoppedSpeakingFrame"],
+        )
 
     async def test_a_voicemail_verdict_waits_for_the_caller_to_stop(self):
         # The caller is still speaking: "Hi, this is Sam" looks like a person,
@@ -528,10 +536,22 @@ class TestVoicemailDetectorEndWorkerFrame(unittest.IsolatedAsyncioTestCase):
 
 
 class _FakeLLM(LLMService):
+    """Answers run_inference() with a fixed reply and records the system instructions."""
+
     def __init__(self, reply: str):
         super().__init__()
         self.reply = reply
-        self.seen = []
+        self.instructions: list[str | None] = []
+
+    async def run_inference(
+        self,
+        context,
+        max_tokens: int | None = None,
+        system_instruction: str | None = None,
+        response_schema: dict | None = None,
+    ) -> str | None:
+        self.instructions.append(system_instruction)
+        return self.reply
 
 
 class TestDeprecatedLLMParameter(unittest.IsolatedAsyncioTestCase):
@@ -545,12 +565,31 @@ class TestDeprecatedLLMParameter(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             VoicemailDetector()
 
-    def test_llm_builds_an_llm_classifier(self):
+    async def test_llm_builds_an_llm_classifier(self):
+        llm = _FakeLLM(
+            '{"choice": "voicemail", "probabilities": {"conversation": 0.1, "voicemail": 0.9}}'
+        )
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            detector = VoicemailDetector(llm=_FakeLLM("VOICEMAIL"), custom_system_prompt="Extra")
-        classifier = detector._classifier
-        self.assertIsInstance(classifier, LLMClassifier)
-        instructions = classifier._instructions
+            detector = VoicemailDetector(
+                llm=llm,
+                custom_system_prompt="Extra",
+                voicemail_response_delay=VOICEMAIL_DELAY,
+                decision_timeout=DECISION_TIMEOUT,
+            )
+        fired = []
+
+        @detector.event_handler("on_voicemail_detected")
+        async def _on_voicemail(processor):
+            fired.append(processor)
+
+        await run_test(
+            detector,
+            frames_to_send=[_said("Hi, you've reached Sam."), SleepFrame(VERDICT_SETTLE)],
+            start_timeout=5.0,
+        )
+        self.assertEqual(fired, [detector])
+        (instructions,) = llm.instructions
+        assert instructions is not None
         self.assertTrue(instructions.startswith("Extra"))
         self.assertIn("single JSON object", instructions)

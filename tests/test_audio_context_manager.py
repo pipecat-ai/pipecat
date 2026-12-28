@@ -146,11 +146,11 @@ async def test_remove_forgets_the_context_and_its_split_sample():
     """A removed context is no longer available, and its split sample is gone."""
     manager = AudioContextManager()
     await manager.create("a")
-    await manager.append("a", _audio(3))
+    await manager.append("a", TTSAudioRawFrame(b"\x01\x02\x03", 16000, 1))
     manager.remove("a")
 
     assert not manager.available("a")
     assert manager.context_ids == []
     await manager.create("a")
-    await manager.append("a", _audio(2))
-    assert (await manager.get("a", timeout=1)).audio == b"\x01\x01"
+    await manager.append("a", TTSAudioRawFrame(b"\x04\x05", 16000, 1))
+    assert (await manager.get("a", timeout=1)).audio == b"\x04\x05"

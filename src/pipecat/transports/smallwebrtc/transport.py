@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from pipecat.frames.frames import (
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
@@ -1193,6 +1194,7 @@ class SmallWebRTCTransport(BaseTransport):
     async def _on_client_disconnected(self, webrtc_connection):
         """Handle client disconnection events."""
         if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame)
             await self._input.remove_all_video()
         await self._call_event_handler("on_client_disconnected", webrtc_connection)
 

@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("rimelabs_sdk")
 
 from rime_api import speech_to_text_pb2 as proto
-from rimelabs_sdk import RimeInputError
+from rimelabs_sdk import Rime, RimeInputError
 
 from pipecat.frames.frames import (
     ErrorFrame,
@@ -25,6 +25,7 @@ from pipecat.frames.frames import (
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
+from pipecat.services.rime import stt as rime
 from pipecat.services.rime.stt import RimeSTTService
 from pipecat.utils.errors import ErrorCategory
 from tests.rime_stt_helpers import audio, wait
@@ -171,11 +172,18 @@ async def test_invalid_completion_reports_an_error_without_a_final(monkeypatch, 
 
 @pytest.mark.asyncio
 async def test_cleanup_closes_the_sdk_client(monkeypatch):
+    clients = []
+
+    def create(**kwargs):
+        clients.append(Rime(**kwargs))
+        return clients[-1]
+
+    monkeypatch.setattr(rime, "Rime", create)
     async with peer_server(monkeypatch):
         service = RimeSTTService(api_key="local-peer")
         async with pipeline(service):
-            client = service._client
+            pass
         await service.cleanup()
-        assert client is not None
+        assert len(clients) == 1
         with pytest.raises(RimeInputError, match="closed"):
-            client.stt.stream(pcm_audio(), language="en")
+            clients[0].stt.stream(pcm_audio(), language="en")

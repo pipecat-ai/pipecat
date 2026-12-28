@@ -355,6 +355,7 @@ def language_to_google_stt_language(language: Language) -> str:
         Language.VI_VN: "vi-VN",
         # Xhosa
         Language.XH: "xh-ZA",
+        Language.XH_ZA: "xh-ZA",
         # Zulu
         Language.ZU: "zu-ZA",
         Language.ZU_ZA: "zu-ZA",

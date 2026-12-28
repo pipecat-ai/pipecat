@@ -90,13 +90,12 @@ class TestSyncParallelPipeline(unittest.IsolatedAsyncioTestCase):
             expected_down_frames=expected_down_frames,
         )
 
-    async def test_arrival_order(self):
-        """With FrameOrder.ARRIVAL, a slow first pipeline's frames should
-        arrive after a fast second pipeline's frames."""
+    async def _arrival_tags(self, **kwargs) -> list[str]:
+        """Tags out of a slow first pipeline and a fast second one."""
         pipeline = SyncParallelPipeline(
             [EmitTaggedFrameProcessor("slow", delay=0.05)],
             [EmitTaggedFrameProcessor("fast")],
-            frame_order=FrameOrder.ARRIVAL,
+            **kwargs,
         )
 
         frames_to_send = [TextFrame(text="one"), TextFrame(text="two")]
@@ -105,7 +104,12 @@ class TestSyncParallelPipeline(unittest.IsolatedAsyncioTestCase):
             frames_to_send=frames_to_send,
         )
 
-        tags = [f.tag for f in down_frames if isinstance(f, TaggedFrame)]
+        return [f.tag for f in down_frames if isinstance(f, TaggedFrame)]
+
+    async def test_arrival_order(self):
+        """With FrameOrder.ARRIVAL, a slow first pipeline's frames should
+        arrive after a fast second pipeline's frames."""
+        tags = await self._arrival_tags(frame_order=FrameOrder.ARRIVAL)
         assert tags == [
             "fast",
             "slow",
@@ -178,8 +182,8 @@ class TestSyncParallelPipeline(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_is_arrival(self):
         """The default frame_order should be ARRIVAL."""
-        pipeline = SyncParallelPipeline([IdentityFilter()])
-        assert pipeline._frame_order == FrameOrder.ARRIVAL
+        tags = await self._arrival_tags()
+        assert tags == ["fast", "slow", "fast", "slow"], f"Expected arrival order, got {tags}"
 
 
 if __name__ == "__main__":

@@ -23,9 +23,9 @@ import numpy as np
 from aic_sdk import (
     AnalysisResult,
     Analyzer,
+    AudioConfig,
     Collector,
     Model,
-    ProcessorConfig,
     analyzer_pair,
     # Exported at runtime but absent from aic-sdk's type stub.
     set_sdk_id,  # type: ignore[attr-defined]
@@ -322,7 +322,7 @@ class AICTytoObserver(BaseObserver):
         # first frame sets the collector configuration.
         if self._frames_per_block == 0:
             self._frames_per_block = self._model.get_optimal_block_size(frame.sample_rate)
-            self._collector.initialize(ProcessorConfig(frame.sample_rate, self._frames_per_block))
+            self._collector.initialize(AudioConfig(frame.sample_rate, self._frames_per_block))
 
         self._audio_buffer.extend(frame.audio)
         block_bytes = self._frames_per_block * 2
@@ -350,7 +350,7 @@ class AICTytoObserver(BaseObserver):
 
         if self._frames_per_block == 0:
             self._frames_per_block = len(block)
-            self._collector.initialize(ProcessorConfig(sample_rate, self._frames_per_block))
+            self._collector.initialize(AudioConfig(sample_rate, self._frames_per_block))
 
         self._collector.buffer(block)
         self._audio_secs += len(block) / sample_rate

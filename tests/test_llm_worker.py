@@ -6,140 +6,183 @@
 
 import asyncio
 import unittest
-from unittest.mock import MagicMock
+from collections.abc import Awaitable, Callable
+from unittest.mock import patch
 
-from pipecat.frames.frames import LLMMessagesAppendFrame, PipelineFlushFrame
+from pipecat.frames.frames import Frame, LLMMessagesAppendFrame
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.llm_service import FunctionCallFromLLM, FunctionCallParams, LLMService
+from pipecat.services.settings import LLMSettings
 from pipecat.workers.llm import LLMContextWorker, LLMWorker, tool
+from pipecat.workers.runner import WorkerRunner
 
 
-def _create_worker():
-    """Create a StubLLMWorker with mocked parent queue_frame for testing."""
+class _RecordingLLM(LLMService):
+    """Records the messages frames that reach it, and forwards every frame."""
 
-    class StubLLMWorker(LLMWorker):
-        @tool
-        async def fast_tool(self, params):
-            """A quick tool."""
-            await params.result_callback("done")
+    def __init__(self):
+        super().__init__(
+            settings=LLMSettings(
+                model="test",
+                system_instruction=None,
+                temperature=None,
+                max_tokens=None,
+                top_p=None,
+                top_k=None,
+                frequency_penalty=None,
+                presence_penalty=None,
+                seed=None,
+                filter_incomplete_user_turns=False,
+                user_turn_completion_config=None,
+            )
+        )
+        self.appended: list[LLMMessagesAppendFrame] = []
 
-        @tool
-        async def slow_tool(self, params, delay: float):
-            """A tool that blocks on an event for coordination."""
-            await params.result_callback("done")
-
-    llm = MagicMock()
-    llm._register_direct_function = MagicMock()
-    worker = StubLLMWorker("test_worker", llm=llm, bridged=())
-
-    # Capture frames passed to PipelineWorker.queue_frame (i.e. super().queue_frame).
-    delivered: list[tuple] = []
-    original_pt_queue_frame = PipelineWorker.queue_frame
-
-    async def class_replacement(self, frame, direction=FrameDirection.DOWNSTREAM):
-        # Only intercept for this specific instance; otherwise fall through.
-        if self is worker:
-            delivered.append((frame, direction))
-            return
-        await original_pt_queue_frame(self, frame, direction)
-
-    PipelineWorker.queue_frame = class_replacement
-
-    # flush_pipeline() does a real round-trip through the pipeline source/sink,
-    # which this stubbed worker has no running pipeline to service. Complete it
-    # instantly so the deferral logic under test isn't blocked on the probe.
-    async def _instant_flush(timeout: float | None = None) -> bool:
-        return True
-
-    worker.flush_pipeline = _instant_flush
-    worker._restore_pt_queue_frame = lambda: setattr(
-        PipelineWorker, "queue_frame", original_pt_queue_frame
-    )
-
-    worker._delivered_frames = delivered
-    return worker
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMMessagesAppendFrame):
+            self.appended.append(frame)
+        await self.push_frame(frame, direction)
 
 
-def _get_delivered_frames(worker):
-    """Extract non-flush frames delivered to the underlying pipeline."""
-    return [
-        (frame, direction)
-        for frame, direction in worker._delivered_frames
-        if not isinstance(frame, PipelineFlushFrame)
-    ]
+ToolHandler = Callable[[FunctionCallParams], Awaitable[None]]
+
+
+class _ToolWorker(LLMWorker):
+    """A worker whose two tools run the handlers the test gives them."""
+
+    def __init__(self, name: str):
+        super().__init__(name, llm=_RecordingLLM())
+        self.handlers: dict[str, ToolHandler] = {}
+
+    @property
+    def appended(self) -> list[LLMMessagesAppendFrame]:
+        return self.llm.appended  # type: ignore[attr-defined]
+
+    @tool
+    async def first(self, params: FunctionCallParams):
+        """Run the first handler."""
+        await self.handlers["first"](params)
+
+    @tool
+    async def second(self, params: FunctionCallParams):
+        """Run the second handler."""
+        await self.handlers["second"](params)
 
 
 def _make_frame(content: str, run_llm: bool = True) -> LLMMessagesAppendFrame:
     return LLMMessagesAppendFrame(messages=[{"role": "user", "content": content}], run_llm=run_llm)
 
 
+async def _call(worker: _ToolWorker, name: str, tool_call_id: str = "call_1"):
+    """Have the worker's LLM call one of its tools, as a model response would."""
+    await worker.llm.run_function_calls(
+        [
+            FunctionCallFromLLM(
+                context=LLMContext(),
+                tool_call_id=tool_call_id,
+                function_name=name,
+                arguments={},
+            )
+        ]
+    )
+
+
+async def _until(condition: Callable[[], bool], timeout: float = 5.0):
+    """Wait for a condition to hold."""
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+async def _run(*workers: _ToolWorker, body: Callable[[], Awaitable[None]]):
+    """Run the workers under a runner and ``body`` once their pipelines have started."""
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(*workers)
+    started = [asyncio.Event() for _ in workers]
+    for worker, event in zip(workers, started):
+        worker.add_event_handler("on_pipeline_started", lambda *_, event=event: event.set())
+
+    async def run_body():
+        try:
+            for event in started:
+                await event.wait()
+            await body()
+        finally:
+            # A failed assertion can leave a tool blocked on its gate.
+            for worker in workers:
+                await worker.llm.cancel_function_calls(reason="test over")
+            await runner.cancel()
+
+    await asyncio.wait_for(asyncio.gather(runner.run(), run_body()), timeout=15)
+
+
 class TestToolCallTracking(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self._workers = []
-
-    def _track(self, worker):
-        self._workers.append(worker)
-        return worker
-
-    def tearDown(self):
-        for worker in self._workers:
-            restore = getattr(worker, "_restore_pt_queue_frame", None)
-            if restore:
-                restore()
-
     async def test_tool_call_active_initially_false(self):
-        worker = self._track(_create_worker())
+        worker = _ToolWorker("worker")
         self.assertFalse(worker.tool_call_active)
 
     async def test_tool_call_active_during_execution(self):
         """tool_call_active is True while a tool is running."""
-        worker = self._track(_create_worker())
+        worker = _ToolWorker("worker")
         observed = []
+        done = asyncio.Event()
 
-        @tool
-        async def gated_tool(self, params):
-            """Waits on gate."""
+        async def observing(params):
             observed.append(worker.tool_call_active)
+            done.set()
 
-        wrapped = worker._track_tool_call(gated_tool.__get__(worker))
-        params = MagicMock()
-        await wrapped(params)
+        worker.handlers["first"] = observing
 
-        self.assertTrue(observed[0])
+        async def body():
+            await _call(worker, "first")
+            await done.wait()
+            await _until(lambda: not worker.tool_call_active)
+
+        await _run(worker, body=body)
+
+        self.assertEqual(observed, [True])
         self.assertFalse(worker.tool_call_active)
 
     async def test_queue_frame_delivers_immediately_when_idle(self):
         """queue_frame delivers immediately when no tools are in-flight."""
-        worker = self._track(_create_worker())
+        worker = _ToolWorker("worker")
         frame = _make_frame("hello")
 
-        await worker.queue_frame(frame)
+        async def body():
+            await worker.queue_frame(frame)
+            await worker.flush_pipeline()
 
-        delivered = _get_delivered_frames(worker)
-        self.assertEqual(len(delivered), 1)
-        self.assertIs(delivered[0][0], frame)
+        await _run(worker, body=body)
+
+        self.assertEqual(worker.appended, [frame])
 
     async def test_queue_frame_defers_a_frame_the_tool_queued(self):
-        """A frame queued from inside a tool handler is held."""
-        worker = self._track(_create_worker())
+        """A frame queued from inside a tool handler is held until the tool finishes."""
+        worker = _ToolWorker("worker")
         frame = _make_frame("deferred")
+        queued = asyncio.Event()
         gate = asyncio.Event()
 
-        @tool
-        async def queueing_tool(self, params):
-            """Queues a frame, then blocks."""
+        async def queueing(params):
             await worker.queue_frame(frame)
+            queued.set()
             await gate.wait()
 
-        wrapped = worker._track_tool_call(queueing_tool.__get__(worker))
-        runner_task = asyncio.create_task(wrapped(MagicMock()))
-        await asyncio.sleep(0)
+        worker.handlers["first"] = queueing
 
-        self.assertEqual(len(_get_delivered_frames(worker)), 0)
-        self.assertEqual(list(worker._deferred_frames), [(frame, FrameDirection.DOWNSTREAM)])
+        async def body():
+            await _call(worker, "first")
+            await queued.wait()
+            await worker.flush_pipeline()
+            self.assertEqual(worker.appended, [])
 
-        gate.set()
-        await runner_task
+            gate.set()
+            await _until(lambda: worker.appended == [frame])
+
+        await _run(worker, body=body)
 
     async def test_a_tool_does_not_defer_on_another_worker(self):
         """Only the worker running the tool holds what its handler queues.
@@ -147,26 +190,27 @@ class TestToolCallTracking(unittest.IsolatedAsyncioTestCase):
         A handler can reach another worker, and that worker would never
         release a frame it held, since it has no tool of its own to finish.
         """
-        worker = self._track(_create_worker())
-        other = self._track(_create_worker())
+        worker = _ToolWorker("worker")
+        other = _ToolWorker("other")
         frame = _make_frame("for the other worker")
+        queued = asyncio.Event()
         gate = asyncio.Event()
 
-        @tool
-        async def reaching_tool(self, params):
-            """Queues onto another worker, then blocks."""
+        async def reaching(params):
             await other.queue_frame(frame)
+            queued.set()
             await gate.wait()
 
-        wrapped = worker._track_tool_call(reaching_tool.__get__(worker))
-        runner_task = asyncio.create_task(wrapped(MagicMock()))
-        await asyncio.sleep(0)
+        worker.handlers["first"] = reaching
 
-        self.assertEqual(len(other._deferred_frames), 0)
-        self.assertEqual(len(_get_delivered_frames(other)), 1)
+        async def body():
+            await _call(worker, "first")
+            await queued.wait()
+            await other.flush_pipeline()
+            self.assertEqual(other.appended, [frame])
+            gate.set()
 
-        gate.set()
-        await runner_task
+        await _run(worker, other, body=body)
 
     async def test_queue_frame_does_not_defer_traffic_from_elsewhere(self):
         """A tool running does not hold back frames from other sources.
@@ -175,215 +219,181 @@ class TestToolCallTracking(unittest.IsolatedAsyncioTestCase):
         tasks, outside the handler's context, and must not be caught by a
         tool that happens to be running.
         """
-        worker = self._track(_create_worker())
+        worker = _ToolWorker("worker")
+        running = asyncio.Event()
         gate = asyncio.Event()
 
-        @tool
-        async def blocking_tool(self, params):
-            """Blocks until gate is set."""
+        async def blocking(params):
+            running.set()
             await gate.wait()
 
-        wrapped = worker._track_tool_call(blocking_tool.__get__(worker))
-        runner_task = asyncio.create_task(wrapped(MagicMock()))
-        await asyncio.sleep(0)
-        self.assertEqual(worker._tool_call_inflight, 1)
-
+        worker.handlers["first"] = blocking
         frame = _make_frame("from elsewhere")
-        await worker.queue_frame(frame)
 
-        self.assertEqual(len(worker._deferred_frames), 0)
-        self.assertEqual(len(_get_delivered_frames(worker)), 1)
+        async def body():
+            await _call(worker, "first")
+            await running.wait()
+            self.assertTrue(worker.tool_call_active)
 
-        gate.set()
-        await runner_task
-
-    async def test_deferred_frames_flush_when_tool_completes(self):
-        """Frames deferred during a tool call are delivered when it finishes."""
-        worker = self._track(_create_worker())
-        gate = asyncio.Event()
-        frame = _make_frame("event data")
-
-        @tool
-        async def blocking_tool(self, params):
-            """Queues a frame, then blocks until gate is set."""
             await worker.queue_frame(frame)
-            await gate.wait()
+            await worker.flush_pipeline()
+            self.assertEqual(worker.appended, [frame])
+            gate.set()
 
-        wrapped = worker._track_tool_call(blocking_tool.__get__(worker))
-        params = MagicMock()
-
-        runner_task = asyncio.create_task(wrapped(params))
-        await asyncio.sleep(0)
-
-        self.assertEqual(len(_get_delivered_frames(worker)), 0)
-
-        gate.set()
-        await runner_task
-
-        delivered = _get_delivered_frames(worker)
-        self.assertEqual(len(delivered), 1)
-        self.assertIs(delivered[0][0], frame)
+        await _run(worker, body=body)
 
     async def test_concurrent_tools_flush_only_when_all_done(self):
         """With two parallel tools, flush happens only when the last one completes."""
-        worker = self._track(_create_worker())
+        worker = _ToolWorker("worker")
+        frame = _make_frame("queued")
+        running_a = asyncio.Event()
+        running_b = asyncio.Event()
         gate_a = asyncio.Event()
         gate_b = asyncio.Event()
 
-        @tool
-        async def tool_a(self, params):
-            """Queues the frame, then blocks."""
+        async def tool_a(params):
             await worker.queue_frame(frame)
+            running_a.set()
             await gate_a.wait()
 
-        @tool
-        async def tool_b(self, params):
-            """Second tool."""
+        async def tool_b(params):
+            running_b.set()
             await gate_b.wait()
 
-        wrapped_a = worker._track_tool_call(tool_a.__get__(worker))
-        wrapped_b = worker._track_tool_call(tool_b.__get__(worker))
-        params = MagicMock()
+        worker.handlers["first"] = tool_a
+        worker.handlers["second"] = tool_b
 
-        frame = _make_frame("queued")
-        task_a = asyncio.create_task(wrapped_a(params))
-        task_b = asyncio.create_task(wrapped_b(params))
-        await asyncio.sleep(0)
+        async def body():
+            await _call(worker, "first", "call_a")
+            await _call(worker, "second", "call_b")
+            await running_a.wait()
+            await running_b.wait()
 
-        self.assertEqual(worker._tool_call_inflight, 2)
-        self.assertEqual(len(_get_delivered_frames(worker)), 0)
+            # The first tool finishes, and the frame stays held for the second.
+            gate_a.set()
+            await _until(lambda: len(worker.llm.running_function_calls()) == 1)
+            await worker.flush_pipeline()
+            self.assertTrue(worker.tool_call_active)
+            self.assertEqual(worker.appended, [])
 
-        # First tool finishes — frame still deferred (second tool running)
-        gate_a.set()
-        await task_a
-        self.assertEqual(worker._tool_call_inflight, 1)
-        self.assertEqual(len(_get_delivered_frames(worker)), 0)
+            gate_b.set()
+            await _until(lambda: worker.appended == [frame])
+            self.assertFalse(worker.tool_call_active)
 
-        # Second tool finishes — NOW flush
-        gate_b.set()
-        await task_b
-        self.assertEqual(worker._tool_call_inflight, 0)
-
-        delivered = _get_delivered_frames(worker)
-        self.assertEqual(len(delivered), 1)
-        self.assertIs(delivered[0][0], frame)
+        await _run(worker, body=body)
 
     async def test_queue_frame_preserves_frame_attributes(self):
         """Frame attributes like run_llm are preserved through defer and flush."""
-        worker = self._track(_create_worker())
-        gate = asyncio.Event()
-
-        @tool
-        async def blocking_tool(self, params):
-            """Blocks."""
-            await gate.wait()
-
-        wrapped = worker._track_tool_call(blocking_tool.__get__(worker))
-        params = MagicMock()
-
-        runner_task = asyncio.create_task(wrapped(params))
-        await asyncio.sleep(0)
-
+        worker = _ToolWorker("worker")
         frame = _make_frame("no inference", run_llm=False)
-        await worker.queue_frame(frame)
 
-        gate.set()
-        await runner_task
+        async def queueing(params):
+            await worker.queue_frame(frame)
 
-        delivered = _get_delivered_frames(worker)
-        self.assertEqual(len(delivered), 1)
-        self.assertFalse(delivered[0][0].run_llm)
+        worker.handlers["first"] = queueing
+
+        async def body():
+            await _call(worker, "first")
+            await _until(lambda: len(worker.appended) == 1)
+
+        await _run(worker, body=body)
+
+        self.assertIs(worker.appended[0], frame)
+        self.assertFalse(worker.appended[0].run_llm)
 
     async def test_multiple_deferred_frames_flush_in_order(self):
         """Multiple deferred frames are delivered in FIFO order."""
-        worker = self._track(_create_worker())
-        gate = asyncio.Event()
-
-        @tool
-        async def blocking_tool(self, params):
-            """Blocks."""
-            await gate.wait()
-
-        wrapped = worker._track_tool_call(blocking_tool.__get__(worker))
-        params = MagicMock()
-
-        runner_task = asyncio.create_task(wrapped(params))
-        await asyncio.sleep(0)
-
+        worker = _ToolWorker("worker")
         frame_a = _make_frame("first", run_llm=False)
         frame_b = _make_frame("second", run_llm=True)
-        await worker.queue_frame(frame_a)
-        await worker.queue_frame(frame_b)
+        gate = asyncio.Event()
 
-        gate.set()
-        await runner_task
+        async def queueing(params):
+            await worker.queue_frame(frame_a)
+            await worker.queue_frame(frame_b)
+            await gate.wait()
 
-        delivered = _get_delivered_frames(worker)
-        self.assertEqual(len(delivered), 2)
-        self.assertIs(delivered[0][0], frame_a)
-        self.assertIs(delivered[1][0], frame_b)
+        worker.handlers["first"] = queueing
+
+        async def body():
+            await _call(worker, "first")
+            gate.set()
+            await _until(lambda: len(worker.appended) == 2)
+
+        await _run(worker, body=body)
+
+        self.assertEqual(worker.appended, [frame_a, frame_b])
 
     async def test_tool_error_still_decrements_and_flushes(self):
-        """If a tool raises, the counter still decrements and deferred frames flush."""
-        worker = self._track(_create_worker())
+        """If a tool raises, the tool is no longer active and its held frames flush."""
+        worker = _ToolWorker("worker")
+        frame = _make_frame("recover")
 
-        @tool
-        async def failing_tool(self, params):
-            """Always fails."""
+        async def failing(params):
+            await worker.queue_frame(frame)
             raise ValueError("boom")
 
-        wrapped = worker._track_tool_call(failing_tool.__get__(worker))
-        params = MagicMock()
+        worker.handlers["first"] = failing
 
-        frame = _make_frame("recover")
-        worker._tool_call_inflight = 1
-        await worker.queue_frame(frame)
-        worker._tool_call_inflight = 0
+        async def body():
+            await _call(worker, "first")
+            await _until(lambda: worker.appended == [frame])
 
-        with self.assertRaises(ValueError):
-            await wrapped(params)
+        await _run(worker, body=body)
 
         self.assertFalse(worker.tool_call_active)
-        delivered = _get_delivered_frames(worker)
-        self.assertEqual(len(delivered), 1)
-        self.assertIs(delivered[0][0], frame)
+
+
+def _pipeline_worker_arguments(build: Callable[[], PipelineWorker]) -> dict:
+    """The keyword arguments a worker passes to the PipelineWorker constructor."""
+    with patch.object(
+        PipelineWorker, "__init__", autospec=True, side_effect=PipelineWorker.__init__
+    ) as init:
+        build()
+    return init.call_args.kwargs
 
 
 class TestPipelineWorkerArguments(unittest.TestCase):
-    def _llm(self):
-        llm = MagicMock()
-        llm._register_direct_function = MagicMock()
-        return llm
-
     def test_defaults(self):
-        worker = LLMWorker("worker", llm=self._llm())
-        self.assertIsNone(worker._idle_timeout_secs)
-        self.assertTrue(worker.params.enable_metrics)
-        self.assertTrue(worker.params.enable_usage_metrics)
+        arguments = _pipeline_worker_arguments(lambda: LLMWorker("worker", llm=_RecordingLLM()))
+        self.assertIsNone(arguments["idle_timeout_secs"])
+        params = arguments["params"]
+        self.assertTrue(params.enable_metrics)
+        self.assertTrue(params.enable_usage_metrics)
 
     def test_forwards_pipeline_worker_arguments(self):
-        worker = LLMWorker(
-            "worker",
-            llm=self._llm(),
-            conversation_id="conversation-1",
-            additional_span_attributes={"tenant": "acme"},
+        arguments = _pipeline_worker_arguments(
+            lambda: LLMWorker(
+                "worker",
+                llm=_RecordingLLM(),
+                conversation_id="conversation-1",
+                additional_span_attributes={"tenant": "acme"},
+            )
         )
-        self.assertEqual(worker._conversation_id, "conversation-1")
-        self.assertEqual(worker._additional_span_attributes, {"tenant": "acme"})
+        self.assertEqual(arguments["conversation_id"], "conversation-1")
+        self.assertEqual(arguments["additional_span_attributes"], {"tenant": "acme"})
 
     def test_caller_params_and_idle_timeout_replace_defaults(self):
         params = PipelineParams(enable_metrics=False)
-        worker = LLMWorker("worker", llm=self._llm(), params=params, idle_timeout_secs=30)
+        worker = LLMWorker("worker", llm=_RecordingLLM(), params=params, idle_timeout_secs=30)
         self.assertIs(worker.params, params)
-        self.assertEqual(worker._idle_timeout_secs, 30)
+        arguments = _pipeline_worker_arguments(
+            lambda: LLMWorker("worker", llm=_RecordingLLM(), params=params, idle_timeout_secs=30)
+        )
+        self.assertEqual(arguments["idle_timeout_secs"], 30)
 
     def test_context_worker_forwards_pipeline_worker_arguments(self):
-        worker = LLMContextWorker(
-            "worker", llm=self._llm(), conversation_id="conversation-1", idle_timeout_secs=30
+        arguments = _pipeline_worker_arguments(
+            lambda: LLMContextWorker(
+                "worker",
+                llm=_RecordingLLM(),
+                conversation_id="conversation-1",
+                idle_timeout_secs=30,
+            )
         )
-        self.assertEqual(worker._conversation_id, "conversation-1")
-        self.assertEqual(worker._idle_timeout_secs, 30)
-        self.assertTrue(worker.params.enable_metrics)
+        self.assertEqual(arguments["conversation_id"], "conversation-1")
+        self.assertEqual(arguments["idle_timeout_secs"], 30)
+        self.assertTrue(arguments["params"].enable_metrics)
 
 
 if __name__ == "__main__":

@@ -6,25 +6,105 @@
 
 """Tests for the requests and usage of PerplexityAgentHttpLLMService."""
 
+import asyncio
+import json
 from contextlib import contextmanager
-from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from loguru import logger
-from openai.types.responses import (
-    ResponseFunctionCallArgumentsDeltaEvent,
-    ResponseFunctionToolCall,
-    ResponseOutputItemAddedEvent,
-    ResponseOutputItemDoneEvent,
-    ResponseTextDeltaEvent,
-    ResponseUsage,
-)
-from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.frames.frames import (
+    ErrorFrame,
+    FunctionCallInProgressFrame,
+    InterruptionFrame,
+    LLMContextFrame,
+    LLMTextFrame,
+    LLMUpdateSettingsFrame,
+    MetricsFrame,
+)
+from pipecat.metrics.metrics import LLMUsageMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.perplexity.llm import PerplexityAgentHttpLLMService, _WithoutServerToolCalls
+from pipecat.services.perplexity.llm import PerplexityAgentHttpLLMService
+from pipecat.tests.utils import SleepFrame, run_test
+from tests.openai_http_helpers import answered_by, http
+
+# Request fields that are Perplexity's own rather than the Responses protocol's.
+_PERPLEXITY_FIELDS = ("preset", "max_steps", "language_preference")
+
+_RESPONSE = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 0,
+    "model": "openai/gpt-5.6-luna",
+    "status": "completed",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Hi", "annotations": []}],
+        }
+    ],
+}
+
+
+class EventStream(http.AsyncByteStream):
+    """A streamed response body of server-sent events, recording whether it's closed.
+
+    With ``hang`` it waits for more events forever after the last one.
+    """
+
+    def __init__(self, events: list[dict], hang: bool):
+        self.events = events
+        self.hang = hang
+        self.closed = False
+
+    async def __aiter__(self):
+        for number, event in enumerate(self.events):
+            event = {**event, "sequence_number": number}
+            yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+        if self.hang:
+            await asyncio.Event().wait()
+
+    async def aclose(self):
+        self.closed = True
+
+
+class AgentServer:
+    """Answers the service's Agent API requests locally, recording each request body.
+
+    A streamed request gets ``events``; any other gets a one-message response.
+    """
+
+    def __init__(self, events: list[dict] | None = None, hang: bool = False):
+        self.events = events or []
+        self.hang = hang
+        self.requests: list[dict] = []
+        self.streams: list[EventStream] = []
+
+    def handle(self, request):
+        body = json.loads(request.content)
+        self.requests.append(body)
+        if not body.get("stream"):
+            return http.Response(200, json=_RESPONSE)
+        stream = EventStream(self.events, self.hang)
+        self.streams.append(stream)
+        return http.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+
+
+def _service(server: AgentServer | None = None, **kwargs) -> PerplexityAgentHttpLLMService:
+    """A service whose requests ``server`` answers."""
+    server = server or AgentServer()
+    with answered_by("pipecat.services.openai.responses.llm", server.handle):
+        return PerplexityAgentHttpLLMService(api_key="test-key", **kwargs)
+
+
+def _perplexity_fields(body: dict) -> dict:
+    return {name: body[name] for name in _PERPLEXITY_FIELDS if name in body}
 
 
 @contextmanager
@@ -39,35 +119,40 @@ def _captured_logs():
 
 
 async def _request(
-    service: PerplexityAgentHttpLLMService, context: LLMContext | None = None
+    service: PerplexityAgentHttpLLMService, server: AgentServer, context: LLMContext | None = None
 ) -> dict:
+    """The body of the request the service sends for one inference."""
     context = context or LLMContext(messages=[{"role": "user", "content": "Hi"}])
-    invocation_params = await service.get_llm_adapter().get_llm_invocation_params(context)
-    return service._build_response_params(invocation_params)
+    await service.run_inference(context)
+    return server.requests[-1]
+
+
+async def _request_with(context: LLMContext | None = None, **kwargs) -> dict:
+    """The body of the request a service built with ``kwargs`` sends for one inference."""
+    server = AgentServer()
+    return await _request(_service(server, **kwargs), server, context)
 
 
 @pytest.mark.asyncio
 async def test_default_request_uses_the_fast_preset_with_a_pinned_model():
-    params = await _request(PerplexityAgentHttpLLMService(api_key="test-key"))
+    body = await _request_with()
 
-    assert params["model"] == "openai/gpt-5.6-luna"
-    assert params["extra_body"] == {"preset": "fast"}
+    assert body["model"] == "openai/gpt-5.6-luna"
+    assert _perplexity_fields(body) == {"preset": "fast"}
     # The preset decides how much to reason.
-    assert "reasoning" not in params
-    assert params["tools"] == [{"type": "web_search"}]
+    assert "reasoning" not in body
+    assert body["tools"] == [{"type": "web_search"}]
 
 
 @pytest.mark.asyncio
 async def test_preset_alone_chooses_the_model():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key",
-        settings=PerplexityAgentHttpLLMService.Settings(model=None, preset="fast"),
+    body = await _request_with(
+        settings=PerplexityAgentHttpLLMService.Settings(model=None, preset="fast")
     )
-    params = await _request(service)
 
-    assert "model" not in params
-    assert params["extra_body"] == {"preset": "fast"}
-    assert "reasoning" not in params
+    assert "model" not in body
+    assert _perplexity_fields(body) == {"preset": "fast"}
+    assert "reasoning" not in body
 
 
 def test_neither_model_nor_preset_is_rejected():
@@ -80,12 +165,18 @@ def test_neither_model_nor_preset_is_rejected():
 
 @pytest.mark.asyncio
 async def test_update_leaving_neither_model_nor_preset_reports_an_error():
-    service = PerplexityAgentHttpLLMService(api_key="test-key")
-    service.push_error = AsyncMock()
+    service = _service()
 
-    await service._update_settings(PerplexityAgentHttpLLMService.Settings(model=None))
+    _, up = await run_test(
+        service,
+        frames_to_send=[
+            LLMUpdateSettingsFrame(delta=PerplexityAgentHttpLLMService.Settings(model=None))
+        ],
+    )
 
-    service.push_error.assert_called_once()
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert len(errors) == 1
+    assert "needs a `model`, a `preset`" in errors[0].error
 
 
 @pytest.mark.asyncio
@@ -94,14 +185,11 @@ async def test_update_leaving_neither_model_nor_preset_reports_an_error():
     ["openai/gpt-5.5", "anthropic/claude-haiku-4-5", "google/gemini-3.8-flash", "xai/grok-4.6"],
 )
 async def test_every_model_gets_the_fast_preset(model):
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key", settings=PerplexityAgentHttpLLMService.Settings(model=model)
-    )
-    params = await _request(service)
+    body = await _request_with(settings=PerplexityAgentHttpLLMService.Settings(model=model))
 
-    assert params["model"] == model
-    assert params["extra_body"] == {"preset": "fast"}
-    assert "reasoning" not in params
+    assert body["model"] == model
+    assert _perplexity_fields(body) == {"preset": "fast"}
+    assert "reasoning" not in body
 
 
 @pytest.mark.asyncio
@@ -116,50 +204,64 @@ async def test_web_search_joins_context_tools_once():
         messages=[{"role": "user", "content": "Hi"}],
         tools=ToolsSchema(standard_tools=[weather]),
     )
-    params = await _request(PerplexityAgentHttpLLMService(api_key="test-key"), context)
+    body = await _request_with(context)
 
-    assert [tool["type"] for tool in params["tools"]] == ["function", "web_search"]
+    assert [tool["type"] for tool in body["tools"]] == ["function", "web_search"]
 
 
 @pytest.mark.asyncio
 async def test_web_search_can_be_turned_off():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key", settings=PerplexityAgentHttpLLMService.Settings(web_search=False)
-    )
+    body = await _request_with(settings=PerplexityAgentHttpLLMService.Settings(web_search=False))
 
-    assert "tools" not in await _request(service)
+    assert "tools" not in body
 
 
 @pytest.mark.asyncio
-async def test_perplexity_fields_join_extra_body():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key",
+async def test_perplexity_fields_join_the_request_body():
+    body = await _request_with(
         settings=PerplexityAgentHttpLLMService.Settings(
             max_steps=2, extra={"extra_body": {"language_preference": "en"}}
-        ),
+        )
     )
 
-    assert (await _request(service))["extra_body"] == {
+    assert _perplexity_fields(body) == {
         "language_preference": "en",
         "preset": "fast",
         "max_steps": 2,
     }
 
 
-def test_usage_reports_cache_creation_tokens():
-    # construct() mirrors the SDK's lenient decode of a streamed usage payload,
-    # which keeps fields it doesn't know and skips ones Perplexity leaves out.
-    usage = ResponseUsage.construct(
-        input_tokens=3046,
-        input_tokens_details=InputTokensDetails.construct(
-            cached_tokens=1780, cache_creation_input_tokens=1263, cache_read_input_tokens=1780
-        ),
-        output_tokens=29,
-        output_tokens_details=OutputTokensDetails.construct(reasoning_tokens=0),
-        total_tokens=3075,
+@pytest.mark.asyncio
+async def test_usage_reports_cache_creation_tokens():
+    usage = {
+        "input_tokens": 3046,
+        "input_tokens_details": {
+            "cached_tokens": 1780,
+            "cache_creation_input_tokens": 1263,
+            "cache_read_input_tokens": 1780,
+        },
+        "output_tokens": 29,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 3075,
+    }
+    server = AgentServer(
+        [{"type": "response.completed", "response": {**_RESPONSE, "output": [], "usage": usage}}]
     )
-    tokens = PerplexityAgentHttpLLMService(api_key="test-key")._token_usage(usage)
+    context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
 
+    down, _ = await run_test(
+        _service(server),
+        frames_to_send=[LLMContextFrame(context)],
+        pipeline_params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+    )
+
+    (tokens,) = [
+        data.value
+        for frame in down
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, LLMUsageMetricsData)
+    ]
     assert tokens.prompt_tokens == 3046
     assert tokens.cache_read_input_tokens == 1780
     assert tokens.cache_creation_input_tokens == 1263
@@ -168,96 +270,90 @@ def test_usage_reports_cache_creation_tokens():
 
 @pytest.mark.asyncio
 async def test_a_preset_keeps_the_model_unless_it_is_cleared():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key", settings=PerplexityAgentHttpLLMService.Settings(preset="high")
-    )
-    assert (await _request(service))["model"] == "openai/gpt-5.6-luna"
+    body = await _request_with(settings=PerplexityAgentHttpLLMService.Settings(preset="high"))
+    assert body["model"] == "openai/gpt-5.6-luna"
 
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key",
-        settings=PerplexityAgentHttpLLMService.Settings(preset="high", model=None),
+    body = await _request_with(
+        settings=PerplexityAgentHttpLLMService.Settings(preset="high", model=None)
     )
-    assert "model" not in await _request(service)
+    assert "model" not in body
 
 
 @pytest.mark.asyncio
 async def test_an_explicit_model_with_a_preset_keeps_the_preset_reasoning():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key",
-        settings=PerplexityAgentHttpLLMService.Settings(preset="high", model="openai/gpt-5.5"),
+    body = await _request_with(
+        settings=PerplexityAgentHttpLLMService.Settings(preset="high", model="openai/gpt-5.5")
     )
-    params = await _request(service)
 
-    assert params["model"] == "openai/gpt-5.5"
-    assert "reasoning" not in params
+    assert body["model"] == "openai/gpt-5.5"
+    assert "reasoning" not in body
 
 
 @pytest.mark.asyncio
 async def test_explicit_reasoning_is_sent_as_configured():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key",
+    body = await _request_with(
         settings=PerplexityAgentHttpLLMService.Settings(
             reasoning=PerplexityAgentHttpLLMService.ReasoningConfig(effort="low")
-        ),
+        )
     )
 
-    params = await _request(service)
-
-    assert params["reasoning"] == {"effort": "low"}
-    assert "extra_body" not in params
+    assert body["reasoning"] == {"effort": "low"}
+    assert _perplexity_fields(body) == {}
 
 
 @pytest.mark.asyncio
 async def test_a_preset_in_extra_is_left_alone():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key",
-        settings=PerplexityAgentHttpLLMService.Settings(extra={"extra_body": {"preset": "high"}}),
+    body = await _request_with(
+        settings=PerplexityAgentHttpLLMService.Settings(extra={"extra_body": {"preset": "high"}})
     )
 
-    assert (await _request(service))["extra_body"] == {"preset": "high"}
+    assert _perplexity_fields(body) == {"preset": "high"}
 
 
 @pytest.mark.asyncio
 async def test_a_preset_update_leaves_the_model_alone():
-    service = PerplexityAgentHttpLLMService(api_key="test-key")
+    service = _service()
 
-    await service._update_settings(PerplexityAgentHttpLLMService.Settings(preset="high"))
+    await run_test(
+        service,
+        frames_to_send=[
+            LLMUpdateSettingsFrame(delta=PerplexityAgentHttpLLMService.Settings(preset="high"))
+        ],
+    )
 
-    assert service._settings.model == "openai/gpt-5.6-luna"
+    assert service.settings.model == "openai/gpt-5.6-luna"
 
 
 @pytest.mark.asyncio
 async def test_provider_thinking_default_sends_no_preset():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key",
-        settings=PerplexityAgentHttpLLMService.Settings(use_provider_thinking_default=True),
+    body = await _request_with(
+        settings=PerplexityAgentHttpLLMService.Settings(use_provider_thinking_default=True)
     )
-    params = await _request(service)
 
-    assert params["model"] == "openai/gpt-5.6-luna"
-    assert "extra_body" not in params
-    assert "reasoning" not in params
+    assert body["model"] == "openai/gpt-5.6-luna"
+    assert _perplexity_fields(body) == {}
+    assert "reasoning" not in body
 
 
 @pytest.mark.asyncio
 async def test_provider_thinking_default_keeps_a_chosen_preset():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key",
+    body = await _request_with(
         settings=PerplexityAgentHttpLLMService.Settings(
             preset="fast", use_provider_thinking_default=True
-        ),
+        )
     )
 
-    assert (await _request(service))["extra_body"] == {"preset": "fast"}
+    assert _perplexity_fields(body) == {"preset": "fast"}
 
 
 @pytest.mark.asyncio
 async def test_the_default_preset_is_logged_once():
-    service = PerplexityAgentHttpLLMService(api_key="test-key")
+    server = AgentServer()
+    service = _service(server)
 
     with _captured_logs() as records:
-        await _request(service)
-        await _request(service)
+        await _request(service, server)
+        await _request(service, server)
 
     infos = [
         r["message"] for r in records if r["level"].name == "INFO" and "preset" in r["message"]
@@ -268,146 +364,142 @@ async def test_the_default_preset_is_logged_once():
 
 @pytest.mark.asyncio
 async def test_a_chosen_preset_is_not_logged():
-    service = PerplexityAgentHttpLLMService(
-        api_key="test-key", settings=PerplexityAgentHttpLLMService.Settings(preset="high")
-    )
+    server = AgentServer()
+    service = _service(server, settings=PerplexityAgentHttpLLMService.Settings(preset="high"))
 
     with _captured_logs() as records:
-        await _request(service)
+        await _request(service, server)
 
     assert not [r for r in records if "preset" in r["message"]]
 
 
-class _FakeStream:
-    """Stand-in for openai.AsyncStream that yields preset events."""
-
-    def __init__(self, events):
-        self._events = list(events)
-        self.closed = False
-        self.iterator_closed = False
-
-    async def _iterator(self):
-        try:
-            for event in self._events:
-                yield event
-        finally:
-            self.iterator_closed = True
-
-    def __aiter__(self):
-        return self._iterator()
-
-    async def close(self):
-        self.closed = True
+def _call_added(output_index: int, item_id: str, name: str) -> dict:
+    item = {
+        "type": "function_call",
+        "id": item_id,
+        "call_id": f"call_{item_id}",
+        "name": name,
+        "arguments": "",
+        "status": "in_progress",
+    }
+    return {"type": "response.output_item.added", "output_index": output_index, "item": item}
 
 
-def _call_added(output_index, item_id, name):
-    item = MagicMock(spec=ResponseFunctionToolCall)
-    item.id = item_id
-    item.name = name
-    item.call_id = f"call_{item_id}"
-    event = MagicMock(spec=ResponseOutputItemAddedEvent)
-    event.output_index = output_index
-    event.item = item
-    return event
+def _arguments_delta(output_index: int, item_id: str, delta: str) -> dict:
+    return {
+        "type": "response.function_call_arguments.delta",
+        "output_index": output_index,
+        "item_id": item_id,
+        "delta": delta,
+    }
 
 
-def _arguments_delta(output_index, item_id, delta):
-    event = MagicMock(spec=ResponseFunctionCallArgumentsDeltaEvent)
-    event.output_index = output_index
-    event.item_id = item_id
-    event.delta = delta
-    return event
+def _call_done(output_index: int, item_id: str, name: str, arguments: str) -> dict:
+    item = {
+        "type": "function_call",
+        "id": item_id,
+        "call_id": f"call_{item_id}",
+        "name": name,
+        "arguments": arguments,
+        "status": "completed",
+    }
+    return {"type": "response.output_item.done", "output_index": output_index, "item": item}
 
 
-def _call_done(output_index, item_id, name, arguments):
-    item = MagicMock(spec=ResponseFunctionToolCall)
-    item.id = item_id
-    item.name = name
-    item.call_id = f"call_{item_id}"
-    item.arguments = arguments
-    event = MagicMock(spec=ResponseOutputItemDoneEvent)
-    event.output_index = output_index
-    event.item = item
-    return event
+def _search_results_done(output_index: int) -> dict:
+    item = {"type": "search_results", "results": []}
+    return {"type": "response.output_item.done", "output_index": output_index, "item": item}
 
 
-def _search_results_done(output_index):
-    event = MagicMock(spec=ResponseOutputItemDoneEvent)
-    event.output_index = output_index
-    event.item = MagicMock()  # a search_results item, with no id
-    return event
+def _text_delta(delta: str) -> dict:
+    return {
+        "type": "response.output_text.delta",
+        "item_id": "msg_1",
+        "output_index": 2,
+        "content_index": 0,
+        "delta": delta,
+        "logprobs": [],
+    }
 
 
-def _text_delta(delta):
-    event = MagicMock(spec=ResponseTextDeltaEvent)
-    event.delta = delta
-    return event
+async def _respond(server: AgentServer, frames_after: list | None = None):
+    """Run a service against ``server`` with every function registered.
+
+    Returns the downstream frames and the calls the service ran.
+    """
+    service = _service(server)
+    calls = []
+
+    async def handler(params):
+        calls.append((params.function_name, params.arguments))
+        await params.result_callback(None)
+
+    service.register_function(None, handler)
+    context = LLMContext(messages=[{"role": "user", "content": "Weather in Paris?"}])
+    down, _ = await run_test(
+        service, frames_to_send=[LLMContextFrame(context), *(frames_after or [])]
+    )
+    return down, calls
 
 
-async def _filtered(*events):
-    return [event async for event in _WithoutServerToolCalls(_FakeStream(events))]
+def _text(down) -> str:
+    return "".join(f.text for f in down if isinstance(f, LLMTextFrame))
 
 
 @pytest.mark.asyncio
 async def test_a_search_the_server_runs_is_dropped():
-    search_added = _call_added(0, "fc_1", "search_web")
-    search_done = _search_results_done(0)
-    text = _text_delta("Sunny.")
+    server = AgentServer(
+        [_call_added(0, "fc_1", "search_web"), _search_results_done(0), _text_delta("Sunny.")]
+    )
 
-    assert await _filtered(search_added, search_done, text) == [search_done, text]
+    down, calls = await _respond(server)
 
-
-@pytest.mark.asyncio
-async def test_a_function_call_passes_through_in_order():
-    added = _call_added(1, "fc_2", "get_weather")
-    delta = _arguments_delta(1, "fc_2", '{"city": "Paris"}')
-    text = _text_delta("Checking.")
-    done = _call_done(1, "fc_2", "get_weather", '{"city": "Paris"}')
-
-    # The announcement waits for the call's output to complete; other events don't.
-    assert await _filtered(added, delta, text, done) == [delta, text, added, done]
+    assert calls == []
+    assert not [f for f in down if isinstance(f, FunctionCallInProgressFrame)]
+    assert _text(down) == "Sunny."
 
 
 @pytest.mark.asyncio
-async def test_closing_the_filter_closes_the_stream():
-    stream = _FakeStream([_text_delta("a"), _text_delta("b")])
-    filtered = _WithoutServerToolCalls(stream)
-    events = filtered.__aiter__()
+async def test_a_function_call_passes_through():
+    server = AgentServer(
+        [
+            _call_added(1, "fc_2", "get_weather"),
+            _arguments_delta(1, "fc_2", '{"city": "Paris"}'),
+            _text_delta("Checking."),
+            _call_done(1, "fc_2", "get_weather", '{"city": "Paris"}'),
+        ]
+    )
 
-    await events.__anext__()
-    await events.aclose()
-    await filtered.close()
+    down, calls = await _respond(server)
 
-    assert stream.iterator_closed
-    assert stream.closed
+    assert calls == [("get_weather", {"city": "Paris"})]
+    assert _text(down) == "Checking."
 
 
 @pytest.mark.asyncio
 async def test_only_application_function_calls_run():
-    service = PerplexityAgentHttpLLMService(api_key="test-key")
-    service.start_ttfb_metrics = AsyncMock()
-    service.stop_ttfb_metrics = AsyncMock()
-    service.start_llm_usage_metrics = AsyncMock()
-    service._push_llm_text = AsyncMock()
-    service.run_function_calls = AsyncMock()
-    adapter = MagicMock()
-    adapter.get_messages_for_logging.return_value = []
-    adapter.get_llm_invocation_params = AsyncMock(return_value={})
-    service.get_llm_adapter = MagicMock(return_value=adapter)
-    service._build_response_params = MagicMock(return_value={})
-    service._client = AsyncMock()
-    service._client.responses.create = AsyncMock(
-        return_value=_FakeStream(
-            [
-                _call_added(0, "fc_1", "search_web"),
-                _search_results_done(0),
-                _call_added(1, "fc_2", "get_weather"),
-                _call_done(1, "fc_2", "get_weather", '{"city": "Paris"}'),
-            ]
-        )
+    server = AgentServer(
+        [
+            _call_added(0, "fc_1", "search_web"),
+            _search_results_done(0),
+            _call_added(1, "fc_2", "get_weather"),
+            _call_done(1, "fc_2", "get_weather", '{"city": "Paris"}'),
+        ]
     )
 
-    await service._process_context(MagicMock(spec=LLMContext))
+    down, calls = await _respond(server)
 
-    function_calls = service.run_function_calls.call_args.args[0]
-    assert [fc.function_name for fc in function_calls] == ["get_weather"]
+    assert calls == [("get_weather", {"city": "Paris"})]
+    in_progress = [f for f in down if isinstance(f, FunctionCallInProgressFrame)]
+    assert [f.function_name for f in in_progress] == ["get_weather"]
+
+
+@pytest.mark.asyncio
+async def test_an_interruption_closes_the_stream():
+    server = AgentServer([_text_delta("a")], hang=True)
+
+    down, _ = await _respond(server, [SleepFrame(sleep=0.2), InterruptionFrame()])
+
+    assert _text(down) == "a"
+    (stream,) = server.streams
+    assert stream.closed

@@ -12,7 +12,12 @@ from datetime import datetime
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.frames.frames import LLMRunFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    FunctionCallResultProperties,
+    LLMMessagesUpdateFrame,
+    LLMRunFrame,
+    TTSSpeakFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -71,9 +76,8 @@ async def save_conversation(params: FunctionCallParams):
     )
     try:
         with open(filename, "w") as file:
-            messages = params.context.get_messages()
-            # remove the last message, which is the instruction we just gave to save the conversation
-            messages.pop()
+            # Leave out the last message, which is the request to save.
+            messages = params.context.get_messages()[:-1]
             json.dump(messages, file, indent=2)
         await params.result_callback({"success": True})
     except Exception as e:
@@ -89,13 +93,24 @@ async def load_conversation(params: FunctionCallParams, filename: str):
     logger.debug(f"loading conversation from {filename}")
     try:
         with open(filename) as file:
-            params.context.set_messages(json.load(file))
-            logger.debug(
-                f"loaded conversation from {filename}\n{json.dumps(params.context.get_messages(), indent=4)}"
-            )
-        await params.llm.queue_frame(TTSSpeakFrame("Ok, I've loaded that conversation."))
+            messages = json.load(file)
     except Exception as e:
         await params.result_callback({"success": False, "error": str(e)})
+        return
+
+    async def replace_context():
+        await params.pipeline_worker.queue_frames(
+            [
+                LLMMessagesUpdateFrame(messages=messages),
+                TTSSpeakFrame("Ok, I've loaded that conversation."),
+            ]
+        )
+
+    # This call belongs to the conversation being replaced, so let it finish first.
+    await params.result_callback(
+        {"success": True},
+        properties=FunctionCallResultProperties(run_llm=False, on_context_updated=replace_context),
+    )
 
 
 system_instruction = "You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can't be spoken. Respond to what the user said in a succinct, creative and helpful way. Prefer responses that are one sentence long unless you are asked for a longer or more detailed response."

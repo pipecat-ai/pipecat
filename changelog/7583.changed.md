@@ -1,0 +1,1 @@
+- `GoogleLLMService` now sends Gemini Helium (`gemini-helium`, `gemini-4-helium`) the `minimal` thinking level, the lowest Google documents for it, instead of letting it run at Google's `high` default.

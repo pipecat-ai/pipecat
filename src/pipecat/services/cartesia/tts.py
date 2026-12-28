@@ -652,8 +652,8 @@ class CartesiaTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -822,12 +822,9 @@ class CartesiaTTSService(WebsocketTTSService):
                 await self.push_error(error_msg=f"Error, unknown message type: {msg}")
 
     async def _receive_messages(self):
-        while True:
-            await self._process_messages()
-            # Cartesia times out after 5 minutes of innactivity (no keepalive
-            # mechanism is available). So, we try to reconnect.
-            logger.debug(f"{self} Cartesia connection was disconnected (timeout?), reconnecting")
-            await self._connect_websocket()
+        # Cartesia closes a connection after 5 minutes without activity, and has
+        # no keepalive. The receive loop reconnects when this returns.
+        await self._process_messages()
 
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
@@ -841,9 +838,6 @@ class CartesiaTTSService(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             msg = self._build_msg(text=text, context_id=context_id)
 
             try:

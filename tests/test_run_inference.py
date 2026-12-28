@@ -15,6 +15,7 @@ from pipecat.adapters.llm.services.anthropic_adapter import AnthropicLLMInvocati
 from pipecat.adapters.llm.services.bedrock_adapter import AWSBedrockLLMInvocationParams
 from pipecat.adapters.llm.services.gemini_adapter import GeminiLLMInvocationParams
 from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
+from pipecat.frames.frames import LLMContextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.aws.llm import AWSBedrockLLMService
@@ -26,6 +27,21 @@ from pipecat.services.openai.responses.llm import (
     OpenAIResponsesLLMService,
 )
 from pipecat.services.openrouter.llm import OpenRouterLLMService
+from pipecat.tests.utils import run_test
+
+
+def _google_service(client, **kwargs) -> GoogleLLMService:
+    """A GoogleLLMService that sends its requests to `client`."""
+    with patch("google.genai.Client", return_value=client):
+        return GoogleLLMService(**kwargs)
+
+
+def _bedrock_service(client, **kwargs) -> AWSBedrockLLMService:
+    """An AWSBedrockLLMService whose Bedrock clients are `client`."""
+    session = MagicMock()
+    session.create_client.return_value.__aenter__.return_value = client
+    with patch("aiobotocore.session.get_session", return_value=session):
+        return AWSBedrockLLMService(**kwargs)
 
 
 def _mock_adapter() -> MagicMock:
@@ -39,7 +55,8 @@ def _mock_adapter() -> MagicMock:
 async def test_openai_run_inference_with_llm_context():
     """Test run_inference with LLMContext returns expected response."""
     # Create service with mocked client and specific parameters
-    with patch.object(OpenAILLMService, "create_client"):
+    client = AsyncMock()
+    with patch.object(OpenAILLMService, "create_client", return_value=client):
         service = OpenAILLMService(
             settings=OpenAILLMService.Settings(
                 model="gpt-4",
@@ -49,7 +66,6 @@ async def test_openai_run_inference_with_llm_context():
                 seed=42,
             )
         )
-        service._client = AsyncMock()
 
         # Setup mocks
         mock_context = MagicMock(spec=LLMContext)
@@ -67,7 +83,7 @@ async def test_openai_run_inference_with_llm_context():
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "Hello! How can I help you today?"
-        service._client.chat.completions.create.return_value = mock_response
+        client.chat.completions.create.return_value = mock_response
 
         # Execute
         result = await service.run_inference(mock_context)
@@ -79,7 +95,7 @@ async def test_openai_run_inference_with_llm_context():
         mock_adapter.get_llm_invocation_params.assert_called_once_with(
             mock_context, system_instruction=None, convert_developer_to_user=False
         )
-        service._client.chat.completions.create.assert_called_once_with(
+        client.chat.completions.create.assert_called_once_with(
             model="gpt-4",
             stream=False,
             frequency_penalty=0.5,
@@ -99,9 +115,9 @@ async def test_openai_run_inference_with_llm_context():
 @pytest.mark.asyncio
 async def test_openai_run_inference_client_exception():
     """Test that exceptions from the client are propagated."""
-    with patch.object(OpenAILLMService, "create_client"):
+    client = AsyncMock()
+    with patch.object(OpenAILLMService, "create_client", return_value=client):
         service = OpenAILLMService(settings=OpenAILLMService.Settings(model="gpt-4"))
-        service._client = AsyncMock()
 
         mock_context = MagicMock(spec=LLMContext)
         mock_adapter = _mock_adapter()
@@ -109,7 +125,7 @@ async def test_openai_run_inference_client_exception():
             messages=[], tools=OPENAI_NOT_GIVEN, tool_choice=OPENAI_NOT_GIVEN
         )
         service.get_llm_adapter = MagicMock(return_value=mock_adapter)
-        service._client.chat.completions.create.side_effect = Exception("API Error")
+        client.chat.completions.create.side_effect = Exception("API Error")
 
         with pytest.raises(Exception, match="API Error"):
             await service.run_inference(mock_context)
@@ -118,11 +134,11 @@ async def test_openai_run_inference_client_exception():
 @pytest.mark.asyncio
 async def test_openrouter_run_inference_converts_developer_messages_to_user():
     """Test OpenRouter requests convert developer messages for broad model compatibility."""
-    with patch.object(OpenRouterLLMService, "create_client"):
+    client = AsyncMock()
+    with patch.object(OpenRouterLLMService, "create_client", return_value=client):
         service = OpenRouterLLMService(
             api_key="test-key", settings=OpenRouterLLMService.Settings(model="gpt-4")
         )
-        service._client = AsyncMock()
 
         mock_context = MagicMock(spec=LLMContext)
         mock_adapter = _mock_adapter()
@@ -136,7 +152,7 @@ async def test_openrouter_run_inference_converts_developer_messages_to_user():
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "Done"
-        service._client.chat.completions.create.return_value = mock_response
+        client.chat.completions.create.return_value = mock_response
 
         result = await service.run_inference(mock_context)
 
@@ -152,7 +168,9 @@ async def test_anthropic_run_inference_with_llm_context():
     # Create service with mocked client and specific parameters
     from pipecat.services.anthropic.llm import AnthropicLLMService
 
+    client = AsyncMock()
     service = AnthropicLLMService(
+        client=client,
         api_key="test-key",
         settings=AnthropicLLMService.Settings(
             model="claude-3-sonnet-20240229",
@@ -162,7 +180,6 @@ async def test_anthropic_run_inference_with_llm_context():
             top_p=0.95,
         ),
     )
-    service._client = AsyncMock()
 
     # Setup mocks
     mock_context = MagicMock(spec=LLMContext)
@@ -178,7 +195,7 @@ async def test_anthropic_run_inference_with_llm_context():
     mock_response = MagicMock()
     mock_response.content = [MagicMock()]
     mock_response.content[0].text = "Hello! How can I help you today?"
-    service._client.beta.messages.create.return_value = mock_response
+    client.beta.messages.create.return_value = mock_response
 
     # Execute
     result = await service.run_inference(mock_context)
@@ -193,7 +210,7 @@ async def test_anthropic_run_inference_with_llm_context():
         ensure_last_message_is_user=False,
         system_prompt_cache_ttl=None,
     )
-    service._client.beta.messages.create.assert_called_once_with(
+    client.beta.messages.create.assert_called_once_with(
         model="claude-3-sonnet-20240229",
         max_tokens=2048,
         stream=False,
@@ -208,10 +225,12 @@ async def test_anthropic_run_inference_with_llm_context():
 @pytest.mark.asyncio
 async def test_anthropic_run_inference_client_exception():
     """Test that exceptions from the Anthropic client are propagated."""
+    client = AsyncMock()
     service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-3-sonnet-20240229")
+        client=client,
+        api_key="test-key",
+        settings=AnthropicLLMService.Settings(model="claude-3-sonnet-20240229"),
     )
-    service._client = AsyncMock()
 
     mock_context = MagicMock(spec=LLMContext)
     mock_adapter = _mock_adapter()
@@ -219,7 +238,7 @@ async def test_anthropic_run_inference_client_exception():
         messages=[], system="Test system", tools=[]
     )
     service.get_llm_adapter = MagicMock(return_value=mock_adapter)
-    service._client.beta.messages.create.side_effect = Exception("Anthropic API Error")
+    client.beta.messages.create.side_effect = Exception("Anthropic API Error")
 
     with pytest.raises(Exception, match="Anthropic API Error"):
         await service.run_inference(mock_context)
@@ -229,10 +248,10 @@ async def test_anthropic_run_inference_client_exception():
 async def test_google_run_inference_with_llm_context():
     """Test run_inference with LLMContext returns expected response for Google."""
     # Create service with mocked client
-    service = GoogleLLMService(
-        api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
+    client = AsyncMock()
+    service = _google_service(
+        client, api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
     )
-    service._client = AsyncMock()
 
     # Setup mocks
     mock_context = MagicMock(spec=LLMContext)
@@ -249,9 +268,7 @@ async def test_google_run_inference_with_llm_context():
     mock_response.candidates = [MagicMock()]
     mock_response.candidates[0].content = MagicMock()
     mock_response.candidates[0].content.parts = [Part(text="Hello! How can I help you today?")]
-    service._client.aio = AsyncMock()
-    service._client.aio.models = AsyncMock()
-    service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+    client.aio.models.generate_content = AsyncMock(return_value=mock_response)
 
     # Execute
     result = await service.run_inference(mock_context)
@@ -262,16 +279,16 @@ async def test_google_run_inference_with_llm_context():
     mock_adapter.get_llm_invocation_params.assert_called_once_with(
         mock_context, system_instruction=None, ensure_last_message_is_user=False
     )
-    service._client.aio.models.generate_content.assert_called_once()
+    client.aio.models.generate_content.assert_called_once()
 
 
 @pytest.mark.asyncio
 async def test_google_run_inference_client_exception():
     """Test that exceptions from the Google client are propagated."""
-    service = GoogleLLMService(
-        api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
+    client = AsyncMock()
+    service = _google_service(
+        client, api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
     )
-    service._client = AsyncMock()
 
     mock_context = MagicMock(spec=LLMContext)
     mock_adapter = _mock_adapter()
@@ -279,27 +296,20 @@ async def test_google_run_inference_client_exception():
         messages=[], system_instruction="Test system", tools=NotGiven()
     )
     service.get_llm_adapter = MagicMock(return_value=mock_adapter)
-    service._client.aio = AsyncMock()
-    service._client.aio.models = AsyncMock()
-    service._client.aio.models.generate_content = AsyncMock(
-        side_effect=Exception("Google API Error")
-    )
+    client.aio.models.generate_content = AsyncMock(side_effect=Exception("Google API Error"))
 
     with pytest.raises(Exception, match="Google API Error"):
         await service.run_inference(mock_context)
 
 
-def _google_thinking_service(*parts: Part) -> GoogleLLMService:
-    """A GoogleLLMService with thought summaries on, whose client replies with `parts`."""
-    service = GoogleLLMService(
-        api_key="test-key",
-        settings=GoogleLLMService.Settings(
-            model="gemini-2.5-flash",
-            thinking=GoogleThinkingConfig(thinking_budget=512, include_thoughts=True),
-        ),
-    )
-    service._client = MagicMock()
-    service._client.aio.models.generate_content = AsyncMock(
+def _google_thinking_service(*parts: Part) -> tuple[GoogleLLMService, AsyncMock]:
+    """A GoogleLLMService with thought summaries on, whose client replies with `parts`.
+
+    Returns:
+        The service and its client's ``generate_content`` mock.
+    """
+    client = MagicMock()
+    client.aio.models.generate_content = AsyncMock(
         return_value=GenerateContentResponse(
             candidates=[
                 Candidate(
@@ -309,13 +319,21 @@ def _google_thinking_service(*parts: Part) -> GoogleLLMService:
             ]
         )
     )
-    return service
+    service = _google_service(
+        client,
+        api_key="test-key",
+        settings=GoogleLLMService.Settings(
+            model="gemini-2.5-flash",
+            thinking=GoogleThinkingConfig(thinking_budget=512, include_thoughts=True),
+        ),
+    )
+    return service, client.aio.models.generate_content
 
 
 @pytest.mark.asyncio
 async def test_google_run_inference_skips_thought_parts():
     """With thought summaries on, the reply is the answer, not the thought summary before it."""
-    service = _google_thinking_service(
+    service, generate_content = _google_thinking_service(
         Part(text="**Summarizing the call**\nI'm weighing what the user asked...", thought=True),
         Part(text="The caller wants to reschedule to Friday at 3pm."),
     )
@@ -324,7 +342,7 @@ async def test_google_run_inference_skips_thought_parts():
         LLMContext(messages=[{"role": "user", "content": "Summarize the call."}])
     )
 
-    config = service._client.aio.models.generate_content.call_args.kwargs["config"]
+    config = generate_content.call_args.kwargs["config"]
     assert config.thinking_config.include_thoughts is True
     assert result == "The caller wants to reschedule to Friday at 3pm."
 
@@ -332,7 +350,7 @@ async def test_google_run_inference_skips_thought_parts():
 @pytest.mark.asyncio
 async def test_google_run_inference_joins_answer_parts():
     """An answer split across several text parts comes back whole, thoughts left out."""
-    service = _google_thinking_service(
+    service, _ = _google_thinking_service(
         Part(text="Thinking it over.", thought=True),
         Part(text="Friday "),
         Part(text="at 3pm."),
@@ -348,7 +366,7 @@ async def test_google_run_inference_joins_answer_parts():
 @pytest.mark.asyncio
 async def test_google_run_inference_only_thought_parts_returns_none():
     """A reply that holds only a thought summary has no answer text."""
-    service = _google_thinking_service(Part(text="Thinking it over.", thought=True))
+    service, _ = _google_thinking_service(Part(text="Thinking it over.", thought=True))
 
     result = await service.run_inference(
         LLMContext(messages=[{"role": "user", "content": "When?"}])
@@ -363,13 +381,15 @@ async def test_aws_bedrock_run_inference_with_llm_context():
     # Create service with specific parameters
     from pipecat.services.aws.llm import AWSBedrockLLMService
 
-    service = AWSBedrockLLMService(
+    mock_client = AsyncMock()
+    service = _bedrock_service(
+        mock_client,
         settings=AWSBedrockLLMService.Settings(
             model="anthropic.claude-3-sonnet-20240229-v1:0",
             max_tokens=1024,
             temperature=0.5,
             top_p=0.85,
-        )
+        ),
     )
 
     # Setup mocks
@@ -383,45 +403,40 @@ async def test_aws_bedrock_run_inference_with_llm_context():
     service.get_llm_adapter = MagicMock(return_value=mock_adapter)
 
     # Mock the client and response
-    mock_client = AsyncMock()
     mock_response = {
         "output": {"message": {"content": [{"text": "Hello! How can I help you today?"}]}}
     }
     mock_client.converse.return_value = mock_response
 
-    # Patch the _aws_session.create_client method to be an async context manager
-    mock_context_manager = AsyncMock()
-    mock_context_manager.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_context_manager.__aexit__ = AsyncMock(return_value=None)
+    # Execute
+    result = await service.run_inference(mock_context)
 
-    with patch.object(service._aws_session, "create_client", return_value=mock_context_manager):
-        # Execute
-        result = await service.run_inference(mock_context)
+    # Verify
+    assert result == "Hello! How can I help you today?"
+    service.get_llm_adapter.assert_called_once()
+    mock_adapter.get_llm_invocation_params.assert_called_once_with(
+        mock_context, system_instruction=None, ensure_last_message_is_user=False
+    )
 
-        # Verify
-        assert result == "Hello! How can I help you today?"
-        service.get_llm_adapter.assert_called_once()
-        mock_adapter.get_llm_invocation_params.assert_called_once_with(
-            mock_context, system_instruction=None, ensure_last_message_is_user=False
-        )
-
-        # Verify the call includes configured parameters
-        call_kwargs = mock_client.converse.call_args.kwargs
-        assert call_kwargs["modelId"] == "anthropic.claude-3-sonnet-20240229-v1:0"
-        assert call_kwargs["messages"] == test_messages
-        assert call_kwargs["system"] == test_system
-        assert call_kwargs["additionalModelRequestFields"] == {}
-        assert "inferenceConfig" in call_kwargs
-        assert call_kwargs["inferenceConfig"]["maxTokens"] == 1024
-        assert call_kwargs["inferenceConfig"]["temperature"] == 0.5
-        assert call_kwargs["inferenceConfig"]["topP"] == 0.85
+    # Verify the call includes configured parameters
+    call_kwargs = mock_client.converse.call_args.kwargs
+    assert call_kwargs["modelId"] == "anthropic.claude-3-sonnet-20240229-v1:0"
+    assert call_kwargs["messages"] == test_messages
+    assert call_kwargs["system"] == test_system
+    assert call_kwargs["additionalModelRequestFields"] == {}
+    assert "inferenceConfig" in call_kwargs
+    assert call_kwargs["inferenceConfig"]["maxTokens"] == 1024
+    assert call_kwargs["inferenceConfig"]["temperature"] == 0.5
+    assert call_kwargs["inferenceConfig"]["topP"] == 0.85
 
 
 @pytest.mark.asyncio
 async def test_aws_bedrock_run_inference_client_exception():
     """Test that exceptions from the AWS Bedrock client are propagated."""
-    service = AWSBedrockLLMService(
-        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0")
+    mock_client = AsyncMock()
+    service = _bedrock_service(
+        mock_client,
+        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0"),
     )
 
     mock_context = MagicMock(spec=LLMContext)
@@ -432,27 +447,21 @@ async def test_aws_bedrock_run_inference_client_exception():
     service.get_llm_adapter = MagicMock(return_value=mock_adapter)
 
     # Mock AWS client to raise exception
-    mock_client = AsyncMock()
     mock_client.converse.side_effect = Exception("Bedrock API Error")
 
-    # Patch the _aws_session.create_client method to be an async context manager
-    mock_context_manager = AsyncMock()
-    mock_context_manager.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_context_manager.__aexit__ = AsyncMock(return_value=None)
-
-    with patch.object(service._aws_session, "create_client", return_value=mock_context_manager):
-        with pytest.raises(Exception, match="Bedrock API Error"):
-            await service.run_inference(mock_context)
+    with pytest.raises(Exception, match="Bedrock API Error"):
+        await service.run_inference(mock_context)
 
 
 @pytest.mark.asyncio
 async def test_aws_bedrock_streaming_captures_all_tool_calls():
     """Test AWS Bedrock streaming captures every parallel tool call, not just the last."""
-    service = AWSBedrockLLMService(
-        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0")
+    mock_client = AsyncMock()
+    service = _bedrock_service(
+        mock_client,
+        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0"),
     )
 
-    mock_context = MagicMock(spec=LLMContext)
     mock_adapter = _mock_adapter()
     mock_adapter.get_llm_invocation_params.return_value = AWSBedrockLLMInvocationParams(
         messages=[{"role": "user", "content": [{"text": "What's the weather?"}]}],
@@ -499,19 +508,12 @@ async def test_aws_bedrock_streaming_captures_all_tool_calls():
         for event in stream_events:
             yield event
 
-    mock_client = AsyncMock()
-    mock_context_manager = AsyncMock()
-    mock_context_manager.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_context_manager.__aexit__ = AsyncMock(return_value=None)
+    mock_client.converse_stream.return_value = {"stream": fake_stream()}
 
     captured = []
     service.run_function_calls = AsyncMock(side_effect=lambda calls: captured.extend(calls))
 
-    with (
-        patch.object(service._aws_session, "create_client", return_value=mock_context_manager),
-        patch.object(service, "_create_converse_stream", return_value={"stream": fake_stream()}),
-    ):
-        await service._process_context(mock_context)
+    await run_test(service, frames_to_send=[LLMContextFrame(LLMContext())])
 
     assert len(captured) == 2
     assert sorted(c.arguments["city"] for c in captured) == ["NY", "SF"]
@@ -524,9 +526,9 @@ async def test_aws_bedrock_streaming_captures_all_tool_calls():
 @pytest.mark.asyncio
 async def test_openai_run_inference_system_instruction_overrides_context():
     """Test that system_instruction overrides the system message from context."""
-    with patch.object(OpenAILLMService, "create_client"):
+    client = AsyncMock()
+    with patch.object(OpenAILLMService, "create_client", return_value=client):
         service = OpenAILLMService(settings=OpenAILLMService.Settings(model="gpt-4"))
-        service._client = AsyncMock()
 
         mock_context = MagicMock(spec=LLMContext)
         mock_adapter = _mock_adapter()
@@ -542,7 +544,7 @@ async def test_openai_run_inference_system_instruction_overrides_context():
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "Response"
-        service._client.chat.completions.create.return_value = mock_response
+        client.chat.completions.create.return_value = mock_response
 
         result = await service.run_inference(
             mock_context, system_instruction="New system instruction"
@@ -561,9 +563,9 @@ async def test_openai_run_inference_system_instruction_overrides_context():
 @pytest.mark.asyncio
 async def test_openai_run_inference_system_instruction_none_unchanged():
     """Test that when system_instruction is None, behavior is unchanged."""
-    with patch.object(OpenAILLMService, "create_client"):
+    client = AsyncMock()
+    with patch.object(OpenAILLMService, "create_client", return_value=client):
         service = OpenAILLMService(settings=OpenAILLMService.Settings(model="gpt-4"))
-        service._client = AsyncMock()
 
         mock_context = MagicMock(spec=LLMContext)
         mock_adapter = _mock_adapter()
@@ -579,12 +581,12 @@ async def test_openai_run_inference_system_instruction_none_unchanged():
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "Response"
-        service._client.chat.completions.create.return_value = mock_response
+        client.chat.completions.create.return_value = mock_response
 
         result = await service.run_inference(mock_context)
 
         assert result == "Response"
-        call_kwargs = service._client.chat.completions.create.call_args.kwargs
+        call_kwargs = client.chat.completions.create.call_args.kwargs
         messages = call_kwargs["messages"]
         assert messages[0] == {"role": "system", "content": "Original system message"}
         assert messages[1] == {"role": "user", "content": "Hello"}
@@ -593,10 +595,12 @@ async def test_openai_run_inference_system_instruction_none_unchanged():
 @pytest.mark.asyncio
 async def test_anthropic_run_inference_system_instruction_overrides_context():
     """Test that system_instruction overrides the system message for Anthropic."""
+    client = AsyncMock()
     service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-3-sonnet-20240229")
+        client=client,
+        api_key="test-key",
+        settings=AnthropicLLMService.Settings(model="claude-3-sonnet-20240229"),
     )
-    service._client = AsyncMock()
 
     mock_context = MagicMock(spec=LLMContext)
     mock_adapter = _mock_adapter()
@@ -609,7 +613,7 @@ async def test_anthropic_run_inference_system_instruction_overrides_context():
     mock_response = MagicMock()
     mock_response.content = [MagicMock()]
     mock_response.content[0].text = "Response"
-    service._client.beta.messages.create.return_value = mock_response
+    client.beta.messages.create.return_value = mock_response
 
     result = await service.run_inference(mock_context, system_instruction="New system instruction")
 
@@ -628,7 +632,9 @@ async def test_anthropic_run_inference_system_instruction_overrides_context():
 @pytest.mark.parametrize("ttl", [None, "1h"])
 async def test_anthropic_run_inference_system_prompt_cache_ttl(ttl):
     """The system_prompt_cache_ttl setting reaches the system prompt sent to Anthropic."""
+    client = AsyncMock()
     service = AnthropicLLMService(
+        client=client,
         api_key="test-key",
         settings=AnthropicLLMService.Settings(
             model="claude-3-sonnet-20240229",
@@ -636,25 +642,26 @@ async def test_anthropic_run_inference_system_prompt_cache_ttl(ttl):
             system_prompt_cache_ttl=ttl,
         ),
     )
-    service._client = AsyncMock()
-    service._client.beta.messages.create.return_value = MagicMock(content=[])
+    client.beta.messages.create.return_value = MagicMock(content=[])
 
     await service.run_inference(
         LLMContext(messages=[{"role": "user", "content": "Hello"}]),
         system_instruction="Be helpful.",
     )
 
-    [system_block] = service._client.beta.messages.create.call_args.kwargs["system"]
+    [system_block] = client.beta.messages.create.call_args.kwargs["system"]
     assert system_block["cache_control"].get("ttl") == ttl
 
 
 @pytest.mark.asyncio
 async def test_anthropic_run_inference_system_instruction_none_unchanged():
     """Test that when system_instruction is None, Anthropic behavior is unchanged."""
+    client = AsyncMock()
     service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-3-sonnet-20240229")
+        client=client,
+        api_key="test-key",
+        settings=AnthropicLLMService.Settings(model="claude-3-sonnet-20240229"),
     )
-    service._client = AsyncMock()
 
     mock_context = MagicMock(spec=LLMContext)
     mock_adapter = _mock_adapter()
@@ -667,22 +674,22 @@ async def test_anthropic_run_inference_system_instruction_none_unchanged():
     mock_response = MagicMock()
     mock_response.content = [MagicMock()]
     mock_response.content[0].text = "Response"
-    service._client.beta.messages.create.return_value = mock_response
+    client.beta.messages.create.return_value = mock_response
 
     result = await service.run_inference(mock_context)
 
     assert result == "Response"
-    call_kwargs = service._client.beta.messages.create.call_args.kwargs
+    call_kwargs = client.beta.messages.create.call_args.kwargs
     assert call_kwargs["system"] == "Original system"
 
 
 @pytest.mark.asyncio
 async def test_google_run_inference_system_instruction_overrides_context():
     """Test that system_instruction overrides the system message for Google."""
-    service = GoogleLLMService(
-        api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
+    client = AsyncMock()
+    service = _google_service(
+        client, api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
     )
-    service._client = AsyncMock()
 
     mock_context = MagicMock(spec=LLMContext)
     mock_adapter = _mock_adapter()
@@ -696,9 +703,7 @@ async def test_google_run_inference_system_instruction_overrides_context():
     mock_response.candidates = [MagicMock()]
     mock_response.candidates[0].content = MagicMock()
     mock_response.candidates[0].content.parts = [Part(text="Response")]
-    service._client.aio = AsyncMock()
-    service._client.aio.models = AsyncMock()
-    service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+    client.aio.models.generate_content = AsyncMock(return_value=mock_response)
 
     result = await service.run_inference(mock_context, system_instruction="New system instruction")
 
@@ -712,10 +717,10 @@ async def test_google_run_inference_system_instruction_overrides_context():
 @pytest.mark.asyncio
 async def test_google_run_inference_system_instruction_none_unchanged():
     """Test that when system_instruction is None, Google behavior is unchanged."""
-    service = GoogleLLMService(
-        api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
+    client = AsyncMock()
+    service = _google_service(
+        client, api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
     )
-    service._client = AsyncMock()
 
     mock_context = MagicMock(spec=LLMContext)
     mock_adapter = _mock_adapter()
@@ -729,14 +734,12 @@ async def test_google_run_inference_system_instruction_none_unchanged():
     mock_response.candidates = [MagicMock()]
     mock_response.candidates[0].content = MagicMock()
     mock_response.candidates[0].content.parts = [Part(text="Response")]
-    service._client.aio = AsyncMock()
-    service._client.aio.models = AsyncMock()
-    service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+    client.aio.models.generate_content = AsyncMock(return_value=mock_response)
 
     result = await service.run_inference(mock_context)
 
     assert result == "Response"
-    call_kwargs = service._client.aio.models.generate_content.call_args.kwargs
+    call_kwargs = client.aio.models.generate_content.call_args.kwargs
     config = call_kwargs["config"]
     assert config.system_instruction == "Original system"
 
@@ -744,8 +747,10 @@ async def test_google_run_inference_system_instruction_none_unchanged():
 @pytest.mark.asyncio
 async def test_aws_bedrock_run_inference_system_instruction_overrides_context():
     """Test that system_instruction overrides the system message for AWS Bedrock."""
-    service = AWSBedrockLLMService(
-        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0")
+    mock_client = AsyncMock()
+    service = _bedrock_service(
+        mock_client,
+        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0"),
     )
 
     mock_context = MagicMock(spec=LLMContext)
@@ -759,33 +764,27 @@ async def test_aws_bedrock_run_inference_system_instruction_overrides_context():
     )
     service.get_llm_adapter = MagicMock(return_value=mock_adapter)
 
-    mock_client = AsyncMock()
     mock_response = {"output": {"message": {"content": [{"text": "Response"}]}}}
     mock_client.converse.return_value = mock_response
 
-    mock_context_manager = AsyncMock()
-    mock_context_manager.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_context_manager.__aexit__ = AsyncMock(return_value=None)
+    result = await service.run_inference(mock_context, system_instruction="New system instruction")
 
-    with patch.object(service._aws_session, "create_client", return_value=mock_context_manager):
-        result = await service.run_inference(
-            mock_context, system_instruction="New system instruction"
-        )
-
-        assert result == "Response"
-        # Verify the adapter was called with the correct system_instruction
-        mock_adapter.get_llm_invocation_params.assert_called_once_with(
-            mock_context,
-            system_instruction="New system instruction",
-            ensure_last_message_is_user=False,
-        )
+    assert result == "Response"
+    # Verify the adapter was called with the correct system_instruction
+    mock_adapter.get_llm_invocation_params.assert_called_once_with(
+        mock_context,
+        system_instruction="New system instruction",
+        ensure_last_message_is_user=False,
+    )
 
 
 @pytest.mark.asyncio
 async def test_aws_bedrock_run_inference_system_instruction_none_unchanged():
     """Test that when system_instruction is None, AWS Bedrock behavior is unchanged."""
-    service = AWSBedrockLLMService(
-        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0")
+    mock_client = AsyncMock()
+    service = _bedrock_service(
+        mock_client,
+        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0"),
     )
 
     mock_context = MagicMock(spec=LLMContext)
@@ -799,20 +798,14 @@ async def test_aws_bedrock_run_inference_system_instruction_none_unchanged():
     )
     service.get_llm_adapter = MagicMock(return_value=mock_adapter)
 
-    mock_client = AsyncMock()
     mock_response = {"output": {"message": {"content": [{"text": "Response"}]}}}
     mock_client.converse.return_value = mock_response
 
-    mock_context_manager = AsyncMock()
-    mock_context_manager.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_context_manager.__aexit__ = AsyncMock(return_value=None)
+    result = await service.run_inference(mock_context)
 
-    with patch.object(service._aws_session, "create_client", return_value=mock_context_manager):
-        result = await service.run_inference(mock_context)
-
-        assert result == "Response"
-        call_kwargs = mock_client.converse.call_args.kwargs
-        assert call_kwargs["system"] == [{"text": "Original system"}]
+    assert result == "Response"
+    call_kwargs = mock_client.converse.call_args.kwargs
+    assert call_kwargs["system"] == [{"text": "Original system"}]
 
 
 # --- OpenAI Responses API tests ---
@@ -821,7 +814,8 @@ async def test_aws_bedrock_run_inference_system_instruction_none_unchanged():
 @pytest.mark.asyncio
 async def test_openai_responses_run_inference_with_llm_context():
     """Test run_inference with LLMContext returns expected response."""
-    with patch.object(OpenAIResponsesLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesLLMService(
             settings=OpenAIResponsesLLMService.Settings(
                 model="gpt-4.1",
@@ -830,7 +824,6 @@ async def test_openai_responses_run_inference_with_llm_context():
                 max_completion_tokens=100,
             ),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(
             messages=[
@@ -840,12 +833,12 @@ async def test_openai_responses_run_inference_with_llm_context():
 
         mock_response = MagicMock()
         mock_response.output_text = "Hello! How can I help you today?"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(context)
 
         assert result == "Hello! How can I help you today?"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["model"] == "gpt-4.1"
         assert call_kwargs["stream"] is False
         assert call_kwargs["store"] is False
@@ -858,12 +851,12 @@ async def test_openai_responses_run_inference_with_llm_context():
 @pytest.mark.asyncio
 async def test_openai_responses_run_inference_client_exception():
     """Test that exceptions from the client are propagated."""
-    with patch.object(OpenAIResponsesLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesLLMService()
-        service._client = AsyncMock()
 
         context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
-        service._client.responses.create = AsyncMock(side_effect=Exception("API Error"))
+        client.responses.create = AsyncMock(side_effect=Exception("API Error"))
 
         with pytest.raises(Exception, match="API Error"):
             await service.run_inference(context)
@@ -872,14 +865,14 @@ async def test_openai_responses_run_inference_client_exception():
 @pytest.mark.asyncio
 async def test_openai_responses_run_inference_system_instruction_overrides():
     """Test that system_instruction parameter overrides the settings instruction."""
-    with patch.object(OpenAIResponsesLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesLLMService(
             settings=OpenAIResponsesLLMService.Settings(
                 model="gpt-4.1",
                 system_instruction="Original instruction",
             ),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(
             messages=[{"role": "user", "content": "Hello"}],
@@ -887,12 +880,12 @@ async def test_openai_responses_run_inference_system_instruction_overrides():
 
         mock_response = MagicMock()
         mock_response.output_text = "Response"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(context, system_instruction="New system instruction")
 
         assert result == "Response"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["instructions"] == "New system instruction"
         assert call_kwargs["input"] == [{"role": "user", "content": "Hello"}]
 
@@ -900,25 +893,25 @@ async def test_openai_responses_run_inference_system_instruction_overrides():
 @pytest.mark.asyncio
 async def test_openai_responses_run_inference_empty_context_with_instruction():
     """Test that system_instruction becomes a developer message when context is empty."""
-    with patch.object(OpenAIResponsesLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesLLMService(
             settings=OpenAIResponsesLLMService.Settings(
                 model="gpt-4.1",
                 system_instruction="You are helpful",
             ),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(messages=[])
 
         mock_response = MagicMock()
         mock_response.output_text = "Response"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(context)
 
         assert result == "Response"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         # With empty context, instruction should become a developer message
         assert call_kwargs["input"] == [{"role": "developer", "content": "You are helpful"}]
         assert "instructions" not in call_kwargs
@@ -927,14 +920,14 @@ async def test_openai_responses_run_inference_empty_context_with_instruction():
 @pytest.mark.asyncio
 async def test_openai_responses_run_inference_max_tokens_override():
     """Test that max_tokens parameter overrides max_output_tokens."""
-    with patch.object(OpenAIResponsesLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesLLMService(
             settings=OpenAIResponsesLLMService.Settings(
                 model="gpt-4.1",
                 max_completion_tokens=500,
             ),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(
             messages=[{"role": "user", "content": "Summarize this"}],
@@ -942,12 +935,12 @@ async def test_openai_responses_run_inference_max_tokens_override():
 
         mock_response = MagicMock()
         mock_response.output_text = "Summary"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(context, max_tokens=200)
 
         assert result == "Summary"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["max_output_tokens"] == 200
 
 
@@ -960,24 +953,24 @@ async def test_openai_responses_run_inference_system_instruction_param_with_empt
     empty context, the instruction must become a developer message — not be
     sent as the instructions parameter.
     """
-    with patch.object(OpenAIResponsesLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesLLMService(
             settings=OpenAIResponsesLLMService.Settings(model="gpt-4.1"),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(messages=[])
 
         mock_response = MagicMock()
         mock_response.output_text = "Response"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(
             context, system_instruction="Summarize the conversation"
         )
 
         assert result == "Response"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["input"] == [
             {"role": "developer", "content": "Summarize the conversation"}
         ]
@@ -993,7 +986,8 @@ async def test_openai_responses_run_inference_system_instruction_param_with_empt
 @pytest.mark.asyncio
 async def test_openai_responses_http_run_inference_with_llm_context():
     """Test run_inference with LLMContext returns expected response (HTTP variant)."""
-    with patch.object(OpenAIResponsesHttpLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesHttpLLMService(
             settings=OpenAIResponsesHttpLLMService.Settings(
                 model="gpt-4.1",
@@ -1002,7 +996,6 @@ async def test_openai_responses_http_run_inference_with_llm_context():
                 max_completion_tokens=100,
             ),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(
             messages=[
@@ -1012,12 +1005,12 @@ async def test_openai_responses_http_run_inference_with_llm_context():
 
         mock_response = MagicMock()
         mock_response.output_text = "Hello! How can I help you today?"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(context)
 
         assert result == "Hello! How can I help you today?"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["model"] == "gpt-4.1"
         assert call_kwargs["stream"] is False
         assert call_kwargs["store"] is False
@@ -1030,12 +1023,12 @@ async def test_openai_responses_http_run_inference_with_llm_context():
 @pytest.mark.asyncio
 async def test_openai_responses_http_run_inference_client_exception():
     """Test that exceptions from the client are propagated (HTTP variant)."""
-    with patch.object(OpenAIResponsesHttpLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesHttpLLMService()
-        service._client = AsyncMock()
 
         context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
-        service._client.responses.create = AsyncMock(side_effect=Exception("API Error"))
+        client.responses.create = AsyncMock(side_effect=Exception("API Error"))
 
         with pytest.raises(Exception, match="API Error"):
             await service.run_inference(context)
@@ -1044,14 +1037,14 @@ async def test_openai_responses_http_run_inference_client_exception():
 @pytest.mark.asyncio
 async def test_openai_responses_http_run_inference_system_instruction_overrides():
     """Test that system_instruction parameter overrides the settings instruction (HTTP variant)."""
-    with patch.object(OpenAIResponsesHttpLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesHttpLLMService(
             settings=OpenAIResponsesHttpLLMService.Settings(
                 model="gpt-4.1",
                 system_instruction="Original instruction",
             ),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(
             messages=[{"role": "user", "content": "Hello"}],
@@ -1059,12 +1052,12 @@ async def test_openai_responses_http_run_inference_system_instruction_overrides(
 
         mock_response = MagicMock()
         mock_response.output_text = "Response"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(context, system_instruction="New system instruction")
 
         assert result == "Response"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["instructions"] == "New system instruction"
         assert call_kwargs["input"] == [{"role": "user", "content": "Hello"}]
 
@@ -1072,25 +1065,25 @@ async def test_openai_responses_http_run_inference_system_instruction_overrides(
 @pytest.mark.asyncio
 async def test_openai_responses_http_run_inference_empty_context_with_instruction():
     """Test that system_instruction becomes a developer message when context is empty (HTTP)."""
-    with patch.object(OpenAIResponsesHttpLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesHttpLLMService(
             settings=OpenAIResponsesHttpLLMService.Settings(
                 model="gpt-4.1",
                 system_instruction="You are helpful",
             ),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(messages=[])
 
         mock_response = MagicMock()
         mock_response.output_text = "Response"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(context)
 
         assert result == "Response"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["input"] == [{"role": "developer", "content": "You are helpful"}]
         assert "instructions" not in call_kwargs
 
@@ -1098,14 +1091,14 @@ async def test_openai_responses_http_run_inference_empty_context_with_instructio
 @pytest.mark.asyncio
 async def test_openai_responses_http_run_inference_max_tokens_override():
     """Test that max_tokens parameter overrides max_output_tokens (HTTP variant)."""
-    with patch.object(OpenAIResponsesHttpLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesHttpLLMService(
             settings=OpenAIResponsesHttpLLMService.Settings(
                 model="gpt-4.1",
                 max_completion_tokens=500,
             ),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(
             messages=[{"role": "user", "content": "Summarize this"}],
@@ -1113,36 +1106,36 @@ async def test_openai_responses_http_run_inference_max_tokens_override():
 
         mock_response = MagicMock()
         mock_response.output_text = "Summary"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(context, max_tokens=200)
 
         assert result == "Summary"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["max_output_tokens"] == 200
 
 
 @pytest.mark.asyncio
 async def test_openai_responses_http_run_inference_system_instruction_param_with_empty_context():
     """Test system_instruction param becomes developer message for empty context (HTTP)."""
-    with patch.object(OpenAIResponsesHttpLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesHttpLLMService(
             settings=OpenAIResponsesHttpLLMService.Settings(model="gpt-4.1"),
         )
-        service._client = AsyncMock()
 
         context = LLMContext(messages=[])
 
         mock_response = MagicMock()
         mock_response.output_text = "Response"
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(
             context, system_instruction="Summarize the conversation"
         )
 
         assert result == "Response"
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["input"] == [
             {"role": "developer", "content": "Summarize the conversation"}
         ]
@@ -1161,13 +1154,13 @@ RESPONSE_SCHEMA = {
 @pytest.mark.asyncio
 async def test_openai_run_inference_response_schema():
     """A response schema goes to chat completions as a strict json_schema response format."""
-    with patch.object(OpenAILLMService, "create_client"):
+    client = AsyncMock()
+    with patch.object(OpenAILLMService, "create_client", return_value=client):
         service = OpenAILLMService(settings=OpenAILLMService.Settings(model="gpt-4o-mini"))
-        service._client = AsyncMock()
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = '{"answer": "yes"}'
-        service._client.chat.completions.create.return_value = mock_response
+        client.chat.completions.create.return_value = mock_response
 
         result = await service.run_inference(
             LLMContext(messages=[{"role": "user", "content": "Is water wet?"}]),
@@ -1175,7 +1168,7 @@ async def test_openai_run_inference_response_schema():
         )
 
         assert result == '{"answer": "yes"}'
-        call_kwargs = service._client.chat.completions.create.call_args.kwargs
+        call_kwargs = client.chat.completions.create.call_args.kwargs
         assert call_kwargs["response_format"] == {
             "type": "json_schema",
             "json_schema": {"name": "response", "schema": RESPONSE_SCHEMA, "strict": True},
@@ -1184,30 +1177,30 @@ async def test_openai_run_inference_response_schema():
 
 @pytest.mark.asyncio
 async def test_openai_run_inference_without_response_schema_sends_no_format():
-    with patch.object(OpenAILLMService, "create_client"):
+    client = AsyncMock()
+    with patch.object(OpenAILLMService, "create_client", return_value=client):
         service = OpenAILLMService(settings=OpenAILLMService.Settings(model="gpt-4o-mini"))
-        service._client = AsyncMock()
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "yes"
-        service._client.chat.completions.create.return_value = mock_response
+        client.chat.completions.create.return_value = mock_response
 
         await service.run_inference(LLMContext(messages=[{"role": "user", "content": "?"}]))
 
-        assert "response_format" not in service._client.chat.completions.create.call_args.kwargs
+        assert "response_format" not in client.chat.completions.create.call_args.kwargs
 
 
 @pytest.mark.asyncio
 async def test_openai_responses_run_inference_response_schema():
     """A response schema goes to the Responses API as a strict json_schema text format."""
-    with patch.object(OpenAIResponsesLLMService, "_create_client"):
+    client = AsyncMock()
+    with patch("pipecat.services.openai.responses.llm.AsyncOpenAI", return_value=client):
         service = OpenAIResponsesLLMService(
             settings=OpenAIResponsesLLMService.Settings(model="gpt-4.1")
         )
-        service._client = AsyncMock()
         mock_response = MagicMock()
         mock_response.output_text = '{"answer": "no"}'
-        service._client.responses.create = AsyncMock(return_value=mock_response)
+        client.responses.create = AsyncMock(return_value=mock_response)
 
         result = await service.run_inference(
             LLMContext(messages=[{"role": "user", "content": "Is fire cold?"}]),
@@ -1215,7 +1208,7 @@ async def test_openai_responses_run_inference_response_schema():
         )
 
         assert result == '{"answer": "no"}'
-        call_kwargs = service._client.responses.create.call_args.kwargs
+        call_kwargs = client.responses.create.call_args.kwargs
         assert call_kwargs["text"] == {
             "format": {
                 "type": "json_schema",
@@ -1229,10 +1222,12 @@ async def test_openai_responses_run_inference_response_schema():
 @pytest.mark.asyncio
 async def test_anthropic_run_inference_response_schema():
     """A response schema goes to Anthropic as a json_schema output format."""
+    client = AsyncMock()
     service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-haiku-4-5")
+        client=client,
+        api_key="test-key",
+        settings=AnthropicLLMService.Settings(model="claude-haiku-4-5"),
     )
-    service._client = AsyncMock()
     mock_adapter = _mock_adapter()
     mock_adapter.get_llm_invocation_params.return_value = AnthropicLLMInvocationParams(
         messages=[{"role": "user", "content": "Is water wet?"}], system="Answer.", tools=[]
@@ -1241,14 +1236,14 @@ async def test_anthropic_run_inference_response_schema():
     mock_response = MagicMock()
     mock_response.content = [MagicMock()]
     mock_response.content[0].text = '{"answer": "yes"}'
-    service._client.beta.messages.create.return_value = mock_response
+    client.beta.messages.create.return_value = mock_response
 
     result = await service.run_inference(
         MagicMock(spec=LLMContext), response_schema=RESPONSE_SCHEMA
     )
 
     assert result == '{"answer": "yes"}'
-    call_kwargs = service._client.beta.messages.create.call_args.kwargs
+    call_kwargs = client.beta.messages.create.call_args.kwargs
     assert call_kwargs["output_config"] == {
         "format": {"type": "json_schema", "schema": RESPONSE_SCHEMA}
     }
@@ -1257,10 +1252,10 @@ async def test_anthropic_run_inference_response_schema():
 @pytest.mark.asyncio
 async def test_google_run_inference_response_schema():
     """A response schema goes to Gemini as a JSON mime type and a response JSON schema."""
-    service = GoogleLLMService(
-        api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.5-flash")
+    client = AsyncMock()
+    service = _google_service(
+        client, api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.5-flash")
     )
-    service._client = AsyncMock()
     mock_adapter = _mock_adapter()
     mock_adapter.get_llm_invocation_params.return_value = GeminiLLMInvocationParams(
         messages=[{"role": "user", "content": "Is water wet?"}],
@@ -1271,16 +1266,14 @@ async def test_google_run_inference_response_schema():
     mock_response = MagicMock()
     mock_response.candidates = [MagicMock()]
     mock_response.candidates[0].content.parts = [Part(text='{"answer": "yes"}')]
-    service._client.aio = AsyncMock()
-    service._client.aio.models = AsyncMock()
-    service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+    client.aio.models.generate_content = AsyncMock(return_value=mock_response)
 
     result = await service.run_inference(
         MagicMock(spec=LLMContext), response_schema=RESPONSE_SCHEMA
     )
 
     assert result == '{"answer": "yes"}'
-    config = service._client.aio.models.generate_content.call_args.kwargs["config"]
+    config = client.aio.models.generate_content.call_args.kwargs["config"]
     assert config.response_mime_type == "application/json"
     assert config.response_json_schema == RESPONSE_SCHEMA
 
@@ -1288,8 +1281,10 @@ async def test_google_run_inference_response_schema():
 @pytest.mark.asyncio
 async def test_aws_bedrock_run_inference_ignores_response_schema():
     """Bedrock has no reply schema, so the request goes out without one."""
-    service = AWSBedrockLLMService(
-        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0")
+    mock_client = AsyncMock()
+    service = _bedrock_service(
+        mock_client,
+        settings=AWSBedrockLLMService.Settings(model="anthropic.claude-3-sonnet-20240229-v1:0"),
     )
     mock_adapter = _mock_adapter()
     mock_adapter.get_llm_invocation_params.return_value = AWSBedrockLLMInvocationParams(
@@ -1299,15 +1294,10 @@ async def test_aws_bedrock_run_inference_ignores_response_schema():
         tool_choice=None,
     )
     service.get_llm_adapter = MagicMock(return_value=mock_adapter)
-    mock_client = AsyncMock()
     mock_client.converse.return_value = {"output": {"message": {"content": [{"text": "yes"}]}}}
-    mock_context_manager = AsyncMock()
-    mock_context_manager.__aenter__ = AsyncMock(return_value=mock_client)
-    mock_context_manager.__aexit__ = AsyncMock(return_value=None)
-    with patch.object(service._aws_session, "create_client", return_value=mock_context_manager):
-        result = await service.run_inference(
-            MagicMock(spec=LLMContext), response_schema=RESPONSE_SCHEMA
-        )
+    result = await service.run_inference(
+        MagicMock(spec=LLMContext), response_schema=RESPONSE_SCHEMA
+    )
 
     assert result == "yes"
     assert "toolConfig" not in mock_client.converse.call_args.kwargs
@@ -1384,13 +1374,13 @@ async def test_openai_run_inference_response_schema_ignored_on_legacy_model():
     warnings_seen = []
     handler = logger.add(lambda message: warnings_seen.append(message), level="WARNING")
     try:
-        with patch.object(OpenAILLMService, "create_client"):
+        client = AsyncMock()
+        with patch.object(OpenAILLMService, "create_client", return_value=client):
             service = OpenAILLMService(settings=OpenAILLMService.Settings(model="gpt-4-turbo"))
-            service._client = AsyncMock()
             mock_response = MagicMock()
             mock_response.choices = [MagicMock()]
             mock_response.choices[0].message.content = "yes"
-            service._client.chat.completions.create.return_value = mock_response
+            client.chat.completions.create.return_value = mock_response
 
             result = await service.run_inference(
                 LLMContext(messages=[{"role": "user", "content": "?"}]),
@@ -1400,7 +1390,7 @@ async def test_openai_run_inference_response_schema_ignored_on_legacy_model():
         logger.remove(handler)
 
     assert result == "yes"
-    assert "response_format" not in service._client.chat.completions.create.call_args.kwargs
+    assert "response_format" not in client.chat.completions.create.call_args.kwargs
     assert any(
         "response_schema is not supported by model gpt-4-turbo" in str(m) for m in warnings_seen
     )
@@ -1408,10 +1398,12 @@ async def test_openai_run_inference_response_schema_ignored_on_legacy_model():
 
 @pytest.mark.asyncio
 async def test_anthropic_run_inference_response_schema_ignored_on_legacy_model():
+    client = AsyncMock()
     service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-3-5-haiku-20241022")
+        client=client,
+        api_key="test-key",
+        settings=AnthropicLLMService.Settings(model="claude-3-5-haiku-20241022"),
     )
-    service._client = AsyncMock()
     mock_adapter = _mock_adapter()
     mock_adapter.get_llm_invocation_params.return_value = AnthropicLLMInvocationParams(
         messages=[{"role": "user", "content": "Is water wet?"}], system="Answer.", tools=[]
@@ -1420,23 +1412,23 @@ async def test_anthropic_run_inference_response_schema_ignored_on_legacy_model()
     mock_response = MagicMock()
     mock_response.content = [MagicMock()]
     mock_response.content[0].text = "yes"
-    service._client.beta.messages.create.return_value = mock_response
+    client.beta.messages.create.return_value = mock_response
 
     result = await service.run_inference(
         MagicMock(spec=LLMContext), response_schema=RESPONSE_SCHEMA
     )
 
     assert result == "yes"
-    call_kwargs = service._client.beta.messages.create.call_args.kwargs
+    call_kwargs = client.beta.messages.create.call_args.kwargs
     assert "output_config" not in call_kwargs
 
 
 @pytest.mark.asyncio
 async def test_google_run_inference_response_schema_ignored_on_legacy_model():
-    service = GoogleLLMService(
-        api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
+    client = AsyncMock()
+    service = _google_service(
+        client, api_key="test-key", settings=GoogleLLMService.Settings(model="gemini-2.0-flash")
     )
-    service._client = AsyncMock()
     mock_adapter = _mock_adapter()
     mock_adapter.get_llm_invocation_params.return_value = GeminiLLMInvocationParams(
         messages=[{"role": "user", "content": "Is water wet?"}],
@@ -1447,16 +1439,14 @@ async def test_google_run_inference_response_schema_ignored_on_legacy_model():
     mock_response = MagicMock()
     mock_response.candidates = [MagicMock()]
     mock_response.candidates[0].content.parts = [Part(text="yes")]
-    service._client.aio = AsyncMock()
-    service._client.aio.models = AsyncMock()
-    service._client.aio.models.generate_content = AsyncMock(return_value=mock_response)
+    client.aio.models.generate_content = AsyncMock(return_value=mock_response)
 
     result = await service.run_inference(
         MagicMock(spec=LLMContext), response_schema=RESPONSE_SCHEMA
     )
 
     assert result == "yes"
-    config = service._client.aio.models.generate_content.call_args.kwargs["config"]
+    config = client.aio.models.generate_content.call_args.kwargs["config"]
     assert config.response_mime_type is None
     assert config.response_json_schema is None
 
@@ -1467,7 +1457,6 @@ def _google_interactions_service(text: str = "Hello!", **kwargs):
 
     from pipecat.services.google.interactions.llm import GoogleInteractionsLLMService
 
-    service = GoogleInteractionsLLMService(api_key="test-key", **kwargs)
     interaction = SimpleNamespace(
         status="completed",
         steps=[
@@ -1476,9 +1465,11 @@ def _google_interactions_service(text: str = "Hello!", **kwargs):
         ],
     )
     create = AsyncMock(return_value=interaction)
-    service._client = SimpleNamespace(
+    client = SimpleNamespace(
         aio=SimpleNamespace(interactions=SimpleNamespace(create=create), aclose=AsyncMock())
     )
+    with patch("google.genai.Client", return_value=client):
+        service = GoogleInteractionsLLMService(api_key="test-key", **kwargs)
     return service, create
 
 

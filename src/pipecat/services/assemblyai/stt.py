@@ -86,10 +86,10 @@ MANUAL_MODE_MODEL_PREFIXES = ("assemblyai-stt-3-7-realtime-agent",)
 # error 3007.
 MIN_AUDIO_CHUNK_MS = 20
 
-# Settings AssemblyAI accepts in an ``UpdateConfiguration`` message, so changing
-# them applies to the live session. Every other setting is a connect-time query
-# parameter and only takes effect on a new connection.
-HOT_UPDATABLE_SETTINGS = frozenset({"agent_context", "language_codes"})
+# Settings that change without a reconnect: each is sent in an
+# ``UpdateConfiguration`` message when the model supports it, else skipped.
+# Every other setting reconnects to take effect.
+HOT_UPDATABLE_SETTINGS = frozenset({"agent_context", "keyterms_prompt", "language_codes"})
 
 # Settings applied locally to the transcripts AssemblyAI returns; never sent.
 LOCAL_SETTINGS = frozenset({"speaker_format"})
@@ -102,6 +102,9 @@ UNASSIGNED_SPEAKER_LABELS = frozenset({"PENDING", "UNKNOWN"})
 # rejects a longer list with error 3006 and closes the session. The Sync API sets
 # no such limit, so it prepares its codes without a cap.
 MAX_LANGUAGE_CODES = 10
+
+# Most keyterms a streaming session accepts; AssemblyAI rejects a longer list.
+MAX_KEYTERMS = 100
 
 # Categories of the codes an Error message carries; any other code is UNKNOWN.
 # 3006 and 3007 reject the session's own settings or audio, so they recur on
@@ -286,7 +289,10 @@ class AssemblyAISTTSettings(STTSettings):
             end-of-turn.
         max_turn_silence: Maximum silence duration before forcing
             end-of-turn.
-        keyterms_prompt: List of key terms to guide transcription.
+        keyterms_prompt: List of key terms to guide transcription. AssemblyAI
+            accepts at most 100. A change replaces the list on the live session
+            without reconnecting, and an update with more than 100 is ignored;
+            pass an empty list or None to clear it.
         prompt: Optional text prompt to guide the transcription. Only
             applicable to U3 Pro models; may be combined with
             ``keyterms_prompt`` on those models.
@@ -859,6 +865,13 @@ class AssemblyAISTTService(WebsocketSTTService):
                 logger.warning(f"{self} ignoring language_codes update: {e}")
                 delta = replace(delta, language_codes=NOT_GIVEN)
 
+        if isinstance(delta.keyterms_prompt, list) and len(delta.keyterms_prompt) > MAX_KEYTERMS:
+            logger.warning(
+                f"{self} ignoring keyterms_prompt update: at most {MAX_KEYTERMS} keyterms "
+                f"are accepted, got {len(delta.keyterms_prompt)}."
+            )
+            delta = replace(delta, keyterms_prompt=NOT_GIVEN)
+
         # Outside manual mode, the turn silences Pipecat mode configured would
         # end turns on every short pause, so a session can't enter it here.
         if delta.mode == "manual" and not self._manual_mode:
@@ -908,6 +921,10 @@ class AssemblyAISTTService(WebsocketSTTService):
         if "language_codes" in changed and isinstance(self._settings.language_codes, list):
             # _update_language_codes() guards on model.
             await self._update_language_codes(self._settings.language_codes)
+        if "keyterms_prompt" in changed:
+            await self._send_update_configuration(
+                keyterms_prompt=self._settings.keyterms_prompt or []
+            )
 
         return changed
 

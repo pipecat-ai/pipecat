@@ -329,8 +329,11 @@ class HeyGenTransport(BaseTransport):
     This is achieved by using `HeyGenTransport`, which initiates the conversation via
     `HeyGenApi` and obtains a room URL that all participants connect to.
 
+    The user joins the room through the link in :attr:`join_url`.
+
     Event handlers available:
 
+    - on_connected(transport): Bot connected to the session's room
     - on_client_connected(transport, participant): Participant connected to the session
     - on_client_disconnected(transport, participant): Participant disconnected from the session
 
@@ -411,6 +414,19 @@ class HeyGenTransport(BaseTransport):
             await self._on_client_connected(participant_id)
             if self._input:
                 await self._input.start_capturing_audio(participant_id)
+
+    @property
+    def join_url(self) -> str | None:
+        """Get a LiveKit Meet link that joins the session as the user.
+
+        The link carries the session's client access token: anyone who has it
+        can join the session as the user while the token is valid, so hand it
+        only to that user and keep it out of logs.
+
+        Returns:
+            The link, or None until the session starts.
+        """
+        return self._client.join_url
 
     def input(self) -> FrameProcessor:
         """Get the input transport for receiving media and events.

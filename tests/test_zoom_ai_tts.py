@@ -14,7 +14,7 @@ import pytest
 from aiohttp import web
 
 from pipecat.frames.frames import ErrorFrame, InterruptionFrame, TTSAudioRawFrame, TTSSpeakFrame
-from pipecat.services.zoom_ai.tts import MAX_INPUT_CHARS, ZoomAIHttpTTSService, _split_text
+from pipecat.services.zoom_ai.tts import MAX_INPUT_CHARS, ZoomAIHttpTTSService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.errors import ErrorCategory
 
@@ -128,10 +128,22 @@ async def test_long_text_is_split_across_requests(aiohttp_client):
     assert " ".join(inputs) == text
 
 
-def test_split_text_cuts_at_whitespace():
-    assert _split_text("aaa bbb ccc", limit=7) == ["aaa bbb", "ccc"]
-    assert _split_text("abcdefghij", limit=4) == ["abcd", "efgh", "ij"]
-    assert _split_text("short") == ["short"]
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text,inputs",
+    [
+        # Cut at the last space within the limit.
+        ("a" * (MAX_INPUT_CHARS - 2) + " bbb", ["a" * (MAX_INPUT_CHARS - 2), "bbb"]),
+        # Cut at the limit when there is no space to cut at.
+        ("a" * (MAX_INPUT_CHARS + 10), ["a" * MAX_INPUT_CHARS, "a" * 10]),
+    ],
+    ids=["at whitespace", "without whitespace"],
+)
+async def test_long_text_split_points(aiohttp_client, text, inputs):
+    fake = FakeZoomTTS()
+    await _run(aiohttp_client, fake, text=text)
+
+    assert [fake.body(n)["input"] for n in range(len(fake.requests))] == inputs
 
 
 @pytest.mark.asyncio

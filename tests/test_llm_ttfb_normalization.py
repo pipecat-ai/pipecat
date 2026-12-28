@@ -13,7 +13,7 @@ streams open with such an event.
 """
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from google.genai.types import (
@@ -24,13 +24,15 @@ from google.genai.types import (
     Part,
 )
 
+from pipecat.frames.frames import LLMContextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.anthropic.llm import AnthropicLLMService
 from pipecat.services.google.llm import GoogleLLMService
+from pipecat.tests.utils import run_test
 
 
-async def _stop_index(service, patch_stream, chunks) -> int | None:
-    """Stream canned chunks and report which one ended TTFB.
+async def _stop_index(service, stream_call: AsyncMock, chunks) -> int | None:
+    """Have `stream_call` stream canned chunks and report which one ended TTFB.
 
     Returns:
         Index of the chunk being processed when TTFB stopped, or None if it
@@ -47,15 +49,9 @@ async def _stop_index(service, patch_stream, chunks) -> int | None:
             state["index"] = index
             yield chunk
 
-    async def capture_frame(frame, direction=None):
-        pass
-
-    with (
-        patch.object(service, "push_frame", capture_frame),
-        patch.object(service, "stop_ttfb_metrics", fake_stop_ttfb),
-        patch_stream(service, generator),
-    ):
-        await service._process_context(LLMContext())
+    stream_call.return_value = generator()
+    service.stop_ttfb_metrics = fake_stop_ttfb
+    await run_test(service, frames_to_send=[LLMContextFrame(LLMContext())])
 
     return state["stopped_at"]
 
@@ -63,13 +59,12 @@ async def _stop_index(service, patch_stream, chunks) -> int | None:
 # -- Google -----------------------------------------------------------------
 
 
-def _google_patch_stream(service, generator):
-    """Patch GoogleLLMService's stream with a canned chunk generator."""
-
-    async def fake_stream(context):
-        return generator()
-
-    return patch.object(service, "_stream_content", fake_stream)
+def _google_service() -> tuple[GoogleLLMService, AsyncMock]:
+    """A GoogleLLMService and the client it streams from."""
+    client = AsyncMock()
+    with patch("google.genai.Client", return_value=client):
+        service = GoogleLLMService(api_key="test-key")
+    return service, client
 
 
 def _google_usage_chunk() -> GenerateContentResponse:
@@ -89,10 +84,10 @@ def _google_text_chunk(text: str) -> GenerateContentResponse:
 
 @pytest.mark.asyncio
 async def test_google_usage_only_chunk_does_not_stop_ttfb():
-    service = GoogleLLMService(api_key="test-key")
+    service, client = _google_service()
     stopped_at = await _stop_index(
         service,
-        _google_patch_stream,
+        client.aio.models.generate_content_stream,
         [_google_usage_chunk(), _google_text_chunk("Hello")],
     )
     assert stopped_at == 1
@@ -100,10 +95,10 @@ async def test_google_usage_only_chunk_does_not_stop_ttfb():
 
 @pytest.mark.asyncio
 async def test_google_stops_ttfb_on_first_output_chunk():
-    service = GoogleLLMService(api_key="test-key")
+    service, client = _google_service()
     stopped_at = await _stop_index(
         service,
-        _google_patch_stream,
+        client.aio.models.generate_content_stream,
         [_google_text_chunk("Hello")],
     )
     assert stopped_at == 0
@@ -112,13 +107,10 @@ async def test_google_stops_ttfb_on_first_output_chunk():
 # -- Anthropic --------------------------------------------------------------
 
 
-def _anthropic_patch_stream(service, generator):
-    """Patch AnthropicLLMService's stream with a canned event generator."""
-
-    async def fake_stream(api_call, params):
-        return generator()
-
-    return patch.object(service, "_create_message_stream", fake_stream)
+def _anthropic_service() -> tuple[AnthropicLLMService, AsyncMock]:
+    """An AnthropicLLMService and the client it streams from."""
+    client = AsyncMock()
+    return AnthropicLLMService(api_key="test-key", client=client), client
 
 
 def _message_start() -> SimpleNamespace:
@@ -142,10 +134,10 @@ def _thinking_delta(thinking: str) -> SimpleNamespace:
 
 @pytest.mark.asyncio
 async def test_anthropic_message_start_does_not_stop_ttfb():
-    service = AnthropicLLMService(api_key="test-key")
+    service, client = _anthropic_service()
     stopped_at = await _stop_index(
         service,
-        _anthropic_patch_stream,
+        client.beta.messages.create,
         [_message_start(), _content_block_start("text"), _text_delta("Hello")],
     )
     assert stopped_at == 1
@@ -154,10 +146,10 @@ async def test_anthropic_message_start_does_not_stop_ttfb():
 @pytest.mark.asyncio
 async def test_anthropic_stops_ttfb_on_thinking_before_any_answer_text():
     """Reasoning is output, so it ends TTFB just as answer text would."""
-    service = AnthropicLLMService(api_key="test-key")
+    service, client = _anthropic_service()
     stopped_at = await _stop_index(
         service,
-        _anthropic_patch_stream,
+        client.beta.messages.create,
         [
             _message_start(),
             _content_block_start("thinking"),

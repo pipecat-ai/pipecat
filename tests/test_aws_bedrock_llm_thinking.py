@@ -11,11 +11,11 @@ Amazon Nova (v1) models, in the answer text wrapped in ``<thinking>`` tags befor
 a tool call. Either way it is emitted as thoughts and must not reach TTS.
 """
 
-from unittest.mock import AsyncMock, patch
-
 import pytest
 
 from pipecat.frames.frames import (
+    FunctionCallsStartedFrame,
+    LLMContextFrame,
     LLMTextFrame,
     LLMThoughtEndFrame,
     LLMThoughtStartFrame,
@@ -23,6 +23,8 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.aws.llm import AWSBedrockLLMService
+from pipecat.tests.utils import run_test
+from tests.aws_bedrock_llm_helpers import FakeBedrockClient, bedrock_service
 
 # Text deltas from a real us.amazon.nova-lite-v1:0 ConverseStream response to
 # "Get the weather in Paris and in Tokyo." with a get_weather tool (trimmed in
@@ -75,33 +77,24 @@ def _tool_events() -> list[dict]:
     ]
 
 
-async def _run(events: list[dict]):
-    service = AWSBedrockLLMService(
-        aws_access_key="test",
-        aws_secret_key="test",
-        aws_region="us-east-1",
-        settings=AWSBedrockLLMService.Settings(model="us.amazon.nova-lite-v1:0"),
-    )
-    frames = []
-    service.push_frame = AsyncMock(side_effect=lambda frame, *args, **kwargs: frames.append(frame))
-    service.run_function_calls = AsyncMock()
-
-    async def stream():
-        for event in events:
-            yield event
-
+async def _run(client: FakeBedrockClient, model: str = "us.amazon.nova-lite-v1:0"):
+    """Run one completion on the fake client; return the frames pushed downstream."""
+    service = bedrock_service(client, settings=AWSBedrockLLMService.Settings(model=model))
     context = LLMContext()
     context.add_message({"role": "user", "content": "Get the weather in Paris and in Tokyo."})
-    with patch.object(
-        service, "_create_converse_stream", AsyncMock(return_value={"stream": stream()})
-    ):
-        await service._process_context(context)
-    return service, frames
+    frames, _ = await run_test(service, frames_to_send=[LLMContextFrame(context=context)])
+    return frames
+
+
+def _function_calls(frames) -> list:
+    """The function calls the service started."""
+    (started,) = [f for f in frames if isinstance(f, FunctionCallsStartedFrame)]
+    return list(started.function_calls)
 
 
 @pytest.mark.asyncio
 async def test_nova_thinking_tags_are_emitted_as_thoughts_not_text():
-    service, frames = await _run(_text_events(NOVA_THINKING_DELTAS) + _tool_events())
+    frames = await _run(FakeBedrockClient(_text_events(NOVA_THINKING_DELTAS) + _tool_events()))
 
     spoken = "".join(f.text for f in frames if isinstance(f, LLMTextFrame))
     thought = "".join(f.text for f in frames if isinstance(f, LLMThoughtTextFrame))
@@ -111,14 +104,14 @@ async def test_nova_thinking_tags_are_emitted_as_thoughts_not_text():
     assert sum(isinstance(f, LLMThoughtStartFrame) for f in frames) == 1
     assert sum(isinstance(f, LLMThoughtEndFrame) for f in frames) == 1
 
-    (calls,) = service.run_function_calls.call_args.args
+    calls = _function_calls(frames)
     assert [(c.function_name, c.arguments) for c in calls] == [("get_weather", {"city": "Paris"})]
 
 
 @pytest.mark.asyncio
 async def test_text_after_thinking_block_is_still_spoken():
     deltas = NOVA_THINKING_DELTAS + ["Let", " me", " check", "."]
-    _, frames = await _run(_text_events(deltas) + _tool_events())
+    frames = await _run(FakeBedrockClient(_text_events(deltas) + _tool_events()))
 
     spoken = "".join(f.text for f in frames if isinstance(f, LLMTextFrame))
     assert spoken.strip() == "Let me check."
@@ -127,7 +120,7 @@ async def test_text_after_thinking_block_is_still_spoken():
 @pytest.mark.asyncio
 async def test_text_without_thinking_tags_is_unchanged():
     deltas = ["Sure", "! I'll", " fetch", " the", " weather", "."]
-    _, frames = await _run(_text_events(deltas) + _tool_events())
+    frames = await _run(FakeBedrockClient(_text_events(deltas) + _tool_events()))
 
     assert (
         "".join(f.text for f in frames if isinstance(f, LLMTextFrame))
@@ -138,7 +131,7 @@ async def test_text_without_thinking_tags_is_unchanged():
 
 @pytest.mark.asyncio
 async def test_short_text_that_is_a_tag_prefix_is_flushed_at_the_end():
-    _, frames = await _run(_text_events(["<"]) + _tool_events())
+    frames = await _run(FakeBedrockClient(_text_events(["<"]) + _tool_events()))
 
     assert "".join(f.text for f in frames if isinstance(f, LLMTextFrame)) == "<"
 
@@ -163,7 +156,7 @@ CLAUDE_REASONING_EVENTS = [
 
 @pytest.mark.asyncio
 async def test_reasoning_content_is_emitted_as_a_thought_for_the_context():
-    service, frames = await _run(CLAUDE_REASONING_EVENTS + _tool_events())
+    frames = await _run(FakeBedrockClient(CLAUDE_REASONING_EVENTS + _tool_events()))
 
     (start,) = [f for f in frames if isinstance(f, LLMThoughtStartFrame)]
     (end,) = [f for f in frames if isinstance(f, LLMThoughtEndFrame)]
@@ -174,31 +167,16 @@ async def test_reasoning_content_is_emitted_as_a_thought_for_the_context():
     assert thought == "The user is asking for the weather in Paris."
     assert not any(isinstance(f, LLMTextFrame) for f in frames)
 
-    (calls,) = service.run_function_calls.call_args.args
+    calls = _function_calls(frames)
     assert [c.function_name for c in calls] == ["get_weather"]
 
 
 @pytest.mark.asyncio
 async def test_reasoning_cut_short_is_closed_without_a_signature():
-    async def failing_stream():
-        for event in CLAUDE_REASONING_EVENTS[:2]:
-            yield event
-        raise RuntimeError("stream dropped")
-
-    service = AWSBedrockLLMService(
-        aws_access_key="test",
-        aws_secret_key="test",
-        aws_region="us-east-1",
-        settings=AWSBedrockLLMService.Settings(model="us.anthropic.claude-haiku-4-5"),
+    client = FakeBedrockClient(
+        CLAUDE_REASONING_EVENTS[:2], stream_error=RuntimeError("stream dropped")
     )
-    frames = []
-    service.push_frame = AsyncMock(side_effect=lambda frame, *args, **kwargs: frames.append(frame))
-    context = LLMContext()
-    context.add_message({"role": "user", "content": "What's the weather in Paris?"})
-    with patch.object(
-        service, "_create_converse_stream", AsyncMock(return_value={"stream": failing_stream()})
-    ):
-        await service._process_context(context)
+    frames = await _run(client, model="us.anthropic.claude-haiku-4-5")
 
     (end,) = [f for f in frames if isinstance(f, LLMThoughtEndFrame)]
     assert end.signature is None
@@ -237,7 +215,7 @@ async def test_each_text_block_can_open_with_a_thought():
         *tool_block(3, "Tokyo"),
         {"messageStop": {"stopReason": "tool_use"}},
     ]
-    service, frames = await _run(events)
+    frames = await _run(FakeBedrockClient(events))
 
     thoughts = []
     for f in frames:
@@ -249,5 +227,5 @@ async def test_each_text_block_can_open_with_a_thought():
     assert sum(isinstance(f, LLMThoughtEndFrame) for f in frames) == 2
     assert not any(isinstance(f, LLMTextFrame) for f in frames)
 
-    (calls,) = service.run_function_calls.call_args.args
+    calls = _function_calls(frames)
     assert [c.arguments["city"] for c in calls] == ["Paris", "Tokyo"]

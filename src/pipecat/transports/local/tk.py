@@ -12,12 +12,14 @@ PyAudio for audio I/O, suitable for desktop applications and testing.
 
 import asyncio
 import tkinter as tk
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from loguru import logger
 
 from pipecat.frames.frames import (
+    ClientConnectedFrame,
     Frame,
     InputAudioRawFrame,
     OutputAudioRawFrame,
@@ -67,15 +69,23 @@ class TkInputTransport(BaseInputTransport):
 
     _params: TkTransportParams
 
-    def __init__(self, py_audio: pyaudio.PyAudio, params: TkTransportParams):
+    def __init__(
+        self,
+        py_audio: pyaudio.PyAudio,
+        params: TkTransportParams,
+        on_client_connected: Callable[[], Awaitable[None]] | None = None,
+    ):
         """Initialize the Tkinter input transport.
 
         Args:
             py_audio: PyAudio instance for audio device management.
             params: Transport configuration parameters.
+            on_client_connected: Called when the input starts, the moment the
+                local user counts as connected.
         """
         super().__init__(params)
         self._py_audio = py_audio
+        self._on_client_connected = on_client_connected
         self._in_stream = None
         self._sample_rate = 0
 
@@ -117,6 +127,11 @@ class TkInputTransport(BaseInputTransport):
         if self._in_stream:
             self._in_stream.start_stream()
             await self.set_transport_ready(frame)
+
+        # The local user is present from the start.
+        if self._on_client_connected:
+            await self._on_client_connected()
+        await self.push_frame(ClientConnectedFrame())
 
     def _audio_in_callback(self, in_data, frame_count, time_info, status):
         """Callback function for PyAudio input stream."""
@@ -265,6 +280,11 @@ class TkLocalTransport(BaseTransport):
 
     Provides a unified interface for local multimedia I/O using Tkinter for video
     display and PyAudio for audio, suitable for desktop applications and testing.
+
+    Event handlers available:
+
+    - on_client_connected(transport, client): The input started. The local
+      user is present from the start, so ``client`` is ``None``.
     """
 
     def __init__(self, tk_root: tk.Tk, params: TkTransportParams):
@@ -282,6 +302,8 @@ class TkLocalTransport(BaseTransport):
         self._input: TkInputTransport | None = None
         self._output: TkOutputTransport | None = None
 
+        self._register_event_handler("on_client_connected")
+
     #
     # BaseTransport
     #
@@ -293,7 +315,9 @@ class TkLocalTransport(BaseTransport):
             The Tkinter input transport processor.
         """
         if not self._input:
-            self._input = TkInputTransport(self._pyaudio, self._params)
+            self._input = TkInputTransport(
+                self._pyaudio, self._params, on_client_connected=self._on_client_connected
+            )
         return self._input
 
     def output(self) -> TkOutputTransport:
@@ -305,3 +329,7 @@ class TkLocalTransport(BaseTransport):
         if not self._output:
             self._output = TkOutputTransport(self._tk_root, self._pyaudio, self._params)
         return self._output
+
+    async def _on_client_connected(self):
+        """Handle the local user connecting."""
+        await self._call_event_handler("on_client_connected", None)

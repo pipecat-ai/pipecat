@@ -19,11 +19,8 @@ from websockets.asyncio.server import serve
 from pipecat.frames.frames import (
     ErrorFrame,
     FunctionCallResultProperties,
-    InputAudioRawFrame,
     LLMContextFrame,
-    LLMFullResponseStartFrame,
     LLMMessagesAppendFrame,
-    LLMRunFrame,
     LLMSetToolChoiceFrame,
     LLMSetToolsFrame,
     LLMUpdateSettingsFrame,
@@ -34,7 +31,7 @@ from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService, RimeStartupParams
 from pipecat.tests.utils import SleepFrame, run_test
-from tests.rime_realtime_peer import Peer, conversation, until
+from tests.rime_realtime_peer import Peer, conversation, short_shutdown, until
 from tests.test_rime_realtime_service import answer, sent
 
 
@@ -217,10 +214,10 @@ async def test_startup_http_refusal_policy(status):
                 endpoint=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
                 startup=RimeStartupParams(retry_interval=0, total_timeout=2),
             )
-            service._shutdown_timeout = 0.1
-            _, upstream = await run_test(
-                service, frames_to_send=[LLMContextFrame(LLMContext()), SleepFrame(0.15)]
-            )
+            with short_shutdown(0.1):
+                _, upstream = await run_test(
+                    service, frames_to_send=[LLMContextFrame(LLMContext()), SleepFrame(0.15)]
+                )
             assert len(attempts) == (1 if status == 401 else 2)
             errors = [f for f in upstream if isinstance(f, ErrorFrame)]
             assert bool(errors) == (status == 401)
@@ -476,10 +473,10 @@ async def test_startup_retry_exhaustion_and_diagnostics(retry_after):
                 endpoint=f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime",
                 startup=RimeStartupParams(max_retries=1, retry_interval=0.01, total_timeout=0.4),
             )
-            service._shutdown_timeout = 0.1
-            _, upstream = await run_test(
-                service, frames_to_send=[LLMContextFrame(LLMContext()), SleepFrame(0.12)]
-            )
+            with short_shutdown(0.1):
+                _, upstream = await run_test(
+                    service, frames_to_send=[LLMContextFrame(LLMContext()), SleepFrame(0.12)]
+                )
             assert len(attempts) == 2
             assert attempts[-1] - attempts[0] >= 0.01
             assert any(isinstance(f, ErrorFrame) for f in upstream)
@@ -489,7 +486,7 @@ async def test_startup_retry_exhaustion_and_diagnostics(retry_after):
 async def test_interruption_before_creation_cancels_late_reply():
     from pipecat.frames.frames import InterruptionFrame
 
-    async with conversation() as (peer, service, worker, context, output, *_):
+    async with conversation() as (peer, service, worker, context, output, _, downstream):
         await worker.queue_frame(LLMSetToolChoiceFrame(tool_choice="none"))
         await worker.queue_frame(
             LLMMessagesAppendFrame(
@@ -498,7 +495,7 @@ async def test_interruption_before_creation_cancels_late_reply():
         )
         request = await peer.next()
         await worker.queue_frame(InterruptionFrame())
-        await until(lambda: service._interruption_epoch == 1)
+        await until(lambda: any(isinstance(f, InterruptionFrame) for f in downstream))
         response = await peer.start(request)
         await peer.message(response, text="Should not play", samples=2400)
         await until(
