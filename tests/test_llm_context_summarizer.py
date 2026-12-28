@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import platform
 import unittest
 
 from pipecat.frames.frames import (
@@ -14,6 +15,7 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMSummarizeContextFrame,
 )
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_context_summarizer import (
     LLMContextSummarizer,
@@ -212,6 +214,46 @@ class TestLLMContextSummarizer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(summary_messages), 1)
 
         await summarizer.cleanup()
+
+    async def test_auto_summary_waits_for_new_content_after_overlapping_calls(self):
+        config = LLMAutoContextSummarizationConfig(
+            max_unsummarized_messages=1,
+            summary_config=LLMContextSummaryConfig(min_messages_after_summary=0),
+        )
+        summarizer = LLMContextSummarizer(context=self.context, config=config)
+        await summarizer.setup(frame_processor_setup(self.task_manager))
+        self.addAsyncCleanup(summarizer.cleanup)
+        requests = []
+
+        @summarizer.event_handler("on_request_summarization")
+        async def on_request(summarizer, frame):
+            requests.append(frame)
+
+        self.context.add_message({"role": "user", "content": platform.version()})
+        await summarizer.process_frame(LLMFullResponseStartFrame())
+        await summarizer.process_frame(
+            LLMContextSummaryResultFrame(
+                request_id=requests[0].request_id,
+                summary=platform.version().split()[0],
+                last_summarized_index=1,
+            )
+        )
+
+        calls = (platform.system, platform.release)
+        for tool in calls:
+            name = tool.__name__
+            call = {"id": name, "type": "function", "function": {"name": name, "arguments": "{}"}}
+            self.context.add_message({"role": "assistant", "tool_calls": [call]})
+            self.context.add_message(async_tool_messages.build_started_message(name))
+        for tool in calls:
+            await summarizer.process_frame(LLMFullResponseStartFrame())
+            self.assertEqual(len(requests), 1)
+            self.context.add_message(
+                async_tool_messages.build_final_result_message(tool.__name__, tool())
+            )
+
+        await summarizer.process_frame(LLMFullResponseStartFrame())
+        self.assertEqual(len(requests), 2)
 
     async def test_interruption_cancels_summarization(self):
         """Test that an interruption cancels pending summarization."""
