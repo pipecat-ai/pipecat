@@ -7,9 +7,9 @@
 """The languages the transforms that write words support.
 
 Each language is a :class:`SpokenLanguage` subclass, registered with
-:func:`register_language`. English (``en.py``), Spanish (``es.py``) and Turkish
-(``tr.py``) are registered here; a language defined elsewhere registers the same
-way, and the transforms then write it::
+:func:`register_language`. English (``en.py``), Spanish (``es.py``), Turkish
+(``tr.py``) and Chinese (``zh.py``) are registered here. A language defined elsewhere
+registers the same way, and the transforms then write it::
 
     from pipecat.utils.text.transforms.languages import SpokenLanguage, register_language
 
@@ -43,13 +43,16 @@ from pipecat.utils.text.transforms.languages.registry import (
     write_in_language,
 )
 from pipecat.utils.text.transforms.languages.tr import Turkish
+from pipecat.utils.text.transforms.languages.zh import Chinese
 
 register_language(English)
 register_language(Spanish)
 register_language(Turkish)
+register_language(Chinese)
 
 __all__ = [
     "CURRENCY_SYMBOLS",
+    "Chinese",
     "Context",
     "Currency",
     "CurrencyName",
