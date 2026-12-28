@@ -803,14 +803,13 @@ class BaseOutputTransport(FrameProcessor):
                 await self._enqueue_audio_chunk(audio + padding, uninterruptible)
 
         async def _buffer_resampler_tail(self):
-            """Buffer the tail of the audio the resampler was fed, with the last run's flag.
+            """Buffer the tail of the audio the resampler was fed, with that audio's flag.
 
             The resampler's filter holds back the end of that audio, which
             belongs after everything already buffered.
             """
             tail = await self._resampler.flush() if self._resampler else b""
-            last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
-            self._buffer_audio(tail, uninterruptible=last_uninterruptible)
+            self._buffer_audio(tail, uninterruptible=self._resampler_uninterruptible)
 
         async def _resample(self, frame: OutputAudioRawFrame) -> bytes:
             """Resample the frame's audio to the output sample rate."""

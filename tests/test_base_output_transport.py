@@ -865,6 +865,48 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
                 self.assertGreater(len(positive), 0)
                 self.assertLess(positive[-1], negative[0])
 
+    async def test_uninterruptible_tail_survives_an_interruption_of_later_audio(self):
+        """The tail keeps the flag of the audio that fed the resampler.
+
+        The sound resamples to whole chunks, so nothing of it is left in the
+        buffer to take the flag from when the speech arrives. The first write
+        is held back so the interruption finds the tail still queued.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        release = asyncio.Event()
+
+        async def write(frame):
+            await release.wait()
+            return True
+
+        transport.write_audio_frame = AsyncMock(side_effect=write)
+        try:
+            sound = OutputAudioRawFrame(
+                audio=(8000).to_bytes(2, "little", signed=True) * 3200,
+                sample_rate=16000,
+                num_channels=1,
+            )
+            sound.interruptible = False
+            speech = TTSAudioRawFrame(
+                audio=(-8000).to_bytes(2, "little", signed=True) * 1600,
+                sample_rate=self.OUT_RATE,
+                num_channels=1,
+                context_id="ctx1",
+            )
+            await transport.process_frame(sound, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(speech, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            release.set()
+            await asyncio.sleep(0.3)
+
+            # The resampler held back the sound's last 58 samples. Without
+            # them 1543 samples of the sound are written.
+            samples = np.frombuffer(self._written(transport), dtype=np.int16)
+            self.assertGreaterEqual(int((samples > 2000).sum()), 1600)
+        finally:
+            release.set()
+            await transport.cancel(CancelFrame())
+
     async def test_resampling_is_logged_once(self):
         """The resample log line shows up once, never for a match."""
         sink = io.StringIO()
