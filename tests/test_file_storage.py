@@ -4,10 +4,13 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from pipecat.utils.file_storage import LocalFileStorage
 
@@ -88,6 +91,19 @@ class TestLocalFileStorage(unittest.IsolatedAsyncioTestCase):
 
                 kept = {f"pipecat:{path.name}" for path in Path(tmpdir).iterdir()}
                 self.assertEqual(kept, set(urls[-2:]))
+
+    async def test_concurrent_saves_keep_max_files(self):
+        unlink = Path.unlink
+
+        def slow_unlink(path, missing_ok=False):
+            time.sleep(0.01)
+            unlink(path, missing_ok)
+
+        with tempfile.TemporaryDirectory() as tmpdir, patch.object(Path, "unlink", slow_unlink):
+            storage = LocalFileStorage(tmpdir, max_files=2)
+            await asyncio.gather(*(storage.save("a.txt", b"x") for _ in range(20)))
+
+            self.assertEqual(len(list(Path(tmpdir).iterdir())), 2)
 
     async def test_trim_ignores_files_it_did_not_save(self):
         with tempfile.TemporaryDirectory() as tmpdir:
