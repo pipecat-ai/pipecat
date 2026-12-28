@@ -884,6 +884,115 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_flag_change_keeps_the_audio_continuous(self):
+        """Audio that changes flag mid-stream is resampled as one stream.
+
+        Uninterruptible audio followed straight by interruptible audio at the
+        same level plays at that level throughout, and each chunk is marked
+        with the flag of the audio it holds.
+        """
+        transport = await _make_transport(audio_out_sample_rate=self.OUT_RATE)
+        try:
+            sender = transport._media_senders[None]
+            for frame in self._protected_frames(8000, 3200):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            for frame in self._constant_frames(8000, 3200):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.2)
+
+            # Away from where the filter starts and ends, the level holds.
+            samples = self._samples(transport)
+            self.assertGreater(int(samples[200:3000].min()), 7200)
+
+            # The flag changes 1600 samples in, which reaches the output a few
+            # milliseconds later: inside the sixth chunk, which is kept.
+            chunk_samples = sender.audio_chunk_size // 2
+            self.assertEqual(1600 // chunk_samples, 5)
+            flags = [frame.interruptible for frame in _written_audio(transport)]
+            self.assertEqual(flags[:6], [False] * 6)
+            self.assertTrue(all(flags[6:]))
+            self.assertGreater(len(flags), 6)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_interruption_drops_interruptible_audio_held_before_uninterruptible_audio(self):
+        """The end of interrupted audio still in the resampler is dropped.
+
+        When uninterruptible audio follows interruptible audio, the end of the
+        interruptible audio comes out of the resampler with the first of the
+        uninterruptible audio. An interruption that arrives before all of it
+        has come out still drops it.
+        """
+        transport = await self._make_paced_transport()
+        try:
+            for frame in self._constant_frames(-8000, 3200):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            # Too short to bring out all of the interruptible audio held back.
+            for frame in self._protected_frames(8000, 32):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            for frame in self._protected_frames(8000, 3200):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.4)
+
+            # Of the interrupted audio, only the chunk that was playing when
+            # the interruption came may play.
+            sender = transport._media_senders[None]
+            samples = self._samples(transport)
+            self.assertGreaterEqual(int(np.sum(samples > 4000)), 1600 - 8)
+            interrupted = np.flatnonzero(samples < -4000)
+            if len(interrupted):
+                self.assertLess(int(interrupted.max()), sender.audio_chunk_size // 2)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def _play_protected_audio(self, *, interrupt: bool) -> np.ndarray:
+        """Play uninterruptible audio that fills whole chunks, then end it.
+
+        Once every chunk has played, only the few milliseconds the resampler
+        holds back are left, and the TTSStoppedFrame that plays them hasn't
+        arrived yet.
+        """
+        transport = await self._make_paced_transport()
+        try:
+            sender = transport._media_senders[None]
+            # 3200 samples at 16 kHz are 1600 at 8 kHz: exactly five chunks.
+            self.assertEqual(1600 % (sender.audio_chunk_size // 2), 0)
+            for frame in self._protected_frames(8000, 3200):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            async with asyncio.timeout(1):
+                while len(_written_audio(transport)) < 5:
+                    await asyncio.sleep(0.005)
+            await asyncio.sleep(0.05)
+
+            if interrupt:
+                await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.2)
+            return self._samples(transport)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_interruption_keeps_uninterruptible_audio_left_in_the_resampler(self):
+        """Uninterruptible audio held only in the resampler plays after an interruption.
+
+        With every chunk already played, the resampler still holds the end of
+        the audio, so the bot is still speaking and that end plays.
+        """
+        expected = await self._play_protected_audio(interrupt=False)
+        samples = await self._play_protected_audio(interrupt=True)
+        self.assertGreater(len(expected), 1600)
+        np.testing.assert_array_equal(samples, expected)
+
     async def test_a_turn_without_audio_writes_nothing(self):
         """A TTS turn that produced no audio writes nothing and starts no bot turn.
 
