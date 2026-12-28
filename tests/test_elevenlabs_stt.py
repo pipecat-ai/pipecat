@@ -13,6 +13,7 @@ import aiohttp
 import numpy as np
 import pytest
 from aiohttp import web
+from websockets.asyncio.client import connect as websocket_connect
 from websockets.protocol import State
 
 from pipecat.audio.utils import create_stream_resampler
@@ -36,6 +37,13 @@ from pipecat.services.elevenlabs.stt import (
 )
 from pipecat.tests.utils import WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
+from pipecat.utils.errors import ErrorCategory
+from tests.websocket_service_helpers import (
+    LogRecorder,
+    PeerConnection,
+    WebsocketServer,
+    running,
+)
 
 COMMITTED_TEXT = "Hello. This is a test of the speech-to-text service."
 
@@ -579,3 +587,72 @@ async def test_realtime_audio_at_a_rate_elevenlabs_does_not_take_is_sent_at_16_k
     assert base64.b64decode(message["audio_base_64"]) == (
         await create_stream_resampler().resample(audio, 32000, 16000)
     )
+
+
+def _rejecting_server(monkeypatch, message_type: str) -> WebsocketServer:
+    """A server that accepts each connection, sends an error message and closes it."""
+
+    async def reject(connection: PeerConnection):
+        await connection.send(json.dumps({"message_type": message_type, "error": "Rejected."}))
+        await connection.close(1008, "Rejected.")
+
+    # ElevenLabs always connects over TLS; the local server speaks plain websockets.
+    async def plain_websocket_connect(uri, **kwargs):
+        return await websocket_connect(uri.replace("wss://", "ws://", 1), **kwargs)
+
+    monkeypatch.setattr(
+        "pipecat.services.websocket_service.websocket_connect", plain_websocket_connect
+    )
+    server = WebsocketServer()
+    server.on_connect = reject
+    return server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message_type, category",
+    [
+        ("auth_error", ErrorCategory.AUTHENTICATION),
+        ("unaccepted_terms", ErrorCategory.AUTHORIZATION),
+        ("invalid_request", ErrorCategory.INVALID_REQUEST),
+    ],
+)
+async def test_realtime_session_rejected_for_good_is_not_retried(
+    monkeypatch, message_type, category
+):
+    server = _rejecting_server(monkeypatch, message_type)
+    make = lambda uri: ElevenLabsRealtimeSTTService(api_key="test-key", base_url=server.host)
+
+    with LogRecorder().installed() as logs:
+        async with running(server, make) as run:
+            await logs.wait_for("not reconnecting")
+
+            (error,) = run.errors
+            assert error.message == "Error: Rejected."
+            assert error.frame.category == category
+            assert not error.usable
+            assert len(server.handshakes) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message_type, category",
+    [
+        ("quota_exceeded", ErrorCategory.QUOTA),
+        ("rate_limited", ErrorCategory.RATE_LIMIT),
+        ("resource_exhausted", ErrorCategory.SERVER),
+        ("session_time_limit_exceeded", ErrorCategory.UNKNOWN),
+    ],
+)
+async def test_realtime_session_that_may_work_later_is_reconnected(
+    monkeypatch, message_type, category
+):
+    server = _rejecting_server(monkeypatch, message_type)
+    make = lambda uri: ElevenLabsRealtimeSTTService(api_key="test-key", base_url=server.host)
+
+    async with running(server, make) as run:
+        await server.connection(1)
+
+        assert run.errors[0].message == "Error: Rejected."
+        assert run.errors[0].frame.category == category
+        assert run.errors[0].usable
