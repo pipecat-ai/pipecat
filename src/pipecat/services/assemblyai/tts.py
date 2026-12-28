@@ -476,15 +476,21 @@ class AssemblyAITTSService(WebsocketTTSService):
         has ended is lost.
         """
         deadline = time.monotonic() + _OVERDUE_AUDIO_TIMEOUT_S
-        item = await super()._next_audio_context_item(context_id)
-        while (
-            item is None
-            and self._receive_loop_active
-            and self._audio_due(context_id)
-            and time.monotonic() < deadline
-        ):
-            item = await super()._next_audio_context_item(context_id)
-        return item
+        while True:
+            try:
+                # None is the end marker of a removed context, which ends at once.
+                return await self._audio_context_manager.get(
+                    context_id, timeout=self._stop_frame_timeout_s
+                )
+            except TimeoutError:
+                in_use = context_id in self._synthesizing_context_ids or (
+                    self._receive_loop_active
+                    and self._audio_due(context_id)
+                    and time.monotonic() < deadline
+                )
+                if not in_use:
+                    logger.trace(f"{self} time out on audio context {context_id}")
+                    return None
 
     async def _maybe_close_context(self, context_id: str):
         """Close a context once its turn has ended and the server owes it nothing.

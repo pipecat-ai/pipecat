@@ -1050,20 +1050,37 @@ async def test_context_ends_when_the_audio_never_comes():
     fast_time = SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() * 100)
     with patch("pipecat.services.assemblyai.tts.time", fast_time):
         async with serve(_server(captured, stall_first_flush=True), "127.0.0.1", 0) as server:
-            down_frames, _ = await run_test(
-                _service(server, stop_frame_timeout_s=0.2),
-                frames_to_send=[
-                    TTSSpeakFrame(text="Never finished."),
-                    TTSSpeakFrame(text="Next reply."),
-                    SleepFrame(sleep=0.8),
-                    BotStoppedSpeakingFrame(),
-                ],
+            service = _service(server, stop_frame_timeout_s=0.2)
+            async with ServiceRun(service).running() as run:
+                await run.worker.queue_frame(TTSSpeakFrame(text="Never finished."))
+                await run.worker.queue_frame(TTSSpeakFrame(text="Next reply."))
+                await wait_until(
+                    lambda: len(run.downstream.of_type(TTSStoppedFrame)) == 2, "both replies' end"
+                )
+
+    words = [f.text for f in run.downstream.of_type(TTSTextFrame)]
+    assert words[-2:] == ["Next", "reply."]
+
+
+@pytest.mark.asyncio
+async def test_removed_context_ends_while_the_server_owes_it_audio():
+    """Removing the active context doesn't wait for its audio, and the next reply is spoken."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, stall_first_flush=True), "127.0.0.1", 0) as server:
+        service = _service(server)
+        async with ServiceRun(service).running() as run:
+            await run.worker.queue_frame(TTSSpeakFrame(text="Never finished."))
+            await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "the first audio")
+            await service.remove_active_audio_context()
+            await wait_until(lambda: not service.get_audio_contexts(), "the context's end")
+            await run.worker.queue_frame(TTSSpeakFrame(text="Next reply."))
+            await wait_until(
+                lambda: len(run.downstream.of_type(TTSStoppedFrame)) == 2, "the next reply's end"
             )
 
-    assert [f.text for f in down_frames if isinstance(f, TTSTextFrame)][-2:] == ["Next", "reply."]
-    types = [type(f) for f in down_frames]
-    assert types.count(TTSStoppedFrame) == 2
-    assert types.index(BotStoppedSpeakingFrame) == len(types) - 1
+    words = [f.text for f in run.downstream.of_type(TTSTextFrame)]
+    assert words[-2:] == ["Next", "reply."]
+    assert len(run.downstream.of_type(TTSAudioRawFrame)) == 3
 
 
 async def _connect_query(
