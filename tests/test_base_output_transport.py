@@ -828,6 +828,16 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         transport.write_frame = AsyncMock(side_effect=write_frame)
         return transport
 
+    async def _wait_for_written(self, transport, frame):
+        """Wait until the transport has written ``frame``.
+
+        A TTSStoppedFrame is written after the audio queued ahead of it, so
+        its write means that audio has played.
+        """
+        async with asyncio.timeout(2):
+            while not any(call.args[0] is frame for call in transport.write_frame.call_args_list):
+                await asyncio.sleep(0.005)
+
     def _samples(self, transport, start: int = 0) -> np.ndarray:
         audio = b"".join(frame.audio for frame in _written_audio(transport)[start:])
         return np.frombuffer(audio, dtype=np.int16)
@@ -848,10 +858,9 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
 
             await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-            await transport.process_frame(
-                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
-            )
-            await asyncio.sleep(0.4)
+            stop = TTSStoppedFrame(context_id="ctx1")
+            await transport.process_frame(stop, FrameDirection.DOWNSTREAM)
+            await self._wait_for_written(transport, stop)
 
             # All of the uninterruptible audio plays. Of the rest, only what
             # shares a chunk with the end of the uninterruptible audio does.
@@ -891,10 +900,9 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             for frame in self._constant_frames(8000, 3200):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
-            await transport.process_frame(
-                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
-            )
-            await asyncio.sleep(0.6)
+            stop = TTSStoppedFrame(context_id="ctx1")
+            await transport.process_frame(stop, FrameDirection.DOWNSTREAM)
+            await self._wait_for_written(transport, stop)
 
             self.assertEqual(int(np.sum(self._samples(transport) < -4000)), 0)
         finally:
@@ -917,10 +925,9 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             for frame in self._constant_frames(0, 3200):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
-            await transport.process_frame(
-                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
-            )
-            await asyncio.sleep(0.2)
+            stop = TTSStoppedFrame(context_id="ctx1")
+            await transport.process_frame(stop, FrameDirection.DOWNSTREAM)
+            await self._wait_for_written(transport, stop)
 
             samples = self._samples(transport)
             self.assertGreater(len(samples), 0)
@@ -941,10 +948,9 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
             for frame in self._constant_frames(8000, 3200):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
-            await transport.process_frame(
-                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
-            )
-            await asyncio.sleep(0.2)
+            stop = TTSStoppedFrame(context_id="ctx1")
+            await transport.process_frame(stop, FrameDirection.DOWNSTREAM)
+            await self._wait_for_written(transport, stop)
 
             # Away from where the filter starts and ends, the level holds.
             samples = self._samples(transport)
@@ -980,10 +986,9 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
             for frame in self._protected_frames(8000, 3200):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
-            await transport.process_frame(
-                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
-            )
-            await asyncio.sleep(0.4)
+            stop = TTSStoppedFrame(context_id="ctx1")
+            await transport.process_frame(stop, FrameDirection.DOWNSTREAM)
+            await self._wait_for_written(transport, stop)
 
             # Of the interrupted audio, only the chunk that was playing when
             # the interruption came may play.
@@ -1015,10 +1020,9 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
 
             if interrupt:
                 await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
-            await transport.process_frame(
-                TTSStoppedFrame(context_id="ctx1"), FrameDirection.DOWNSTREAM
-            )
-            await asyncio.sleep(0.2)
+            stop = TTSStoppedFrame(context_id="ctx1")
+            await transport.process_frame(stop, FrameDirection.DOWNSTREAM)
+            await self._wait_for_written(transport, stop)
             return self._samples(transport)
         finally:
             await transport.cancel(CancelFrame())
