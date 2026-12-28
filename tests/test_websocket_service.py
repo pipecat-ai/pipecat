@@ -8,7 +8,7 @@
 
 import asyncio
 import time
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from websockets.asyncio.client import ClientConnection
@@ -25,6 +25,7 @@ from pipecat.services.websocket_service import (
 from tests.websocket_service_helpers import (
     FAIL_PREFIX,
     START,
+    BareClient,
     ConnectRecorder,
     EchoSTTService,
     FakeClock,
@@ -224,28 +225,30 @@ async def test_jitter_keeps_a_wait_within_the_maximum(clock, server):
 @pytest.mark.asyncio
 async def test_a_reconnect_already_in_progress_is_not_started_again(logs, clock, server):
     """A send that fails while the receive loop reconnects leaves reconnecting to the loop."""
-    make = lambda uri: EchoSTTService(uri, reconnect_backoff_min_wait=1.0, send_with_retry=True)
-    async with running(server, make, clock) as run:
-        first = await server.connection(0)
-        server.refuse(Refusal(503))
-        first.drop()
-        await clock.wait_for("sleep")
+    with clock.patching():
+        async with server.serving():
+            client = BareClient(server.uri, reconnect_backoff_min_wait=1.0)
+            await client.open()
+            first = await server.connection(0)
+            server.refuse(Refusal(503))
+            first.drop()
+            await clock.wait_for("sleep")
 
-        with pytest.warns(DeprecationWarning, match="send_with_retry"):
-            await run.send(audio())
+            with pytest.warns(DeprecationWarning, match="send_with_retry"):
+                await client.send_with_retry("hello", AsyncMock())
 
-        service = run.service
-        assert logs.matching("already in progress") == [
-            f"{service} reconnect attempt aborted: already in progress"
-        ]
-        assert logs.matching("unable to reconnect") == [
-            f"{service} send failed; unable to reconnect"
-        ]
-        assert len(server.handshakes) == 2
+            assert logs.matching("already in progress") == [
+                f"{client} reconnect attempt aborted: already in progress"
+            ]
+            assert logs.matching("unable to reconnect") == [
+                f"{client} send failed; unable to reconnect"
+            ]
+            assert len(server.handshakes) == 2
 
-        clock.advance(1)
-        await server.connection(1)
-        assert server.handshake_times == [START, START, START + 1]
+            clock.advance(1)
+            await server.connection(1)
+            assert server.handshake_times == [START, START, START + 1]
+            await client.close()
 
 
 # ---------------------------------------------------------------------------

@@ -510,8 +510,8 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
         Transcription results are delivered asynchronously via the receive
         task and are not yielded from this method.
 
-        Audio that arrives while the connection is down is dropped; the
-        receive loop reconnects in the background. The server takes audio as
+        The receive loop reconnects a dropped connection in the background, and
+        the base class buffers and replays the audio that arrives meanwhile. The server takes audio as
         soon as the socket opens, ahead of its ``connected`` frame.
 
         Args:

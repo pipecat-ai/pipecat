@@ -183,3 +183,15 @@ async def test_audio_survives_a_settings_reconnect_during_a_reconnect(monkeypatc
 
     assert provider.handshakes == 3
     assert sum(c.audio_messages for c in provider.connections) == int(1.5 / FRAME_SECONDS)
+
+
+@pytest.mark.asyncio
+async def test_a_long_outage_replays_only_its_most_recent_audio(monkeypatch):
+    provider = _FakeProvider("cartesia", drop_first_after=5, slow_handshake=2)
+
+    # One-second frames, so 20 seconds of audio arrive while the handshake is in flight.
+    await _run(provider, seconds=0.5, monkeypatch=monkeypatch, audio_seconds=1.0, wait_after=0.5)
+
+    assert len(provider.connections) == 2
+    assert provider.connections[0].audio_messages == 5
+    assert provider.connections[1].audio_messages == 10

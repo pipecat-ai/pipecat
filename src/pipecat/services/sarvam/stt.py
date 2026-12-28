@@ -1171,10 +1171,10 @@ class SarvamRealtimeSTTService(WebsocketSTTService):
     the turn for Sarvam, reaching it as ``speech_start`` and ``speech_end``.
 
     A dropped socket is reopened with backoff in the background unless
-    ``reconnect_on_error=False``; audio that arrives while it is down isn't
-    transcribed. An utterance lives in one connection, so one cut short by a
-    drop ends with the transcript received so far, and speech that continues on
-    the new connection is transcribed as a new utterance. Settings Sarvam
+    ``reconnect_on_error=False``; audio that arrives while it is down is buffered
+    and sent on the new connection. An utterance lives in one connection, so one
+    cut short by a drop ends with the transcript received so far, and speech that
+    continues on the new connection is transcribed as a new utterance. Settings Sarvam
     rejects are a permanent invalid-request error rather than retried. Once the
     service stops trying it is no longer usable, so a ``ServiceSwitcher`` can
     move on.
