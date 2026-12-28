@@ -79,6 +79,8 @@ class _FakeServer:
         self.call_errors = []
         self.empty_results = False
         self.non_text_results = False
+        #: Pages of tools keyed by the cursor that asks for them, when set.
+        self.tool_pages = None
         self.on_connect = None
         self.on_call_once = None
         self.on_exit_once = None
@@ -122,8 +124,13 @@ class _FakeSession:
             raise RuntimeError("connect failed")
         server.initializes += 1
 
-    async def list_tools(self):
-        return SimpleNamespace(tools=self._server.tools)
+    async def list_tools(self, params=None):
+        server = self._server
+        if server.tool_pages is None:
+            return SimpleNamespace(tools=server.tools, next_cursor=None)
+        cursor = params.cursor if params else None
+        tools, next_cursor = server.tool_pages[cursor]
+        return SimpleNamespace(tools=tools, next_cursor=next_cursor)
 
     async def call_tool(self, name, arguments=None):
         server = self._server
@@ -321,6 +328,30 @@ class TestTools(MCPClientTestBase):
         schema = tools_schema.standard_tools[0]
         self.assertEqual(schema.properties, {"x": {"type": "string"}})
         self.assertEqual(schema.required, ["x"])
+        await client.close()
+
+    async def test_tools_reads_every_page_of_the_tool_list(self):
+        client, server = self._make_client([])
+        server.tool_pages = {
+            None: ([_tool("tool_a")], "page-2"),
+            "page-2": ([_tool("tool_b")], "page-3"),
+            "page-3": ([_tool("tool_c")], None),
+        }
+        tools_schema = await client.tools()
+        self.assertEqual(
+            [s.name for s in tools_schema.standard_tools], ["tool_a", "tool_b", "tool_c"]
+        )
+        await client.close()
+
+    async def test_tools_stops_on_a_cursor_the_server_repeats(self):
+        # A server that hands back a cursor it already served would page forever.
+        client, server = self._make_client([])
+        server.tool_pages = {
+            None: ([_tool("tool_a")], "page-2"),
+            "page-2": ([_tool("tool_b")], "page-2"),
+        }
+        tools_schema = await client.tools()
+        self.assertEqual([s.name for s in tools_schema.standard_tools], ["tool_a", "tool_b"])
         await client.close()
 
     async def test_tools_inlines_schema_references(self):

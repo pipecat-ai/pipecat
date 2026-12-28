@@ -32,7 +32,7 @@ try:
     from mcp.client.stdio import stdio_client
     from mcp.client.streamable_http import streamable_http_client
     from mcp.shared.exceptions import MCPError
-    from mcp.types import CONNECTION_CLOSED, TextContent
+    from mcp.types import CONNECTION_CLOSED, PaginatedRequestParams, TextContent
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use an MCP client, you need to `uv add "pipecat-ai[mcp]"`.')
@@ -703,13 +703,35 @@ class MCPClient(BaseObject):
             if self._active_session is session:
                 await self._close_locked()
 
+    async def _read_all_tools(self, session) -> list:
+        """Read every page of the server's tool list.
+
+        ``tools/list`` is paginated: each page carries the cursor of the next
+        one, and the last page carries none.
+        """
+        tools = []
+        cursor = None
+        seen_cursors: set[str] = set()
+        while True:
+            params = PaginatedRequestParams(cursor=cursor) if cursor else None
+            page = await session.list_tools(params=params)
+            tools.extend(page.tools)
+            cursor = page.next_cursor
+            if not cursor:
+                break
+            if cursor in seen_cursors:
+                logger.warning(f"{self} tool list repeated cursor '{cursor}'; stopping")
+                break
+            seen_cursors.add(cursor)
+        return tools
+
     async def _list_tools_helper(self, session, attach_handlers: bool = False):
-        available_tools = await session.list_tools()
+        available_tools = await self._read_all_tools(session)
         tool_schemas: list[FunctionSchema] = []
 
-        logger.debug(f"Found {len(available_tools.tools)} available tools")
+        logger.debug(f"Found {len(available_tools)} available tools")
 
-        available_names = {tool.name for tool in available_tools.tools}
+        available_names = {tool.name for tool in available_tools}
         unknown = [name for name in self._tools_arguments if name not in available_names]
         if unknown:
             logger.warning(
@@ -717,7 +739,7 @@ class MCPClient(BaseObject):
                 f"advertise: {', '.join(unknown)}"
             )
 
-        for tool in available_tools.tools:
+        for tool in available_tools:
             tool_name = tool.name
 
             # Apply tools filter if configured
