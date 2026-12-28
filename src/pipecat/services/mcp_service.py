@@ -713,11 +713,11 @@ class MCPClient(BaseObject):
         cursor = None
         seen_cursors: set[str] = set()
         while True:
-            params = PaginatedRequestParams(cursor=cursor) if cursor else None
+            params = PaginatedRequestParams(cursor=cursor) if cursor is not None else None
             page = await session.list_tools(params=params)
             tools.extend(page.tools)
             cursor = page.next_cursor
-            if not cursor:
+            if cursor is None:
                 break
             if cursor in seen_cursors:
                 logger.warning(f"{self} tool list repeated cursor '{cursor}'; stopping")
