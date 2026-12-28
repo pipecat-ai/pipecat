@@ -836,6 +836,11 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
             for frame in self._constant_frames(-8000, 3200):
                 await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
 
+            # The interruption has to arrive once playback has started.
+            async with asyncio.timeout(1):
+                while not sender._bot_speaking:
+                    await asyncio.sleep(0)
+
             await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
             self.assertTrue(sender._bot_speaking)
 
