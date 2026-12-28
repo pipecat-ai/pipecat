@@ -1,0 +1,1 @@
+- `OpenAIResponsesLLMService` and `OpenAIResponsesHttpLLMService` now send the lowest reasoning effort OpenAI documents for `gpt-6.3-astra` and for the `gpt-6.3-astra-healthcare`, `gpt-6.1-terra-healthcare` and `gpt-6-luna-healthcare` configurations.

@@ -23,6 +23,7 @@ from websockets.asyncio.server import serve
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
+    ErrorFrame,
     Frame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
@@ -33,6 +34,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
     TranscriptionSpeaker,
     UserAudioRawFrame,
+    VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.metrics.metrics import STTUsageMetricsData
@@ -372,8 +374,6 @@ async def test_gives_up_and_becomes_unusable_when_deepgram_keeps_refusing():
     """Giving up reaches the pipeline as a permanent error, so a ServiceSwitcher can fail over."""
     from http import HTTPStatus
 
-    from pipecat.frames.frames import ErrorFrame
-
     handshakes = 0
 
     async def refuse(connection, request):
@@ -397,9 +397,9 @@ async def test_gives_up_and_becomes_unusable_when_deepgram_keeps_refusing():
         )
         _, up = await run_test(service, frames_to_send=frames, expected_up_frames=None)
 
-    assert handshakes == 4
+    assert handshakes == 6
     assert not service.is_usable
-    assert any(isinstance(f, ErrorFrame) and "4 times in a row" in f.error for f in up)
+    assert any(isinstance(f, ErrorFrame) and "6 times in a row" in f.error for f in up)
 
 
 def _results_message(
@@ -599,3 +599,149 @@ async def test_speaker_format_update_does_not_reconnect():
 
     assert len(server.queries) == 2
     assert server.queries[1]["language"] == "es"
+
+
+class _ConfiguringDeepgram(FakeDeepgram):
+    def __init__(self, *replies: dict):
+        super().__init__()
+        self.replies = list(replies)
+        self.release = asyncio.Event()
+        self.release.set()
+
+    @property
+    def configures(self) -> list[dict]:
+        return [c for c in self.control if c["type"] == "Configure"]
+
+    async def on_control(self, websocket, data: dict):
+        if data["type"] == "Configure":
+            await self.release.wait()
+            reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+            await websocket.send(json.dumps(reply))
+
+
+_CONFIGURE_SUCCESS = {"type": "ConfigureSuccess", "request_id": "req-123"}
+
+
+def _configure_failure(code: str) -> dict:
+    return {"type": "ConfigureFailure", "request_id": "req-123", "code": code, "description": "no"}
+
+
+@pytest.mark.asyncio
+async def test_keyterm_update_on_nova_3_sends_configure_without_reconnecting():
+    Settings = DeepgramSTTService.Settings
+
+    async with _ConfiguringDeepgram(_CONFIGURE_SUCCESS).serving() as server:
+        stt = service(server)
+        async with started(stt):
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["Pipecat"])))
+            await eventually(lambda: server.configures)
+
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(language="es")))
+            await eventually(lambda: len(server.paths) >= 2)
+
+    assert server.configures == [{"type": "Configure", "keyterms": ["Pipecat"]}]
+    assert len(server.paths) == 2
+    assert server.queries[1]["keyterm"] == "Pipecat"
+
+
+@pytest.mark.asyncio
+async def test_rejected_keyterm_configure_restores_the_previous_keyterms():
+    Settings = DeepgramSTTService.Settings
+    server = _ConfiguringDeepgram(_configure_failure("CONFIGURE_KEYTERM_LIMIT_EXCEEDED"))
+
+    async with server.serving():
+        stt = service(server, settings=Settings(keyterm=["Old"]))
+        async with started(stt) as (upstream, _):
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["New"])))
+            errors = await upstream.wait_for(ErrorFrame)
+            assert stt.settings.keyterm == ["Old"]
+
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(language="es")))
+            await eventually(lambda: len(server.paths) >= 2)
+
+    assert "CONFIGURE_KEYTERM_LIMIT_EXCEEDED" in errors[0].error
+    assert server.queries[1]["keyterm"] == "Old"
+
+
+@pytest.mark.asyncio
+async def test_keyterm_updates_wait_for_the_configure_in_flight():
+    Settings = DeepgramSTTService.Settings
+    server = _ConfiguringDeepgram(_CONFIGURE_SUCCESS)
+    server.release.clear()
+
+    async with server.serving():
+        stt = service(server)
+        async with started(stt):
+            for term in ("A", "B", "C"):
+                await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=[term])))
+            await eventually(lambda: server.configures)
+            server.release.set()
+            await eventually(lambda: len(server.configures) == 2)
+
+    assert [c["keyterms"] for c in server.configures] == [["A"], ["C"]]
+    assert len(server.paths) == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_keyterm_configure_keeps_newer_keyterms_waiting_for_a_reconnect():
+    Settings = DeepgramSTTService.Settings
+    server = _ConfiguringDeepgram(_configure_failure("CONFIGURE_KEYTERM_LIMIT_EXCEEDED"))
+    server.release.clear()
+
+    async with server.serving():
+        stt = service(server)
+        async with started(stt) as (upstream, _):
+            await send(stt, VADUserStartedSpeakingFrame())
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["A"])))
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["B"], endpointing=500)))
+            await eventually(lambda: server.configures)
+            server.release.set()
+            await upstream.wait_for(ErrorFrame)
+            assert stt.settings.keyterm == ["B"]
+
+
+@pytest.mark.asyncio
+async def test_rejected_keyterm_configure_sends_the_newer_queued_keyterms():
+    Settings = DeepgramSTTService.Settings
+    server = _ConfiguringDeepgram(
+        _configure_failure("CONFIGURE_KEYTERM_LIMIT_EXCEEDED"), _CONFIGURE_SUCCESS
+    )
+    server.release.clear()
+
+    async with server.serving():
+        stt = service(server)
+        async with started(stt):
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["A"])))
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["B"])))
+            await eventually(lambda: server.configures)
+            server.release.set()
+            await eventually(lambda: len(server.configures) == 2)
+            assert stt.settings.keyterm == ["B"]
+
+    assert [c["keyterms"] for c in server.configures] == [["A"], ["B"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _configure_failure("CONFIGURE_KEYTERMS_NOT_SUPPORTED"),
+        {"type": "Error", "variant": "SchemaError", "description": "unknown field keyterms"},
+    ],
+)
+async def test_unsupported_keyterm_configure_reconnects_to_apply_the_change(reply):
+    Settings = DeepgramSTTService.Settings
+    server = _ConfiguringDeepgram(reply)
+
+    async with server.serving():
+        stt = service(server)
+        async with started(stt):
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["A"])))
+            await eventually(lambda: len(server.paths) >= 2)
+
+            await send(stt, STTUpdateSettingsFrame(delta=Settings(keyterm=["B"])))
+            await eventually(lambda: len(server.paths) >= 3)
+
+    assert len(server.configures) == 1
+    assert server.queries[1]["keyterm"] == "A"
+    assert server.queries[2]["keyterm"] == "B"

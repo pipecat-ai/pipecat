@@ -85,7 +85,7 @@ async def test_requests_one_image_per_call():
     assert len(frames) == 3
     assert generate.call_count == 3
     kwargs = generate.call_args.kwargs
-    assert kwargs["model"] == "gemini-3.1-flash-image"
+    assert kwargs["model"] == "gemini-nano-banana-3"
     assert kwargs["contents"] == "a red square"
     assert kwargs["config"].response_modalities == ["IMAGE"]
     assert kwargs["config"].image_config.aspect_ratio == "1:1"

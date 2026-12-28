@@ -10,14 +10,23 @@ import asyncio
 
 import ormsgpack
 import pytest
+from websockets.asyncio.client import connect as websocket_connect
+from websockets.asyncio.server import serve
 from websockets.protocol import State
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
 from pipecat.adapters.tts.services.fish_adapter import FishAudioS2ExpressionAdapter
-from pipecat.frames.frames import ErrorFrame, TTSAudioRawFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    ErrorFrame,
+    InterruptionFrame,
+    TTSAudioRawFrame,
+    TTSSpeakFrame,
+)
 from pipecat.services.fish.tts import FishAudioTTSService
 from pipecat.tests.utils import run_test
 from pipecat.utils.types import NOT_GIVEN
+from tests.websocket_service_helpers import ServiceRun, wait_until
 
 
 class FakeFishWebsocket:
@@ -186,6 +195,58 @@ async def test_short_audio_chunks_are_kept(fish_socket):
     down, _ = await _speak(service, "Hello.")
 
     assert [frame.audio for frame in down if isinstance(frame, TTSAudioRawFrame)] == chunks
+
+
+@pytest.mark.asyncio
+async def test_interruption_during_a_reconnect_keeps_waiting_uninterruptible_text(monkeypatch):
+    """The receive loop's reconnect goes on, and the text is spoken on its connection."""
+    handshakes = 0
+    text_per_connection: list[list[str]] = []
+    finish_reconnect = asyncio.Event()
+
+    async def process_request(connection, request):
+        nonlocal handshakes
+        handshakes += 1
+        if handshakes > 1:
+            await finish_reconnect.wait()
+
+    async def handle(websocket):
+        received: list[str] = []
+        text_per_connection.append(received)
+        async for data in websocket:
+            message = ormsgpack.unpackb(data)
+            if message["event"] != "text":
+                continue
+            received.append(message["text"])
+            await websocket.send(ormsgpack.packb({"event": "audio", "audio": b"\x01\x00" * 160}))
+            if len(text_per_connection) == 1:
+                await websocket.close(1011, "dropped")
+                return
+
+    async with serve(handle, "127.0.0.1", 0, process_request=process_request) as server:
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(
+            "pipecat.services.websocket_service.websocket_connect",
+            lambda uri, **kwargs: websocket_connect(f"ws://127.0.0.1:{port}", **kwargs),
+        )
+        async with ServiceRun(FishAudioTTSService(api_key="key")).running() as run:
+            await run.worker.queue_frame(TTSSpeakFrame("One."))
+            await run.worker.queue_frame(BotStartedSpeakingFrame())
+            await wait_until(lambda: handshakes == 2, "the reconnect to start")
+
+            speech = TTSSpeakFrame("Two.")
+            speech.interruptible = False
+            await run.worker.queue_frame(speech)
+            # Let the text reach the service and wait there before interrupting.
+            await asyncio.sleep(0.05)
+            await run.worker.queue_frame(InterruptionFrame())
+            await wait_until(lambda: run.downstream.of_type(InterruptionFrame), "the interruption")
+            await asyncio.sleep(0.05)
+            finish_reconnect.set()
+            await wait_until(lambda: len(run.downstream.of_type(TTSAudioRawFrame)) == 2, "audio")
+
+    assert handshakes == 2
+    assert text_per_connection == [["One."], ["Two."]]
 
 
 class TestS2ExpressionAdapter:

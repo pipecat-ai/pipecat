@@ -426,6 +426,9 @@ A real call is judged the same way. `EvalConversationObserver` records a bot's
 conversation in the same format and reports it once the pipeline is done:
 
 ```python
+import json
+from pathlib import Path
+
 from pipecat.evals.conversation_observer import EvalConversationObserver
 
 observer = EvalConversationObserver()

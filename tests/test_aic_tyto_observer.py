@@ -433,7 +433,7 @@ class TestAICTytoObserver(unittest.IsolatedAsyncioTestCase):
         observer = self.create_observer(audio_filter=audio_filter)
 
         # A filter that fails to start passes audio through without the tap.
-        self.sdk.errors["ProcessorAsync"] = RuntimeError("license rejected")
+        self.sdk.errors["Enhancer"] = RuntimeError("license rejected")
         async with self.filter_run(observer, audio_filter).running() as run:
             await run.send(audio_frame(6.0))
             await wait_until(lambda: len(self.sink.frames) == 1, "the audio")
@@ -443,7 +443,7 @@ class TestAICTytoObserver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sdk.collectors[0].blocks, [])
         self.assertEqual(self.summaries, [])
 
-        del self.sdk.errors["ProcessorAsync"]
+        del self.sdk.errors["Enhancer"]
         async with self.filter_run(observer, audio_filter).running() as run:
             await run.send(audio_frame(6.0))
             await self.wait_results(1)

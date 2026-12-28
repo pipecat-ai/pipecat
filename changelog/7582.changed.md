@@ -1,0 +1,1 @@
+- `MistralTTSService` can now set `voice_locale`, the language or accent a custom professional voice is localized to.

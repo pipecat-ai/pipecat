@@ -236,6 +236,10 @@ class PlivoFrameSerializer(FrameSerializer):
             logger.warning(f"Failed to parse JSON message: {data}")
             return []
 
+        if not isinstance(message, dict):
+            logger.warning(f"Ignoring non-object JSON message: got {type(message).__name__}")
+            return []
+
         if message.get("event") == "media":
             media = message.get("media", {})
             payload_base64 = media.get("payload")

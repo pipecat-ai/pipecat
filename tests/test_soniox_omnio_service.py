@@ -184,7 +184,7 @@ async def test_first_context_connects_and_sends_create():
     create = captured["messages"][0]
     assert create == {
         "type": "create",
-        "model": "omnio-v1-preview",
+        "model": "omnio-v1",
         "voice": "Emma",
         "instructions": "Be brief.",
         "tools": [

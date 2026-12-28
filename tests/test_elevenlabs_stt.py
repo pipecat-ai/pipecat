@@ -484,6 +484,28 @@ async def test_elevenlabs_realtime_language_detection_emits_single_final(monkeyp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [("eng", Language.EN), ("spa", Language.ES), ("en", Language.EN), ("xyz", "xyz")],
+)
+async def test_elevenlabs_realtime_reports_the_language_it_detects_as_a_language(
+    monkeypatch, code, expected
+):
+    service = ElevenLabsRealtimeSTTService(
+        api_key="test-key",
+        sample_rate=16000,
+        include_language_detection=True,
+    )
+
+    captured = await _realtime_transcriptions(
+        monkeypatch, service, [{**TIMESTAMPED_COMMITTED_MESSAGE, "language_code": code}]
+    )
+
+    assert captured[0].language == expected
+    assert type(captured[0].language) is type(expected)
+
+
+@pytest.mark.asyncio
 async def test_elevenlabs_realtime_timestamps_emits_single_final(monkeypatch):
     service = ElevenLabsRealtimeSTTService(
         api_key="test-key",

@@ -234,6 +234,9 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
 
     async def test_horizontal_rules(self):
         cases = {
+            "First\r\n---\r\nSecond": "First\r\nSecond",
+            "* * *\r\nNext": "Next",
+            "___\r\n": "",
             "First part.\n\n---\n\nSecond part.": "First part.\n\n\nSecond part.",
             "* * *\ntext": "text",
             "___\ntext": "text",
@@ -685,6 +688,48 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("Run 5m", "*"), "Run 5 meters")
         self.assertEqual(await expand_units("Add 200g of flour", "*"), "Add 200 grams of flour")
         self.assertEqual(await expand_units("Buy 2L of milk", "*"), "Buy 2 liters of milk")
+
+    async def test_duration(self):
+        # After hours or before seconds, "m" is minutes rather than meters.
+        cases = {
+            "Your flight takes 1h 30m.": "Your flight takes 1 hour 30 minutes.",
+            "a 1h30m flight": "a 1 hour 30 minutes flight",
+            "about 1 h 30 m": "about 1 hour 30 minutes",
+            "1h 30min": "1 hour 30 minutes",
+            "1hr 1m or 2 Hours 5m": "1 hour 1 minute or 2 hours 5 minutes",
+            "Uptime is 1,234h 56m": "Uptime is 1,234 hours 56 minutes",
+            "He finished in 2h 0m 35s": "He finished in 2 hours 0 minutes 35 seconds",
+            "a 3m12.5s song": "a 3 minutes 12.5 seconds song",
+            "Hold for 5m 30 seconds": "Hold for 5 minutes 30 seconds",
+            "a 5m 1 Second delay": "a 5 minutes 1 Second delay",
+            "Hold it for 1 min 30 s": "Hold it for 1 minute 30 seconds",
+            "1h 15m – 1h 30m": "1 hour 15 minutes to 1 hour 30 minutes",
+            "a pace of 4m 30s/km": "a pace of 4 minutes 30 seconds/km",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), expected)
+
+    async def test_duration_lookalikes(self):
+        # Anywhere else "m" is meters, and a lone "2h" or "90s" is left as written.
+        cases = {
+            "The pool is 45m long": "The pool is 45 meters long",
+            "Sprint 100m 12s flat": "Sprint 100 meters 12s flat",
+            "Swim 50m 90s rest": "Swim 50 meters 90s rest",
+            "Walk 1 hour 500m north": "Walk 1 hour 500 meters north",
+            "It climbs 2.5m 10s after takeoff": "It climbs 2.5 meters 10s after takeoff",
+            "In 24h 30mm of rain fell": "In 24h 30 millimeters of rain fell",
+            "After 1h 5m/s winds": "After 1h 5 meters per second winds",
+            "In 24h 10m users joined": "In 24h 10m users joined",
+            "In 2H 30M units shipped": "In 2H 30M units shipped",
+            "2h-3h, 90s, 1h/day": "2h-3h, 90s, 1h/day",
+            "Team 5 HR 30m budget": "Team 5 HR 30 meters budget",
+            "a 1 hour 30 minute flight": "a 1 hour 30 minute flight",
+            "Run 30m 90 seconds apart": "Run 30 meters 90 seconds apart",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), expected)
 
     async def test_decimal_without_leading_zero(self):
         # ".1km" is "0.1km": a decimal, so the unit takes the plural.

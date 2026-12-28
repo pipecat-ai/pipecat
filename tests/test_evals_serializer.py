@@ -212,6 +212,8 @@ class TestEvalSerializerDeserialize(unittest.IsolatedAsyncioTestCase):
 
     async def test_non_json_dropped(self):
         self.assertEqual(await self.serializer.deserialize("not json"), [])
+        # Bytes that aren't UTF-8, such as a protobuf frame, are dropped too.
+        self.assertEqual(await self.serializer.deserialize(b"\x08\xe1\xff"), [])
 
 
 class TestEvalSerializerSerialize(unittest.IsolatedAsyncioTestCase):
@@ -332,6 +334,8 @@ class TestEvalClientSerializer(unittest.IsolatedAsyncioTestCase):
         [frame] = await self.serializer.deserialize(self._server("bot-ready"))
         self.assertIsInstance(frame, InputTransportMessageFrame)
         self.assertEqual(await self.serializer.deserialize("not json"), [])
+        # Bytes that aren't UTF-8, such as a protobuf frame, are dropped too.
+        self.assertEqual(await self.serializer.deserialize(b"\x08\xe1\xff"), [])
 
 
 if __name__ == "__main__":

@@ -31,10 +31,11 @@ load_dotenv(override=True)
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
-    """AssemblyAI Universal-3 Pro with Built-in Turn Detection
+    """AssemblyAI-STT-3.7-Realtime-Agent with Built-in Turn Detection
 
-    This example demonstrates using AssemblyAI's Universal-3 Pro Speech-to-Text model
-    with AssemblyAI's built-in turn detection for more natural conversation flow.
+    This example demonstrates using AssemblyAI's AssemblyAI-STT-3.7-Realtime-Agent
+    speech-to-text model, the service's default, with AssemblyAI's built-in turn
+    detection for more natural conversation flow.
 
     Key features:
 

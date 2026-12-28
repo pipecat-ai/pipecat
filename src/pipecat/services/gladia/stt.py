@@ -276,7 +276,7 @@ class GladiaSTTService(WebsocketSTTService):
         *,
         api_key: str,
         region: Literal["us-west", "eu-west"] | None = None,
-        url: str = _CONNECT_EU_URL,
+        url: str | None = None,
         encoding: str = "wav/pcm",
         bit_depth: int = 16,
         channels: int = 1,
@@ -294,13 +294,15 @@ class GladiaSTTService(WebsocketSTTService):
         Args:
             api_key: Gladia API key for authentication.
             region: Region used to process audio: ``"us-west"`` or ``"eu-west"``.
-                With ``url`` left at its default, picks that region's Gladia
-                Connect address; otherwise sent as the ``region`` query parameter.
+                Without ``url``, picks that region's Gladia Connect address. With a
+                Gladia Connect ``url``, which already selects the region, it is
+                ignored. With any other ``url``, it is sent as the ``region`` query
+                parameter. An empty string is the same as None.
 
                 .. deprecated:: 1.19.0
                     Use ``url`` instead. Will be removed in 2.0.0.
 
-            url: Gladia live API URL. Defaults to Gladia Connect's EU address,
+            url: Gladia live API URL. If None or empty, Gladia Connect's EU address,
                 ``"https://eu.api.gladia.io/v2/live"``. A key works only at the
                 address of the region chosen at signup, so US accounts use
                 ``"https://us.api.gladia.io/v2/live"``. Gladia Classic accounts use
@@ -399,11 +401,16 @@ class GladiaSTTService(WebsocketSTTService):
                 "removed in 2.0.0. Use `url` instead.",
                 stacklevel=2,
             )
-            # A Gladia Connect address is its region, so the query parameter goes
-            # only to an address set with `url`.
-            if url == _CONNECT_EU_URL:
-                url = _CONNECT_EU_URL if region == "eu-west" else _CONNECT_US_URL
-                region = None
+
+        # Empty strings, which blank environment variables give, count as unset. A
+        # Gladia Connect address is its region, so the query parameter goes only
+        # to another address set with `url`.
+        if not url:
+            url = _CONNECT_US_URL if region == "us-west" else _CONNECT_EU_URL
+            region = None
+        elif region and url in (_CONNECT_EU_URL, _CONNECT_US_URL):
+            logger.warning(f"{self.name}: ignoring `region`, `url` already selects the region")
+            region = None
 
         self._api_key = api_key
         self._region = region

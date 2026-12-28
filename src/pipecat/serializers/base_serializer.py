@@ -207,9 +207,9 @@ class FrameSerializer(BaseObject):
         warned = False
 
         @functools.wraps(method)
-        async def method_returning_list(self, arg):
+        async def method_returning_list(self, *args, **kwargs):
             nonlocal warned
-            result = await method(self, arg)
+            result = await method(self, *args, **kwargs)
             if isinstance(result, list):
                 return result
             if not warned:

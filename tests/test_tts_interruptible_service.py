@@ -63,7 +63,7 @@ class MarkerFrame(DataFrame):
 class FakeInterruptibleTTSService(InterruptibleTTSService):
     """Minimal concrete InterruptibleTTSService for testing reconnect tracking.
 
-    Never actually opens a websocket, and counts the times it connects: it
+    Never actually opens a websocket, reporting itself connected, and counts the times it connects: it
     only connects to reconnect.
     """
 
@@ -79,6 +79,9 @@ class FakeInterruptibleTTSService(InterruptibleTTSService):
     async def _connect(self):
         await super()._connect()
         self.connects += 1
+
+    def _connection_open(self) -> bool:
+        return True
 
     def can_generate_metrics(self) -> bool:
         return False

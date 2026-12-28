@@ -17,6 +17,7 @@ from pydantic import ValidationError
 import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
+    ClientDisconnectedFrame,
     ClientFunctionCallResultFrame,
     InputAudioRawFrame,
     InputDTMFFrame,
@@ -491,6 +492,88 @@ class TestRTVITransportMessage(_ClientTestCase):
                 await self.client.receive_frame(InputTransportMessageFrame(message=message))
                 self.assertEqual(self.client.sent, [])
                 self.assertEqual(self.client.pushed, [])
+
+
+class TestRTVIClientDisconnected(_ClientTestCase):
+    def _ready_frame(self, version: str, participant_id: str | None = None):
+        message = {
+            "label": RTVI.MESSAGE_LABEL,
+            "type": "client-ready",
+            "id": f"ready-{version}",
+            "data": {"version": version, "about": {"library": "test-client"}},
+        }
+        return ParticipantMessageFrame(message=message, participant_id=participant_id)
+
+    async def _disconnect(self, client_id: str | None = None):
+        await self.client.processor.process_frame(
+            ClientDisconnectedFrame(client_id=client_id), FrameDirection.UPSTREAM
+        )
+
+    async def _sync(self):
+        await self.client.receive("client-message", {"t": "app"}, id="after")
+
+    async def test_disconnect_clears_the_negotiated_client(self):
+        await self.client.receive_frame(self._ready_frame("2.2.0"))
+        await self._disconnect()
+        await self._sync()
+
+        self.assertFalse(self.client.processor.client_ready)
+        self.assertEqual(self.client.processor.client_version, [0, 0, 0])
+
+    async def test_disconnect_is_passed_on(self):
+        await self._disconnect()
+        await self._sync()
+
+        self.assertTrue(any(isinstance(f, ClientDisconnectedFrame) for f in self.client.pushed))
+
+    async def test_a_client_ready_sent_before_the_disconnect_does_not_survive_it(self):
+        # Neither frame waits for the other, so the client-ready is still queued
+        # when the disconnect arrives.
+        await self.client.processor.process_frame(
+            self._ready_frame("2.2.0"), FrameDirection.UPSTREAM
+        )
+        await self._disconnect()
+        await self._sync()
+
+        self.assertFalse(self.client.processor.client_ready)
+        self.assertEqual(self.client.processor.client_version, [0, 0, 0])
+
+    async def test_the_next_client_negotiates_its_own_version(self):
+        await self.client.receive_frame(self._ready_frame("2.2.0"))
+        await self._disconnect()
+        await self.client.receive_frame(self._ready_frame("2.4.0"))
+
+        self.assertTrue(self.client.processor.client_ready)
+        self.assertEqual(self.client.processor.client_version, [2, 4, 0])
+
+    async def test_another_participant_leaving_keeps_the_negotiated_client(self):
+        await self.client.receive_frame(self._ready_frame("2.2.0", participant_id="user"))
+        await self._disconnect(client_id="observer")
+        await self._sync()
+
+        self.assertTrue(self.client.processor.client_ready)
+        self.assertEqual(self.client.processor.client_version, [2, 2, 0])
+
+    async def test_the_negotiated_participant_leaving_clears_it(self):
+        await self.client.receive_frame(self._ready_frame("2.2.0", participant_id="user"))
+        await self._disconnect(client_id="user")
+        await self._sync()
+
+        self.assertFalse(self.client.processor.client_ready)
+        self.assertEqual(self.client.processor.client_version, [0, 0, 0])
+
+    async def test_a_replacement_that_negotiated_first_survives_the_old_participant_leaving(
+        self,
+    ):
+        # A rejoining participant can send client-ready before the room reports
+        # its previous session gone.
+        await self.client.receive_frame(self._ready_frame("2.2.0", participant_id="old"))
+        await self.client.receive_frame(self._ready_frame("2.4.0", participant_id="new"))
+        await self._disconnect(client_id="old")
+        await self._sync()
+
+        self.assertTrue(self.client.processor.client_ready)
+        self.assertEqual(self.client.processor.client_version, [2, 4, 0])
 
 
 if __name__ == "__main__":

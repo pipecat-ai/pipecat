@@ -80,6 +80,8 @@ async def test_rejected_credentials_stop_further_attempts(logs, clock, server):
         first.drop()
 
         await logs.wait_for("abandoning reconnection")
+        # The handler runs in a task of its own, which may not have started yet.
+        await wait_until(lambda: run.usable_changes, "the usability change")
 
         (error,) = run.errors
         assert error.message == f"{run.service} reconnection attempt 1 failed: {refused(401)}"
@@ -100,21 +102,19 @@ async def test_transient_failures_use_every_attempt_before_giving_up(clock, serv
         server.refuse_every = Refusal(503)
         first.drop()
 
-        await clock.run_until(lambda: len(run.errors) == 4, "giving up")
+        await clock.run_until(lambda: len(run.errors) == 6, "giving up")
 
         service = run.service
         attempt = lambda n: f"{service} reconnection attempt {n} failed: {refused(503)}"
         assert [(e.message, e.usable) for e in run.errors] == [
-            (attempt(1), True),
-            (attempt(2), True),
-            (attempt(3), True),
-            (f"{service} failed to reconnect after 3 attempts: {refused(503)}", False),
+            *[(attempt(n), True) for n in range(1, 6)],
+            (f"{service} failed to reconnect after 5 attempts: {refused(503)}", False),
         ]
-        assert [e.frame.category for e in run.errors] == [ErrorCategory.SERVER] * 4
+        assert [e.frame.category for e in run.errors] == [ErrorCategory.SERVER] * 6
         assert run.connection_errors == run.error_messages
         assert run.usable_changes == [False]
-        assert server.handshake_times == [START, START, START + 1, START + 3]
-        assert clock.sleeps == [1.0, 2.0, 4.0]
+        assert server.handshake_times == [START + s for s in (0, 0, 1, 3, 7, 15)]
+        assert clock.sleeps == [1.0, 2.0, 4.0, 8.0]
 
 
 @pytest.mark.asyncio

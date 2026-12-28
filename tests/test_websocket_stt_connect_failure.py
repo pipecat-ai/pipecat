@@ -135,10 +135,10 @@ async def test_connect_that_keeps_failing_gives_up_as_permanent():
 
     _, up = await _run(service)
 
-    assert service.connect_attempts == 4
+    assert service.connect_attempts == 6
     assert service.is_usable is False
     errors = [frame for frame in up if isinstance(frame, ErrorFrame)]
-    assert "failed to reconnect after 3 attempts" in errors[-1].error
+    assert "failed to reconnect after 5 attempts" in errors[-1].error
 
 
 @pytest.mark.asyncio
@@ -182,6 +182,7 @@ SERVICES = [
     ("assemblyai.stt", "AssemblyAISTTService", {}),
     ("aws.stt", "AWSTranscribeSTTService", {"region": "us-east-1", "aws_access_key_id": "test-id"}),
     ("gladia.stt", "GladiaSTTService", {}),
+    ("inworld.stt", "InworldSTTService", {}),
     ("meta.stt", "MetaSTTService", {}),
     ("openai.stt", "OpenAIRealtimeSTTService", {}),
     ("soniox.stt", "SonioxSTTService", {}),

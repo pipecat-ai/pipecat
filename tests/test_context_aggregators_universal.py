@@ -33,6 +33,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMAssistantPushAggregationFrame,
+    LLMCancelFunctionCallsFrame,
     LLMContextAssistantTimestampFrame,
     LLMContextAssistantTurnFrame,
     LLMContextFrame,
@@ -244,6 +245,26 @@ class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
             expected_down_frames=expected_down_frames,
         )
         assert context.messages[0]["content"] == "Hi there!"
+
+    async def test_llm_messages_update_cancels_the_calls_it_removes(self):
+        context = LLMContext(
+            messages=[
+                {"role": "tool", "content": "IN_PROGRESS", "tool_call_id": "1"},
+                async_tool_messages.build_started_message("2"),
+                {"role": "tool", "content": "done", "tool_call_id": "3"},
+            ]
+        )
+        pipeline = Pipeline([LLMUserAggregator(context)])
+        down_frames, _ = await run_test(
+            pipeline,
+            frames_to_send=[LLMMessagesUpdateFrame(messages=[])],
+            expected_down_frames=[
+                SpeechControlParamsFrame,
+                SpeechControlParamsFrame,
+                LLMCancelFunctionCallsFrame,
+            ],
+        )
+        assert down_frames[-1].tool_call_ids == ["1", "2"]
 
     async def test_llm_messages_append_run(self):
         context = LLMContext()
@@ -2335,8 +2356,51 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         payload = async_tool_messages.parse_message(context.messages[-1])
         assert payload is not None and payload.kind == "final"
 
-    async def test_async_function_call_after_context_rebuild_is_deferred(self):
-        """A placeholder the context no longer holds cannot take the result in place."""
+    async def test_context_update_cancels_the_calls_it_removes(self):
+        """A replaced context leaves a call's result nowhere to go, sync or async."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=True,
+            ),
+            FunctionCallInProgressFrame(
+                function_name="lookup",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=False,
+            ),
+            SleepFrame(),
+            LLMMessagesUpdateFrame(messages=[{"role": "developer", "content": "Fresh start."}]),
+            SleepFrame(),
+            # Results already on their way when the calls were cancelled.
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"sky": "clear"},
+            ),
+            FunctionCallResultFrame(
+                function_name="lookup",
+                tool_call_id="2",
+                arguments={},
+                result={"answer": 42},
+            ),
+        ]
+        _, up_frames = await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[LLMCancelFunctionCallsFrame],
+        )
+        assert up_frames[0].tool_call_ids == ["1", "2"]
+        assert context.messages == [{"role": "developer", "content": "Fresh start."}]
+        assert not aggregator.has_function_calls_in_progress
+
+    async def test_cancel_of_a_removed_call_leaves_the_context_alone(self):
         context = LLMContext()
         aggregator = LLMAssistantAggregator(context)
         frames_to_send = [
@@ -2349,18 +2413,126 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             SleepFrame(),
             LLMMessagesUpdateFrame(messages=[{"role": "developer", "content": "Fresh start."}]),
             SleepFrame(),
-            FunctionCallResultFrame(
+            FunctionCallCancelFrame(function_name="lookup", tool_call_id="1"),
+        ]
+        await run_test(aggregator, frames_to_send=frames_to_send, expected_down_frames=[])
+        assert context.messages == [{"role": "developer", "content": "Fresh start."}]
+        assert not aggregator.has_function_calls_in_progress
+
+    async def _settle_after_an_edit_removes_the_sibling(self, late_frame):
+        """Settle call 2 after an edit removed call 1 of its group, then send ``late_frame``."""
+        context = LLMContext()
+        calls = [
+            FunctionCallInProgressFrame(
                 function_name="lookup",
+                tool_call_id=tool_call_id,
+                arguments={},
+                cancel_on_interruption=True,
+                group_id="group-1",
+            )
+            for tool_call_id in ("1", "2")
+        ]
+
+        def remove_first_call(messages):
+            return [
+                m
+                for m in messages
+                if m.get("tool_call_id") != "1"
+                and not any(call["id"] == "1" for call in m.get("tool_calls", []))
+            ]
+
+        await run_test(
+            LLMAssistantAggregator(context),
+            frames_to_send=[
+                *calls,
+                SleepFrame(),
+                LLMMessagesTransformFrame(transform=remove_first_call),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="2", arguments={}, result={"answer": 42}
+                ),
+                SleepFrame(),
+                late_frame,
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[LLMCancelFunctionCallsFrame, LLMContextFrame],
+        )
+        assert [m["role"] for m in context.messages] == ["assistant", "tool"]
+
+    async def test_a_removed_call_does_not_hold_its_group_until_its_cancel(self):
+        await self._settle_after_an_edit_removes_the_sibling(
+            FunctionCallCancelFrame(function_name="lookup", tool_call_id="1")
+        )
+
+    async def test_a_removed_call_does_not_hold_its_group_until_its_result(self):
+        await self._settle_after_an_edit_removes_the_sibling(
+            FunctionCallResultFrame(
+                function_name="lookup", tool_call_id="1", arguments={}, result={"answer": 1}
+            )
+        )
+
+    async def test_result_of_a_removed_call_releases_the_run_the_edit_asked_for(self):
+        """The edit's run waits for the queued result, which is then dropped."""
+        context = LLMContext()
+        messages = [{"role": "user", "content": "Fresh start."}]
+        await run_test(
+            LLMAssistantAggregator(context),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="lookup",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                SleepFrame(),
+                LLMMessagesUpdateFrame(messages=messages, run_llm=True),
+                FunctionCallResultFrame(
+                    function_name="lookup", tool_call_id="1", arguments={}, result={"answer": 42}
+                ),
+            ],
+            expected_down_frames=[],
+            expected_up_frames=[LLMCancelFunctionCallsFrame, LLMContextFrame],
+        )
+        assert context.messages == messages
+
+    async def test_context_edit_keeping_a_call_leaves_it_running(self):
+        """A call whose messages survive the edit is not cancelled and settles in place."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
                 tool_call_id="1",
                 arguments={},
-                result={"answer": 42},
+                cancel_on_interruption=True,
+            ),
+            SleepFrame(),
+            LLMMessagesTransformFrame(
+                transform=lambda messages: [
+                    {"role": "developer", "content": "Fresh start."},
+                    *messages,
+                ]
+            ),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"sky": "clear"},
                 run_llm=False,
             ),
         ]
-        await run_test(aggregator, frames_to_send=frames_to_send, expected_down_frames=[])
-        payload = async_tool_messages.parse_message(context.messages[-1])
-        assert payload is not None and payload.kind == "final"
-        assert payload.tool_call_id == "1"
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[],
+            expected_up_frames=[],
+        )
+        assert context.messages[-1] == {
+            "role": "tool",
+            "content": '{"sky": "clear"}',
+            "tool_call_id": "1",
+        }
 
     async def test_intermediate_update_keeps_the_call_deferred(self):
         context = LLMContext()

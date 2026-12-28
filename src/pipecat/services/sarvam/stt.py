@@ -29,7 +29,7 @@ from urllib.parse import urlencode
 
 from loguru import logger
 from pydantic import BaseModel
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
@@ -53,7 +53,7 @@ from pipecat.services.stt_latency import (
     SARVAM_REALTIME_TTFS_P99,
     SARVAM_TTFS_P99,
 )
-from pipecat.services.stt_service import SegmentedSTTService, STTService, WebsocketSTTService
+from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
 from pipecat.services.websocket_service import ReportErrorCallback
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
@@ -66,7 +66,6 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 try:
     from sarvamai import AsyncSarvamAI
     from sarvamai.core.api_error import ApiError
-    from sarvamai.core.events import EventType
     from sarvamai.core.request_options import RequestOptions
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
@@ -197,6 +196,10 @@ def _language_code_to_language(
     return language
 
 
+# Sarvam closes a connection with this code when it rejects a connection
+# parameter (model, language, VAD tuning) or the account isn't enabled for it.
+_REJECTED_SETTINGS_CLOSE_CODE = 4000
+
 SarvamMode = Literal["transcribe", "translate", "verbatim", "translit", "codemix"]
 
 
@@ -290,12 +293,14 @@ class SarvamSTTSettings(STTSettings):
     num_initial_ignored_frames: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
-class SarvamSTTService(STTService):
+class SarvamSTTService(WebsocketSTTService):
     """Sarvam speech-to-text service.
 
-    Provides real-time speech recognition using Sarvam's WebSocket API.
+    Provides real-time speech recognition using Sarvam's WebSocket API. Sarvam
+    limits how long one connection may last, so a connection it closes is
+    replaced with a new one. Audio that arrives in between is dropped.
 
-    Event handlers available (in addition to STTService events):
+    Event handlers available (in addition to WebsocketSTTService events):
 
     - on_connected(service): Connected to Sarvam WebSocket
     - on_disconnected(service): Disconnected from Sarvam WebSocket
@@ -383,7 +388,7 @@ class SarvamSTTService(STTService):
             keepalive_timeout: Seconds of no audio before sending silence to keep the
                 connection alive. None disables keepalive.
             keepalive_interval: Seconds between idle checks when keepalive is enabled.
-            **kwargs: Additional arguments passed to the parent STTService.
+            **kwargs: Additional arguments passed to :class:`WebsocketSTTService`.
         """
         # --- 1. Hardcoded defaults ---
         default_settings = self.Settings(
@@ -468,7 +473,9 @@ class SarvamSTTService(STTService):
         self._sarvam_client = AsyncSarvamAI(api_subscription_key=api_key, headers=self._sdk_headers)
         self._websocket_context = None
         self._socket_client = None
-        self._receive_task = None
+        self._receive_task: asyncio.Task | None = None
+        # Whether Sarvam's VAD has reported speech starting but not stopping.
+        self._provider_speech_active = False
         # Warn only once per unrecognized language code, so a session stuck
         # detecting one unmapped language doesn't spam a warning per turn.
         self._unmapped_language_codes_warned: set[str] = set()
@@ -529,7 +536,10 @@ class SarvamSTTService(STTService):
         if not self._settings.vad_signals:
             if isinstance(frame, VADUserStoppedSpeakingFrame):
                 if self._socket_client:
-                    await self._socket_client.flush()
+                    try:
+                        await self._socket_client.flush()
+                    except ConnectionClosed as e:
+                        logger.debug(f"{self} flush skipped, connection closed: {e}")
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta, validate, sync state, and reconnect.
@@ -569,6 +579,7 @@ class SarvamSTTService(STTService):
         }
         if changed.keys() & reconnect_fields:
             await self._disconnect()
+            await self._end_open_speech()
             await self._connect()
 
         unhandled = {k: v for k, v in changed.items() if k not in reconnect_fields}
@@ -585,24 +596,6 @@ class SarvamSTTService(STTService):
         """
         await super().setup(setup)
         await self._connect()
-
-    async def stop(self, frame: EndFrame):
-        """Stop the Sarvam STT service.
-
-        Args:
-            frame: The end frame.
-        """
-        await super().stop(frame)
-        await self._disconnect()
-
-    async def cancel(self, frame: CancelFrame):
-        """Cancel the Sarvam STT service.
-
-        Args:
-            frame: The cancel frame.
-        """
-        await super().cancel(frame)
-        await self._disconnect()
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send audio data to Sarvam for transcription.
@@ -637,13 +630,40 @@ class SarvamSTTService(STTService):
 
             await self._socket_client.transcribe(**method_kwargs)
 
+        except ConnectionClosed as e:
+            # The receive loop sees the same close and reconnects.
+            logger.debug(f"{self} audio dropped, connection closed: {e}")
         except Exception as e:
             yield ErrorFrame(error=f"Error sending audio to Sarvam: {e}", exception=e)
 
         yield None
 
     async def _connect(self):
-        """Connect to Sarvam WebSocket API using the SDK."""
+        """Connect to Sarvam and start the receive task."""
+        await super()._connect()
+        try:
+            await self._connect_websocket()
+        except Exception as e:
+            await self._report_error(ErrorFrame(f"Failed to connect to Sarvam: {e}", exception=e))
+        if not self._receive_task:
+            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+
+    async def _disconnect(self):
+        """Disconnect from Sarvam and stop the receive task."""
+        await super()._disconnect()
+
+        if self._receive_task:
+            await self.cancel_task(self._receive_task)
+            self._receive_task = None
+
+        await self._disconnect_websocket()
+
+    async def _connect_websocket(self):
+        """Open a connection to Sarvam's WebSocket API using the SDK.
+
+        Raises:
+            Exception: If the connection can't be opened.
+        """
         logger.debug("Connecting to Sarvam")
 
         try:
@@ -701,7 +721,7 @@ class SarvamSTTService(STTService):
                 }
 
             try:
-                self._websocket_context = self._sarvam_client.speech_to_text_streaming.connect(
+                websocket_context = self._sarvam_client.speech_to_text_streaming.connect(
                     **connect_kwargs,
                     request_options=request_options,
                 )
@@ -709,77 +729,103 @@ class SarvamSTTService(STTService):
                 if self._keyterms is not None:
                     raise
                 # Fallback for SDK builds that don't expose request_options.
-                self._websocket_context = self._sarvam_client.speech_to_text_streaming.connect(
+                websocket_context = self._sarvam_client.speech_to_text_streaming.connect(
                     **connect_kwargs
                 )
 
-            # Enter the async context manager
-            self._socket_client = await self._websocket_context.__aenter__()
+            socket_client = await websocket_context.__aenter__()
 
-            # Register event handler for incoming messages
-            def _message_handler(message):
-                """Wrapper to handle async response handler."""
-                # Use Pipecat's built-in task management
-                self.create_task(self._handle_message(message))
-
-            self._socket_client.on(EventType.MESSAGE, _message_handler)
-
-            # Start receive task using Pipecat's task management
-            self._receive_task = self.create_task(self._receive_task_handler())
-
-            self._create_keepalive_task()
+            self._websocket_context = websocket_context
+            self._socket_client = socket_client
 
             logger.info("Connected to Sarvam successfully")
+            await self._call_event_handler("on_connected")
 
         except ApiError as e:
-            self._socket_client = None
-            self._websocket_context = None
-            await self.push_error(error_msg=f"Sarvam API error: {e}", exception=e)
-        except Exception as e:
-            self._socket_client = None
-            self._websocket_context = None
-            await self.push_error(error_msg=f"Failed to connect to Sarvam: {e}", exception=e)
+            # The SDK puts the request headers, API key included, in the
+            # error's text, which ends up in logs and error frames.
+            raise ApiError(status_code=e.status_code, body=e.body) from None
 
-    async def _disconnect(self):
-        """Disconnect from Sarvam WebSocket API using SDK."""
-        await self._cancel_keepalive_task()
-
-        if self._receive_task:
-            await self.cancel_task(self._receive_task)
-            self._receive_task = None
-
+    async def _disconnect_websocket(self):
+        """Close the active connection, if any."""
         # Clear references first to prevent run_stt from sending audio
         # during the close handshake.
-        socket_client = self._socket_client
         websocket_context = self._websocket_context
         self._socket_client = None
         self._websocket_context = None
 
-        if websocket_context and socket_client:
-            try:
-                await websocket_context.__aexit__(None, None, None)
-            except Exception as e:
-                await self.push_error(
-                    error_msg=f"Error closing WebSocket connection: {e}", exception=e
-                )
-            finally:
-                logger.debug("Disconnected from Sarvam WebSocket")
-
-    async def _receive_task_handler(self):
-        """Handle incoming messages from Sarvam WebSocket.
-
-        This task wraps the SDK's start_listening() method which processes
-        messages via the registered event handler callback.
-        """
-        if not self._socket_client:
+        if not websocket_context:
             return
 
         try:
-            # Start listening for messages from the Sarvam SDK
-            # Messages will be handled via the _message_handler callback
-            await self._socket_client.start_listening()
+            await websocket_context.__aexit__(None, None, None)
         except Exception as e:
-            await self.push_error(error_msg=f"Sarvam receive task error: {e}", exception=e)
+            await self.push_error(error_msg=f"Error closing WebSocket connection: {e}", exception=e)
+        finally:
+            logger.debug("Disconnected from Sarvam WebSocket")
+            await self._call_event_handler("on_disconnected")
+
+    async def _verify_connection(self) -> bool:
+        """Check that a connection is open. The SDK's socket client has no ping."""
+        return self._socket_client is not None
+
+    async def _receive_task_handler(self, report_error: ReportErrorCallback):
+        """Mark the service unusable once the receive loop is done.
+
+        The loop exits for good only when reconnection is off or has given up,
+        so the service has no transcripts left to give.
+        """
+        await super()._receive_task_handler(report_error)
+        if not self._disconnecting:
+            await self.set_usable(False)
+
+    async def _receive_messages(self):
+        """Receive and handle messages until the connection closes.
+
+        Raises:
+            ConnectionError: If there is no connection to receive from.
+            ConnectionClosedError: If the connection closes with an error. A
+                close rejecting the connection's settings is also reported as
+                a permanent invalid-request error, so it isn't retried.
+        """
+        if not self._socket_client:
+            raise ConnectionError("not connected to Sarvam")
+
+        try:
+            async for message in self._socket_client:
+                await self._handle_message(message)
+        except ConnectionClosedError as e:
+            if e.rcvd is not None and e.rcvd.code == _REJECTED_SETTINGS_CLOSE_CODE:
+                await self._report_error(
+                    ErrorFrame(
+                        f"Sarvam rejected the connection: {e.rcvd.reason}",
+                        exception=e,
+                        category=ErrorCategory.INVALID_REQUEST,
+                    )
+                )
+            raise
+        finally:
+            if not self._disconnecting:
+                await self._disconnect_websocket()
+                await self._end_open_speech()
+
+    async def _end_open_speech(self):
+        """End speech whose connection closed before Sarvam reported its end.
+
+        A new connection never reports the end of speech the old one started,
+        so without this the user would be left speaking.
+        """
+        if self._provider_speech_active:
+            await self._handle_speech_stopped()
+
+    async def _handle_speech_stopped(self):
+        """Report that the user stopped speaking."""
+        logger.debug("User stopped speaking")
+        await self._call_event_handler("on_speech_stopped")
+        await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
+        # Cleared last, so if a disconnect cancels this midway,
+        # _end_open_speech still ends the speech.
+        self._provider_speech_active = False
 
     async def _handle_message(self, message):
         """Handle incoming WebSocket message from Sarvam SDK.
@@ -800,13 +846,12 @@ class SarvamSTTService(STTService):
 
                 if signal == "START_SPEECH":
                     logger.debug("User started speaking")
+                    self._provider_speech_active = True
                     await self._call_event_handler("on_speech_started")
                     await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
 
                 elif signal == "END_SPEECH":
-                    logger.debug("User stopped speaking")
-                    await self._call_event_handler("on_speech_stopped")
-                    await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
+                    await self._handle_speech_stopped()
 
             elif message.type == "data":
                 transcript = message.data.transcript
@@ -940,10 +985,6 @@ SUPPORTED_SAMPLE_RATES = {8000, 16000}
 # about how often the client should send. Audio goes out on a fixed cadence so
 # transcript latency doesn't scale with the chosen profile.
 _CLIENT_CHUNK_MS = 50
-
-# Sarvam closes a connection with this code when it rejects a connection
-# parameter (model, language, VAD tuning) or the account isn't enabled for it.
-_REJECTED_SETTINGS_CLOSE_CODE = 4000
 
 # Categories for the `code` of an `error` event that carries no `status_code`.
 # Sarvam closes a rejected key, rate limit and exhausted quota alike with 1003,

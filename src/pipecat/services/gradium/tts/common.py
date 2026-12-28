@@ -220,17 +220,10 @@ class GradiumTTSBase(WebsocketTTSService):
 
         logger.debug(f"{self}: connecting")
 
-        # If the server disconnected, cancel the receive-task so that it can be reset below.
-        if self._websocket is None or self._websocket.state is not State.OPEN:
-            if self._receive_task:
-                await self.cancel_task(self._receive_task)
-                self._receive_task = None
-
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            logger.debug(f"{self}: setting receive task")
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Close websocket connection and clean up tasks."""
@@ -372,10 +365,6 @@ class GradiumTTSBase(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                self._websocket = None
-                await self._connect()
-
             try:
                 ws = self._get_websocket()
                 if context_id not in self._requests:

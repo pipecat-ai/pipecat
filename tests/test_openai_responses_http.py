@@ -752,9 +752,9 @@ class TestHttpReasoningParams:
     @pytest.mark.asyncio
     async def test_listed_models_get_their_effort(self):
         """Models listed in the reasoning defaults get their lowest effort."""
-        assert (await self._params("gpt-5-mini"))["reasoning"] == {"effort": "minimal"}
         assert (await self._params("gpt-5.5"))["reasoning"] == {"effort": "none"}
-        assert (await self._params("o3"))["reasoning"] == {"effort": "low"}
+        assert (await self._params("gpt-6.3-astra"))["reasoning"] == {"effort": "low"}
+        assert (await self._params("gpt-5.5-pro"))["reasoning"] == {"effort": "medium"}
 
     @pytest.mark.asyncio
     async def test_unlisted_models_run_at_openais_default(self):

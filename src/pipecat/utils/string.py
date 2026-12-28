@@ -26,6 +26,18 @@ _QUOTED_WORD_END = re.compile(r"(?<!\w)([\"'“‘«‹„‟「『]+)[\w.]+\.$"
 _LIST_MARKER = re.compile(r"(?m)^[ \t]*\d+\.(?=[ \t])")
 
 
+def is_automatic_language(language: str) -> bool:
+    """Whether a language setting names no language: empty, or ``"auto"``.
+
+    Args:
+        language: The language setting.
+
+    Returns:
+        True when the provider picks the language itself.
+    """
+    return language.strip().lower() in ("", "auto")
+
+
 def resolve_sentence_tokenizer_language(language: str | None) -> str:
     """Normalize a language code for sentencex's language fallback map.
 
@@ -39,7 +51,7 @@ def resolve_sentence_tokenizer_language(language: str | None) -> str:
     if not isinstance(language, str):
         return "en"
     normalized = language.strip().lower().replace("_", "-").split("-")[0]
-    return "en" if normalized in ("", "auto") else normalized
+    return "en" if is_automatic_language(normalized) else normalized
 
 
 @cache

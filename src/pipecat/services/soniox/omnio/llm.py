@@ -84,7 +84,7 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 from . import events
 
-DEFAULT_MODEL = "omnio-v1-preview"
+DEFAULT_MODEL = "omnio-v1"
 
 AUDIO_FORMAT = "pcm_s16le"
 MAX_AUDIO_MESSAGE_BYTES = 65536

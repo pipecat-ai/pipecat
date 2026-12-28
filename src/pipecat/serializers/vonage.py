@@ -159,6 +159,11 @@ class VonageFrameSerializer(FrameSerializer):
             # Text message = JSON event
             try:
                 message = json.loads(data)
+                if not isinstance(message, dict):
+                    logger.warning(
+                        f"Ignoring non-object JSON message: got {type(message).__name__}"
+                    )
+                    return []
                 event = message.get("event")
 
                 # Handle different event types

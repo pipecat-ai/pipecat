@@ -240,6 +240,21 @@ class ReasoningConfig(BaseModel):
     exclude: bool | None = None
 
 
+class LogitBias(BaseModel):
+    """Likelihood adjustment for a single token.
+
+    Parameters:
+        token_id: The token the adjustment applies to, as a string.
+        bias_value: How much to shift the token's likelihood, negative to
+            discourage it and positive to encourage it.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    token_id: str = Field(alias="tokenId")
+    bias_value: float = Field(alias="biasValue")
+
+
 class TextGenerationConfig(BaseModel):
     """LLM generation parameters for a session.
 
@@ -254,6 +269,7 @@ class TextGenerationConfig(BaseModel):
         stop_sequences: Strings that end generation when the model produces
             them.
         seed: Seed for sampling, for runs that should repeat.
+        logit_bias: Per-token likelihood adjustments.
     """
 
     model_config = ConfigDict(populate_by_name=True)
@@ -267,6 +283,7 @@ class TextGenerationConfig(BaseModel):
     repetition_penalty: float | None = Field(default=None, alias="repetitionPenalty")
     stop_sequences: list[str] | None = Field(default=None, alias="stopSequences")
     seed: int | None = None
+    logit_bias: list[LogitBias] | None = Field(default=None, alias="logitBias")
 
 
 class SessionProperties(BaseModel):

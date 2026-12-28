@@ -21,7 +21,7 @@ what a module logs.
 import asyncio
 import contextlib
 import threading
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -49,7 +49,7 @@ SAMPLE_RATE = 16000
 # The telemetry ID Pipecat registers with the SDK.
 PIPECAT_SDK_ID = 6
 
-# What a fake processor multiplies each sample by.
+# What a fake enhancer multiplies each sample by.
 ENHANCE_GAIN = 0.5
 
 
@@ -74,7 +74,7 @@ def normalized(audio: np.ndarray) -> np.ndarray:
 
 
 def enhanced(audio: np.ndarray) -> bytes:
-    """The int16 audio a filter returns for ``audio`` enhanced by a fake processor."""
+    """The int16 audio a filter returns for ``audio`` enhanced by a fake enhancer."""
     out = normalized(audio) * ENHANCE_GAIN * 32768.0
     return np.clip(out, -32768, 32767).astype(np.int16).tobytes()
 
@@ -87,7 +87,7 @@ def audio_frame(secs: float) -> InputAudioRawFrame:
 
 @dataclass
 class FakeConfig:
-    """A ``ProcessorConfig``: the sample rate and block size of an SDK object."""
+    """An ``AudioConfig``: the sample rate and block size of an SDK object."""
 
     sample_rate: int
     block_size: int
@@ -137,7 +137,7 @@ class FakeModelLoader:
 
 
 class FakeConfigFactory:
-    """Stands in for the ``ProcessorConfig`` class."""
+    """Stands in for the ``AudioConfig`` class."""
 
     def __init__(self, sdk: "FakeAICSDK"):
         self.sdk = sdk
@@ -153,8 +153,8 @@ class FakeConfigFactory:
         return config
 
 
-class FakeProcessorContext:
-    """A processor's ``ProcessorContext``. Records every parameter it is asked to set."""
+class FakeEnhancerContext:
+    """An enhancer's ``EnhancerContext``. Records every parameter it is asked to set."""
 
     def __init__(self, sdk: "FakeAICSDK"):
         self.sdk = sdk
@@ -174,16 +174,21 @@ class FakeProcessorContext:
         return 0
 
 
-class FakeProcessor:
-    """A ``ProcessorAsync``. Enhances audio by ``ENHANCE_GAIN`` and records each block."""
+class FakeEnhancer:
+    """An ``Enhancer``. Enhances audio by ``ENHANCE_GAIN`` and records each block.
+
+    ``calls`` records each ``process`` and ``terminate_session`` call in order,
+    with the thread that made it.
+    """
 
     def __init__(self, sdk: "FakeAICSDK", model: FakeModel, license_key: str, config: FakeConfig):
         self.sdk = sdk
         self.model = model
         self.license_key = license_key
         self.config = config
-        self.context = FakeProcessorContext(sdk)
+        self.context = FakeEnhancerContext(sdk)
         self.blocks: list[np.ndarray] = []
+        self.calls: list[tuple[str, threading.Thread]] = []
         self.terminated = False
         self.error: Exception | None = None
         self.error_from_block = 0
@@ -194,20 +199,21 @@ class FakeProcessor:
         self.error = error
         self.error_from_block = from_block
 
-    def get_context(self) -> FakeProcessorContext:
+    def get_context(self) -> FakeEnhancerContext:
         return self.context
 
-    async def process_async(self, block: np.ndarray) -> np.ndarray:
-        # Copied before yielding: the filter reuses the array for the next block.
+    def process(self, block: np.ndarray) -> np.ndarray:
+        self.calls.append(("process", threading.current_thread()))
         block = block.copy()
         self.blocks.append(block)
         if self.sdk.process_hook is not None:
-            await self.sdk.process_hook()
+            self.sdk.process_hook()
         if self.error is not None and len(self.blocks) >= self.error_from_block:
             raise self.error
         return block * ENHANCE_GAIN
 
-    async def terminate_session_async(self):
+    def terminate_session(self):
+        self.calls.append(("terminate_session", threading.current_thread()))
         self.terminated = True
         if self.terminate_error is not None:
             raise self.terminate_error
@@ -313,7 +319,7 @@ class FakeAICSDK:
     """Stands in for the ``aic_sdk`` names the Pipecat AIC modules import.
 
     Everything the modules create through it is recorded: the SDK IDs set, the
-    models downloaded and loaded, configurations, processors, VADs, collectors
+    models downloaded and loaded, configurations, enhancers, VADs, collectors
     and analyzers. ``analysis_results`` are returned in order, the last one
     repeated. While ``analysis_gate`` or ``load_gate`` is set, an analysis or a
     model load waits for it.
@@ -329,7 +335,7 @@ class FakeAICSDK:
         self.loads: list[str] = []
         self.models: list[FakeModel] = []
         self.configs: list[FakeConfig] = []
-        self.processors: list[FakeProcessor] = []
+        self.enhancers: list[FakeEnhancer] = []
         self.vads: list[FakeVad] = []
         self.pairs: list[tuple[FakeModel, str]] = []
         self.collectors: list[FakeCollector] = []
@@ -340,12 +346,11 @@ class FakeAICSDK:
         self.analyses_done = 0
         self.load_gate: threading.Event | None = None
         self.loading = threading.Event()
-        self.process_hook: Callable[[], Awaitable[None]] | None = None
+        self.process_hook: Callable[[], None] | None = None
 
     @property
-    def processor(self) -> FakeProcessor:
-        """The last processor created."""
-        return self.processors[-1]
+    def enhancer(self) -> FakeEnhancer:
+        return self.enhancers[-1]
 
     @property
     def vad(self) -> FakeVad:
@@ -362,11 +367,11 @@ class FakeAICSDK:
         self.sdk_ids.append(sdk_id)
         self.raise_error("set_sdk_id")
 
-    def create_processor(self, model: FakeModel, license_key: str, config: FakeConfig):
-        self.raise_error("ProcessorAsync")
-        processor = FakeProcessor(self, model, license_key, config)
-        self.processors.append(processor)
-        return processor
+    def create_enhancer(self, model: FakeModel, license_key: str, config: FakeConfig):
+        self.raise_error("Enhancer")
+        enhancer = FakeEnhancer(self, model, license_key, config)
+        self.enhancers.append(enhancer)
+        return enhancer
 
     def create_vad(self, model: FakeModel, license_key: str, config: FakeConfig) -> FakeVad:
         self.raise_error("Vad")
@@ -402,14 +407,14 @@ class FakeAICSDK:
         config = FakeConfigFactory(self)
         targets = {
             f"{FILTER_MODULE}.Model": loader,
-            f"{FILTER_MODULE}.ProcessorAsync": self.create_processor,
-            f"{FILTER_MODULE}.ProcessorConfig": config,
+            f"{FILTER_MODULE}.Enhancer": self.create_enhancer,
+            f"{FILTER_MODULE}.AudioConfig": config,
             f"{FILTER_MODULE}.set_sdk_id": self.set_sdk_id,
             f"{VAD_MODULE}.Model": loader,
-            f"{VAD_MODULE}.ProcessorConfig": config,
+            f"{VAD_MODULE}.AudioConfig": config,
             f"{VAD_MODULE}.Vad": self.create_vad,
             f"{VAD_MODULE}.set_sdk_id": self.set_sdk_id,
-            f"{OBSERVER_MODULE}.ProcessorConfig": config,
+            f"{OBSERVER_MODULE}.AudioConfig": config,
             f"{OBSERVER_MODULE}.analyzer_pair": self.analyzer_pair,
             f"{OBSERVER_MODULE}.set_sdk_id": self.set_sdk_id,
         }

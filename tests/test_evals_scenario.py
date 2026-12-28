@@ -13,6 +13,7 @@ from pathlib import Path
 from loguru import logger
 
 from pipecat.evals.scenario import (
+    EvalClientFunction,
     EvalExpectation,
     EvalFunctionCall,
     EvalRubric,
@@ -1266,3 +1267,85 @@ class TestCheckFrom(unittest.TestCase):
                 _write(self._turns("{event: response, absent: true, check_from: turn_start}"))
             )
         self.assertIn("cannot be combined with 'check_from'", str(cm.exception))
+
+
+CLIENT_FUNCTIONS = """
+name: client
+client_functions:
+  get_local_time:
+    result: {time: "4:17 PM"}
+    delay_ms: 500
+
+scenarios:
+  - name: scripted
+    turns:
+      - user: "What time is it?"
+  - name: simulated
+    persona: "A traveler."
+    goal: "Find out the local time."
+    success: "the bot said it is 4:17 PM"
+  - name: own_answer
+    client_functions:
+      get_location: {result: "Lisbon"}
+    turns:
+      - user: "Where am I?"
+"""
+
+
+class TestClientFunctions(unittest.TestCase):
+    """The ``client_functions:`` key, on either kind of scenario."""
+
+    def _load(self, client_functions: str) -> EvalScriptScenario:
+        scenario = EvalScenarioFile.load(
+            _write(
+                f"name: g\nclient_functions: {client_functions}\n"
+                "scenarios:\n  - name: a\n    turns: [{user: hi}]\n"
+            )
+        ).scenarios[0]
+        assert isinstance(scenario, EvalScriptScenario)
+        return scenario
+
+    def test_both_kinds_take_the_files_client_functions(self):
+        scenarios = EvalScenarioFile.load(_write(CLIENT_FUNCTIONS))
+        expected = {"get_local_time": EvalClientFunction(result={"time": "4:17 PM"}, delay_ms=500)}
+        script, simulation = scenarios["client/scripted"], scenarios["client/simulated"]
+        assert isinstance(script, EvalScriptScenario)
+        assert isinstance(simulation, EvalSimulationScenario)
+        self.assertEqual(script.client_functions, expected)
+        self.assertEqual(simulation.client_functions, expected)
+
+    def test_a_scenarios_own_client_functions_replace_the_files(self):
+        scenario = EvalScenarioFile.load(_write(CLIENT_FUNCTIONS))["client/own_answer"]
+        assert isinstance(scenario, EvalScriptScenario)
+        self.assertEqual(
+            scenario.client_functions, {"get_location": EvalClientFunction(result="Lisbon")}
+        )
+
+    def test_none_by_default(self):
+        self.assertEqual(self._load("null").client_functions, {})
+
+    def test_a_function_needs_a_result(self):
+        with self.assertRaises(ValueError) as cm:
+            self._load("{get_local_time: {delay_ms: 100}}")
+        self.assertIn("client function 'get_local_time' needs a 'result:'", str(cm.exception))
+
+    def test_a_result_is_a_mapping_or_a_string(self):
+        with self.assertRaises(ValueError) as cm:
+            self._load("{get_local_time: {result: [1, 2]}}")
+        self.assertIn("'result:' must be a mapping or a string", str(cm.exception))
+
+    def test_a_delay_is_a_non_negative_integer(self):
+        for delay in ("-1", "0.5", "true"):
+            with self.subTest(delay=delay), self.assertRaises(ValueError) as cm:
+                self._load(f"{{get_local_time: {{result: ok, delay_ms: {delay}}}}}")
+            self.assertIn("'delay_ms:' must be a non-negative integer", str(cm.exception))
+
+    def test_unknown_keys_are_rejected(self):
+        with self.assertRaises(ValueError) as cm:
+            self._load("{get_local_time: {result: ok, timeout: 5}}")
+        self.assertIn("unknown keys: timeout", str(cm.exception))
+
+    def test_client_functions_must_be_a_mapping(self):
+        with self.assertRaises(ValueError) as cm:
+            self._load("[get_local_time]")
+        self.assertIn("'client_functions:' must map each function's name", str(cm.exception))

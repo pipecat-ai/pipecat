@@ -165,11 +165,10 @@ async def test_a_stalled_send_fails_its_turn_and_the_next_turn_is_spoken(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_a_turn_starting_while_reconnecting_does_not_open_a_second_connection(
-    monkeypatch,
-):
+async def test_a_turn_starting_while_reconnecting_waits_for_the_reconnect(monkeypatch):
     # The second turn's create stalls and drops the connection. The slow
-    # handshake keeps the receive loop reconnecting when the third turn starts.
+    # handshake keeps the receive loop reconnecting when the third turn starts,
+    # which is spoken on the reconnected connection.
     sent_creates = []
 
     def second_create(message):
@@ -192,5 +191,5 @@ async def test_a_turn_starting_while_reconnecting_does_not_open_a_second_connect
         down, up = await run_test(service, frames_to_send=frames)
 
     assert server.handshakes == 2
-    assert _turns_with_audio(down) == 1
-    assert any(isinstance(f, ErrorFrame) and "reconnecting" in f.error for f in up)
+    assert _turns_with_audio(down) == 2
+    assert not any(isinstance(f, ErrorFrame) and "reconnecting" in f.error for f in up)

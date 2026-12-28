@@ -125,7 +125,7 @@ def _openai_responses():
     return OpenAIResponsesLLMService(
         api_key=os.environ["OPENAI_API_KEY"],
         settings=OpenAIResponsesLLMService.Settings(
-            model="gpt-5-mini", reasoning=OpenAIResponsesReasoningConfig(effort="low")
+            model="gpt-6.1-terra", reasoning=OpenAIResponsesReasoningConfig(effort="low")
         ),
     )
 
@@ -139,7 +139,7 @@ def _openai_responses_http():
     return OpenAIResponsesHttpLLMService(
         api_key=os.environ["OPENAI_API_KEY"],
         settings=OpenAIResponsesHttpLLMService.Settings(
-            model="gpt-5-mini", reasoning=OpenAIResponsesReasoningConfig(effort="low")
+            model="gpt-6.1-terra", reasoning=OpenAIResponsesReasoningConfig(effort="low")
         ),
     )
 
@@ -151,6 +151,14 @@ def _azure():
         api_key=os.environ["AZURE_CHATGPT_API_KEY"],
         endpoint=os.environ["AZURE_CHATGPT_ENDPOINT"],
         settings=AzureLLMService.Settings(model=os.environ["AZURE_CHATGPT_MODEL"]),
+    )
+
+
+def _modal():
+    from pipecat.services.modal.llm import ModalLLMService
+
+    return ModalLLMService(
+        settings=ModalLLMService.Settings(model=os.environ["MODAL_MODEL"]),
     )
 
 
@@ -266,6 +274,7 @@ CASES = [
         ("AZURE_CHATGPT_API_KEY", "AZURE_CHATGPT_ENDPOINT", "AZURE_CHATGPT_MODEL"),
         _azure,
     ),
+    _Case("modal", ("MODAL_PROXY_TOKEN", "MODAL_MODEL"), _modal),
     _Case("grok", ("XAI_API_KEY",), _grok, expects_reasoning=True),
     _Case(
         "anthropic",

@@ -17,7 +17,7 @@ import json
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlencode
 
 import aiohttp
@@ -42,6 +42,131 @@ from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
 
+# Source: https://elevenlabs.io/docs/capabilities/speech-to-text
+_LANGUAGE_MAP = {
+    Language.AF: "afr",  # Afrikaans
+    Language.AM: "amh",  # Amharic
+    Language.AR: "ara",  # Arabic
+    Language.HY: "hye",  # Armenian
+    Language.AS: "asm",  # Assamese
+    Language.AST: "ast",  # Asturian
+    Language.AZ: "aze",  # Azerbaijani
+    Language.BE: "bel",  # Belarusian
+    Language.BN: "ben",  # Bengali
+    Language.BS: "bos",  # Bosnian
+    Language.BG: "bul",  # Bulgarian
+    Language.MY: "mya",  # Burmese
+    Language.YUE: "yue",  # Cantonese
+    Language.CA: "cat",  # Catalan
+    Language.CEB: "ceb",  # Cebuano
+    Language.NY: "nya",  # Chichewa
+    Language.HR: "hrv",  # Croatian
+    Language.CS: "ces",  # Czech
+    Language.DA: "dan",  # Danish
+    Language.NL: "nld",  # Dutch
+    Language.EN: "eng",  # English
+    Language.ET: "est",  # Estonian
+    Language.FIL: "fil",  # Filipino
+    Language.FI: "fin",  # Finnish
+    Language.FR: "fra",  # French
+    Language.FF: "ful",  # Fulah
+    Language.GL: "glg",  # Galician
+    Language.LG: "lug",  # Ganda
+    Language.KA: "kat",  # Georgian
+    Language.DE: "deu",  # German
+    Language.EL: "ell",  # Greek
+    Language.GU: "guj",  # Gujarati
+    Language.HA: "hau",  # Hausa
+    Language.HE: "heb",  # Hebrew
+    Language.HI: "hin",  # Hindi
+    Language.HU: "hun",  # Hungarian
+    Language.IS: "isl",  # Icelandic
+    Language.IG: "ibo",  # Igbo
+    Language.ID: "ind",  # Indonesian
+    Language.GA: "gle",  # Irish
+    Language.IT: "ita",  # Italian
+    Language.JA: "jpn",  # Japanese
+    Language.JV: "jav",  # Javanese
+    Language.KEA: "kea",  # Kabuverdianu
+    Language.KN: "kan",  # Kannada
+    Language.KK: "kaz",  # Kazakh
+    Language.KM: "khm",  # Khmer
+    Language.KO: "kor",  # Korean
+    Language.KU: "kur",  # Kurdish
+    Language.KY: "kir",  # Kyrgyz
+    Language.LO: "lao",  # Lao
+    Language.LV: "lav",  # Latvian
+    Language.LN: "lin",  # Lingala
+    Language.LT: "lit",  # Lithuanian
+    Language.LUO: "luo",  # Luo
+    Language.LB: "ltz",  # Luxembourgish
+    Language.MK: "mkd",  # Macedonian
+    Language.MS: "msa",  # Malay
+    Language.ML: "mal",  # Malayalam
+    Language.MT: "mlt",  # Maltese
+    Language.ZH: "zho",  # Mandarin Chinese
+    Language.MI: "mri",  # Māori
+    Language.MR: "mar",  # Marathi
+    Language.MN: "mon",  # Mongolian
+    Language.NE: "nep",  # Nepali
+    Language.NSO: "nso",  # Northern Sotho
+    Language.NO: "nor",  # Norwegian
+    Language.OC: "oci",  # Occitan
+    Language.OR: "ori",  # Odia
+    Language.PS: "pus",  # Pashto
+    Language.FA: "fas",  # Persian
+    Language.PL: "pol",  # Polish
+    Language.PT: "por",  # Portuguese
+    Language.PA: "pan",  # Punjabi
+    Language.RO: "ron",  # Romanian
+    Language.RU: "rus",  # Russian
+    Language.SR: "srp",  # Serbian
+    Language.SN: "sna",  # Shona
+    Language.SD: "snd",  # Sindhi
+    Language.SK: "slk",  # Slovak
+    Language.SL: "slv",  # Slovenian
+    Language.SO: "som",  # Somali
+    Language.ES: "spa",  # Spanish
+    Language.SW: "swa",  # Swahili
+    Language.SV: "swe",  # Swedish
+    Language.TA: "tam",  # Tamil
+    Language.TG: "tgk",  # Tajik
+    Language.TE: "tel",  # Telugu
+    Language.TH: "tha",  # Thai
+    Language.TR: "tur",  # Turkish
+    Language.UK: "ukr",  # Ukrainian
+    Language.UMB: "umb",  # Umbundu
+    Language.UR: "urd",  # Urdu
+    Language.UZ: "uzb",  # Uzbek
+    Language.VI: "vie",  # Vietnamese
+    Language.CY: "cym",  # Welsh
+    Language.WO: "wol",  # Wolof
+    Language.XH: "xho",  # Xhosa
+    Language.ZU: "zul",  # Zulu
+}
+
+_LANGUAGES_BY_CODE = {code: language for language, code in _LANGUAGE_MAP.items()}
+
+
+def _code_to_language(code: str | None) -> Language | None:
+    """Read a language code ElevenLabs reports ("eng") as a Language.
+
+    Args:
+        code: The ISO 639-3 or ISO 639-1 code ElevenLabs returned, or ``None``.
+
+    Returns:
+        The language the code names, or the code as given when it names none:
+        Language is a StrEnum, so downstream reads either.
+    """
+    if code is None:
+        return None
+    if code in _LANGUAGES_BY_CODE:
+        return _LANGUAGES_BY_CODE[code]
+    try:
+        return Language(code)
+    except ValueError:
+        return cast(Language, code)
+
 
 def language_to_elevenlabs_language(language: Language) -> str:
     """Convert a Language enum to ElevenLabs language code.
@@ -58,109 +183,7 @@ def language_to_elevenlabs_language(language: Language) -> str:
         becomes ``eng``) and logs a warning (via
         ``resolve_language(..., use_base_code=True)``).
     """
-    LANGUAGE_MAP = {
-        Language.AF: "afr",  # Afrikaans
-        Language.AM: "amh",  # Amharic
-        Language.AR: "ara",  # Arabic
-        Language.HY: "hye",  # Armenian
-        Language.AS: "asm",  # Assamese
-        Language.AST: "ast",  # Asturian
-        Language.AZ: "aze",  # Azerbaijani
-        Language.BE: "bel",  # Belarusian
-        Language.BN: "ben",  # Bengali
-        Language.BS: "bos",  # Bosnian
-        Language.BG: "bul",  # Bulgarian
-        Language.MY: "mya",  # Burmese
-        Language.YUE: "yue",  # Cantonese
-        Language.CA: "cat",  # Catalan
-        Language.CEB: "ceb",  # Cebuano
-        Language.NY: "nya",  # Chichewa
-        Language.HR: "hrv",  # Croatian
-        Language.CS: "ces",  # Czech
-        Language.DA: "dan",  # Danish
-        Language.NL: "nld",  # Dutch
-        Language.EN: "eng",  # English
-        Language.ET: "est",  # Estonian
-        Language.FIL: "fil",  # Filipino
-        Language.FI: "fin",  # Finnish
-        Language.FR: "fra",  # French
-        Language.FF: "ful",  # Fulah
-        Language.GL: "glg",  # Galician
-        Language.LG: "lug",  # Ganda
-        Language.KA: "kat",  # Georgian
-        Language.DE: "deu",  # German
-        Language.EL: "ell",  # Greek
-        Language.GU: "guj",  # Gujarati
-        Language.HA: "hau",  # Hausa
-        Language.HE: "heb",  # Hebrew
-        Language.HI: "hin",  # Hindi
-        Language.HU: "hun",  # Hungarian
-        Language.IS: "isl",  # Icelandic
-        Language.IG: "ibo",  # Igbo
-        Language.ID: "ind",  # Indonesian
-        Language.GA: "gle",  # Irish
-        Language.IT: "ita",  # Italian
-        Language.JA: "jpn",  # Japanese
-        Language.JV: "jav",  # Javanese
-        Language.KEA: "kea",  # Kabuverdianu
-        Language.KN: "kan",  # Kannada
-        Language.KK: "kaz",  # Kazakh
-        Language.KM: "khm",  # Khmer
-        Language.KO: "kor",  # Korean
-        Language.KU: "kur",  # Kurdish
-        Language.KY: "kir",  # Kyrgyz
-        Language.LO: "lao",  # Lao
-        Language.LV: "lav",  # Latvian
-        Language.LN: "lin",  # Lingala
-        Language.LT: "lit",  # Lithuanian
-        Language.LUO: "luo",  # Luo
-        Language.LB: "ltz",  # Luxembourgish
-        Language.MK: "mkd",  # Macedonian
-        Language.MS: "msa",  # Malay
-        Language.ML: "mal",  # Malayalam
-        Language.MT: "mlt",  # Maltese
-        Language.ZH: "zho",  # Mandarin Chinese
-        Language.MI: "mri",  # Māori
-        Language.MR: "mar",  # Marathi
-        Language.MN: "mon",  # Mongolian
-        Language.NE: "nep",  # Nepali
-        Language.NSO: "nso",  # Northern Sotho
-        Language.NO: "nor",  # Norwegian
-        Language.OC: "oci",  # Occitan
-        Language.OR: "ori",  # Odia
-        Language.PS: "pus",  # Pashto
-        Language.FA: "fas",  # Persian
-        Language.PL: "pol",  # Polish
-        Language.PT: "por",  # Portuguese
-        Language.PA: "pan",  # Punjabi
-        Language.RO: "ron",  # Romanian
-        Language.RU: "rus",  # Russian
-        Language.SR: "srp",  # Serbian
-        Language.SN: "sna",  # Shona
-        Language.SD: "snd",  # Sindhi
-        Language.SK: "slk",  # Slovak
-        Language.SL: "slv",  # Slovenian
-        Language.SO: "som",  # Somali
-        Language.ES: "spa",  # Spanish
-        Language.SW: "swa",  # Swahili
-        Language.SV: "swe",  # Swedish
-        Language.TA: "tam",  # Tamil
-        Language.TG: "tgk",  # Tajik
-        Language.TE: "tel",  # Telugu
-        Language.TH: "tha",  # Thai
-        Language.TR: "tur",  # Turkish
-        Language.UK: "ukr",  # Ukrainian
-        Language.UMB: "umb",  # Umbundu
-        Language.UR: "urd",  # Urdu
-        Language.UZ: "uzb",  # Uzbek
-        Language.VI: "vie",  # Vietnamese
-        Language.CY: "cym",  # Welsh
-        Language.WO: "wol",  # Wolof
-        Language.XH: "xho",  # Xhosa
-        Language.ZU: "zul",  # Zulu
-    }
-
-    return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
+    return resolve_language(language, _LANGUAGE_MAP, use_base_code=True)
 
 
 class CommitStrategy(StrEnum):
@@ -436,7 +459,7 @@ class ElevenLabsSTTService(SegmentedSTTService):
             text = result.get("text", "").strip()
             if text:
                 # Use the language_code returned by the API
-                detected_language = result.get("language_code", "eng")
+                detected_language = _code_to_language(result.get("language_code", "eng"))
 
                 await self._handle_transcription(text, True, detected_language)
                 logger.debug(f"Transcription: [{text}]")
@@ -968,7 +991,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             return
 
         # Get language if provided
-        language = data.get("language_code")
+        language = _code_to_language(data.get("language_code"))
 
         logger.trace(f"Partial transcript: [{text}]")
 
@@ -1006,7 +1029,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             return
 
         # Get language if provided
-        language = data.get("language_code")
+        language = _code_to_language(data.get("language_code"))
 
         logger.debug(f"Committed transcript: [{text}]")
 
@@ -1053,7 +1076,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             return
 
         # Get language if provided
-        language = data.get("language_code")
+        language = _code_to_language(data.get("language_code"))
 
         logger.debug(f"Committed transcript with timestamps: [{text}]")
 

@@ -277,9 +277,8 @@ class PlivoTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        # A receive loop that gave up reconnecting has ended: a new connection starts another.
-        if self._websocket and (not self._receive_task or self._receive_task.done()):
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Stop the receive task and close the connection."""
@@ -435,11 +434,6 @@ class PlivoTTSService(WebsocketTTSService):
         Yields:
             Frame: None once the text is sent; audio arrives on the receive task.
         """
-        # While failed handshakes hold back another, the text goes unsent without one.
-        closed = not self._websocket or self._websocket.state is State.CLOSED
-        if closed and not self._connect_held_back:
-            await self._connect()
-
         # Text outside a turn is a context of its own, so its message finishes it.
         finish = context_id != self._turn_context_id
         message = {"type": "text", "context_id": context_id, "text": text, "finish": finish}

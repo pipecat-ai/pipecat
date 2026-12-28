@@ -69,7 +69,7 @@ SAMPLE_RATE = 16000
 START = 1000.0
 
 # Failed handshakes in a row after which a websocket service stops connecting.
-MAX_CONNECT_FAILURES = 4
+MAX_CONNECT_FAILURES = 6
 
 # The message an EchoSTTService fails to handle, raising the text after it.
 FAIL_PREFIX = "error:"
@@ -113,10 +113,12 @@ class FakeClock:
 
     Time moves only through ``advance()`` and ``run_until()``. The delay of
     every sleep and timeout the module asks for is recorded in ``sleeps`` and
-    ``timeouts``.
+    ``timeouts``. Every random number the module draws falls ``jitter`` of the
+    way into its range, from 0 to 1, so a backoff has no jitter by default.
     """
 
     def __init__(self):
+        self.jitter = 0.0
         self.now = START
         self.sleeps: list[float] = []
         self.timeouts: list[float] = []
@@ -124,6 +126,10 @@ class FakeClock:
 
     def monotonic(self) -> float:
         return self.now
+
+    def uniform(self, low: float, high: float) -> float:
+        """The module's ``random.uniform()``."""
+        return low + (high - low) * self.jitter
 
     async def sleep(self, delay: float, result=None):
         """The module's ``asyncio.sleep()``."""
@@ -190,6 +196,7 @@ class FakeClock:
         with (
             patch(f"{module}.time", ModuleTime(self)),
             patch(f"{module}.asyncio", ModuleAsyncio(self)),
+            patch(f"{module}.random.uniform", self.uniform),
         ):
             yield self
 
@@ -635,20 +642,18 @@ class EchoSTTService(WebsocketSTTService):
 
 
 class EchoTTSService(WebsocketTTSService):
-    """Speaks by sending the server the text, connecting at start and again on demand.
+    """Speaks by sending the server the text, connecting at start.
 
-    A failed connect reports an error and leaves no connection. A change of
+    The base class connects again on demand, before the text gets here. A failed connect reports an error and leaves no connection. A change of
     settings or an interruption disconnects and connects, dropping what the
     server was synthesizing.
 
     Args:
         uri: The server to connect to.
-        skip_when_held_back: Skip connecting on demand while failed handshakes
-            hold one back, rather than trying and reporting the error.
         **kwargs: Arguments for ``WebsocketTTSService``.
     """
 
-    def __init__(self, uri: str, *, skip_when_held_back: bool = False, **kwargs):
+    def __init__(self, uri: str, **kwargs):
         super().__init__(
             sample_rate=SAMPLE_RATE,
             max_consecutive_zero_audio_contexts=0,
@@ -656,17 +661,13 @@ class EchoTTSService(WebsocketTTSService):
             **kwargs,
         )
         self._uri = uri
-        self._skip_when_held_back = skip_when_held_back
-        self._receive_task: asyncio.Task | None = None
 
     async def start(self, frame):
         await super().start(frame)
         await self._connect()
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
-        if not self._is_open() and not (self._skip_when_held_back and self._connect_held_back):
-            await self._connect()
-        if self._websocket and self._is_open():
+        if self._websocket and self._connection_open():
             await self._websocket.send(text)
         yield None
 
@@ -685,8 +686,8 @@ class EchoTTSService(WebsocketTTSService):
     async def _connect(self):
         await super()._connect()
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -714,9 +715,6 @@ class EchoTTSService(WebsocketTTSService):
             raise ConnectionError("not connected")
         async for _ in self._websocket:
             pass
-
-    def _is_open(self) -> bool:
-        return self._websocket is not None and self._websocket.state is State.OPEN
 
 
 class BareClient(WebsocketService):

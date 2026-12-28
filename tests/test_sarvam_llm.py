@@ -5,7 +5,9 @@
 #
 
 import asyncio
+import json
 import platform
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,6 +27,7 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.sarvam.llm import SarvamLLMService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.types import NotGiven
+from tests.openai_http_helpers import answered_by, http
 
 PIPECAT_USER_AGENT = f"Pipecat/{pipecat_version()} Python/{platform.python_version()}"
 
@@ -113,6 +116,7 @@ def test_sarvam_llm_constructor_rejects_unsupported_model():
         "deepseekv4.1-flash",
         "deepseekv4.1-flash-1017",
         "deepseekv4.1-flash-1017-interactive",
+        "deepseekv4.1-flash-1214",
         "gemma4",
         "glm5.3",
         "glm5.3-flash",
@@ -143,6 +147,7 @@ def test_sarvam_llm_default_model_is_sarvam_105b():
         ("deepseekv4.1-flash", "https://api.sarvam.ai/v2"),
         ("deepseekv4.1-flash-1017", "https://api.sarvam.ai/v2"),
         ("deepseekv4.1-flash-1017-interactive", "https://api.sarvam.ai/v2"),
+        ("deepseekv4.1-flash-1214", "https://api.sarvam.ai/v2"),
         ("gemma4", "https://api.sarvam.ai/v2"),
         ("glm5.3", "https://api.sarvam.ai/v2"),
         ("glm5.3-flash", "https://api.sarvam.ai/v2"),
@@ -825,6 +830,7 @@ def _thinking_service(base_url: str | None = None, **settings) -> SarvamLLMServi
         ("deepseekv4.1-flash", "none"),
         ("deepseekv4.1-flash-1017", "none"),
         ("deepseekv4.1-flash-1017-interactive", "none"),
+        ("deepseekv4.1-flash-1214", "none"),
         ("glm5.3", "low"),
         ("glm5.3-flash", "low"),
         ("qwen38-27b", "none"),
@@ -909,3 +915,162 @@ def test_sarvam_llm_model_without_reasoning_gets_no_default_and_no_log():
     assert "reasoning_effort" not in params.get("extra_body", {})
     mock_logger.info.assert_not_called()
     mock_logger.warning.assert_not_called()
+
+
+async def _sent_session_affinity(*updates: SarvamLLMService.Settings, **kwargs) -> list[list[str]]:
+    """The ``x-session-affinity`` values on each request a service puts on the wire.
+
+    Sends one request, then one more after each settings update.
+    """
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        chunk = (
+            '{"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m",'
+            ' "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop"}]}'
+        )
+        return http.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {chunk}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    with answered_by("pipecat.services.openai.base_llm", handler):
+        service = SarvamLLMService(api_key="test-key", **kwargs)
+
+    frames = [LLMContextFrame(_hello())]
+    for update in updates:
+        frames += [LLMUpdateSettingsFrame(delta=update), LLMContextFrame(_hello())]
+    await run_test(service, frames_to_send=frames)
+
+    assert len(requests) == len(updates) + 1
+    return [request.headers.get_list("x-session-affinity") for request in requests]
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_session_affinity_defaults_to_an_id_per_service():
+    first, after_model_change = await _sent_session_affinity(
+        SarvamLLMService.Settings(model="gemma4")
+    )
+    (other,) = await _sent_session_affinity()
+
+    assert len(first) == len(other) == 1
+    assert uuid.UUID(first[0]) != uuid.UUID(other[0])
+    assert after_model_change == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["x-session-affinity", "X-Session-Affinity"])
+@pytest.mark.parametrize(
+    "setting, default_header, extra_header, expected",
+    [
+        ({"session_affinity": "setting"}, None, None, ["setting"]),
+        ({"session_affinity": None}, None, None, []),
+        ({}, "default", None, ["default"]),
+        ({}, None, "extra", ["extra"]),
+        ({"session_affinity": "setting"}, "default", None, ["setting"]),
+        ({"session_affinity": "setting"}, "default", "extra", ["extra"]),
+        ({"session_affinity": None}, "default", None, ["default"]),
+        ({}, "default", "extra", ["extra"]),
+    ],
+)
+async def test_sarvam_llm_session_affinity_precedence(
+    header, setting, default_header, extra_header, expected
+):
+    extra = {"extra_headers": {header: extra_header}} if extra_header else {}
+    sent = await _sent_session_affinity(
+        settings=SarvamLLMService.Settings(**setting, extra=extra),
+        default_headers={header: default_header} if default_header else None,
+    )
+    assert sent == [expected]
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_session_affinity_changes_at_runtime():
+    sent = await _sent_session_affinity(
+        SarvamLLMService.Settings(session_affinity="second"),
+        SarvamLLMService.Settings(session_affinity=None),
+        settings=SarvamLLMService.Settings(session_affinity="first"),
+    )
+    assert sent == [["first"], ["second"], []]
+
+
+def test_sarvam_llm_session_affinity_keeps_the_callers_extra_headers():
+    extra = {"extra_headers": {"X-Custom": "kept"}}
+    service, _ = _service(
+        settings=SarvamLLMService.Settings(session_affinity="conversation", extra=extra)
+    )
+    params = service.build_chat_completion_params(
+        OpenAILLMInvocationParams(
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=OPENAI_NOT_GIVEN,
+            tool_choice=OPENAI_NOT_GIVEN,
+        )
+    )
+    assert params["extra_headers"] == {"X-Custom": "kept", "x-session-affinity": "conversation"}
+    assert extra == {"extra_headers": {"X-Custom": "kept"}}
+
+
+async def _sent_sampling_fields(
+    settings: SarvamLLMService.Settings, *updates: SarvamLLMService.Settings
+) -> list[dict]:
+    """The sampling fields in each request body a service puts on the wire.
+
+    Sends one request, then one more after each settings update.
+    """
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        chunk = (
+            '{"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m",'
+            ' "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop"}]}'
+        )
+        return http.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {chunk}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    with answered_by("pipecat.services.openai.base_llm", handler):
+        service = SarvamLLMService(api_key="test-key", settings=settings)
+
+    frames = [LLMContextFrame(_hello())]
+    for update in updates:
+        frames += [LLMUpdateSettingsFrame(delta=update), LLMContextFrame(_hello())]
+    await run_test(service, frames_to_send=frames)
+
+    assert len(bodies) == len(updates) + 1
+    fields = ("top_k", "repetition_penalty")
+    return [{name: body[name] for name in fields if name in body} for body in bodies]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["gemma4", "sarvam-105b-conversations"])
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ({"top_k": 20, "repetition_penalty": 1.1}, {"top_k": 20, "repetition_penalty": 1.1}),
+        ({"top_k": 20, "extra": {"extra_body": {"top_k": 5}}}, {"top_k": 5}),
+        ({}, {}),
+        ({"top_k": None, "repetition_penalty": None}, {}),
+    ],
+)
+async def test_sarvam_llm_sampling_fields_are_sent(model, settings, expected):
+    sent = await _sent_sampling_fields(SarvamLLMService.Settings(model=model, **settings))
+    assert sent == [expected]
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_sampling_fields_change_at_runtime():
+    sent = await _sent_sampling_fields(
+        SarvamLLMService.Settings(model="gemma4", top_k=20),
+        SarvamLLMService.Settings(top_k=5, repetition_penalty=1.1),
+        SarvamLLMService.Settings(top_k=None),
+    )
+    assert sent == [
+        {"top_k": 20},
+        {"top_k": 5, "repetition_penalty": 1.1},
+        {"repetition_penalty": 1.1},
+    ]

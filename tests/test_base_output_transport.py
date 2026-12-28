@@ -1672,3 +1672,49 @@ class TestBaseOutputTransportSkipPacing(unittest.IsolatedAsyncioTestCase):
             BaseOutputTransport(
                 TransportParams(audio_out_skip_pacing=True, audio_out_mixer=_PassthroughMixer())
             )
+
+
+class TestBaseOutputTransportLiveVideo(unittest.IsolatedAsyncioTestCase):
+    """Live video is drawn at the configured frame rate."""
+
+    async def test_images_after_a_late_one_keep_the_frame_rate(self):
+        framerate = 20
+        num_images = 12
+        transport = BaseOutputTransport(
+            TransportParams(
+                video_out_enabled=True,
+                video_out_is_live=True,
+                video_out_width=2,
+                video_out_height=2,
+                video_out_framerate=framerate,
+            )
+        )
+        transport.push_frame = AsyncMock()
+        write_times: list[float] = []
+
+        async def write(frame: Frame) -> bool:
+            if isinstance(frame, OutputImageRawFrame):
+                write_times.append(asyncio.get_running_loop().time())
+                # The third image takes longer than a frame to draw.
+                if len(write_times) == 3:
+                    await asyncio.sleep(1.6 / framerate)
+            return True
+
+        async def all_written():
+            while len(write_times) < num_images:
+                await asyncio.sleep(0.05)
+
+        transport.write_frame = AsyncMock(side_effect=write)
+        await _start_transport(transport)
+        try:
+            # Every image is queued at once, as from a source that runs ahead.
+            for i in range(num_images):
+                image = OutputImageRawFrame(image=bytes([i]) * 12, size=(2, 2), format="RGB")
+                await transport.process_frame(image, FrameDirection.DOWNSTREAM)
+            await asyncio.wait_for(all_written(), timeout=5)
+        finally:
+            await transport.cancel(CancelFrame())
+
+        # One image per frame: the late image doesn't let the rest out at once.
+        elapsed = write_times[-1] - write_times[0]
+        self.assertGreaterEqual(elapsed, (num_images - 2) / framerate)

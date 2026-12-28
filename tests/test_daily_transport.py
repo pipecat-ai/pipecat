@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from pipecat import version as pipecat_version
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
     BotConnectedFrame,
@@ -362,6 +363,20 @@ async def test_transcription_events_reach_handlers():
         ("on_transcription_stopped", ("bot", False)),
         ("on_transcription_error", ("boom",)),
     ]
+
+
+@pytest.mark.asyncio
+async def test_join_identifies_pipecat_to_daily():
+    daily = DailyCall()
+
+    async with daily.running():
+        await wait_until(lambda: daily.call_client.calls_to("join"), "join")
+
+    (join,) = daily.call_client.calls_to("join")
+    assert join.kwargs["client_settings"]["aboutClient"] == {
+        "library": "pipecat-ai",
+        "library_version": pipecat_version(),
+    }
 
 
 @pytest.mark.asyncio

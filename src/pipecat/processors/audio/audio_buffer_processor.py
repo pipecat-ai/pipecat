@@ -142,8 +142,9 @@ class AudioBufferProcessor(FrameProcessor):
         Args:
             sample_rate: Desired output sample rate. If None, uses source rate.
             num_channels: Number of channels (1 for mono, 2 for stereo). Defaults to 1.
-            buffer_size: Size of buffer before triggering events. 0 for no buffering,
-                or 30 seconds of audio when ``storage`` is set.
+            buffer_size: Size in bytes both tracks must reach before triggering
+                events. 0 for no buffering, or 30 seconds of audio when
+                ``storage`` is set.
             enable_turn_audio: Whether turn audio event handlers should be triggered.
             auto_start_recording: Whether to start recording automatically when
                 the pipeline starts, without requiring a call to
@@ -431,12 +432,8 @@ class AudioBufferProcessor(FrameProcessor):
                 # Add bot audio.
                 self._bot_audio_buffer.extend(resampled)
 
-        if self._buffer_size > 0 and (
-            len(self._user_audio_buffer) >= self._buffer_size
-            or len(self._bot_audio_buffer) >= self._buffer_size
-        ):
-            await self._call_on_audio_data_handler()
-            self._reset_primary_audio_buffers()
+        if self._buffer_size > 0:
+            await self._emit_full_buffers()
 
         # Process turn recording with preprocessed data.
         if self._enable_turn_audio:
@@ -583,6 +580,27 @@ class AudioBufferProcessor(FrameProcessor):
                     num_channels=1,
                 ),
             )
+
+    async def _emit_full_buffers(self):
+        """Emit the buffered audio once both tracks have reached the buffer size.
+
+        The tracks fill up in turns, so one is usually a frame or so behind the
+        other. Padding it here would put silence in the middle of its audio, so
+        both are cut where the shorter one ends, and what the longer one has
+        beyond that is kept for next time. A speaker who is quiet doesn't hold
+        the audio back, since their track is kept in sync with silence.
+        """
+        end = min(len(self._user_audio_buffer), len(self._bot_audio_buffer))
+        if end < self._buffer_size:
+            return
+
+        user_rest = self._user_audio_buffer[end:]
+        bot_rest = self._bot_audio_buffer[end:]
+        del self._user_audio_buffer[end:]
+        del self._bot_audio_buffer[end:]
+        await self._call_on_audio_data_handler()
+        self._user_audio_buffer = user_rest
+        self._bot_audio_buffer = bot_rest
 
     async def _call_on_audio_data_handler(self):
         """Call the audio data event handlers with buffered audio."""

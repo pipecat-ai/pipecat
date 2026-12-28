@@ -217,6 +217,9 @@ class _CountingTTS:
     async def cleanup(self):
         pass
 
+    async def _prepare_to_speak(self):
+        pass
+
     async def run_tts(self, text, context_id):
         self.calls += 1
         yield TTSAudioRawFrame(audio=self.pcm, sample_rate=self.sample_rate, num_channels=1)
