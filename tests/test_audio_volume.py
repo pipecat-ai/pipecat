@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from pipecat.audio.utils import calculate_audio_volume
 from pipecat.audio.volume import VOLUME_WINDOW_SECS, AudioVolumeTracker
 
 SAMPLE_RATE = 16000
@@ -33,6 +34,25 @@ def feed(tracker: AudioVolumeTracker, data: bytes, sample_rate: int = SAMPLE_RAT
         tracker.update(data[i : i + CHUNK_NUM_BYTES], sample_rate)
         volumes.append(tracker.volume)
     return volumes
+
+
+def fill(tracker: AudioVolumeTracker, data: bytes, sample_rate: int = SAMPLE_RATE):
+    """Feed audio in 20ms chunks without reading the volume."""
+    for i in range(0, len(data), CHUNK_NUM_BYTES):
+        tracker.update(data[i : i + CHUNK_NUM_BYTES], sample_rate)
+
+
+def measured_num_bytes(tracker: AudioVolumeTracker) -> int:
+    """Read the volume and return how many bytes of audio it measured."""
+    sizes = []
+
+    def measure(data, sample_rate):
+        sizes.append(len(data))
+        return calculate_audio_volume(data, sample_rate)
+
+    with patch("pipecat.audio.volume.calculate_audio_volume", measure):
+        _ = tracker.volume
+    return sizes[-1]
 
 
 class TestAudioVolumeTracker(unittest.IsolatedAsyncioTestCase):
@@ -68,14 +88,14 @@ class TestAudioVolumeTracker(unittest.IsolatedAsyncioTestCase):
 
     async def test_window_is_bounded(self):
         tracker = AudioVolumeTracker()
-        feed(tracker, audio(SAMPLE_RATE * 5, amplitude=8000))
-        self.assertEqual(len(tracker._buffer), window_num_bytes())
+        fill(tracker, audio(SAMPLE_RATE * 5, amplitude=8000))
+        self.assertEqual(measured_num_bytes(tracker), window_num_bytes())
 
     async def test_chunk_larger_than_window(self):
         tracker = AudioVolumeTracker()
         tracker.update(audio(SAMPLE_RATE * 3, amplitude=8000), SAMPLE_RATE)
+        self.assertEqual(measured_num_bytes(tracker), window_num_bytes())
         self.assertGreater(tracker.volume, 0.0)
-        self.assertEqual(len(tracker._buffer), window_num_bytes())
 
     async def test_volume_is_measured_once_per_update(self):
         tracker = AudioVolumeTracker()
@@ -107,7 +127,13 @@ class TestAudioVolumeTracker(unittest.IsolatedAsyncioTestCase):
 
         tracker.update(audio(320, amplitude=8000), 8000)
         self.assertEqual(tracker.volume, 0.0)
-        self.assertEqual(len(tracker._buffer), 320 * 2)
+
+        # The window holds only the new chunk, so the rest of an 8 kHz window
+        # completes it on its last chunk.
+        rest = window_num_bytes(8000) // 2 - 320
+        volumes = feed(tracker, audio(rest, amplitude=8000), 8000)
+        self.assertTrue(all(v == 0.0 for v in volumes[:-1]))
+        self.assertGreater(volumes[-1], 0.0)
 
     async def test_reset(self):
         tracker = AudioVolumeTracker()
@@ -131,8 +157,9 @@ class TestAudioVolumeTracker(unittest.IsolatedAsyncioTestCase):
         for sample_rate in (7999, 11999, 16001, 44101):
             with self.subTest(sample_rate=sample_rate):
                 tracker = AudioVolumeTracker()
-                feed(tracker, audio(sample_rate, amplitude=8000), sample_rate)
-                self.assertGreaterEqual(len(tracker._buffer) / 2 / sample_rate, VOLUME_WINDOW_SECS)
+                fill(tracker, audio(sample_rate, amplitude=8000), sample_rate)
+                num_bytes = measured_num_bytes(tracker)
+                self.assertGreaterEqual(num_bytes / 2 / sample_rate, VOLUME_WINDOW_SECS)
                 self.assertGreater(tracker.volume, 0.0)
 
 

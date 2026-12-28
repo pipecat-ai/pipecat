@@ -7,18 +7,18 @@
 """Deepgram speech-to-text service implementation."""
 
 import asyncio
-import inspect
-import time
+import json
+import urllib.parse
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, fields
 from typing import Any, ClassVar, cast
 
 import aiohttp
 from loguru import logger
+from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
-    CancelFrame,
-    EndFrame,
     ErrorFrame,
     Frame,
     InterimTranscriptionFrame,
@@ -26,30 +26,19 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.deepgram._errors import describe_refusal
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import DEEPGRAM_SEGMENTED_TTFS_P99, DEEPGRAM_TTFS_P99
-from pipecat.services.stt_service import SegmentedSTTService, STTService
+from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import deprecated
-from pipecat.utils.network import QuickFailureTracker, exponential_backoff_time
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
-try:
-    from deepgram import AsyncDeepgramClient
-    from deepgram.core import ApiError
-    from deepgram.core.events import EventType
-    from deepgram.listen.v1.types import (
-        ListenV1CloseStream,
-        ListenV1Finalize,
-        ListenV1KeepAlive,
-        ListenV1Results,
-    )
-except ModuleNotFoundError as e:
-    logger.error(f"Exception: {e}")
-    logger.error('In order to use Deepgram, you need to `uv add "pipecat-ai[deepgram]"`.')
-    raise ImportError(f"Missing module: {e}") from e
+USER_AGENT = f"pipecat/{pipecat_version()}"
+
+CONFIGURE_MODEL_PREFIX = "nova-3"
 
 
 @deprecated(
@@ -276,9 +265,6 @@ class BaseDeepgramSTTSettings(STTSettings):
 class DeepgramSTTSettings(BaseDeepgramSTTSettings):
     """Settings for DeepgramSTTService.
 
-    ``language_hint`` requires deepgram-sdk 7.15.0 or later, and
-    ``redact_usage`` 7.19.0 or later.
-
     Parameters:
         endpointing: Endpointing sensitivity in ms, or ``False`` to disable.
         interim_results: Whether to emit interim transcriptions. Interim
@@ -291,46 +277,39 @@ class DeepgramSTTSettings(BaseDeepgramSTTSettings):
     utterance_end_ms: int | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
-def _derive_deepgram_urls(base_url: str) -> tuple[str, str]:
-    """Derive paired WebSocket and HTTP URLs from a single base URL.
+def _websocket_base_url(base_url: str) -> str:
+    """Turn a ``base_url`` into the WebSocket URL Deepgram's API is under.
 
-    The Deepgram SDK client requires both a WebSocket URL (for streaming)
-    and an HTTP URL (for REST calls). This helper lets developers provide
-    a single ``base_url`` and consistently derives both, preserving the
-    security level they chose. Useful for air-gapped or private deployments
-    where insecure schemes (ws:// / http://) are acceptable.
+    Preserves the security level the caller chose. Useful for air-gapped or
+    private deployments where an insecure scheme is acceptable.
 
     Accepted inputs:
-        - ``wss://`` or ``https://`` — secure (paired as wss + https)
-        - ``ws://`` or ``http://`` — insecure (paired as ws + http)
-        - Bare hostname (no scheme) — defaults to secure
-        - Unrecognized scheme — logs a warning, defaults to secure
+        - ``wss://`` or ``https://``: secure (``wss://``)
+        - ``ws://`` or ``http://``: insecure (``ws://``)
+        - Bare hostname (no scheme): secure
+        - Unrecognized scheme: logs a warning and uses ``wss://``
 
     Args:
         base_url: Host with optional scheme, port, and path.
 
     Returns:
-        A (ws_url, http_url) tuple with consistent schemes.
+        The URL with a ``ws://`` or ``wss://`` scheme and no trailing slash.
     """
     known_schemes = ("wss://", "https://", "ws://", "http://")
     if "://" in base_url:
         scheme, host = base_url.split("://", 1)
         scheme += "://"
         if scheme not in known_schemes:
-            logger.warning(
-                f"Unrecognized scheme in base_url '{base_url}', defaulting to wss:// / https://"
-            )
+            logger.warning(f"Unrecognized scheme in base_url '{base_url}', defaulting to wss://")
     else:
         scheme = ""
         host = base_url
 
     insecure = scheme in ("ws://", "http://")
-    ws_url = f"{'ws' if insecure else 'wss'}://{host}"
-    http_url = f"{'http' if insecure else 'https'}://{host}"
-    return ws_url, http_url
+    return f"{'ws' if insecure else 'wss'}://{host.rstrip('/')}"
 
 
-class DeepgramSTTService(STTService):
+class DeepgramSTTService(WebsocketSTTService):
     """Deepgram speech-to-text service.
 
     Provides real-time speech recognition using Deepgram's WebSocket API.
@@ -363,7 +342,9 @@ class DeepgramSTTService(STTService):
 
         Args:
             api_key: Deepgram API key for authentication.
-            base_url: Custom Deepgram API base URL.
+            base_url: Deepgram API base URL, for a regional endpoint or a
+                self-hosted deployment. ``http``/``ws`` schemes connect
+                without TLS. Defaults to ``wss://api.deepgram.com``.
             encoding: Audio encoding format. Defaults to "linear16".
             channels: Number of audio channels. Defaults to 1.
             multichannel: Transcribe each audio channel independently.
@@ -468,10 +449,16 @@ class DeepgramSTTService(STTService):
         super().__init__(
             sample_rate=sample_rate,
             ttfs_p99_latency=ttfs_p99_latency,
+            # Deepgram closes a connection that gets no audio for 10 seconds,
+            # so an idle one is sent a KeepAlive message every 3 to 4 seconds.
+            keepalive_timeout=3.0,
+            keepalive_interval=1.0,
             settings=default_settings,
             **kwargs,
         )
 
+        self._api_key = api_key
+        self._url = f"{_websocket_base_url(base_url or 'wss://api.deepgram.com')}/v1/listen"
         self._addons = addons
         self._encoding = encoding
         self._channels = channels
@@ -480,44 +467,15 @@ class DeepgramSTTService(STTService):
         self._callback_method = callback_method
         self._tag = tag
         self._mip_opt_out = mip_opt_out
+        self._receive_task = None
 
-        # Build client - support optional custom base URL via DeepgramClientEnvironment
-        if base_url:
-            try:
-                from deepgram import DeepgramClientEnvironment
-
-                ws_url, http_url = _derive_deepgram_urls(base_url)
-                env_kwargs: dict[str, str] = {
-                    "base": http_url,
-                    "production": ws_url,
-                    "agent": ws_url,
-                }
-                # deepgram-sdk 7.2.0 added a required `agent_rest` kwarg; older
-                # 6.x releases do not accept it. Pass it only when present.
-                if "agent_rest" in inspect.signature(DeepgramClientEnvironment).parameters:
-                    env_kwargs["agent_rest"] = http_url
-                environment = DeepgramClientEnvironment(**env_kwargs)
-                self._client = AsyncDeepgramClient(api_key=api_key, environment=environment)
-            except Exception:
-                logger.warning(
-                    f"{self}: Custom base_url configuration failed, falling back to default"
-                )
-                self._client = AsyncDeepgramClient(api_key=api_key)
-        else:
-            self._client = AsyncDeepgramClient(api_key=api_key)
-
-        self._connection = None
-        self._connection_task = None
-
-        # Set once connecting has resolved, whether it connected or gave up, so
-        # that setting the service up doesn't outlast the attempt it started.
-        self._connection_settled = asyncio.Event()
-
-        # Rapid failure detection: if the connection keeps failing to stay up for
-        # QuickFailureTracker.min_stable_duration (e.g. an invalid API key
-        # rejected at the WebSocket handshake) enough times in a row, stop
-        # retrying instead of looping forever. Shared with WebsocketService.
-        self._quick_failure_tracker = QuickFailureTracker()
+        self._is_configure_supported = True
+        self._connected_model: Any = None
+        self._accepted_keyterm: Any = None
+        self._configure_sent_keyterm: Any = None
+        self._is_configure_in_flight = False
+        self._has_pending_configure = False
+        self._keyterm_reconnect_task: asyncio.Task | None = None
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -527,24 +485,7 @@ class DeepgramSTTService(STTService):
         """
         return True
 
-    async def _do_reconnect(self):
-        """Disconnect and reconnect to Deepgram.
-
-        Called by ``STTService._reconnect()`` inside the reconnecting guard.
-        ``_connect()`` returns once connecting has resolved, so a connection
-        that is still missing by then is one that isn't coming back: say so
-        rather than let the caller replay buffered audio into nothing.
-
-        Raises:
-            ConnectionError: If the service could not reconnect.
-        """
-        await self._disconnect()
-        await self._connect()
-        if not self._connection:
-            raise ConnectionError(f"{self} could not reconnect to Deepgram")
-
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
-        """Apply a settings delta and reconnect if a connection setting changed."""
         if isinstance(delta, self.Settings):
             delta = delta.copy()
             delta._sync_extra_to_fields()
@@ -558,10 +499,70 @@ class DeepgramSTTService(STTService):
         if isinstance(self._settings, self.Settings):
             self._settings._sync_extra_to_fields()
 
-        if changed.keys() - self.Settings.LOCAL_FIELDS:
+        connection_fields = changed.keys() - self.Settings.LOCAL_FIELDS
+        if connection_fields == {"keyterm"} and self._can_configure_keyterms():
+            await self._send_keyterm_configure()
+        elif connection_fields:
             await self._request_reconnect()
 
         return changed
+
+    def _can_configure_keyterms(self) -> bool:
+        return (
+            self._is_configure_supported
+            and str(self._connected_model).startswith(CONFIGURE_MODEL_PREFIX)
+            and self._websocket is not None
+            and self._websocket.state is State.OPEN
+        )
+
+    async def _send_keyterm_configure(self):
+        if self._is_configure_in_flight:
+            self._has_pending_configure = True
+            return
+        assert self._websocket is not None
+        self._has_pending_configure = False
+        keyterm = self._settings.keyterm
+        self._configure_sent_keyterm = keyterm
+        self._is_configure_in_flight = True
+        keyterms = [] if keyterm is None else _query_values(keyterm)
+        try:
+            await self._websocket.send(json.dumps({"type": "Configure", "keyterms": keyterms}))
+        except Exception as e:
+            logger.warning(f"{self}: Configure send failed: {e}")
+
+    async def _on_configure_success(self):
+        self._accepted_keyterm = self._configure_sent_keyterm
+        await self._finish_configure()
+
+    async def _on_configure_failure(self, message: dict):
+        code = message.get("code", "unknown")
+        description = message.get("description", "no description")
+        await self.push_error(error_msg=f"{self} Configure rejected: [{code}] {description}")
+        if code == "CONFIGURE_KEYTERMS_NOT_SUPPORTED":
+            self._stop_configuring_and_reconnect()
+            return
+        if self._settings.keyterm == self._configure_sent_keyterm:
+            self._settings.keyterm = self._accepted_keyterm
+        await self._finish_configure()
+
+    async def _on_configure_error(self, message: dict):
+        description = message.get("description", "no description")
+        await self.push_error(error_msg=f"{self} Configure answered with Error: {description}")
+        self._stop_configuring_and_reconnect()
+
+    def _stop_configuring_and_reconnect(self):
+        self._is_configure_supported = False
+        self._is_configure_in_flight = False
+        self._has_pending_configure = False
+        if self._keyterm_reconnect_task is None or self._keyterm_reconnect_task.done():
+            self._keyterm_reconnect_task = self.create_task(
+                self._request_reconnect(), name="keyterm_reconnect"
+            )
+
+    async def _finish_configure(self):
+        self._is_configure_in_flight = False
+        if self._has_pending_configure and self._can_configure_keyterms():
+            await self._send_keyterm_configure()
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the service and connect.
@@ -572,31 +573,11 @@ class DeepgramSTTService(STTService):
         await super().setup(setup)
         await self._connect()
 
-    async def stop(self, frame: EndFrame):
-        """Stop the Deepgram STT service.
-
-        Args:
-            frame: The end frame.
-        """
-        await super().stop(frame)
-        await self._disconnect()
-
-    async def cancel(self, frame: CancelFrame):
-        """Cancel the Deepgram STT service.
-
-        Args:
-            frame: The cancel frame.
-        """
-        await super().cancel(frame)
-        await self._disconnect()
-
-    async def cleanup(self):
-        """Release Deepgram resources."""
-        await super().cleanup()
-        await self._disconnect()
-
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send audio data to Deepgram for transcription.
+
+        Audio that arrives while the connection is down is dropped; the receive
+        loop reconnects in the background.
 
         Args:
             audio: Raw audio bytes to transcribe.
@@ -604,240 +585,12 @@ class DeepgramSTTService(STTService):
         Yields:
             Frame: None (transcription results come via WebSocket callbacks).
         """
-        if self._connection:
+        if self._websocket and self._websocket.state is State.OPEN:
             try:
-                await self._connection.send_media(audio)
+                await self._websocket.send(audio)
             except Exception as e:
-                logger.warning(f"{self}: send_media failed, connection will reconnect: {e}")
-                self._connection = None
+                logger.warning(f"{self}: send failed, connection will reconnect: {e}")
         yield None
-
-    def _build_connect_kwargs(self) -> dict:
-        """Build keyword arguments for ``client.listen.v1.connect()`` from current settings."""
-        kwargs = {}
-        s = self._settings
-
-        # Declared Deepgram-specific fields
-        for f in fields(s):
-            if f.name in ("model", "language", "extra") or f.name.startswith("_"):
-                continue
-            if f.name in self.Settings.LOCAL_FIELDS:
-                continue
-            value = getattr(s, f.name)
-            if not is_given(value) or value is None:
-                continue
-            # Lists (e.g. keyterm, keywords, search, redact, replace) must be
-            # passed through as-is so the SDK's encode_query produces repeated
-            # query params (keyterm=a&keyterm=b) instead of a stringified list.
-            if isinstance(value, list):
-                kwargs[f.name] = value
-            elif isinstance(value, bool):
-                kwargs[f.name] = str(value).lower()
-            else:
-                kwargs[f.name] = str(value)
-
-        # model and language
-        if is_given(s.model) and s.model is not None:
-            kwargs["model"] = str(s.model)
-        if is_given(s.language) and s.language is not None:
-            kwargs["language"] = str(s.language)
-
-        # Init-only connection config
-        kwargs["encoding"] = self._encoding
-        kwargs["channels"] = str(self._channels)
-        kwargs["multichannel"] = str(self._multichannel).lower()
-        kwargs["sample_rate"] = str(self.sample_rate)
-
-        if self._callback is not None:
-            kwargs["callback"] = self._callback
-        if self._callback_method is not None:
-            kwargs["callback_method"] = self._callback_method
-        if self._tag is not None:
-            kwargs["tag"] = str(self._tag)
-        if self._mip_opt_out is not None:
-            kwargs["mip_opt_out"] = str(self._mip_opt_out).lower()
-
-        # Any remaining values in extra (that didn't map to declared fields)
-        for key, value in s.extra.items():
-            if value is not None:
-                if isinstance(value, list):
-                    kwargs[key] = value
-                elif isinstance(value, bool):
-                    kwargs[key] = str(value).lower()
-                else:
-                    kwargs[key] = str(value)
-
-        if self._addons:
-            for key, value in self._addons.items():
-                kwargs[key] = str(value)
-
-        return kwargs
-
-    async def _connect(self):
-        logger.debug("Connecting to Deepgram")
-        self._quick_failure_tracker.reset()
-        self._connection_settled.clear()
-        self._connection_task = self.create_task(self._connection_handler())
-        await self._connection_settled.wait()
-
-    async def _disconnect(self):
-        if not self._connection_task:
-            return
-
-        logger.debug(f"{self}: Disconnecting from Deepgram")
-        # Clear the connection first to prevent run_stt from sending audio
-        # during the close handshake.
-        connection = self._connection
-        self._connection = None
-
-        if connection:
-            await connection.send_close_stream(ListenV1CloseStream(type="CloseStream"))
-
-        await self.cancel_task(self._connection_task)
-        self._connection_task = None
-
-    async def _connection_handler(self):
-        """Manages the full WebSocket lifecycle inside a single async with block.
-
-        Reconnects automatically after an error, with exponential backoff
-        between attempts, and gives up once enough attempts in a row have
-        failed to produce a connection that stays up. A 4xx ``ApiError``
-        (e.g. an invalid API key rejected at the handshake) gives up at once,
-        since the SDK has already told us the request itself is bad. Giving up
-        leaves the service unusable either way, so a ``ServiceSwitcher`` can
-        move off it. Exits cleanly when the task is cancelled (i.e. on
-        stop/cancel).
-        """
-        try:
-            while True:
-                connect_kwargs = self._build_connect_kwargs()
-                keepalive_task = None
-                connected_at = None
-                try:
-                    async with self._client.listen.v1.connect(**connect_kwargs) as connection:
-                        connected_at = time.monotonic()
-                        self._connection = connection
-                        self._connection_settled.set()
-                        connection.on(EventType.MESSAGE, self._on_message)
-                        connection.on(EventType.ERROR, self._on_error)
-
-                        logger.debug(f"{self}: Websocket connection initialized")
-
-                        keepalive_task = self.create_task(
-                            self._keepalive_handler(), f"{self}::keepalive"
-                        )
-                        await connection.start_listening()
-                except ApiError as e:
-                    if e.status_code is not None and 400 <= e.status_code < 500:
-                        msg = f"Deepgram rejected the connection (status {e.status_code}): {e}"
-                        await self.push_error(
-                            error_msg=msg, exception=e, force_treat_as_permanent=True
-                        )
-                        return
-                    logger.warning(f"{self}: Connection lost, will retry: {e}")
-                    await self.push_error(error_msg=f"connection error: {e}", exception=e)
-                except Exception as e:
-                    logger.warning(f"{self}: Connection lost, will retry: {e}")
-                    await self.push_error(error_msg=f"connection error: {e}", exception=e)
-                finally:
-                    self._connection = None
-                    if keepalive_task:
-                        await self.cancel_task(keepalive_task)
-
-                # How long the connection lasted, which is nothing at all when
-                # the handshake never completed. Timing the attempt instead
-                # would read a handshake that hangs before failing as a healthy
-                # connection and keep retrying it forever.
-                uptime = time.monotonic() - connected_at if connected_at is not None else 0.0
-                if self._quick_failure_tracker.record(uptime).should_give_up:
-                    msg = (
-                        "connection failed to stay up "
-                        f"{self._quick_failure_tracker.max_consecutive_failures} times in a row"
-                    )
-                    await self.push_error(error_msg=msg, force_treat_as_permanent=True)
-                    return
-                await asyncio.sleep(exponential_backoff_time(self._quick_failure_tracker.count))
-        finally:
-            # Nothing further will be attempted, so whoever is waiting for the
-            # service to connect can stop waiting.
-            self._connection_settled.set()
-
-    async def _keepalive_handler(self):
-        """Periodically send KeepAlive frames to prevent server-side timeout.
-
-        Deepgram closes inactive connections after 10 seconds (NET-0001 error).
-        Sending every 5 seconds stays within the recommended 3-5 second interval.
-        """
-        while True:
-            await asyncio.sleep(5)
-            if self._connection:
-                try:
-                    await self._connection.send_keep_alive(ListenV1KeepAlive(type="KeepAlive"))
-                    logger.trace(f"{self}: Sent keepalive")
-                except Exception as e:
-                    logger.warning(f"{self}: Keepalive failed: {e}")
-
-    async def _on_error(self, error):
-        logger.warning(f"{self} connection error, will retry: {error}")
-        await self.push_error(error_msg=f"{error}")
-        await self.stop_all_metrics()
-        # Reconnection is handled automatically by the retry loop in
-        # _connection_handler once start_listening() exits after the error.
-
-    @traced_stt
-    async def _handle_transcription(
-        self, transcript: str, is_final: bool, language: Language | None = None
-    ):
-        """Handle a transcription result with tracing."""
-        pass
-
-    async def _on_message(self, message):
-        if isinstance(message, ListenV1Results):
-            if not message.channel or len(message.channel.alternatives) == 0:
-                return
-            is_final = message.is_final
-            transcript = message.channel.alternatives[0].transcript
-            language = None
-            if message.channel.alternatives[0].languages:
-                language = message.channel.alternatives[0].languages[0]
-                language = Language(language)
-            if is_final:
-                # Check if this response is from a finalize() call.
-                # Only mark as finalized when both we requested it AND Deepgram confirms it.
-                from_finalize = getattr(message, "from_finalize", False) or False
-                if from_finalize:
-                    self.confirm_finalize()
-                if len(transcript) > 0:
-                    words = None
-                    if self._settings.diarize:
-                        words = [
-                            (word.punctuated_word or word.word, word.speaker)
-                            for word in message.channel.alternatives[0].words or []
-                        ]
-                    runs = self._diarized_runs(transcript, words)
-                    # Report usage before the transcription frame so tracing can
-                    # attach it to the STT span the frame closes.
-                    await self.emit_stt_usage_metrics()
-                    await self._push_transcription_runs(runs, language=language, result=message)
-                    await self._handle_transcription(transcript, is_final, language)
-                elif from_finalize:
-                    # Deepgram's own endpointing already sent the transcript in
-                    # a regular is_final, before it was asked to finalize, so
-                    # the confirmation has no text to mark as finalized. Push it
-                    # on its own: that finalizes those transcripts for the
-                    # pipeline and reports the STT TTFB.
-                    await self._push_transcription_finalized()
-            elif len(transcript) > 0:
-                # For interim transcriptions, just push the frame without tracing
-                await self.push_frame(
-                    InterimTranscriptionFrame(
-                        transcript,
-                        self._user_id,
-                        time_now_iso8601(),
-                        language,
-                        result=message,
-                    )
-                )
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process frames with Deepgram-specific handling.
@@ -851,10 +604,210 @@ class DeepgramSTTService(STTService):
         if isinstance(frame, VADUserStoppedSpeakingFrame):
             # https://developers.deepgram.com/docs/finalize
             # Mark that we're awaiting a from_finalize response
-            if self._connection:
+            if self._websocket and self._websocket.state is State.OPEN:
                 self.request_finalize()
-                await self._connection.send_finalize(ListenV1Finalize(type="Finalize"))
+                await self._websocket.send(json.dumps({"type": "Finalize"}))
                 logger.trace(f"Triggered finalize event on: {frame.name=}, {direction=}")
+
+    def _query_params(self) -> list[tuple[str, str]]:
+        """Build the ``/v1/listen`` query parameters from the current settings."""
+        s = self._settings
+        params: list[tuple[str, str]] = []
+
+        def add(name: str, value: Any):
+            if is_given(value) and value is not None:
+                params.extend((name, v) for v in _query_values(value))
+
+        add("model", s.model)
+        add("language", s.language)
+        for f in fields(s):
+            if f.name in ("model", "language", "extra") or f.name.startswith("_"):
+                continue
+            if f.name in self.Settings.LOCAL_FIELDS:
+                continue
+            add(f.name, getattr(s, f.name))
+
+        # Init-only connection config
+        add("encoding", self._encoding)
+        add("channels", self._channels)
+        add("multichannel", self._multichannel)
+        add("sample_rate", self.sample_rate)
+        add("callback", self._callback)
+        add("callback_method", self._callback_method)
+        add("tag", self._tag)
+        add("mip_opt_out", self._mip_opt_out)
+
+        # Any remaining values in extra (that didn't map to declared fields)
+        for key, value in s.extra.items():
+            add(key, value)
+
+        for key, value in (self._addons or {}).items():
+            add(key, value)
+
+        return params
+
+    async def _connect(self):
+        """Connect and start the receive loop.
+
+        The receive loop starts even when the connection fails: with no socket
+        it goes straight to its reconnect path, which retries the connect.
+        """
+        await super()._connect()
+        await self._connect_websocket()
+        if not self._receive_task:
+            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+
+    async def _disconnect(self):
+        """Stop the receive loop, then close the connection."""
+        await super()._disconnect()
+        task = self._keyterm_reconnect_task
+        if task and task is not asyncio.current_task():
+            self._keyterm_reconnect_task = None
+            if not task.done():
+                await self.cancel_task(task)
+        if self._receive_task:
+            await self.cancel_task(self._receive_task)
+            self._receive_task = None
+        await self._disconnect_websocket()
+
+    async def _connect_websocket(self):
+        try:
+            if self._websocket and self._websocket.state is State.OPEN:
+                return
+            logger.debug(f"{self}: Connecting to Deepgram")
+            query = urllib.parse.urlencode(self._query_params())
+            connected_model = self._settings.model
+            connected_keyterm = self._settings.keyterm
+            self._websocket = await self._websocket_connect(
+                f"{self._url}?{query}",
+                additional_headers={"Authorization": f"Token {self._api_key}"},
+                user_agent_header=USER_AGENT,
+            )
+            self._connected_model = connected_model
+            self._accepted_keyterm = connected_keyterm
+            self._is_configure_in_flight = False
+            self._has_pending_configure = False
+            request_id = None
+            if self._websocket.response:
+                request_id = self._websocket.response.headers.get("dg-request-id")
+            logger.debug(f"{self}: Websocket connection initialized ({request_id=})")
+            await self._call_event_handler("on_connected")
+        except Exception as e:
+            self._websocket = None
+            refusal = describe_refusal(e)
+            await self.push_error(
+                error_msg=refusal or f"Unable to connect to Deepgram: {e}", exception=e
+            )
+            await self._call_event_handler("on_connection_error", refusal or f"{e}")
+
+    async def _disconnect_websocket(self):
+        ws = self._websocket
+        try:
+            if ws and ws.state is State.OPEN:
+                logger.debug(f"{self}: Disconnecting from Deepgram")
+                await ws.send(json.dumps({"type": "CloseStream"}))
+                await ws.close()
+        except Exception as e:
+            await self.push_error(error_msg=f"Error closing websocket: {e}", exception=e)
+        finally:
+            # Only clear if no concurrent _connect has already replaced it.
+            if self._websocket is ws:
+                self._websocket = None
+            await self._call_event_handler("on_disconnected")
+
+    def _get_websocket(self):
+        if self._websocket:
+            return self._websocket
+        raise Exception("Websocket not connected")
+
+    async def _receive_messages(self):
+        async for message in self._get_websocket():
+            if not isinstance(message, str):
+                continue
+            try:
+                data = json.loads(message)
+            except json.JSONDecodeError:
+                logger.warning(f"{self}: received non-JSON message: {message}")
+                continue
+            try:
+                await self._on_message(data)
+            except Exception as e:
+                await self.push_error(error_msg=f"Error handling message: {e}", exception=e)
+
+    async def _send_keepalive(self, silence: bytes):
+        """Send Deepgram's KeepAlive message in place of silence, so it isn't billed."""
+        if self._websocket is None:
+            return
+        await self._websocket.send(json.dumps({"type": "KeepAlive"}))
+
+    @traced_stt
+    async def _handle_transcription(
+        self, transcript: str, is_final: bool, language: Language | None = None
+    ):
+        """Handle a transcription result with tracing."""
+        pass
+
+    async def _on_message(self, message: dict):
+        match message.get("type"):
+            case "ConfigureSuccess":
+                await self._on_configure_success()
+                return
+            case "ConfigureFailure":
+                await self._on_configure_failure(message)
+                return
+            case "Error" if self._is_configure_in_flight:
+                await self._on_configure_error(message)
+                return
+            case "Results":
+                pass
+            case _:
+                return
+        alternatives = (message.get("channel") or {}).get("alternatives") or []
+        if not alternatives:
+            return
+        alternative = alternatives[0]
+        is_final = bool(message.get("is_final"))
+        transcript = alternative.get("transcript") or ""
+        language = None
+        if languages := alternative.get("languages"):
+            language = Language(languages[0])
+        if is_final:
+            # Check if this response is from a finalize() call.
+            # Only mark as finalized when both we requested it AND Deepgram confirms it.
+            from_finalize = bool(message.get("from_finalize"))
+            if from_finalize:
+                self.confirm_finalize()
+            if len(transcript) > 0:
+                words = None
+                if self._settings.diarize:
+                    words = [
+                        (word.get("punctuated_word") or word.get("word"), word.get("speaker"))
+                        for word in alternative.get("words") or []
+                    ]
+                runs = self._diarized_runs(transcript, words)
+                # Report usage before the transcription frame so tracing can
+                # attach it to the STT span the frame closes.
+                await self.emit_stt_usage_metrics()
+                await self._push_transcription_runs(runs, language=language, result=message)
+                await self._handle_transcription(transcript, is_final, language)
+            elif from_finalize:
+                # Deepgram's own endpointing already sent the transcript in
+                # a regular is_final, before it was asked to finalize, so
+                # the confirmation has no text to mark as finalized. Push it
+                # on its own: that finalizes those transcripts for the
+                # pipeline and reports the STT TTFB.
+                await self._push_transcription_finalized()
+        elif len(transcript) > 0:
+            # For interim transcriptions, just push the frame without tracing
+            await self.push_frame(
+                InterimTranscriptionFrame(
+                    transcript,
+                    self._user_id,
+                    time_now_iso8601(),
+                    language,
+                    result=message,
+                )
+            )
 
 
 @dataclass
@@ -1056,7 +1009,11 @@ class DeepgramSegmentedSTTService(SegmentedSTTService):
 
     async def _post_segment(self, audio: bytes) -> dict:
         """Send one request for an audio segment and return the decoded result."""
-        headers = {"Authorization": f"Token {self._api_key}", "Content-Type": "audio/wav"}
+        headers = {
+            "Authorization": f"Token {self._api_key}",
+            "Content-Type": "audio/wav",
+            "User-Agent": USER_AGENT,
+        }
         async with self._session.post(
             f"{self._base_url}/v1/listen",
             params=self._query_params(),

@@ -446,8 +446,8 @@ class RimeTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Close websocket connection and clean up tasks."""
@@ -613,9 +613,6 @@ class RimeTTSService(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 if not self.audio_context_available(context_id):
                     await self.create_audio_context(context_id)
@@ -718,7 +715,7 @@ class RimeHttpTTSService(TTSService):
         default_settings = self.Settings(
             model="coda",
             voice=None,
-            language="eng",
+            language=Language.EN,
             segment=None,
             speedAlpha=None,
             reduceLatency=None,
@@ -1062,8 +1059,8 @@ class RimeNonJsonTTSService(InterruptibleTTSService):
         await super()._connect()
 
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Close WebSocket connection and clean up tasks."""
@@ -1170,8 +1167,6 @@ class RimeNonJsonTTSService(InterruptibleTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
             try:
                 # Send bare text (not JSON)
                 await self._get_websocket().send(text)

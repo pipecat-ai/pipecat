@@ -6,35 +6,30 @@
 
 """Unit tests for AWSBedrockLLMService's file-message cleanup on error."""
 
-from unittest.mock import AsyncMock, patch
-
 import pytest
 from botocore.exceptions import ClientError, EventStreamError
 
-from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
+from pipecat.frames.frames import ErrorFrame, LLMContextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.aws.llm import AWSBedrockLLMService
+from pipecat.tests.utils import run_test
+from tests.aws_bedrock_llm_helpers import FakeBedrockClient, bedrock_service
 
 
-def _make_service() -> AWSBedrockLLMService:
-    service = AWSBedrockLLMService(
-        aws_access_key="test", aws_secret_key="test", aws_region="us-east-1"
-    )
-    service.push_frame = AsyncMock()
-    service.push_error = AsyncMock()
-    service.start_processing_metrics = AsyncMock()
-    service.stop_processing_metrics = AsyncMock()
-    service.start_ttfb_metrics = AsyncMock()
-    return service
-
-
-async def _context_with_file_message() -> LLMContext:
+async def _context_with_file_message(format: str = "application/pdf") -> LLMContext:
     context = LLMContext()
     context.add_message({"role": "user", "content": "hello"})
     await context.add_file_frame_message(
-        type="bytes", format="application/pdf", file="data:application/pdf;base64,ZmFrZSBwZGY="
+        type="bytes", format=format, file=f"data:{format};base64,ZmFrZSBwZGY="
     )
     return context
+
+
+async def _run(client: FakeBedrockClient, context: LLMContext) -> list[ErrorFrame]:
+    """Run the context through a service on the fake client; return the errors it pushed."""
+    _, up_frames = await run_test(
+        bedrock_service(client), frames_to_send=[LLMContextFrame(context=context)]
+    )
+    return [f for f in up_frames if isinstance(f, ErrorFrame)]
 
 
 @pytest.mark.asyncio
@@ -47,13 +42,13 @@ async def test_aws_bedrock_llm_removes_file_message_on_context_conversion_error(
     file was the problem. Without this, the file stays in context forever,
     since it was never actually sent for Bedrock to reject.
     """
-    service = _make_service()
-    context = await _context_with_file_message()
+    client = FakeBedrockClient()
+    context = await _context_with_file_message(format="application/x-unsupported")
 
-    error = LLMContextConversionError(ValueError("Unsupported 'file' MIME type"))
-    with patch.object(service, "_get_llm_invocation_params", side_effect=error):
-        await service._process_context(context)
+    errors = await _run(client, context)
 
+    assert client.requests == []
+    assert len(errors) == 1
     messages = context.get_messages()
     assert len(messages) == 1
     assert messages[0]["content"] == "hello"
@@ -66,9 +61,6 @@ async def test_aws_bedrock_llm_removes_file_message_on_client_error():
     This prevents the context from getting permanently stuck retrying a file
     Bedrock has already rejected (e.g. ValidationException on document name).
     """
-    service = _make_service()
-    context = await _context_with_file_message()
-
     error = ClientError(
         {
             "Error": {"Code": "ValidationException", "Message": "bad document name"},
@@ -76,9 +68,11 @@ async def test_aws_bedrock_llm_removes_file_message_on_client_error():
         },
         "ConverseStream",
     )
-    with patch.object(service, "_get_llm_invocation_params", side_effect=error):
-        await service._process_context(context)
+    context = await _context_with_file_message()
 
+    errors = await _run(FakeBedrockClient(error=error), context)
+
+    assert len(errors) == 1
     messages = context.get_messages()
     assert len(messages) == 1
     assert messages[0]["content"] == "hello"
@@ -94,9 +88,6 @@ async def test_aws_bedrock_llm_removes_file_message_on_mid_stream_validation_err
     ``validationException`` — lowercase, unlike the up-front rejection's
     ``ValidationException``.
     """
-    service = _make_service()
-    context = await _context_with_file_message()
-
     error = EventStreamError(
         {
             "Error": {
@@ -107,9 +98,12 @@ async def test_aws_bedrock_llm_removes_file_message_on_mid_stream_validation_err
         },
         "ConverseStream",
     )
-    with patch.object(service, "_get_llm_invocation_params", side_effect=error):
-        await service._process_context(context)
+    client = FakeBedrockClient([{"messageStart": {"role": "assistant"}}], stream_error=error)
+    context = await _context_with_file_message()
 
+    errors = await _run(client, context)
+
+    assert len(errors) == 1
     messages = context.get_messages()
     assert len(messages) == 1
     assert messages[0]["content"] == "hello"
@@ -122,9 +116,6 @@ async def test_aws_bedrock_llm_leaves_context_alone_on_server_error():
     A server-side failure isn't evidence that our request (or its file) was
     bad, so the message should survive to be retried.
     """
-    service = _make_service()
-    context = await _context_with_file_message()
-
     error = ClientError(
         {
             "Error": {"Code": "InternalServerException", "Message": "internal error"},
@@ -132,9 +123,11 @@ async def test_aws_bedrock_llm_leaves_context_alone_on_server_error():
         },
         "ConverseStream",
     )
-    with patch.object(service, "_get_llm_invocation_params", side_effect=error):
-        await service._process_context(context)
+    context = await _context_with_file_message()
 
+    errors = await _run(FakeBedrockClient(error=error), context)
+
+    assert len(errors) == 1
     assert len(context.get_messages()) == 2
 
 
@@ -147,9 +140,6 @@ async def test_aws_bedrock_llm_leaves_context_alone_on_throttling_error():
     removing the file wouldn't help the next retry succeed, and would just
     discard it for no reason.
     """
-    service = _make_service()
-    context = await _context_with_file_message()
-
     error = ClientError(
         {
             "Error": {"Code": "ThrottlingException", "Message": "rate exceeded"},
@@ -157,7 +147,9 @@ async def test_aws_bedrock_llm_leaves_context_alone_on_throttling_error():
         },
         "ConverseStream",
     )
-    with patch.object(service, "_get_llm_invocation_params", side_effect=error):
-        await service._process_context(context)
+    context = await _context_with_file_message()
 
+    errors = await _run(FakeBedrockClient(error=error), context)
+
+    assert len(errors) == 1
     assert len(context.get_messages()) == 2

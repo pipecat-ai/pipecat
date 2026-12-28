@@ -14,19 +14,22 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    TTSTextFrame,
     TTSUpdateSettingsFrame,
 )
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
-from pipecat.utils.context.aggregated_frame_sequencer import (
-    AggregatedFrameSequencer,
-    _ParallelSentenceAggregator,
-)
+from pipecat.utils.context.aggregated_frame_sequencer import AggregatedFrameSequencer
 from pipecat.utils.string import match_endofsentence, resolve_sentence_tokenizer_language
 from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
+
+
+def promoted_sentences(frames) -> list[str]:
+    """The sentences a streaming sequencer announced among *frames*."""
+    return [f.text.strip() for f in frames if type(f) is AggregatedTextFrame]
 
 
 class RecordingTTS(TTSService):
@@ -70,7 +73,7 @@ def test_language_resolution(language, model):
 
 def test_tts_preserves_language_before_provider_conversion():
     tts = RecordingTTS(language=Language.DE)
-    assert tts._settings.language == "provider-de"
+    assert tts.settings.language == "provider-de"
     assert tts.text_aggregation_language == "de"
 
 
@@ -134,14 +137,21 @@ async def test_unspecified_language_defaults_to_english_and_updates_without_star
 
 @pytest.mark.asyncio
 async def test_parallel_channels_use_the_same_language_for_slicing():
-    aggregator = _ParallelSentenceAggregator(language="de")
+    sequencer = AggregatedFrameSequencer(streaming=True)
     text = "Das ist bzw. wichtig. Weiter geht es. N"
-    result = [a async for a in aggregator.aggregate(text, text, text)]
-    assert [a.tts_text.strip() for a in result] == [
-        "Das ist bzw. wichtig.",
-        "Weiter geht es.",
-    ]
-    assert all(a.tts_text == a.llm_text == a.user_facing_text for a in result)
+    frames = await sequencer.register_spoken(
+        AggregatedTextFrame(text, TextType.TOKEN),
+        "context",
+        text,
+        append_to_context=True,
+        language="de",
+    )
+    sentences = ["Das ist bzw. wichtig.", "Weiter geht es."]
+    assert promoted_sentences(frames) == sentences
+    assert [f.raw_text.strip() for f in frames] == sentences
+    # With no words reported, the rest of each sentence's TTS text is emitted.
+    spoken = sequencer.force_complete("context", last_word_pts=0)
+    assert [f.text for f in spoken if isinstance(f, TTSTextFrame)] == sentences
 
 
 @pytest.mark.asyncio
@@ -185,7 +195,7 @@ async def test_streaming_context_retains_language_after_another_context_starts()
     sequencer = AggregatedFrameSequencer(streaming=True)
 
     async def feed(context, text, language):
-        await sequencer.register_spoken(
+        return await sequencer.register_spoken(
             AggregatedTextFrame(text, TextType.TOKEN),
             context,
             text,
@@ -193,10 +203,10 @@ async def test_streaming_context_retains_language_after_another_context_starts()
             language=language,
         )
 
-    await feed("de", "Das ist bzw.", "de")
-    await feed("en", "Hello. Next", "en")
-    await feed("de", " wichtig. Weiter", "de")
-    assert [slot.frame.text.strip() for slot in sequencer._slots] == [
+    frames = await feed("de", "Das ist bzw.", "de")
+    frames += await feed("en", "Hello. Next", "en")
+    frames += await feed("de", " wichtig. Weiter", "de")
+    assert promoted_sentences(frames) == [
         "Hello.",
         "Das ist bzw. wichtig.",
     ]
@@ -205,12 +215,13 @@ async def test_streaming_context_retains_language_after_another_context_starts()
 @pytest.mark.asyncio
 async def test_streaming_context_language_updates_with_incoming_text():
     sequencer = AggregatedFrameSequencer(streaming=True)
+    frames = []
     for text, language in [("Das ist bzw.", "de"), (" wichtig. Weiter", "en")]:
-        await sequencer.register_spoken(
+        frames += await sequencer.register_spoken(
             AggregatedTextFrame(text, TextType.TOKEN),
             "context",
             text,
             append_to_context=True,
             language=language,
         )
-    assert [slot.frame.text.strip() for slot in sequencer._slots] == ["Das ist bzw.", "wichtig."]
+    assert promoted_sentences(frames) == ["Das ist bzw.", "wichtig."]

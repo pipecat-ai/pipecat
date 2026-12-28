@@ -115,17 +115,14 @@ async def as_stream(events: list):
         yield event
 
 
-def stub_client(service: GoogleInteractionsLLMService, *responses) -> AsyncMock:
-    """Have the service's client stream each of `responses` in turn; returns the create mock."""
+def make_service(*responses, **kwargs) -> tuple[GoogleInteractionsLLMService, AsyncMock]:
+    """A service whose client streams each of `responses` in turn; returns it and the create mock."""
     create = AsyncMock(side_effect=[as_stream(events) for events in responses])
-    service._client = SimpleNamespace(  # pyright: ignore[reportAttributeAccessIssue]
+    client = SimpleNamespace(
         aio=SimpleNamespace(interactions=SimpleNamespace(create=create), aclose=AsyncMock())
     )
-    return create
-
-
-def make_service(**kwargs) -> GoogleInteractionsLLMService:
-    return GoogleInteractionsLLMService(api_key="test-key", **kwargs)
+    with patch("google.genai.Client", return_value=client):
+        return GoogleInteractionsLLMService(api_key="test-key", **kwargs), create
 
 
 def user_context(text: str = "Hi", **kwargs) -> LLMContext:
@@ -149,8 +146,7 @@ def stored_signatures(frames) -> list[dict]:
 class TestStreaming(unittest.IsolatedAsyncioTestCase):
     async def test_text_reply(self):
         """Test text deltas becoming text frames inside a full response."""
-        service = make_service()
-        stub_client(service, [*signed_thought(), *text_reply("Hello there."), completed()])
+        service, _ = make_service([*signed_thought(), *text_reply("Hello there."), completed()])
 
         down = await run_context(service, user_context())
 
@@ -163,8 +159,7 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
 
     async def test_text_signature_stored_with_its_text(self):
         """Test a reply's signature being stored as raw bytes, bookmarked by the reply's text."""
-        service = make_service()
-        stub_client(service, [*signed_thought(), *text_reply("Hello there."), completed()])
+        service, _ = make_service([*signed_thought(), *text_reply("Hello there."), completed()])
 
         down = await run_context(service, user_context())
 
@@ -181,7 +176,9 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
 
     async def test_function_call(self):
         """Test a function call's arguments being collected and the call run."""
-        service = make_service()
+        service, _ = make_service(
+            [*signed_thought(), *function_call(1, "call_1", "Paris"), completed("requires_action")]
+        )
         calls = []
 
         async def get_weather(params):
@@ -189,10 +186,6 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
             await params.result_callback({"temperature_f": 72})
 
         service.register_function("get_weather", get_weather)
-        stub_client(
-            service,
-            [*signed_thought(), *function_call(1, "call_1", "Paris"), completed("requires_action")],
-        )
 
         down = await run_context(service, user_context(tools=ToolsSchema(standard_tools=[WEATHER])))
 
@@ -203,7 +196,14 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
 
     async def test_parallel_calls_signed_once(self):
         """Test parallel calls all running, with the signature stored for the first."""
-        service = make_service()
+        service, _ = make_service(
+            [
+                *signed_thought(),
+                *function_call(1, "call_1", "Paris"),
+                *function_call(2, "call_2", "Tokyo"),
+                completed("requires_action"),
+            ]
+        )
         calls = []
 
         async def get_weather(params):
@@ -211,15 +211,6 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
             await params.result_callback({"temperature_f": 72})
 
         service.register_function("get_weather", get_weather)
-        stub_client(
-            service,
-            [
-                *signed_thought(),
-                *function_call(1, "call_1", "Paris"),
-                *function_call(2, "call_2", "Tokyo"),
-                completed("requires_action"),
-            ],
-        )
 
         down = await run_context(service, user_context(tools=ToolsSchema(standard_tools=[WEATHER])))
 
@@ -230,16 +221,14 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
 
     async def test_thought_summary(self):
         """Test a thought summary being bracketed as one thought."""
-        service = make_service()
-        stub_client(
-            service,
+        service, _ = make_service(
             [
                 start(0, {"type": "thought"}),
                 delta(0, {"type": "thought_summary", "content": {"type": "text", "text": "Hmm."}}),
                 stop(0),
                 *text_reply("Five cents."),
                 completed(),
-            ],
+            ]
         )
 
         down = await run_context(service, user_context())
@@ -257,9 +246,7 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
 
     async def test_token_usage(self):
         """Test thought tokens counting as output and tool-use tokens as input."""
-        service = make_service()
-        stub_client(
-            service,
+        service, _ = make_service(
             [
                 *text_reply("Hi."),
                 completed(
@@ -269,7 +256,7 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
                     total_thought_tokens=20,
                     total_cached_tokens=2,
                 ),
-            ],
+            ]
         )
 
         down = await run_context(
@@ -294,8 +281,7 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
 
     async def test_incomplete_response_warns(self):
         """Test a response cut short (e.g. by the token limit) being logged as incomplete."""
-        service = make_service()
-        stub_client(service, [*text_reply("Han"), completed("incomplete")])
+        service, _ = make_service([*text_reply("Han"), completed("incomplete")])
 
         sink = io.StringIO()
         handler_id = logger.add(sink, level="WARNING", format="{message}")
@@ -308,8 +294,7 @@ class TestStreaming(unittest.IsolatedAsyncioTestCase):
 
     async def test_empty_response_reported(self):
         """Test a completed response with no text or function call reported as an error."""
-        service = make_service()
-        stub_client(service, [*signed_thought(), *text_reply(" "), completed()])
+        service, _ = make_service([*signed_thought(), *text_reply(" "), completed()])
 
         sink = io.StringIO()
         handler_id = logger.add(sink, level="WARNING", format="{message}")
@@ -336,9 +321,9 @@ class TestErrors(unittest.IsolatedAsyncioTestCase):
             yield start(0, {"type": "model_output"})
             await asyncio.sleep(10)
 
-        service = make_service(stream_idle_timeout_secs=0.05)
-        stub_client(service, [])
-        service._client.aio.interactions.create = AsyncMock(return_value=stalled())  # pyright: ignore[reportOptionalMemberAccess]
+        service, create = make_service(stream_idle_timeout_secs=0.05)
+        create.side_effect = None
+        create.return_value = stalled()
 
         down, up = await run_test(service, frames_to_send=[LLMContextFrame(user_context())])
 
@@ -358,9 +343,8 @@ class TestErrors(unittest.IsolatedAsyncioTestCase):
             type="bytes", format="application/pdf", file="data:application/pdf;base64,JVBERg=="
         )
 
-        service = make_service()
-        stub_client(service, [])
-        service._client.aio.interactions.create = AsyncMock(side_effect=BadRequestError("bad"))  # pyright: ignore[reportOptionalMemberAccess]
+        service, create = make_service()
+        create.side_effect = BadRequestError("bad")
 
         await run_test(service, frames_to_send=[LLMContextFrame(context)])
 
@@ -374,14 +358,15 @@ class TestErrors(unittest.IsolatedAsyncioTestCase):
 
 
 class TestRequest(unittest.IsolatedAsyncioTestCase):
-    async def request_for(self, service, context=None) -> dict:
-        create = stub_client(service, [*text_reply("Hi."), completed()])
+    async def request_for(self, context=None, **kwargs) -> dict:
+        """The request a service built with `kwargs` sends for a context."""
+        service, create = make_service([*text_reply("Hi."), completed()], **kwargs)
         await run_context(service, context or user_context())
         return create.call_args.kwargs
 
     async def test_stateless_streamed_request(self):
         """Test the request streaming, storing nothing, and naming the model."""
-        request = await self.request_for(make_service())
+        request = await self.request_for()
         self.assertTrue(request["stream"])
         self.assertFalse(request["store"])
         self.assertEqual(request["model"], "gemini-3.6-flash")
@@ -390,12 +375,11 @@ class TestRequest(unittest.IsolatedAsyncioTestCase):
 
     async def test_generation_settings(self):
         """Test sampling settings and the system instruction reaching the request."""
-        service = make_service(
+        request = await self.request_for(
             settings=GoogleInteractionsLLMService.Settings(
                 system_instruction="Be brief.", temperature=0.2, max_tokens=100, seed=7
             )
         )
-        request = await self.request_for(service)
         self.assertEqual(request["system_instruction"], "Be brief.")
         self.assertEqual(request["generation_config"]["temperature"], 0.2)
         self.assertEqual(request["generation_config"]["max_output_tokens"], 100)
@@ -403,16 +387,17 @@ class TestRequest(unittest.IsolatedAsyncioTestCase):
 
     async def test_thinking_default(self):
         """Test a listed model getting its lowest thinking level when none is set."""
-        request = await self.request_for(make_service())
+        request = await self.request_for()
         self.assertEqual(request["generation_config"]["thinking_level"], "minimal")
 
     async def thinking_for(self, model: str) -> tuple[dict, str]:
         """The request's generation config for a model, and the warnings logged building it."""
-        service = make_service(settings=GoogleInteractionsLLMService.Settings(model=model))
         sink = io.StringIO()
         handler_id = logger.add(sink, level="WARNING", format="{message}")
         try:
-            request = await self.request_for(service)
+            request = await self.request_for(
+                settings=GoogleInteractionsLLMService.Settings(model=model)
+            )
         finally:
             logger.remove(handler_id)
         return request.get("generation_config", {}), sink.getvalue()
@@ -440,37 +425,34 @@ class TestRequest(unittest.IsolatedAsyncioTestCase):
 
     async def test_thinking_settings(self):
         """Test an explicit thinking level and thought summaries replacing the default."""
-        service = make_service(
+        request = await self.request_for(
             settings=GoogleInteractionsLLMService.Settings(
                 thinking=GoogleInteractionsLLMService.ThinkingConfig(
                     thinking_level="high", include_thoughts=True
                 )
             )
         )
-        request = await self.request_for(service)
         self.assertEqual(request["generation_config"]["thinking_level"], "high")
         self.assertEqual(request["generation_config"]["thinking_summaries"], "auto")
 
     async def test_provider_thinking_default(self):
         """Test use_provider_thinking_default leaving thinking to Google."""
-        service = make_service(
+        request = await self.request_for(
             settings=GoogleInteractionsLLMService.Settings(use_provider_thinking_default=True)
         )
-        request = await self.request_for(service)
         self.assertNotIn("thinking_level", request.get("generation_config", {}))
 
     async def test_unsupported_settings_ignored_with_warning(self):
         """Test top_k and a thinking budget being left out, each warned about once."""
-        service = make_service(
-            settings=GoogleInteractionsLLMService.Settings(
-                top_k=5,
-                thinking=GoogleInteractionsLLMService.ThinkingConfig(thinking_budget=100),
-            )
-        )
         sink = io.StringIO()
         handler_id = logger.add(sink, level="WARNING", format="{message}")
         try:
-            request = await self.request_for(service)
+            request = await self.request_for(
+                settings=GoogleInteractionsLLMService.Settings(
+                    top_k=5,
+                    thinking=GoogleInteractionsLLMService.ThinkingConfig(thinking_budget=100),
+                )
+            )
         finally:
             logger.remove(handler_id)
 
@@ -480,7 +462,7 @@ class TestRequest(unittest.IsolatedAsyncioTestCase):
 
     async def test_safety_settings_converted(self):
         """Test generateContent safety settings taking the Interactions API's names."""
-        service = make_service(
+        request = await self.request_for(
             settings=GoogleInteractionsLLMService.Settings(
                 safety_settings=[
                     SafetySetting(
@@ -490,19 +472,17 @@ class TestRequest(unittest.IsolatedAsyncioTestCase):
                 ]
             )
         )
-        request = await self.request_for(service)
         self.assertEqual(
             request["safety_settings"], [{"type": "harassment", "threshold": "block_only_high"}]
         )
 
     async def test_tool_config_converted(self):
         """Test a function_calling_config becoming the Interactions API's tool_choice."""
-        service = make_service(
+        request = await self.request_for(
             tool_config={
                 "function_calling_config": {"mode": "ANY", "allowed_function_names": ["a"]}
             }
         )
-        request = await self.request_for(service)
         self.assertEqual(
             request["generation_config"]["tool_choice"],
             {"allowed_tools": {"mode": "any", "tools": ["a"]}},
@@ -510,25 +490,21 @@ class TestRequest(unittest.IsolatedAsyncioTestCase):
 
     async def test_context_tools(self):
         """Test the context's tools being sent as function tools."""
-        request = await self.request_for(
-            make_service(), user_context(tools=ToolsSchema(standard_tools=[WEATHER]))
-        )
+        request = await self.request_for(user_context(tools=ToolsSchema(standard_tools=[WEATHER])))
         self.assertEqual([t["type"] for t in request["tools"]], ["function"])
 
     async def test_service_tools_used_without_context_tools(self):
         """Test tools given to the service, in generateContent format, filling in for the context's."""
-        service = make_service(tools=[{"google_search": {}}])
-        request = await self.request_for(service)
+        request = await self.request_for(tools=[{"google_search": {}}])
         self.assertEqual(request["tools"], [{"type": "google_search"}])
 
     async def test_extra(self):
         """Test extra request fields being merged in, generation_config field by field."""
-        service = make_service(
+        request = await self.request_for(
             settings=GoogleInteractionsLLMService.Settings(
                 extra={"service_tier": "flex", "generation_config": {"stop_sequences": ["END"]}}
             )
         )
-        request = await self.request_for(service)
         self.assertEqual(request["service_tier"], "flex")
         self.assertEqual(request["generation_config"]["stop_sequences"], ["END"])
         self.assertEqual(request["generation_config"]["thinking_level"], "minimal")

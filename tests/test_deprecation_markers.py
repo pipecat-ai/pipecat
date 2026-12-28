@@ -19,6 +19,7 @@ still emit ``DeprecationWarning`` without warning at import time.
 
 import inspect
 import json
+import re
 import subprocess
 import sys
 import warnings
@@ -52,6 +53,8 @@ from pipecat.utils.asyncio.task_manager import TaskManager  # noqa: E402
 from pipecat.utils.deprecation import renamed_init_field, warn_deprecated_read  # noqa: E402
 
 SRC_ROOT = Path(__file__).parent.parent / "src" / "pipecat"
+#: A release version, as ``removals.json`` records it.
+VERSION_RE = re.compile(r"^v?\d+\.\d+\.\d+$")
 _SCAN = dscan.scan_source(SRC_ROOT)
 
 
@@ -479,7 +482,7 @@ def test_removals_registry_schema_is_valid():
         assert "location" not in rec  # dropped — points at source that's gone
         assert rec["subject"] and rec["subject"] not in seen, f"duplicate {rec['subject']!r}"
         seen.add(rec["subject"])
-        assert drem._VERSION_RE.match(rec["removed_in"]), rec["removed_in"]
+        assert VERSION_RE.match(rec["removed_in"]), rec["removed_in"]
 
 
 def test_compute_removals_detects_disappeared_symbol():
@@ -596,15 +599,31 @@ def test_committed_removals_drafts_are_reviewed_records():
         assert rec["replacement"] or rec["relation"] == "none", rec["subject"]
 
 
-def test_module_name_skips_private_modules():
-    assert drem._module_name("src/pipecat/processors/tone/reader/model.py") == (
-        "pipecat.processors.tone.reader.model"
+def _source_tree(monkeypatch, root: Path, files: dict[str, str]):
+    """Make ``files``, by path under ``src/pipecat``, the tree the removals script reads."""
+    for name, source in files.items():
+        path = root / "src" / "pipecat" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+    monkeypatch.setattr(drem, "REPO_ROOT", root)
+    monkeypatch.setattr(drem, "SOURCE_ROOT", root / "src" / "pipecat")
+
+
+def test_modules_in_tree_skips_private_modules(monkeypatch, tmp_path):
+    _source_tree(
+        monkeypatch,
+        tmp_path,
+        {
+            "processors/tone/__init__.py": "",
+            "processors/tone/reader/model.py": "",
+            "processors/tone/_models.py": "",
+            "_private/thing.py": "",
+        },
     )
-    assert drem._module_name("src/pipecat/processors/tone/__init__.py") == (
-        "pipecat.processors.tone"
-    )
-    assert drem._module_name("src/pipecat/processors/tone/_models.py") is None
-    assert drem._module_name("src/pipecat/_private/thing.py") is None
+    assert drem.modules_in_tree() == {
+        "pipecat.processors.tone",
+        "pipecat.processors.tone.reader.model",
+    }
 
 
 def test_vanished_module_without_record_is_flagged():
@@ -633,18 +652,27 @@ def test_modules_still_present_are_not_flagged():
 # --- Drafting removals automatically ---------------------------------------
 
 
-def test_public_classes_and_exported_names():
+def test_tree_index_finds_public_classes_and_exported_names(monkeypatch, tmp_path):
     src = "from .a import Foo as Bar, Baz\n__all__ = ['Qux']\nclass Public: ...\nclass _Private: ...\n"
-    assert drem._public_classes(src) == ["Public"]
-    assert drem._exported_names(src) == {"Bar", "Baz", "Qux"}
-    assert drem._public_classes("def broken(") == []
-    assert drem._exported_names("def broken(") == set()
+    _source_tree(
+        monkeypatch, tmp_path, {"pkg/__init__.py": src, "broken/__init__.py": "def broken("}
+    )
+    homes, reexports = drem.tree_index()
+    assert dict(homes) == {"Public": ["pipecat.pkg"]}
+    assert reexports == {"pipecat.pkg": {"Bar", "Baz", "Qux"}, "pipecat.broken": set()}
 
 
-def test_public_home_walks_up_to_the_shortest_reexporting_package():
-    reexports = {"pkg.a": {"Thing"}, "pkg.a.b": {"Thing"}, "pkg": set()}
-    assert drem._public_home("pkg.a.b.impl", "Thing", reexports) == "pkg.a"
-    assert drem._public_home("pkg.a.b.impl", "Other", reexports) == "pkg.a.b.impl"
+def test_draft_names_the_shortest_reexporting_package():
+    drafts = drem.draft_removals(
+        vanished=["pkg.a.b.impl"],
+        old_classes={"pkg.a.b.impl": ["Thing", "Other"]},
+        homes={},
+        reexports={},
+        version="2.0.0",
+        old_reexports={"pkg.a": {"Thing"}, "pkg.a.b": {"Thing"}, "pkg": set()},
+    )
+    modules = {d["subject"]: d["module"] for d in drafts if d["kind"] == "class"}
+    assert modules == {"Thing": "pkg.a", "Other": "pkg.a.b.impl"}
 
 
 def test_draft_removals_tracks_classes_by_name():

@@ -15,7 +15,6 @@ Grok's Realtime Voice Agent API. It allows:
 This is useful for building voice agents that remember past conversations.
 """
 
-import asyncio
 import glob
 import json
 import os
@@ -24,7 +23,11 @@ from datetime import datetime
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.frames.frames import LLMRunFrame
+from pipecat.frames.frames import (
+    FunctionCallResultProperties,
+    LLMMessagesUpdateFrame,
+    LLMRunFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -79,9 +82,11 @@ async def save_conversation(params: FunctionCallParams):
     )
     try:
         with open(filename, "w") as file:
-            messages = params.context.get_messages()
-            # Remove the last message (the save instruction)
-            messages.pop()
+            messages = list(params.context.get_messages())
+            # Leave out the user's request to save. It may not be in the context yet, in
+            # which case the last message is the bot's previous reply, which we keep.
+            if messages and messages[-1]["role"] == "user":
+                messages.pop()
             json.dump(messages, file, indent=2)
         await params.result_callback({"success": True})
     except Exception as e:
@@ -94,19 +99,24 @@ async def load_conversation(params: FunctionCallParams, filename: str):
     Args:
         filename: The filename of the conversation history to load.
     """
+    logger.debug(f"loading conversation from {filename}")
+    try:
+        with open(filename) as file:
+            messages = json.load(file)
+    except Exception as e:
+        await params.result_callback({"success": False, "error": str(e)})
+        return
 
-    async def _reset():
-        logger.debug(f"loading conversation from {filename}")
-        try:
-            with open(filename) as file:
-                params.context.set_messages(json.load(file))
-                await params.llm.reset_conversation()
-                # Manually create a response since we've reset the conversation
-                await params.llm._create_response()
-        except Exception as e:
-            await params.result_callback({"success": False, "error": str(e)})
+    async def replace_context():
+        await params.pipeline_worker.queue_frame(
+            LLMMessagesUpdateFrame(messages=messages, run_llm=True)
+        )
 
-    asyncio.create_task(_reset())
+    # This call belongs to the conversation being replaced, so let it finish first.
+    await params.result_callback(
+        {"success": True},
+        properties=FunctionCallResultProperties(run_llm=False, on_context_updated=replace_context),
+    )
 
 
 # Define the tools schema

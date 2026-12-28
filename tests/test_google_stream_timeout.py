@@ -7,8 +7,7 @@
 """Tests for the streamed-response timeouts and retry in GoogleLLMService."""
 
 import asyncio
-import binascii
-from unittest.mock import AsyncMock, patch
+import inspect
 
 import pytest
 from google import genai
@@ -20,9 +19,10 @@ from google.genai.types import (
     Part,
 )
 
-from pipecat.frames.frames import LLMFullResponseEndFrame, LLMTextFrame
+from pipecat.frames.frames import ErrorFrame, LLMFullResponseEndFrame, LLMTextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.google.llm import GoogleLLMService
+from tests.google_llm_helpers import FakeGenaiModels, google_llm_service, run_context
 
 # Short enough to keep tests quick, long enough to outlast scheduling jitter.
 IDLE_TIMEOUT = 0.2
@@ -39,57 +39,26 @@ def _chunk(text=None, finish_reason=None) -> GenerateContentResponse:
     )
 
 
-def _attempts(*generators):
-    """Hand out one canned stream per attempt, recording the attempts made.
+async def _stream(*generators, timeout=IDLE_TIMEOUT, **service_kwargs):
+    """Run a context through the service against canned streams, one per request.
 
     Returns:
-        A generator factory and the list of attempts it has served. The last
-        generator is reused if the service asks for more streams than supplied.
+        The pushed frames, any errors pushed upstream, the names of any service
+        events fired, and the number of requests made. The last generator is
+        reused if the service makes more requests than there are generators.
     """
-    attempts = []
-
-    def factory():
-        attempts.append(None)
-        return generators[min(len(attempts), len(generators)) - 1]()
-
-    return factory, attempts
-
-
-async def _stream(generator, timeout=IDLE_TIMEOUT, **service_kwargs):
-    """Run a context through the service against a canned stream.
-
-    Returns:
-        The pushed frames, any errors pushed upstream, and the names of any
-        service events fired.
-    """
-    service = GoogleLLMService(
-        api_key="test-key", stream_idle_timeout_secs=timeout, **service_kwargs
-    )
-    frames, errors, events = [], [], []
-
-    async def capture_frame(frame, direction=None):
-        frames.append(frame)
-
-    async def capture_error(error):
-        errors.append(error.error)
+    models = FakeGenaiModels(*generators)
+    service = google_llm_service(models, stream_idle_timeout_secs=timeout, **service_kwargs)
+    events = []
 
     @service.event_handler("on_completion_timeout")
     async def on_completion_timeout(_):
         events.append("on_completion_timeout")
 
-    async def fake_stream(context):
-        return generator()
+    frames, up = await run_context(service)
 
-    with (
-        patch.object(service, "push_frame", capture_frame),
-        patch.object(service, "_stream_content", fake_stream),
-        patch.object(service, "push_error_frame", capture_error),
-    ):
-        await service._process_context(LLMContext())
-
-    # Event handlers run as background tasks, so give them a turn to finish.
-    await asyncio.sleep(0.05)
-    return frames, errors, events
+    errors = [f.error for f in up if isinstance(f, ErrorFrame)]
+    return frames, errors, events, len(models.requests)
 
 
 @pytest.mark.asyncio
@@ -100,7 +69,7 @@ async def test_completed_stream_does_not_time_out():
         yield _chunk("Hello there.")
         yield _chunk(finish_reason=FinishReason.STOP)
 
-    frames, errors, events = await _stream(generator)
+    frames, errors, events, _ = await _stream(generator)
 
     assert [f.text for f in frames if isinstance(f, LLMTextFrame)] == ["Hello there."]
     assert errors == []
@@ -115,7 +84,7 @@ async def test_stalled_stream_times_out_and_closes_the_response():
         yield _chunk("Starting to answer")
         await asyncio.Event().wait()
 
-    frames, errors, events = await _stream(generator)
+    frames, errors, events, _ = await _stream(generator)
 
     assert errors == ["LLM completion timeout"]
     assert events == ["on_completion_timeout"]
@@ -135,7 +104,7 @@ async def test_slow_stream_is_not_cut_short():
             yield _chunk(f"chunk{i} ")
         yield _chunk(finish_reason=FinishReason.STOP)
 
-    frames, errors, events = await _stream(generator)
+    frames, errors, events, _ = await _stream(generator)
 
     # Total run outlasts the idle timeout several times over without tripping it.
     assert len([f for f in frames if isinstance(f, LLMTextFrame)]) == 5
@@ -152,7 +121,7 @@ async def test_timeout_can_be_disabled():
         yield _chunk("Worth the wait.")
         yield _chunk(finish_reason=FinishReason.STOP)
 
-    frames, errors, events = await _stream(generator, timeout=None)
+    frames, errors, events, _ = await _stream(generator, timeout=None)
 
     assert [f.text for f in frames if isinstance(f, LLMTextFrame)] == ["Worth the wait."]
     assert errors == []
@@ -167,10 +136,9 @@ async def test_stalled_first_chunk_is_not_retried_by_default():
         await asyncio.Event().wait()
         yield  # pragma: no cover - unreachable, keeps this an async generator
 
-    factory, attempts = _attempts(stalled)
-    _, errors, events = await _stream(factory)
+    _, errors, events, attempts = await _stream(stalled)
 
-    assert len(attempts) == 1
+    assert attempts == 1
     assert errors == ["LLM completion timeout"]
     assert events == ["on_completion_timeout"]
 
@@ -187,12 +155,11 @@ async def test_stalled_first_chunk_is_retried():
         yield _chunk("Second time lucky.")
         yield _chunk(finish_reason=FinishReason.STOP)
 
-    factory, attempts = _attempts(stalled, answered)
-    frames, errors, events = await _stream(
-        factory, retry_on_timeout=True, retry_timeout_secs=RETRY_TIMEOUT
+    frames, errors, events, attempts = await _stream(
+        stalled, answered, retry_on_timeout=True, retry_timeout_secs=RETRY_TIMEOUT
     )
 
-    assert len(attempts) == 2
+    assert attempts == 2
     assert [f.text for f in frames if isinstance(f, LLMTextFrame)] == ["Second time lucky."]
     assert errors == []
     assert events == []
@@ -206,12 +173,11 @@ async def test_stream_that_stalls_after_its_first_chunk_is_not_retried():
         yield _chunk("Starting to answer")
         await asyncio.Event().wait()
 
-    factory, attempts = _attempts(generator)
-    frames, errors, events = await _stream(
-        factory, retry_on_timeout=True, retry_timeout_secs=RETRY_TIMEOUT
+    frames, errors, events, attempts = await _stream(
+        generator, retry_on_timeout=True, retry_timeout_secs=RETRY_TIMEOUT
     )
 
-    assert len(attempts) == 1
+    assert attempts == 1
     assert [f.text for f in frames if isinstance(f, LLMTextFrame)] == ["Starting to answer"]
     assert errors == ["LLM completion timeout"]
     assert events == ["on_completion_timeout"]
@@ -225,12 +191,11 @@ async def test_request_is_re_issued_only_once():
         await asyncio.Event().wait()
         yield  # pragma: no cover - unreachable, keeps this an async generator
 
-    factory, attempts = _attempts(stalled)
-    _, errors, events = await _stream(
-        factory, retry_on_timeout=True, retry_timeout_secs=RETRY_TIMEOUT
+    _, errors, events, attempts = await _stream(
+        stalled, retry_on_timeout=True, retry_timeout_secs=RETRY_TIMEOUT
     )
 
-    assert len(attempts) == 2
+    assert attempts == 2
     assert errors == ["LLM completion timeout"]
     assert events == ["on_completion_timeout"]
 
@@ -254,8 +219,7 @@ async def test_abandoned_stream_is_closed():
         finally:
             closed.append("answered")
 
-    factory, _ = _attempts(stalled, answered)
-    await _stream(factory, retry_on_timeout=True, retry_timeout_secs=RETRY_TIMEOUT)
+    await _stream(stalled, answered, retry_on_timeout=True, retry_timeout_secs=RETRY_TIMEOUT)
 
     assert closed == ["stalled", "answered"]
 
@@ -282,11 +246,11 @@ async def test_client_stream_can_be_closed():
 
 def test_timeouts_are_enabled_by_default():
     """The stream is bounded unless a caller opts out."""
-    service = GoogleLLMService(api_key="test-key")
+    parameters = inspect.signature(GoogleLLMService).parameters
 
-    assert service._stream_idle_timeout_secs == 20.0
-    assert service._retry_timeout_secs == 5.0
-    assert service._retry_on_timeout is False
+    assert parameters["stream_idle_timeout_secs"].default == 20.0
+    assert parameters["retry_timeout_secs"].default == 5.0
+    assert parameters["retry_on_timeout"].default is False
 
 
 @pytest.mark.asyncio
@@ -298,12 +262,13 @@ async def test_google_llm_removes_file_message_on_client_error():
     """
     from google.genai.errors import ClientError
 
-    service = GoogleLLMService(api_key="test-key")
-
-    async def raising_stream_content(context):
-        raise ClientError(
-            400, {"error": {"code": 400, "message": "bad file", "status": "INVALID_ARGUMENT"}}
+    service = google_llm_service(
+        FakeGenaiModels(
+            error=ClientError(
+                400, {"error": {"code": 400, "message": "bad file", "status": "INVALID_ARGUMENT"}}
+            )
         )
+    )
 
     context = LLMContext()
     context.add_message({"role": "user", "content": "hello"})
@@ -311,12 +276,7 @@ async def test_google_llm_removes_file_message_on_client_error():
         type="bytes", format="application/pdf", file="data:application/pdf;base64,ZmFrZSBwZGY="
     )
 
-    with (
-        patch.object(service, "push_frame", AsyncMock()),
-        patch.object(service, "push_error", AsyncMock()),
-        patch.object(service, "_stream_content", raising_stream_content),
-    ):
-        await service._process_context(context)
+    await run_context(service, context)
 
     messages = context.get_messages()
     assert len(messages) == 1
@@ -332,26 +292,18 @@ async def test_google_llm_removes_file_message_on_context_conversion_error():
     surfaces as a ClientError, but it's just as much evidence the file was
     the problem.
     """
-    from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
-
-    service = GoogleLLMService(api_key="test-key")
-
-    async def raising_stream_content(context):
-        raise LLMContextConversionError(binascii.Error("Incorrect padding"))
+    models = FakeGenaiModels()
+    service = google_llm_service(models)
 
     context = LLMContext()
     context.add_message({"role": "user", "content": "hello"})
     await context.add_file_frame_message(
-        type="bytes", format="application/pdf", file="data:application/pdf;base64,ZmFrZSBwZGY="
+        type="bytes", format="application/pdf", file="data:application/pdf;base64,ZmFrZ"
     )
 
-    with (
-        patch.object(service, "push_frame", AsyncMock()),
-        patch.object(service, "push_error", AsyncMock()),
-        patch.object(service, "_stream_content", raising_stream_content),
-    ):
-        await service._process_context(context)
+    await run_context(service, context)
 
+    assert models.requests == []
     messages = context.get_messages()
     assert len(messages) == 1
     assert messages[0]["content"] == "hello"
@@ -368,12 +320,13 @@ async def test_google_llm_removes_file_message_despite_newer_message():
     """
     from google.genai.errors import ClientError
 
-    service = GoogleLLMService(api_key="test-key")
-
-    async def raising_stream_content(context):
-        raise ClientError(
-            400, {"error": {"code": 400, "message": "bad file", "status": "INVALID_ARGUMENT"}}
+    service = google_llm_service(
+        FakeGenaiModels(
+            error=ClientError(
+                400, {"error": {"code": 400, "message": "bad file", "status": "INVALID_ARGUMENT"}}
+            )
         )
+    )
 
     context = LLMContext()
     await context.add_file_frame_message(
@@ -381,12 +334,7 @@ async def test_google_llm_removes_file_message_despite_newer_message():
     )
     context.add_message({"role": "user", "content": "what does it say?"})
 
-    with (
-        patch.object(service, "push_frame", AsyncMock()),
-        patch.object(service, "push_error", AsyncMock()),
-        patch.object(service, "_stream_content", raising_stream_content),
-    ):
-        await service._process_context(context)
+    await run_context(service, context)
 
     messages = context.get_messages()
     assert len(messages) == 1
@@ -402,12 +350,13 @@ async def test_google_llm_leaves_a_confirmed_file_message_alone():
     """
     from google.genai.errors import ClientError
 
-    service = GoogleLLMService(api_key="test-key")
-
-    async def raising_stream_content(context):
-        raise ClientError(
-            400, {"error": {"code": 400, "message": "bad file", "status": "INVALID_ARGUMENT"}}
+    service = google_llm_service(
+        FakeGenaiModels(
+            error=ClientError(
+                400, {"error": {"code": 400, "message": "bad file", "status": "INVALID_ARGUMENT"}}
+            )
         )
+    )
 
     context = LLMContext()
     await context.add_file_frame_message(
@@ -417,12 +366,7 @@ async def test_google_llm_leaves_a_confirmed_file_message_alone():
     context.add_message({"role": "assistant", "content": "Here's a summary."})
     context.add_message({"role": "user", "content": "what does it say?"})
 
-    with (
-        patch.object(service, "push_frame", AsyncMock()),
-        patch.object(service, "push_error", AsyncMock()),
-        patch.object(service, "_stream_content", raising_stream_content),
-    ):
-        await service._process_context(context)
+    await run_context(service, context)
 
     messages = context.get_messages()
     assert len(messages) == 3
@@ -438,12 +382,13 @@ async def test_google_llm_leaves_context_alone_on_server_error():
     """
     from google.genai.errors import ServerError
 
-    service = GoogleLLMService(api_key="test-key")
-
-    async def raising_stream_content(context):
-        raise ServerError(
-            500, {"error": {"code": 500, "message": "internal error", "status": "INTERNAL"}}
+    service = google_llm_service(
+        FakeGenaiModels(
+            error=ServerError(
+                500, {"error": {"code": 500, "message": "internal error", "status": "INTERNAL"}}
+            )
         )
+    )
 
     context = LLMContext()
     context.add_message({"role": "user", "content": "hello"})
@@ -451,12 +396,7 @@ async def test_google_llm_leaves_context_alone_on_server_error():
         type="bytes", format="application/pdf", file="data:application/pdf;base64,ZmFrZSBwZGY="
     )
 
-    with (
-        patch.object(service, "push_frame", AsyncMock()),
-        patch.object(service, "push_error", AsyncMock()),
-        patch.object(service, "_stream_content", raising_stream_content),
-    ):
-        await service._process_context(context)
+    await run_context(service, context)
 
     assert len(context.get_messages()) == 2
 
@@ -472,13 +412,20 @@ async def test_google_llm_leaves_context_alone_on_resource_exhausted_error():
     """
     from google.genai.errors import ClientError
 
-    service = GoogleLLMService(api_key="test-key")
-
-    async def raising_stream_content(context):
-        raise ClientError(
-            429,
-            {"error": {"code": 429, "message": "rate exceeded", "status": "RESOURCE_EXHAUSTED"}},
+    service = google_llm_service(
+        FakeGenaiModels(
+            error=ClientError(
+                429,
+                {
+                    "error": {
+                        "code": 429,
+                        "message": "rate exceeded",
+                        "status": "RESOURCE_EXHAUSTED",
+                    }
+                },
+            )
         )
+    )
 
     context = LLMContext()
     context.add_message({"role": "user", "content": "hello"})
@@ -486,11 +433,6 @@ async def test_google_llm_leaves_context_alone_on_resource_exhausted_error():
         type="bytes", format="application/pdf", file="data:application/pdf;base64,ZmFrZSBwZGY="
     )
 
-    with (
-        patch.object(service, "push_frame", AsyncMock()),
-        patch.object(service, "push_error", AsyncMock()),
-        patch.object(service, "_stream_content", raising_stream_content),
-    ):
-        await service._process_context(context)
+    await run_context(service, context)
 
     assert len(context.get_messages()) == 2

@@ -4,23 +4,23 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import unittest
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
-from pipecat.adapters.llm.schemas.direct_function import DirectFunctionWrapper
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.clocks.system_clock import SystemClock
-from pipecat.frames.frames import EndFrame, Frame, StartFrame
+from pipecat.frames.frames import EndFrame, Frame, LLMContextFrame, StartFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, WorkerParams
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
 from pipecat.services.llm_service import (
+    FunctionCallFromLLM,
     FunctionCallParams,
-    FunctionCallRegistryItem,
-    FunctionCallRunnerItem,
     LLMService,
 )
 from pipecat.services.settings import LLMSettings
@@ -55,6 +55,30 @@ def _complete_llm_settings() -> LLMSettings:
 class _MockLLMService(LLMService):
     def __init__(self, **kwargs):
         super().__init__(settings=_complete_llm_settings(), **kwargs)
+
+
+async def _set_up(service: LLMService, **pipeline_worker):
+    """Set the service up with a pipeline worker stub holding ``pipeline_worker``."""
+    await service.setup(
+        frame_processor_setup(TaskManager(), pipeline_worker=SimpleNamespace(**pipeline_worker))
+    )
+
+
+async def _call(service: LLMService, function_name: str):
+    """Have the LLM call ``function_name``, and wait until the call is done."""
+    service.broadcast_frame = AsyncMock()  # type: ignore[method-assign]
+    await service.run_function_calls(
+        [
+            FunctionCallFromLLM(
+                function_name=function_name,
+                tool_call_id="call-1",
+                arguments={},
+                context=LLMContext(),
+            )
+        ]
+    )
+    while service.running_function_calls():
+        await asyncio.sleep(0.01)
 
 
 class TestFunctionCallParamsAppResources(unittest.TestCase):
@@ -106,10 +130,7 @@ class TestLLMServiceFunctionCallReadsWorkerRunner(unittest.IsolatedAsyncioTestCa
         """A tool handler reaches the runner without the app wiring it through."""
         service = _MockLLMService()
         runner = SimpleNamespace(name="stub-runner")
-        service._setup = frame_processor_setup(
-            TaskManager(),
-            pipeline_worker=SimpleNamespace(app_resources=None, worker_runner=runner),
-        )
+        await _set_up(service, app_resources=None, worker_runner=runner)
 
         captured: dict[str, Any] = {}
 
@@ -117,21 +138,9 @@ class TestLLMServiceFunctionCallReadsWorkerRunner(unittest.IsolatedAsyncioTestCa
             captured["worker_runner"] = params.worker_runner
             await params.result_callback({"ok": True})
 
-        service._functions["lookup"] = FunctionCallRegistryItem(
-            function_name="lookup",
-            handler=handler,
-            cancel_on_interruption=True,
-        )
-        service.broadcast_frame = AsyncMock()  # type: ignore[method-assign]
-
-        runner_item = FunctionCallRunnerItem(
-            registry_item=service._functions["lookup"],
-            function_name="lookup",
-            tool_call_id="call-1",
-            arguments={},
-            context=LLMContext(),
-        )
-        await service._run_function_call(runner_item)
+        service.register_function("lookup", handler)
+        await _call(service, "lookup")
+        await service.cleanup()
 
         self.assertIs(captured["worker_runner"], runner)
 
@@ -141,10 +150,7 @@ class TestLLMServiceFunctionCallReadsAppResources(unittest.IsolatedAsyncioTestCa
         service = _MockLLMService()
         resources = _Resources(user_name="John")
         # Stub the pipeline worker with just the bit LLMService reads.
-        service._setup = frame_processor_setup(
-            TaskManager(),
-            pipeline_worker=SimpleNamespace(app_resources=resources, worker_runner=None),
-        )
+        await _set_up(service, app_resources=resources, worker_runner=None)
 
         captured: dict[str, Any] = {}
 
@@ -153,21 +159,9 @@ class TestLLMServiceFunctionCallReadsAppResources(unittest.IsolatedAsyncioTestCa
             params.app_resources.db["hit"] = True
             await params.result_callback({"ok": True})
 
-        service._functions["lookup"] = FunctionCallRegistryItem(
-            function_name="lookup",
-            handler=handler,
-            cancel_on_interruption=True,
-        )
-        service.broadcast_frame = AsyncMock()  # type: ignore[method-assign]
-
-        runner_item = FunctionCallRunnerItem(
-            registry_item=service._functions["lookup"],
-            function_name="lookup",
-            tool_call_id="call-1",
-            arguments={},
-            context=LLMContext(),
-        )
-        await service._run_function_call(runner_item)
+        service.register_function("lookup", handler)
+        await _call(service, "lookup")
+        await service.cleanup()
 
         self.assertIs(captured["params"].app_resources, resources)
         self.assertTrue(resources.db["hit"])
@@ -175,31 +169,18 @@ class TestLLMServiceFunctionCallReadsAppResources(unittest.IsolatedAsyncioTestCa
     async def test_direct_function_params_receives_app_resources(self):
         service = _MockLLMService()
         resources = _Resources(user_name="John")
-        service._setup = frame_processor_setup(
-            TaskManager(),
-            pipeline_worker=SimpleNamespace(app_resources=resources, worker_runner=None),
-        )
+        await _set_up(service, app_resources=resources, worker_runner=None)
         captured: dict[str, Any] = {}
 
         async def lookup(params: FunctionCallParams):
+            """Look something up."""
             captured["params"] = params
 
-        wrapper = DirectFunctionWrapper(lookup)
-        service._functions[wrapper.name] = FunctionCallRegistryItem(
-            function_name=wrapper.name,
-            handler=wrapper,
-            cancel_on_interruption=True,
-        )
-        service.broadcast_frame = AsyncMock()  # type: ignore[method-assign]
-
-        runner_item = FunctionCallRunnerItem(
-            registry_item=service._functions[wrapper.name],
-            function_name=wrapper.name,
-            tool_call_id="call-1",
-            arguments={},
-            context=LLMContext(),
-        )
-        await service._run_function_call(runner_item)
+        # A direct function in the context's tools is registered as the service syncs them.
+        context = LLMContext(tools=ToolsSchema(standard_tools=[lookup]))
+        await service.process_frame(LLMContextFrame(context), FrameDirection.DOWNSTREAM)
+        await _call(service, "lookup")
+        await service.cleanup()
 
         self.assertIs(captured["params"].app_resources, resources)
 

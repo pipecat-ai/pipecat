@@ -6,6 +6,7 @@
 
 """Sarvam LLM service implementation using OpenAI-compatible interface."""
 
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -19,6 +20,8 @@ from pipecat.services.openai.base_llm import OpenAILLMSettings
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.sarvam._sdk import sdk_headers
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
+
+_SESSION_AFFINITY_HEADER = "x-session-affinity"
 
 
 @dataclass
@@ -37,12 +40,25 @@ class SarvamLLMSettings(OpenAILLMSettings):
             Sarvam's default and reasons. ``"none"`` makes ``sarvam-105b``
             reply sooner, but it then calls tools less reliably on some Hindi
             and Hinglish requests, answering in text instead.
+        session_affinity: Value of the ``x-session-affinity`` header, which has
+            Sarvam route the requests of one conversation together, so each
+            turn can reuse the prompt cache the earlier turns filled. Use an
+            opaque value with no personal data, and a fresh one per
+            conversation. Defaults to a random ID per service instance, or to
+            the header in ``default_headers`` when that sets one. ``None``
+            turns the default off.
+        repetition_penalty: Penalty for repeating tokens. Values above 1
+            discourage repetition. Sarvam's ``/v1`` API, which serves
+            ``sarvam-105b-conversations``, accepts it and ``top_k`` but applies
+            neither.
     """
 
     wiki_grounding: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     reasoning_effort: Literal["none", "low", "medium", "high", "max"] | None | NotGiven = field(
         default_factory=lambda: NOT_GIVEN
     )
+    session_affinity: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    repetition_penalty: float | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 # The lowest reasoning setting each model takes on Sarvam's /v2 API, sent when
@@ -54,6 +70,7 @@ _THINKING_DEFAULTS: dict[str, str] = {
     "deepseekv4.1-flash": "none",
     "deepseekv4.1-flash-1017": "none",
     "deepseekv4.1-flash-1017-interactive": "none",
+    "deepseekv4.1-flash-1214": "none",
     "gemma4": "none",
     "glm5.3": "low",
     "glm5.3-flash": "low",
@@ -77,6 +94,7 @@ class SarvamLLMService(OpenAILLMService):
             "deepseekv4.1-flash",
             "deepseekv4.1-flash-1017",
             "deepseekv4.1-flash-1017-interactive",
+            "deepseekv4.1-flash-1214",
             "gemma4",
             "glm5.3",
             "glm5.3-flash",
@@ -91,6 +109,7 @@ class SarvamLLMService(OpenAILLMService):
             "deepseekv4.1-flash",
             "deepseekv4.1-flash-1017",
             "deepseekv4.1-flash-1017-interactive",
+            "deepseekv4.1-flash-1214",
             "gemma4",
             "glm5.3",
             "glm5.3-flash",
@@ -126,12 +145,18 @@ class SarvamLLMService(OpenAILLMService):
             default_headers: Additional HTTP headers to include in requests.
             **kwargs: Additional keyword arguments passed to ``OpenAILLMService``.
         """
+        default_headers = self._canonical_affinity_header(default_headers or {})
+
         # Initialize only Sarvam-specific defaults; inherited defaults are
         # provided by the OpenAI base service initialization.
         default_settings = self.Settings(
             model="sarvam-105b",
             wiki_grounding=None,
             reasoning_effort=None,
+            session_affinity=None
+            if _SESSION_AFFINITY_HEADER in default_headers
+            else str(uuid.uuid4()),
+            repetition_penalty=None,
         )
 
         # Apply settings delta (canonical API, always wins)
@@ -259,8 +284,21 @@ class SarvamLLMService(OpenAILLMService):
         """
         params = super().build_chat_completion_params(params_from_context)
         params.pop("stream_options", None)
-        params.pop("max_completion_tokens", None)
         params.pop("service_tier", None)
+
+        # Sarvam documents only `max_tokens`, so `max_completion_tokens` is sent
+        # under that name. An explicit `max_tokens` wins.
+        max_completion_tokens = params.pop("max_completion_tokens", None)
+        if isinstance(max_completion_tokens, int) and not isinstance(params.get("max_tokens"), int):
+            params["max_tokens"] = max_completion_tokens
+
+        self._merge_extra_body(
+            params,
+            {
+                "top_k": self._settings.top_k,
+                "repetition_penalty": self._settings.repetition_penalty,
+            },
+        )
 
         model = self._settings.model
 
@@ -276,7 +314,26 @@ class SarvamLLMService(OpenAILLMService):
 
         self._maybe_apply_thinking_default(params)
 
+        extra_headers = self._canonical_affinity_header(params.get("extra_headers") or {})
+        session_affinity = assert_given(self._settings.session_affinity)
+        if session_affinity is not None:
+            extra_headers.setdefault(_SESSION_AFFINITY_HEADER, session_affinity)
+        if extra_headers:
+            params["extra_headers"] = extra_headers
+
         return params
+
+    @staticmethod
+    def _canonical_affinity_header(headers: Mapping[str, str]) -> dict[str, str]:
+        """Copy headers, spelling the session affinity header the way this service does.
+
+        Header names are case-insensitive but the OpenAI client merges headers by
+        exact name, so two spellings would send two values.
+        """
+        return {
+            _SESSION_AFFINITY_HEADER if name.lower() == _SESSION_AFFINITY_HEADER else name: value
+            for name, value in headers.items()
+        }
 
     def _maybe_apply_thinking_default(self, params: dict[str, Any]):
         """Send the model's lowest reasoning setting when no reasoning is configured.

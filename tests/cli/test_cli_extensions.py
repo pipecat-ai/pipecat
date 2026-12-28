@@ -7,6 +7,7 @@ rather than hiding it or erroring with "No such command".
 
 import importlib.metadata as importlib_metadata
 import re
+import sys
 from types import SimpleNamespace
 
 import click
@@ -14,7 +15,7 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from pipecat.cli.main import _KNOWN_EXTENSIONS, _build_app, _enable_hint, app
+from pipecat.cli.main import app, run
 
 runner = CliRunner()
 
@@ -23,9 +24,8 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 _installed = {ep.name for ep in importlib_metadata.entry_points(group="pipecat_cli.extensions")}
 
-# Driven off the registry rather than a hard-coded list, so a new official plugin
-# is covered the moment it is registered.
-_OFFICIAL = sorted((name, pkg, help_text) for name, (pkg, help_text) in _KNOWN_EXTENSIONS.items())
+# The official plugins the CLI advertises when they are not installed.
+_OFFICIAL = [("cloud", "pipecatcloud")]
 
 
 def _skip_if_installed(name: str) -> None:
@@ -49,11 +49,11 @@ def _norm(text: str) -> str:
     return " ".join(text.split())
 
 
-@pytest.mark.parametrize("name,package,help_text", _OFFICIAL)
+@pytest.mark.parametrize("name,package", _OFFICIAL)
 class TestExtensionDiscovery:
     """`pipecat --help` advertises the official plugins even when uninstalled."""
 
-    def test_help_lists_official_plugins_as_stubs(self, name, package, help_text):
+    def test_help_lists_official_plugins_as_stubs(self, name, package):
         _skip_if_installed(name)
         result = runner.invoke(app, ["--help"])
         assert result.exit_code == 0
@@ -64,11 +64,11 @@ class TestExtensionDiscovery:
         assert f"requires {package}" in out
 
 
-@pytest.mark.parametrize("name,package,help_text", _OFFICIAL)
+@pytest.mark.parametrize("name,package", _OFFICIAL)
 class TestEnableHint:
     """Invoking an uninstalled official plugin prints an actionable hint."""
 
-    def test_invoking_uninstalled_plugin_prints_hint_and_exits_1(self, name, package, help_text):
+    def test_invoking_uninstalled_plugin_prints_hint_and_exits_1(self, name, package):
         _skip_if_installed(name)
         result = runner.invoke(app, [name])
         assert result.exit_code == 1
@@ -76,7 +76,7 @@ class TestEnableHint:
         assert "No such command" not in result.output
         assert f"--with {package}" in result.output
 
-    def test_uninstalled_plugin_swallows_subcommands_and_options(self, name, package, help_text):
+    def test_uninstalled_plugin_swallows_subcommands_and_options(self, name, package):
         # `pipecat cloud deploy --region x` must still reach the hint, not error on
         # the unknown `deploy` subcommand / `--region` option.
         _skip_if_installed(name)
@@ -85,7 +85,7 @@ class TestEnableHint:
         assert "No such command" not in result.output
         assert f"--with {package}" in result.output
 
-    def test_help_on_an_uninstalled_plugin_explains_how_to_install(self, name, package, help_text):
+    def test_help_on_an_uninstalled_plugin_explains_how_to_install(self, name, package):
         """`--help` is the natural thing to type after spotting the command in
         `pipecat --help`. Without an empty help_option_names it renders an empty
         options panel and says nothing about installing the plugin.
@@ -94,10 +94,11 @@ class TestEnableHint:
         result = runner.invoke(app, [name, "--help"])
         assert f"--with {package}" in result.output
 
-    def test_enable_hint_shows_both_install_forms(self, name, package, help_text):
-        hint = _enable_hint(name, package)
-        assert f'uv tool install "pipecat-ai[cli]" --with {package}' in hint
-        assert f"pip install {package}" in hint
+    def test_enable_hint_shows_both_install_forms(self, name, package, monkeypatch, capsys):
+        code, _, err = _run_cli(monkeypatch, capsys, [name])
+        assert code == 1
+        assert f'uv tool install "pipecat-ai[cli]" --with {package}' in err
+        assert f"pip install {package}" in err
 
 
 class _FakeEntryPoint:
@@ -124,11 +125,25 @@ def _with_plugins(monkeypatch, *fakes):
     monkeypatch.setattr(importlib_metadata, "entry_points", _fake)
 
 
+def _run_cli(monkeypatch, capsys, args, *plugins) -> tuple[int, str, str]:
+    """Run the ``pipecat`` console script with *plugins* installed.
+
+    Returns the exit code and what it wrote to stdout and stderr.
+    """
+    _with_plugins(monkeypatch, *plugins)
+    monkeypatch.setattr("pipecat.cli.hub_status.freshness_warning", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["pipecat", *args])
+    with pytest.raises(SystemExit) as exit_info:
+        run()
+    captured = capsys.readouterr()
+    return exit_info.value.code, captured.out, captured.err
+
+
 class TestBrokenPluginIsolation:
     """One bad plugin must not take down the CLI.
 
     A plugin is third-party code imported on every invocation. Unguarded, a
-    failed import propagated out of `_build_app` and was caught by `run()`'s
+    failed import propagated out of building the app and was caught by `run()`'s
     `except ImportError`, so every command — `pipecat init` included — died
     printing "the `cli` extra isn't installed", which was not the problem.
     """
@@ -137,16 +152,15 @@ class TestBrokenPluginIsolation:
         def _explode():
             raise ImportError("missing transitive dependency")
 
-        _with_plugins(monkeypatch, _FakeEntryPoint("broken", "brokenpkg", _explode))
+        code, out, err = _run_cli(
+            monkeypatch, capsys, ["--help"], _FakeEntryPoint("broken", "brokenpkg", _explode)
+        )
 
-        app_with_broken_plugin = _build_app()
-        result = runner.invoke(app_with_broken_plugin, ["--help"])
+        assert code == 0
+        assert "init" in _norm(out)
+        assert "Warning: skipping the `broken` plugin" in err
 
-        assert result.exit_code == 0
-        assert "init" in _norm(result.output)
-        assert "Warning: skipping the `broken` plugin" in capsys.readouterr().err
-
-    def test_working_plugin_still_mounts_alongside_a_broken_one(self, monkeypatch):
+    def test_working_plugin_still_mounts_alongside_a_broken_one(self, monkeypatch, capsys):
         def _explode():
             raise RuntimeError("boom")
 
@@ -156,40 +170,53 @@ class TestBrokenPluginIsolation:
         def ping():
             """Say hello."""
 
-        _with_plugins(
+        code, out, _ = _run_cli(
             monkeypatch,
+            capsys,
+            ["--help"],
             _FakeEntryPoint("broken", "brokenpkg", _explode),
             _FakeEntryPoint("good", "goodpkg", lambda: good),
         )
-
-        result = runner.invoke(_build_app(), ["--help"])
-        assert result.exit_code == 0
-        out = _norm(result.output)
+        assert code == 0
+        out = _norm(out)
         assert "good" in out
         assert "broken" not in out
 
     def test_non_typer_plugin_is_rejected_with_a_clear_message(self, monkeypatch, capsys):
         """add_typer accepts a click.Group, then fails later with an opaque AttributeError."""
-        _with_plugins(monkeypatch, _FakeEntryPoint("bad", "badpkg", lambda: click.Group("bad")))
+        code, _, err = _run_cli(
+            monkeypatch,
+            capsys,
+            ["--help"],
+            _FakeEntryPoint("bad", "badpkg", lambda: click.Group("bad")),
+        )
 
-        result = runner.invoke(_build_app(), ["--help"])
-
-        assert result.exit_code == 0
-        err = capsys.readouterr().err
+        assert code == 0
         assert "expected a typer.Typer" in err
         assert "Group" in err
 
-    def test_installed_plugin_is_named_in_the_enable_hint(self, monkeypatch):
+    def test_installed_plugin_is_named_in_the_enable_hint(self, monkeypatch, capsys):
         """A broken plugin is still installed, so a reinstall hint must not drop it."""
 
         def _explode():
             raise ImportError("nope")
 
-        _with_plugins(monkeypatch, _FakeEntryPoint("broken", "brokenpkg", _explode))
+        _, _, err = _run_cli(
+            monkeypatch, capsys, ["cloud"], _FakeEntryPoint("broken", "brokenpkg", _explode)
+        )
+        assert "--with brokenpkg" in err
+        assert "--with pipecatcloud" in err
 
-        result = runner.invoke(_build_app(), ["cloud"])
-        assert "--with brokenpkg" in result.output
-        assert "--with pipecatcloud" in result.output
+
+def _hub_plugin() -> _FakeEntryPoint:
+    """An installed, working ``context-hub`` plugin."""
+    hub = typer.Typer(help="Context Hub.")
+
+    @hub.command()
+    def serve():
+        """Serve the hub."""
+
+    return _FakeEntryPoint("context-hub", "pipecat-ai-context-hub", lambda: hub)
 
 
 class TestEnableHintPreservesInstalledPlugins:
@@ -200,25 +227,30 @@ class TestEnableHintPreservesInstalledPlugins:
     whatever the last one added.
     """
 
-    def test_installed_plugins_are_repeated(self):
-        hint = _enable_hint("context-hub", "pipecat-ai-context-hub", ["pipecatcloud"])
+    def test_installed_plugins_are_repeated(self, monkeypatch, capsys):
+        _, _, err = _run_cli(monkeypatch, capsys, ["cloud"], _hub_plugin())
         assert (
-            'uv tool install "pipecat-ai[cli]" --with pipecatcloud '
-            "--with pipecat-ai-context-hub" in hint
+            'uv tool install "pipecat-ai[cli]" --with pipecat-ai-context-hub '
+            "--with pipecatcloud" in err
         )
 
-    def test_no_installed_plugins_is_unchanged(self):
-        assert 'uv tool install "pipecat-ai[cli]" --with pipecatcloud' in _enable_hint(
-            "cloud", "pipecatcloud", []
+    def test_no_installed_plugins_is_unchanged(self, monkeypatch, capsys):
+        _, _, err = _run_cli(monkeypatch, capsys, ["cloud"])
+        assert 'uv tool install "pipecat-ai[cli]" --with pipecatcloud\n' in err
+
+    def test_missing_package_is_not_repeated(self, monkeypatch, capsys):
+        """A plugin that is installed but fails to load still gets its stub and its hint."""
+
+        def _explode():
+            raise ImportError("nope")
+
+        _, _, err = _run_cli(
+            monkeypatch, capsys, ["cloud"], _FakeEntryPoint("cloud", "pipecatcloud", _explode)
         )
+        assert err.count("--with pipecatcloud") == 1
 
-    def test_missing_package_is_not_repeated(self):
-        """Defensive: the requested package appearing in both lists must not duplicate."""
-        hint = _enable_hint("cloud", "pipecatcloud", ["pipecatcloud"])
-        assert hint.count("--with pipecatcloud") == 1
-
-    def test_pip_form_names_only_the_missing_package(self):
+    def test_pip_form_names_only_the_missing_package(self, monkeypatch, capsys):
         """`uv pip install` adds to a venv, so it has no replacement problem."""
-        hint = _enable_hint("context-hub", "pipecat-ai-context-hub", ["pipecatcloud"])
-        assert "uv pip install pipecat-ai-context-hub" in hint
-        assert "uv pip install pipecatcloud" not in hint
+        _, _, err = _run_cli(monkeypatch, capsys, ["cloud"], _hub_plugin())
+        assert "uv pip install pipecatcloud" in err
+        assert "uv pip install pipecat-ai-context-hub" not in err

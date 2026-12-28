@@ -168,10 +168,6 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
     Settings = CartesiaTurnsSTTSettings
     _settings: Settings
 
-    # How long to wait for the server's ``connected`` frame after the
-    # handshake before treating the connection as failed.
-    _CONNECTION_TIMEOUT = 10.0
-
     def __init__(
         self,
         *,
@@ -181,6 +177,7 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
         should_interrupt: bool = True,
         watchdog_min_timeout: float = 0.5,
         enable_eager_end_of_turn: bool = False,
+        connection_timeout: float = 10.0,
         extra_headers: dict[str, str] | None = None,
         settings: Settings | None = None,
         **kwargs,
@@ -207,6 +204,9 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
                 speaking or the committed transcript differs from the predicted
                 one. Off by default: it spends an inference on every prediction,
                 including the ones the server withdraws.
+            connection_timeout: Seconds to wait for the server's ``connected``
+                message after the handshake before treating the connection as
+                failed. Defaults to 10.0.
             extra_headers: Optional additional HTTP headers to send with the
                 WebSocket handshake.
             settings: Service settings, including language hints that can be
@@ -241,6 +241,7 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
         self._url = url
         self._should_interrupt = should_interrupt
         self._watchdog_min_timeout = watchdog_min_timeout
+        self._connection_timeout = connection_timeout
         self._extra_headers = dict(extra_headers) if extra_headers else {}
 
         self._request_id: str | None = None
@@ -576,7 +577,7 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
 
         Raises:
             ConnectionError: If ``connected`` doesn't arrive within
-                ``_CONNECTION_TIMEOUT``.
+                ``connection_timeout``.
             CartesiaTurnsRequestError: If the server rejects the connection's
                 settings.
         """
@@ -585,7 +586,7 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
             messages,
             self._connection_established_event,
             self._process_message,
-            self._CONNECTION_TIMEOUT,
+            self._connection_timeout,
         ):
             # Closed before confirming; the receive loop treats it as a drop.
             return

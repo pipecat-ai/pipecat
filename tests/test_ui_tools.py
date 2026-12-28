@@ -19,7 +19,6 @@ import warnings
 from unittest.mock import AsyncMock, MagicMock
 
 from pipecat.bus.ui.messages import BusUICommandMessage
-from pipecat.workers.llm.tool_decorator import _collect_tools
 from pipecat.workers.ui import ReplyToolMixin, UIWorker
 
 with warnings.catch_warnings():
@@ -149,7 +148,7 @@ class TestUIWorkerActionHelpers(unittest.IsolatedAsyncioTestCase):
 
     async def test_helpers_are_not_llm_tools(self):
         worker = _new(_PlainWorker)
-        tool_names = [t.__name__ for t in _collect_tools(worker)]
+        tool_names = [t.__name__ for t in worker.build_tools()]
         for name in ("scroll_to", "highlight", "select_text", "click", "set_input_value"):
             self.assertNotIn(name, tool_names)
 
@@ -163,12 +162,12 @@ class TestReplyToolMixin(unittest.IsolatedAsyncioTestCase):
 
     async def test_mixin_exposes_reply_tool(self):
         worker = _new(_WorkerWithReply)
-        tool_names = [t.__name__ for t in _collect_tools(worker)]
+        tool_names = [t.__name__ for t in worker.build_tools()]
         self.assertEqual(tool_names, ["reply"])
 
     async def test_plain_uiworker_has_no_reply_tool(self):
         worker = _new(_PlainWorker)
-        tool_names = [t.__name__ for t in _collect_tools(worker)]
+        tool_names = [t.__name__ for t in worker.build_tools()]
         self.assertNotIn("reply", tool_names)
 
     async def test_reply_with_answer_only_terminates(self):

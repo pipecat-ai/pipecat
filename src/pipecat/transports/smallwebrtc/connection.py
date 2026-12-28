@@ -9,6 +9,14 @@
 This module provides a WebRTC connection implementation using aiortc,
 with support for audio/video tracks, data channels, and signaling
 for real-time communication applications.
+
+Attributes:
+    SCREEN_VIDEO_JITTER_BUFFER_CAPACITY: Packets the screen share receiver's
+        jitter buffer held.
+
+        .. deprecated:: 1.19.0
+            No replacement. aiortc's video receivers hold 512 packets.
+            Will be removed in 2.0.0.
 """
 
 import asyncio
@@ -22,6 +30,7 @@ from loguru import logger
 from pydantic import BaseModel, TypeAdapter
 
 from pipecat.utils.base_object import BaseObject
+from pipecat.utils.deprecation import warn_deprecated
 
 try:
     import aiortc.rtcsctptransport as _sctp_transport
@@ -32,24 +41,12 @@ try:
         RTCPeerConnection,
         RTCSessionDescription,
     )
-    from aiortc.jitterbuffer import JitterBuffer
     from aiortc.rtcrtpreceiver import RemoteStreamTrack
     from av.frame import Frame
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
     logger.error('In order to use the SmallWebRTC, you need to `uv add "pipecat-ai[webrtc]"`.')
     raise ImportError(f"Missing module: {e}") from e
-
-# Packets the screen share receiver's jitter buffer holds, which bounds the
-# size of a frame it can assemble. aiortc's 128 packets (about 150 KB) is
-# smaller than a keyframe of a detailed, high-resolution screen share, so such
-# a keyframe is dropped, the next keyframe requested is as large, and no frame
-# ever decodes. 512 packets, libwebrtc's initial packet buffer size, fit frames
-# of about 600 KB. The capacity doesn't delay frames, but it is how many packets
-# arrive before a lost one is given up on, so the camera keeps aiortc's default.
-# aiortc has no setting for this, so the buffer is replaced as the track is
-# wrapped.
-SCREEN_VIDEO_JITTER_BUFFER_CAPACITY = 512
 
 # Clamp aiortc's SCTP DATA-chunk payload size so the on-wire UDP packet fits
 # inside the smallest-MTU path we're likely to see (IPv6 minimum 1280,
@@ -148,15 +145,21 @@ class SmallWebRTCTrack:
 
         Args:
             receiver: The RemoteStreamTrack receiver instance.
-            jitter_buffer_capacity: Packets the video receiver's jitter buffer
-                holds, or ``None`` for aiortc's default.
+            jitter_buffer_capacity: Has no effect: aiortc's video receivers
+                hold 512 packets.
+
+                .. deprecated:: 1.19.0
+                    No replacement. Will be removed in 2.0.0.
         """
         self._receiver = receiver
         # Configuring the receiver for not consuming the track by default to prevent memory grow
         self._receiver._enabled = False
         if jitter_buffer_capacity is not None:
-            receiver._RTCRtpReceiver__jitter_buffer = JitterBuffer(
-                capacity=jitter_buffer_capacity, is_video=True
+            warn_deprecated(
+                "`SmallWebRTCTrack(jitter_buffer_capacity=...)` is deprecated since 1.19.0 and "
+                "will be removed in 2.0.0. No replacement. It has no effect: aiortc's video "
+                "receivers hold 512 packets.",
+                stacklevel=2,
             )
         self._track = receiver.track
         self._enabled = True
@@ -769,9 +772,7 @@ class SmallWebRTCConnection(BaseObject):
             return None
 
         receiver = transceivers[SCREEN_VIDEO_TRANSCEIVER_INDEX].receiver
-        video_track = (
-            SmallWebRTCTrack(receiver, SCREEN_VIDEO_JITTER_BUFFER_CAPACITY) if receiver else None
-        )
+        video_track = SmallWebRTCTrack(receiver) if receiver else None
         self._track_map[SCREEN_VIDEO_TRANSCEIVER_INDEX] = video_track
         return video_track
 
@@ -852,3 +853,15 @@ class SmallWebRTCConnection(BaseObject):
         """Handle incoming ICE candidates."""
         logger.debug(f"Adding remote candidate: {candidate}")
         await self.pc.addIceCandidate(candidate)
+
+
+def __getattr__(name: str):
+    """Resolve the deprecated ``SCREEN_VIDEO_JITTER_BUFFER_CAPACITY`` constant."""
+    if name == "SCREEN_VIDEO_JITTER_BUFFER_CAPACITY":
+        warn_deprecated(
+            "`SCREEN_VIDEO_JITTER_BUFFER_CAPACITY` is deprecated since 1.19.0 and will be "
+            "removed in 2.0.0. No replacement.",
+            stacklevel=2,
+        )
+        return 512
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

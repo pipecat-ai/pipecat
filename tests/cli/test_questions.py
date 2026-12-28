@@ -193,11 +193,10 @@ def _run_wizard(monkeypatch, bot_type, transport):
         asked.append(message)
         return _Answer(message == "Customize feature settings?")
 
-    monkeypatch.setattr(questions_mod.questionary, "text", lambda *a, **k: _Answer("demo"))
     monkeypatch.setattr(questions_mod.questionary, "select", select)
     monkeypatch.setattr(questions_mod.questionary, "confirm", confirm)
     monkeypatch.setattr(questions_mod, "replace_question_with_answer", lambda *a: None)
-    ask_project_questions()
+    ask_project_questions("demo")
     return set(asked)
 
 

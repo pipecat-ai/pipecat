@@ -24,11 +24,15 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.text.base_text_aggregator import Aggregation, BaseTextAggregator, TextType
 from pipecat.utils.text.pattern_pair_aggregator import PatternMatch
 from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
-from pipecat.utils.text.transforms.text_transform import TextTransform
+from pipecat.utils.text.transforms.text_transform import (
+    TextTransform,
+    apply_text_transform,
+)
 
 
 class LLMTextProcessor(FrameProcessor):
@@ -66,6 +70,7 @@ class LLMTextProcessor(FrameProcessor):
         *,
         text_aggregator: BaseTextAggregator | None = None,
         text_transforms: list[tuple[TextType | str, TextTransform]] | None = None,
+        language: Language | str | None = None,
         **kwargs,
     ):
         """Initialize the LLM text processor.
@@ -76,11 +81,14 @@ class LLMTextProcessor(FrameProcessor):
             text_transforms: Optional callables to rewrite aggregations with, as
                 ``(text_type | "*", transform)`` pairs. None by default. A rewrite
                 reaches everything downstream: the TTS, the context and the client.
+            language: The language of the LLM's text, given to each transform with a
+                ``language`` argument. Defaults to ``None`` (unknown).
             **kwargs: Additional arguments passed to parent class.
         """
         super().__init__(**kwargs)
         self._text_aggregator: BaseTextAggregator = text_aggregator or SimpleTextAggregator()
         self._text_transforms: list[tuple[TextType | str, TextTransform]] = text_transforms or []
+        self._language = language
         self._skip_tts: bool | None = None
 
     def add_text_transformer(
@@ -187,7 +195,9 @@ class LLMTextProcessor(FrameProcessor):
         try:
             for transform_type, transform in self._text_transforms:
                 if transform_type in (text_type, "*"):
-                    transformed_text = await transform(transformed_text, text_type)
+                    transformed_text = await apply_text_transform(
+                        transform, transformed_text, text_type, self._language
+                    )
         except Exception as e:
             # The failure came from the application's transform. Passing the text on
             # untransformed isn't safe, as a transform may exist to remove something,
