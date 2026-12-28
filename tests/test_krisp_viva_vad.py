@@ -6,121 +6,72 @@
 
 """Unit tests for KrispVivaVadAnalyzer."""
 
-import asyncio
+import contextlib
 import os
-import sys
-import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 
-# Mock krisp_audio module BEFORE any pipecat imports
-# This allows tests to run without krisp_audio installed
-mock_krisp_audio = MagicMock()
-mock_krisp_audio.SamplingRate.Sr8000Hz = 8000
-mock_krisp_audio.SamplingRate.Sr16000Hz = 16000
-mock_krisp_audio.SamplingRate.Sr24000Hz = 24000
-mock_krisp_audio.SamplingRate.Sr32000Hz = 32000
-mock_krisp_audio.SamplingRate.Sr44100Hz = 44100
-mock_krisp_audio.SamplingRate.Sr48000Hz = 48000
-mock_krisp_audio.FrameDuration.Fd10ms = "10ms"
-mock_krisp_audio.FrameDuration.Fd15ms = "15ms"
-mock_krisp_audio.FrameDuration.Fd20ms = "20ms"
-mock_krisp_audio.FrameDuration.Fd30ms = "30ms"
-mock_krisp_audio.FrameDuration.Fd32ms = "32ms"
+# First: it imports Pipecat's Krisp modules with a stand-in krisp_audio.
+from tests.krisp_helpers import install_fake_krisp, model_file  # isort: split
 
-# Install the mock in sys.modules before importing
-sys.modules["krisp_audio"] = mock_krisp_audio
-
-# Mock pipecat_ai_krisp package
-mock_pipecat_krisp = MagicMock()
-sys.modules["pipecat_ai_krisp"] = mock_pipecat_krisp
-sys.modules["pipecat_ai_krisp.audio"] = MagicMock()
-sys.modules["pipecat_ai_krisp.audio.krisp_processor"] = MagicMock()
-
-# Now we can safely import. The version patch is scoped to just the import so
-# it doesn't leak across the test session and corrupt importlib.metadata.version
-# for other tests (e.g. transformers' import-time dependency checks).
-with patch("importlib.metadata.version", return_value="0.0.0-dev"):
-    from pipecat.audio.vad.krisp_viva_vad import KrispVivaVadAnalyzer
-    from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.audio.vad.krisp_viva_vad import KrispVivaVadAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams, VADState
+from pipecat.frames.frames import (
+    InputAudioRawFrame,
+    SpeechControlParamsFrame,
+    UserSpeakingFrame,
+    VADUserStartedSpeakingFrame,
+)
+from pipecat.processors.audio.vad_processor import VADProcessor
+from pipecat.tests.utils import WaitUntilFrame, run_test
 
 
-class TestKrispVivaVadAnalyzer(unittest.TestCase):
+def _samples(num_samples: int, start: int = 0) -> np.ndarray:
+    """Distinct int16 samples."""
+    return (np.arange(start, start + num_samples) % 20000 - 10000).astype(np.int16)
+
+
+class TestKrispVivaVadAnalyzer(unittest.IsolatedAsyncioTestCase):
     """Test suite for KrispVivaVadAnalyzer."""
 
     def setUp(self):
-        """Set up test fixtures before each test method."""
-        # Create a temporary .kef model file for testing
-        self.temp_model_file = tempfile.NamedTemporaryFile(suffix=".kef", delete=False)
-        self.temp_model_file.write(b"dummy model data")
-        self.temp_model_file.close()
-        self.model_path = self.temp_model_file.name
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.model_path = stack.enter_context(model_file())
+        self.krisp, self.sdk_manager = stack.enter_context(install_fake_krisp())
+        self.krisp.probabilities["vad"] = 0.75
 
-        # Use the global mock_krisp_audio that was set up before imports
-        self.mock_krisp_audio = mock_krisp_audio
+    def vad_sessions(self):
+        return self.krisp.sessions_of("vad")
 
-        # Reset all mocks to clear call counts from previous tests
-        self.mock_krisp_audio.reset_mock()
-        self.mock_krisp_audio.ModelInfo.reset_mock()
-        self.mock_krisp_audio.VadSessionConfig.reset_mock()
-        self.mock_krisp_audio.VadFloat.reset_mock()
-
-        # Mock ModelInfo
-        self.mock_model_info = MagicMock()
-        self.mock_krisp_audio.ModelInfo.return_value = self.mock_model_info
-
-        # Mock VadSessionConfig
-        self.mock_vad_cfg = MagicMock()
-        self.mock_krisp_audio.VadSessionConfig.return_value = self.mock_vad_cfg
-
-        # Mock VAD session
-        self.mock_session = MagicMock()
-        self.mock_session.process = MagicMock(return_value=0.75)  # Return voice probability
-        self.mock_krisp_audio.VadFloat.create.return_value = self.mock_session
-
-        # Patch krisp_audio in the module
-        self.krisp_audio_patch = patch(
-            "pipecat.audio.vad.krisp_viva_vad.krisp_audio", self.mock_krisp_audio
-        )
-        self.krisp_audio_patch.start()
-
-        # Patch KrispVivaSDKManager
-        self.sdk_manager_patcher = patch("pipecat.audio.vad.krisp_viva_vad.KrispVivaSDKManager")
-        self.mock_sdk_manager = self.sdk_manager_patcher.start()
-        self.mock_sdk_manager.acquire = MagicMock()
-        self.mock_sdk_manager.release = MagicMock()
-
-    def tearDown(self):
-        """Clean up test fixtures after each test method."""
-        # Stop all patchers
-        self.krisp_audio_patch.stop()
-        self.sdk_manager_patcher.stop()
-
-        # Remove temporary model file
-        if os.path.exists(self.model_path):
-            os.unlink(self.model_path)
+    def analyzer(self, **kwargs) -> KrispVivaVadAnalyzer:
+        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path, **kwargs)
+        self.addAsyncCleanup(analyzer.cleanup)
+        return analyzer
 
     def test_initialization_with_model_path(self):
-        """Test analyzer initialization with explicit model path."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        """The constructor acquires the SDK; the session waits for a sample rate."""
+        analyzer = self.analyzer()
 
-        # Verify SDK was acquired during initialization
-        self.mock_sdk_manager.acquire.assert_called_once()
+        self.assertEqual(self.sdk_manager.get_reference_count(), 1)
+        self.assertEqual(self.vad_sessions(), [])
 
-        # Verify analyzer attributes
-        self.assertEqual(analyzer._model_path, self.model_path)
-        self.assertEqual(analyzer._frame_duration_ms, 10)  # Default frame duration
-        self.assertIsNone(analyzer._session)  # Session created in set_sample_rate
+        analyzer.set_sample_rate(16000)
+        [session] = self.vad_sessions()
+        self.assertEqual(session.model_path, self.model_path)
+        self.assertEqual(session.frame_duration, 10)  # Default frame duration
 
     def test_initialization_with_env_variable(self):
         """Test analyzer initialization using KRISP_VIVA_VAD_MODEL_PATH environment variable."""
         with patch.dict(os.environ, {"KRISP_VIVA_VAD_MODEL_PATH": self.model_path}):
             analyzer = KrispVivaVadAnalyzer()
+        self.addAsyncCleanup(analyzer.cleanup)
 
-            self.mock_sdk_manager.acquire.assert_called_once()
-            self.assertEqual(analyzer._model_path, self.model_path)
+        self.assertEqual(self.sdk_manager.get_reference_count(), 1)
+        analyzer.set_sample_rate(16000)
+        self.assertEqual(self.vad_sessions()[0].model_path, self.model_path)
 
     def test_initialization_without_model_path(self):
         """Test analyzer initialization fails without model path."""
@@ -128,336 +79,271 @@ class TestKrispVivaVadAnalyzer(unittest.TestCase):
             with self.assertRaises(ValueError) as context:
                 KrispVivaVadAnalyzer()
 
-            self.assertIn("Model path", str(context.exception))
-            # A constructor that fails before acquiring releases nothing
-            self.mock_sdk_manager.acquire.assert_not_called()
-            self.mock_sdk_manager.release.assert_not_called()
+        self.assertIn("Model path", str(context.exception))
+        # A constructor that fails before acquiring holds no reference.
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        self.assertFalse(self.sdk_manager.is_initialized())
 
     def test_initialization_with_invalid_extension(self):
         """Test analyzer initialization fails with non-.kef file."""
-        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
-            tmp.write(b"dummy")
-            tmp_path = tmp.name
-
-        try:
+        with model_file(suffix=".txt") as path:
             with self.assertRaises(Exception) as context:
-                KrispVivaVadAnalyzer(model_path=tmp_path)
+                KrispVivaVadAnalyzer(model_path=path)
 
-            self.assertIn(".kef extension", str(context.exception))
-            # A constructor that fails before acquiring releases nothing
-            self.mock_sdk_manager.acquire.assert_not_called()
-            self.mock_sdk_manager.release.assert_not_called()
-        finally:
-            os.unlink(tmp_path)
+        self.assertIn(".kef extension", str(context.exception))
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        self.assertFalse(self.sdk_manager.is_initialized())
 
     def test_initialization_with_nonexistent_file(self):
         """Test analyzer initialization fails with non-existent model file."""
         with self.assertRaises(FileNotFoundError):
             KrispVivaVadAnalyzer(model_path="/nonexistent/path/model.kef")
 
-        # A constructor that fails before acquiring releases nothing
-        self.mock_sdk_manager.acquire.assert_not_called()
-        self.mock_sdk_manager.release.assert_not_called()
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        self.assertFalse(self.sdk_manager.is_initialized())
 
     def test_initialization_with_custom_frame_duration(self):
         """Test analyzer initialization with custom frame duration."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path, frame_duration=20)
+        analyzer = self.analyzer(frame_duration=20)
 
-        self.assertEqual(analyzer._frame_duration_ms, 20)
-
-    def test_initialization_with_sample_rate(self):
-        """Test analyzer initialization with sample rate."""
-        analyzer = KrispVivaVadAnalyzer(
-            model_path=self.model_path, sample_rate=16000, frame_duration=10
-        )
-
-        # Should calculate samples per frame
-        self.assertEqual(analyzer._samples_per_frame, 160)  # 16000 * 10 / 1000
+        self.assertEqual(analyzer.num_frames_required(), 320)
+        analyzer.set_sample_rate(16000)
+        self.assertEqual(self.vad_sessions()[0].frame_duration, 20)
 
     def test_set_sample_rate_with_supported_rates(self):
-        """Test setting sample rate with supported values."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        """Each supported rate gets a session at that rate and a matching frame size."""
+        analyzer = self.analyzer()
 
         for sample_rate in [8000, 16000, 32000, 44100, 48000]:
             analyzer.set_sample_rate(sample_rate)
 
-            # Verify session was created
-            self.assertIsNotNone(analyzer._session)
+            session = self.vad_sessions()[-1]
+            self.assertEqual(session.sample_rate, sample_rate)
+            self.assertEqual(session.frame_duration, 10)
+            self.assertEqual(session.model_path, self.model_path)
             self.assertEqual(analyzer.sample_rate, sample_rate)
+            self.assertEqual(analyzer.num_frames_required(), sample_rate // 100)
 
-            # Verify samples per frame was calculated
-            expected_samples = int((sample_rate * analyzer._frame_duration_ms) / 1000)
-            self.assertEqual(analyzer._samples_per_frame, expected_samples)
-
-            # Verify VadSessionConfig was created and configured
-            self.mock_krisp_audio.VadSessionConfig.assert_called()
-            self.assertEqual(self.mock_vad_cfg.modelInfo, self.mock_model_info)
+        self.assertEqual(len(self.vad_sessions()), 5)
 
     def test_set_sample_rate_with_unsupported_rate(self):
         """Test setting sample rate with unsupported value raises ValueError."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        analyzer = self.analyzer()
 
-        with self.assertRaises(ValueError) as context:
-            analyzer.set_sample_rate(12000)  # Unsupported sample rate
+        for sample_rate in [12000, 24000]:
+            with self.subTest(sample_rate=sample_rate):
+                with self.assertRaises(ValueError) as context:
+                    analyzer.set_sample_rate(sample_rate)
 
-        self.assertIn("sample rate needs to be", str(context.exception))
+                self.assertIn("sample rate needs to be", str(context.exception))
+                self.assertEqual(self.vad_sessions(), [])
 
-    def test_num_frames_required_with_session(self):
-        """Test num_frames_required when session is created."""
-        analyzer = KrispVivaVadAnalyzer(
-            model_path=self.model_path, sample_rate=16000, frame_duration=10
-        )
-        analyzer.set_sample_rate(16000)
+    def test_set_sample_rate_reports_session_errors(self):
+        """A session the SDK can't create is reported as a RuntimeError."""
+        analyzer = self.analyzer(frame_duration=25)
 
-        # Should return samples per frame from session
-        frames_required = analyzer.num_frames_required()
-        self.assertEqual(frames_required, 160)  # 16000 * 10 / 1000
+        with self.assertRaisesRegex(RuntimeError, "Unsupported frame duration"):
+            analyzer.set_sample_rate(16000)
 
-    def test_num_frames_required_without_session(self):
-        """Test num_frames_required when session is not created yet."""
-        analyzer = KrispVivaVadAnalyzer(
-            model_path=self.model_path, sample_rate=16000, frame_duration=10
-        )
+        self.assertEqual(self.vad_sessions(), [])
 
-        # Should calculate from sample_rate
-        frames_required = analyzer.num_frames_required()
-        self.assertEqual(frames_required, 160)
-
-    def test_num_frames_required_with_different_sample_rates(self):
-        """Test num_frames_required with different sample rates."""
+    def test_num_frames_required(self):
+        """The frame size follows the sample rate and frame duration."""
         test_cases = [
-            (8000, 10, 80),  # 8kHz @ 10ms = 80 samples
-            (16000, 10, 160),  # 16kHz @ 10ms = 160 samples
-            (16000, 20, 320),  # 16kHz @ 20ms = 320 samples
-            (32000, 10, 320),  # 32kHz @ 10ms = 320 samples
-            (44100, 10, 441),  # 44.1kHz @ 10ms = 441 samples
-            (48000, 10, 480),  # 48kHz @ 10ms = 480 samples
+            (8000, 10, 80),
+            (16000, 10, 160),
+            (16000, 20, 320),
+            (32000, 10, 320),
+            (44100, 10, 441),
+            (48000, 10, 480),
         ]
 
         for sample_rate, frame_duration, expected_frames in test_cases:
-            analyzer = KrispVivaVadAnalyzer(
-                model_path=self.model_path,
-                sample_rate=sample_rate,
-                frame_duration=frame_duration,
-            )
-            analyzer.set_sample_rate(sample_rate)
+            with self.subTest(sample_rate=sample_rate, frame_duration=frame_duration):
+                analyzer = self.analyzer(sample_rate=sample_rate, frame_duration=frame_duration)
+                # Before any session, from the constructor's sample rate.
+                self.assertEqual(analyzer.num_frames_required(), expected_frames)
 
-            frames_required = analyzer.num_frames_required()
-            self.assertEqual(
-                frames_required,
-                expected_frames,
-                f"Failed for {sample_rate}Hz @ {frame_duration}ms",
-            )
+                analyzer.set_sample_rate(sample_rate)
+                self.assertEqual(analyzer.num_frames_required(), expected_frames)
+                self.assertEqual(self.vad_sessions()[-1].frame_duration, frame_duration)
 
     def test_num_frames_required_fallback(self):
-        """Test num_frames_required fallback when sample rate not set."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path, frame_duration=10)
+        """Without a sample rate, the frame size assumes 16 kHz."""
+        analyzer = self.analyzer(frame_duration=10)
 
-        # Should use default fallback (16kHz)
-        frames_required = analyzer.num_frames_required()
-        self.assertEqual(frames_required, 160)  # 16000 * 10 / 1000
+        self.assertEqual(analyzer.num_frames_required(), 160)
 
     def test_voice_confidence_with_valid_buffer(self):
-        """Test voice_confidence with valid audio buffer."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        """The session's probability is returned for a frame of audio."""
+        analyzer = self.analyzer()
         analyzer.set_sample_rate(16000)
 
-        # Create audio buffer for one frame (160 samples = 320 bytes)
-        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        audio_buffer = samples.tobytes()
+        confidence = analyzer.voice_confidence(_samples(160).tobytes())
 
-        confidence = analyzer.voice_confidence(audio_buffer)
-
-        # Verify confidence is returned
-        self.assertIsInstance(confidence, float)
-        self.assertEqual(confidence, 0.75)  # Mock returns 0.75
-
-        # Verify session.process was called
-        self.mock_session.process.assert_called_once()
+        self.assertEqual(confidence, 0.75)
+        self.assertEqual(len(self.vad_sessions()[0].calls), 1)
 
     def test_voice_confidence_without_session(self):
         """Test voice_confidence when session is not initialized."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        analyzer = self.analyzer()
 
-        # Create audio buffer
-        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        audio_buffer = samples.tobytes()
-
-        # Should return 0.0 and log warning
-        confidence = analyzer.voice_confidence(audio_buffer)
-        self.assertEqual(confidence, 0.0)
-
-        # Verify session.process was NOT called
-        self.mock_session.process.assert_not_called()
+        self.assertEqual(analyzer.voice_confidence(_samples(160).tobytes()), 0.0)
+        self.assertEqual(self.vad_sessions(), [])
 
     def test_voice_confidence_error_handling(self):
         """Test voice_confidence handles processing errors gracefully."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        analyzer = self.analyzer()
         analyzer.set_sample_rate(16000)
+        self.krisp.process_error = Exception("Processing error")
 
-        # Make session.process raise an exception
-        self.mock_session.process.side_effect = Exception("Processing error")
-
-        # Create audio buffer
-        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        audio_buffer = samples.tobytes()
-
-        # Should return 0.0 on error
-        confidence = analyzer.voice_confidence(audio_buffer)
-        self.assertEqual(confidence, 0.0)
+        self.assertEqual(analyzer.voice_confidence(_samples(160).tobytes()), 0.0)
+        self.assertEqual(len(self.vad_sessions()[0].calls), 1)
 
     def test_voice_confidence_audio_conversion(self):
-        """Test voice_confidence properly converts audio format."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        """int16 audio is given to the session as float32 in [-1, 1)."""
+        analyzer = self.analyzer()
         analyzer.set_sample_rate(16000)
+        samples = np.array([1000, -2000, 3000, -4000, 32767, -32768], dtype=np.int16)
 
-        # Create deterministic audio buffer
-        samples = np.array([1000, -2000, 3000, -4000], dtype=np.int16)
-        audio_buffer = samples.tobytes()
+        analyzer.voice_confidence(samples.tobytes())
 
-        analyzer.voice_confidence(audio_buffer)
-
-        # Verify process was called with float32 array
-        call_args = self.mock_session.process.call_args[0][0]
-        self.assertIsInstance(call_args, np.ndarray)
-        self.assertEqual(call_args.dtype, np.float32)
-
-        # Verify normalization (int16 to float32)
-        expected_float = samples.astype(np.float32) / 32768.0
-        np.testing.assert_array_almost_equal(call_args, expected_float)
+        [frame] = self.vad_sessions()[0].frames
+        self.assertEqual(frame.dtype, np.float32)
+        np.testing.assert_array_equal(frame, samples.astype(np.float32) / 32768.0)
 
     def test_voice_confidence_different_buffer_sizes(self):
-        """Test voice_confidence with different buffer sizes."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        """Every buffer goes to the session whole, whatever its size."""
+        analyzer = self.analyzer()
+        analyzer.set_sample_rate(16000)
+        sizes = [80, 160, 320, 480]
+
+        for i, size in enumerate(sizes):
+            self.krisp.probabilities["vad"] = i / 10
+            self.assertEqual(analyzer.voice_confidence(_samples(size).tobytes()), i / 10)
+
+        self.assertEqual([len(frame) for frame in self.vad_sessions()[0].frames], sizes)
+
+    async def test_analyze_audio_detects_speech(self):
+        """Frames above the confidence threshold for start_secs turn the state to speaking.
+
+        min_volume is disabled so the session's probability alone drives VAD.
+        """
+        analyzer = self.analyzer(
+            params=VADParams(confidence=0.7, start_secs=0.03, stop_secs=0.02, min_volume=0.0)
+        )
         analyzer.set_sample_rate(16000)
 
-        test_sizes = [80, 160, 320, 480]  # Different numbers of samples
+        self.krisp.probabilities["vad"] = 0.9
+        states = [await analyzer.analyze_audio(_samples(160).tobytes()) for _ in range(3)]
+        self.assertEqual(states, [VADState.STARTING, VADState.STARTING, VADState.SPEAKING])
 
-        for size in test_sizes:
-            samples = np.random.randint(-32768, 32767, size=size, dtype=np.int16)
-            audio_buffer = samples.tobytes()
+        self.krisp.probabilities["vad"] = 0.5
+        states = [await analyzer.analyze_audio(_samples(160).tobytes()) for _ in range(2)]
+        self.assertEqual(states, [VADState.STOPPING, VADState.QUIET])
 
-            confidence = analyzer.voice_confidence(audio_buffer)
+        session = self.vad_sessions()[0]
+        self.assertEqual([len(frame) for frame in session.frames], [160] * 5)
 
-            # Should always return a float
-            self.assertIsInstance(confidence, float)
-            self.assertGreaterEqual(confidence, 0.0)
-            self.assertLessEqual(confidence, 1.0)
+    async def test_vad_processor_reports_speech(self):
+        """In a VADProcessor the analyzer runs at the pipeline's rate and reports speech."""
+        analyzer = self.analyzer(
+            params=VADParams(confidence=0.7, start_secs=0.02, stop_secs=0.02, min_volume=0.0)
+        )
+        self.krisp.probabilities["vad"] = 0.9
 
-    def test_cleanup(self):
-        """Test that cleanup releases resources explicitly."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        def audio() -> InputAudioRawFrame:
+            return InputAudioRawFrame(
+                audio=_samples(160).tobytes(), sample_rate=16000, num_channels=1
+            )
+
+        def analyzed(count: int):
+            return lambda: len(self.vad_sessions()[0].calls) == count
+
+        await run_test(
+            VADProcessor(vad_analyzer=analyzer),
+            frames_to_send=[
+                audio(),
+                WaitUntilFrame(analyzed(1)),
+                audio(),
+                WaitUntilFrame(analyzed(2)),
+            ],
+            expected_down_frames=[
+                SpeechControlParamsFrame,
+                InputAudioRawFrame,
+                InputAudioRawFrame,
+                VADUserStartedSpeakingFrame,
+                UserSpeakingFrame,
+            ],
+        )
+
+        [session] = self.vad_sessions()
+        self.assertEqual(session.sample_rate, 16000)
+
+    async def test_cleanup(self):
+        """cleanup() releases the SDK reference and drops the session."""
+        analyzer = self.analyzer()
         analyzer.set_sample_rate(16000)
 
-        # Reset mock to track calls
-        self.mock_sdk_manager.release.reset_mock()
+        await analyzer.cleanup()
 
-        asyncio.run(analyzer.cleanup())
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        [session] = self.vad_sessions()
+        self.assertTrue(session.released)
+        self.assertEqual(analyzer.voice_confidence(_samples(160).tobytes()), 0.0)
+        self.assertEqual(session.calls, [])
 
-        # Verify SDK was released and session was cleared
-        self.mock_sdk_manager.release.assert_called_once()
-        self.assertIsNone(analyzer._session)
-
-    def test_cleanup_is_idempotent(self):
+    async def test_cleanup_is_idempotent(self):
         """Test that repeated cleanup releases the SDK reference only once."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        self.sdk_manager.acquire()
+        analyzer = self.analyzer()
         analyzer.set_sample_rate(16000)
 
-        asyncio.run(analyzer.cleanup())
-        asyncio.run(analyzer.cleanup())
+        await analyzer.cleanup()
+        await analyzer.cleanup()
 
-        self.mock_sdk_manager.release.assert_called_once()
+        self.assertEqual(self.sdk_manager.get_reference_count(), 1)
 
-    def test_cleanup_clears_a_session_created_after_a_previous_cleanup(self):
+    async def test_cleanup_clears_a_session_created_after_a_previous_cleanup(self):
         """Test that cleanup drops the session even once the SDK reference is gone.
 
         An analyzer reused across sessions gets a new session from
         set_sample_rate(), which cleanup() must release regardless of whether it
         still holds an SDK reference.
         """
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        analyzer = self.analyzer()
         analyzer.set_sample_rate(16000)
-        asyncio.run(analyzer.cleanup())
+        await analyzer.cleanup()
 
         analyzer.set_sample_rate(16000)
-        self.assertIsNotNone(analyzer._session)
+        self.assertFalse(self.vad_sessions()[1].released)
 
-        asyncio.run(analyzer.cleanup())
-        self.assertIsNone(analyzer._session)
+        await analyzer.cleanup()
+        self.assertTrue(self.vad_sessions()[1].released)
 
     def test_initialization_with_vad_params(self):
         """Test analyzer initialization with VAD parameters."""
         params = VADParams(confidence=0.8, start_secs=0.3, stop_secs=0.9)
-        analyzer = KrispVivaVadAnalyzer(
-            model_path=self.model_path, sample_rate=16000, params=params
-        )
+        analyzer = self.analyzer(sample_rate=16000, params=params)
 
         self.assertEqual(analyzer.params.confidence, 0.8)
         self.assertEqual(analyzer.params.start_secs, 0.3)
         self.assertEqual(analyzer.params.stop_secs, 0.9)
 
-    def test_set_sample_rate_creates_session(self):
-        """Test that set_sample_rate creates a new session."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
-
-        # Initially no session
-        self.assertIsNone(analyzer._session)
-
-        # Set sample rate should create session
-        analyzer.set_sample_rate(16000)
-
-        # Verify session was created
-        self.assertIsNotNone(analyzer._session)
-        self.mock_krisp_audio.VadFloat.create.assert_called_once()
-
     def test_set_sample_rate_replaces_session(self):
-        """Test that set_sample_rate replaces existing session."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
+        """A new sample rate creates a new session, and the old one is dropped."""
+        analyzer = self.analyzer()
 
-        # Create first session
         analyzer.set_sample_rate(16000)
-        session1 = analyzer._session
-        self.assertIsNotNone(session1)
-
-        # Reset mock to track new calls
-        self.mock_krisp_audio.VadFloat.create.reset_mock()
-
-        # Set different sample rate should create new session
         analyzer.set_sample_rate(48000)
-        session2 = analyzer._session
-        self.assertIsNotNone(session2)
 
-        # Verify new session was created
-        self.mock_krisp_audio.VadFloat.create.assert_called_once()
+        first, second = self.vad_sessions()
+        self.assertEqual((first.sample_rate, second.sample_rate), (16000, 48000))
+        self.assertTrue(first.released)
+        self.assertFalse(second.released)
 
-    def test_session_configuration(self):
-        """Test that session is configured correctly."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path, frame_duration=15)
-        analyzer.set_sample_rate(16000)
-
-        # Verify VadSessionConfig was configured
-        self.assertEqual(self.mock_vad_cfg.modelInfo, self.mock_model_info)
-        self.assertEqual(self.mock_vad_cfg.inputFrameDuration, "15ms")
-
-        # Verify sample rate was set
-        from pipecat.audio.krisp_instance import int_to_krisp_sample_rate
-
-        expected_sample_rate = int_to_krisp_sample_rate(16000)
-        self.assertEqual(self.mock_vad_cfg.inputSampleRate, expected_sample_rate)
-
-    def test_multiple_sample_rate_changes(self):
-        """Test multiple sample rate changes."""
-        analyzer = KrispVivaVadAnalyzer(model_path=self.model_path)
-
-        sample_rates = [8000, 16000, 32000, 48000]
-
-        for sample_rate in sample_rates:
-            analyzer.set_sample_rate(sample_rate)
-            self.assertEqual(analyzer.sample_rate, sample_rate)
-
-            # Verify num_frames_required is correct
-            expected_frames = int((sample_rate * 10) / 1000)
-            self.assertEqual(analyzer.num_frames_required(), expected_frames)
+        analyzer.voice_confidence(_samples(480).tobytes())
+        self.assertEqual((len(first.calls), len(second.calls)), (0, 1))
 
 
 if __name__ == "__main__":

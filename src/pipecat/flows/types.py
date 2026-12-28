@@ -208,6 +208,11 @@ class NodeConfig(TypedDict, total=False):
             the end user should not see out of it.
         parent: For a node of a subflow, the name of the node that runs the
             subflow. :class:`~pipecat.flows.Flow` sets it.
+        render_placeholders: Whether to fill ``{{ key }}`` placeholders in the
+            node's prompts from ``flow_manager.state`` each time it is entered
+            (default: False). :class:`~pipecat.flows.Flow` sets it on every
+            node it builds. Leave it off for a node whose prompt text includes
+            caller or LLM input, which would otherwise be read as placeholders.
 
     Example::
 
@@ -243,6 +248,7 @@ class NodeConfig(TypedDict, total=False):
     respond_immediately: bool
     metadata: dict[str, Any]
     parent: str
+    render_placeholders: bool
 
 
 class _NoResponse:
@@ -537,8 +543,15 @@ class FlowsDirectFunctionWrapper(BaseDirectFunctionWrapper):
             raise InvalidFunctionError(str(e)) from e
 
     def _initialize_metadata(self):
-        """Initialize metadata from function signature, docstring, and decorator."""
-        super()._initialize_metadata()
+        """Initialize metadata from function signature, docstring, and decorator.
+
+        Raises:
+            ~pipecat.flows.InvalidFunctionError: If a parameter takes a value JSON can't hold.
+        """
+        try:
+            super()._initialize_metadata()
+        except TypeError as e:
+            raise InvalidFunctionError(str(e)) from e
         # Read the call options attached by @flows_tool_options (built on Pipecat's
         # @tool_options, which stores them under the _pipecat_* attributes). Fall
         # back to Flows' defaults when the function is undecorated.
@@ -556,8 +569,11 @@ class FlowsDirectFunctionWrapper(BaseDirectFunctionWrapper):
 
         Returns:
             The result of the function call.
+
+        Raises:
+            ValueError: If an argument isn't one of its enum's values.
         """
-        return await self.function(flow_manager=flow_manager, **args)
+        return await self.function(flow_manager=flow_manager, **self._from_json(args))
 
 
 def get_or_generate_node_name(node_config: NodeConfig) -> str:

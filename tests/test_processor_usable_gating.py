@@ -39,14 +39,18 @@ class CountingSTTService(STTService):
 
 
 class CountingSegmentedSTTService(SegmentedSTTService):
-    """Segmented STT service that counts how often it's asked to transcribe."""
+    """Segmented STT service that records the segments it's asked to transcribe."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.transcribe_calls = 0
+        self.segments: list[bytes] = []
+
+    @property
+    def transcribe_calls(self) -> int:
+        return len(self.segments)
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
-        self.transcribe_calls += 1
+        self.segments.append(audio)
         yield None
 
 
@@ -64,8 +68,8 @@ class CountingTTSService(TTSService):
         )
 
 
-def audio_frame() -> InputAudioRawFrame:
-    return InputAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
+def audio_frame(sample: bytes = b"\x00") -> InputAudioRawFrame:
+    return InputAudioRawFrame(audio=sample * 320, sample_rate=16000, num_channels=1)
 
 
 class TestSTTStatusGating(unittest.IsolatedAsyncioTestCase):
@@ -116,9 +120,27 @@ class TestSegmentedSTTStatusGating(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(service.transcribe_calls, 0)
-        # The buffered audio is released rather than growing for the rest of
-        # the session.
-        self.assertEqual(service._speech_buffer.stop(), b"")
+
+    async def test_a_dropped_segment_is_not_kept(self):
+        """The dropped audio is released, not carried into the next segment."""
+        service = CountingSegmentedSTTService()
+        await service.set_usable(False)
+        await run_test(
+            service,
+            frames_to_send=[audio_frame(b"\x11"), VADUserStoppedSpeakingFrame()],
+            expected_down_frames=None,
+        )
+
+        await service.set_usable(True)
+        await run_test(
+            service,
+            frames_to_send=[audio_frame(b"\x22"), VADUserStoppedSpeakingFrame()],
+            expected_down_frames=None,
+        )
+
+        (segment,) = service.segments
+        self.assertIn(b"\x22" * 320, segment)
+        self.assertNotIn(b"\x11\x11", segment)
 
 
 class TestTTSStatusGating(unittest.IsolatedAsyncioTestCase):

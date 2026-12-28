@@ -173,6 +173,7 @@ def language_to_soniox_language(language: Language) -> str:
         Language.HR: "hr",
         Language.HU: "hu",
         Language.ID: "id",
+        Language.IS: "is",
         Language.IT: "it",
         Language.JA: "ja",
         Language.KK: "kk",
@@ -196,6 +197,7 @@ def language_to_soniox_language(language: Language) -> str:
         Language.SL: "sl",
         Language.SQ: "sq",
         Language.SR: "sr",
+        Language.SU: "su",
         Language.SV: "sv",
         Language.SW: "sw",
         Language.TA: "ta",
@@ -205,6 +207,7 @@ def language_to_soniox_language(language: Language) -> str:
         Language.TR: "tr",
         Language.UK: "uk",
         Language.UR: "ur",
+        Language.UZ: "uz",
         Language.VI: "vi",
         Language.ZH: "zh",
     }

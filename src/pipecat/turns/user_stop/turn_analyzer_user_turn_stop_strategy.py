@@ -89,6 +89,11 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._timeout_expired: bool = False
 
     @property
+    def requires_vad(self) -> bool:
+        """This strategy decides from VAD frames, so it needs VAD."""
+        return True
+
+    @property
     def wait_for_transcript(self) -> bool:
         """Whether transcripts gate end-of-turn signalling."""
         return self._wait_for_transcript
@@ -123,15 +128,17 @@ class TurnAnalyzerUserTurnStopStrategy(BaseUserTurnStopStrategy):
         turn begun from a transcript, mid-utterance — would leave it wrong until
         the user next stops.
         """
-        self._text = ""
         await self._discard_pending_end_of_turn()
 
     async def _discard_pending_end_of_turn(self):
         """Drop any end-of-turn conclusion reached so far.
 
         Runs at a turn boundary, and whenever VAD reports the user speaking
-        again — which makes an earlier conclusion stale mid-turn.
+        again — which makes an earlier conclusion stale mid-turn. The speech
+        that follows needs a transcript of its own before the turn can end, so
+        the transcript seen so far is dropped too.
         """
+        self._text = ""
         self._turn_complete = False
         self._transcript_finalized = False
         self._timeout_expired = False

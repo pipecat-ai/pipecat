@@ -9,10 +9,12 @@
 import pytest
 
 from pipecat.adapters.tts.services.azure_adapter import AzureHDExpressionAdapter
+from pipecat.adapters.tts.services.camb_adapter import CambExpressionAdapter
 from pipecat.adapters.tts.services.cartesia_adapter import CartesiaExpressionAdapter
 from pipecat.adapters.tts.services.elevenlabs_adapter import ElevenLabsAudioTagExpressionAdapter
 from pipecat.adapters.tts.services.fish_adapter import FishAudioS2ExpressionAdapter
 from pipecat.adapters.tts.services.gemini_adapter import Gemini38ExpressionAdapter
+from pipecat.adapters.tts.services.gradium_adapter import GradiumExpressionAdapter
 from pipecat.adapters.tts.services.inworld_adapter import (
     InworldExpressionAdapter,
     InworldFlashExpressionAdapter,
@@ -29,14 +31,16 @@ from pipecat.expressive.expression import (
     ExpressionTerm,
 )
 from pipecat.expressive.policy import ExpressionGuidance, ExpressionPolicy
-from pipecat.expressive.processors.tone_tagger._labels import LabelSpace
+from tests.tone_tagger_helpers import label_space
 
 ADAPTERS = [
     AzureHDExpressionAdapter,
+    CambExpressionAdapter,
     CartesiaExpressionAdapter,
     ElevenLabsAudioTagExpressionAdapter,
     FishAudioS2ExpressionAdapter,
     Gemini38ExpressionAdapter,
+    GradiumExpressionAdapter,
     InworldExpressionAdapter,
     InworldFlashExpressionAdapter,
     MiniMaxExpressionAdapter,
@@ -57,15 +61,15 @@ NOT_A_VOICE = {
 }
 
 
-def tagger_name(
-    capabilities: ExpressionCapabilities, label: str, offered: list[str] | None = None
-) -> str | None:
-    """The name the tagger writes a label as, with a policy offering ``offered``."""
+async def tagger_names(
+    capabilities: ExpressionCapabilities, offered: list[str] | None = None
+) -> dict[str, str]:
+    """The names the tagger writes labels as, with a policy offering ``offered``."""
     policy = ExpressionPolicy(
         guidance=[ExpressionGuidance.BREATHE], delivery=offered, sounds=offered
     )
-    space = LabelSpace.resolve(capabilities, policy)
-    return {**space.deliveries, **space.sounds, **space.breaths}.get(label)
+    space = await label_space(capabilities, policy)
+    return {**space.deliveries, **space.sounds, **space.breaths}
 
 
 def test_a_name_is_either_a_delivery_or_a_sound():
@@ -104,26 +108,30 @@ def test_every_voice_a_service_declares_is_reached_by_a_universal_name(adapter):
         assert term.name in universal | reached | NOT_A_VOICE, term.name
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("adapter", ADAPTERS)
-def test_the_tagger_writes_each_core_name_the_service_performs_as_itself(adapter):
+async def test_the_tagger_writes_each_core_name_the_service_performs_as_itself(adapter):
     capabilities = adapter().capabilities()
 
+    names = await tagger_names(capabilities)
+
     for name in CORE_DELIVERY:
-        assert tagger_name(capabilities, name) == (
-            name if capabilities.delivery_name(name) else None
-        )
+        assert names.get(name) == (name if capabilities.delivery_name(name) else None)
     for name in CORE_SOUNDS:
-        assert tagger_name(capabilities, name) == (name if capabilities.sound_name(name) else None)
+        assert names.get(name) == (name if capabilities.sound_name(name) else None)
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "adapter,kinds",
     [
         (AzureHDExpressionAdapter, ["light breath"]),
+        (CambExpressionAdapter, []),
         (CartesiaExpressionAdapter, []),
         (ElevenLabsAudioTagExpressionAdapter, ["light breath", "deep breath", "exhale"]),
         (FishAudioS2ExpressionAdapter, ["light breath", "deep breath", "exhale"]),
         (Gemini38ExpressionAdapter, ["light breath", "deep breath", "exhale"]),
+        (GradiumExpressionAdapter, []),
         (InworldExpressionAdapter, ["light breath"]),
         (InworldFlashExpressionAdapter, ["light breath"]),
         (MiniMaxExpressionAdapter, ["light breath", "deep breath", "exhale"]),
@@ -131,14 +139,15 @@ def test_the_tagger_writes_each_core_name_the_service_performs_as_itself(adapter
         (SonioxExpressionAdapter, ["exhale"]),
     ],
 )
-def test_each_kind_of_breath_the_service_performs_is_offered(adapter, kinds):
+async def test_each_kind_of_breath_the_service_performs_is_offered(adapter, kinds):
     policy = ExpressionPolicy(guidance=[ExpressionGuidance.BREATHE])
 
-    space = LabelSpace.resolve(adapter().capabilities(), policy)
+    space = await label_space(adapter().capabilities(), policy)
 
     assert space.breaths == {kind: kind for kind in kinds}
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "offered,kinds",
     [
@@ -147,16 +156,17 @@ def test_each_kind_of_breath_the_service_performs_is_offered(adapter, kinds):
         (["light breath", "exhale"], ["light breath", "exhale"]),
     ],
 )
-def test_a_policy_that_names_only_a_kind_still_breathes(offered, kinds):
+async def test_a_policy_that_names_only_a_kind_still_breathes(offered, kinds):
     policy = ExpressionPolicy(guidance=[ExpressionGuidance.BREATHE], sounds=offered)
 
-    space = LabelSpace.resolve(ElevenLabsAudioTagExpressionAdapter().capabilities(), policy)
+    space = await label_space(ElevenLabsAudioTagExpressionAdapter().capabilities(), policy)
 
     assert space.breaths == {kind: kind for kind in kinds}
     assert space.sounds["breath"] == kinds[0]
 
 
-def test_a_label_is_written_as_itself_where_the_service_performs_it():
+@pytest.mark.asyncio
+async def test_a_label_is_written_as_itself_where_the_service_performs_it():
     capabilities = ExpressionCapabilities(
         sounds=[ExpressionTerm("laughter")],
         delivery=[ExpressionTerm("happy")],
@@ -166,24 +176,28 @@ def test_a_label_is_written_as_itself_where_the_service_performs_it():
         },
     )
 
-    assert tagger_name(capabilities, "warm") == "warm"
-    assert tagger_name(capabilities, "laugh") == "laugh"
-    assert tagger_name(capabilities, "sad") is None
-    assert tagger_name(capabilities, "sigh") is None
+    names = await tagger_names(capabilities)
+
+    assert names.get("warm") == "warm"
+    assert names.get("laugh") == "laugh"
+    assert names.get("sad") is None
+    assert names.get("sigh") is None
 
 
-def test_a_developers_name_for_a_label_is_written_where_the_policy_offers_it():
+@pytest.mark.asyncio
+async def test_a_developers_name_for_a_label_is_written_where_the_policy_offers_it():
     capabilities = ExpressionCapabilities(
         delivery=[ExpressionTerm("calm"), ExpressionTerm("reassuring")]
     )
-    vocabulary = {"calm": ["reassuring"]}
+    vocabulary: dict[ExpressionDelivery | ExpressionSound, list[str]] = {
+        ExpressionDelivery.CALM: ["reassuring"]
+    }
 
-    def written(offered):
+    async def written(offered):
         policy = ExpressionPolicy(delivery=offered)
-        return LabelSpace.resolve(capabilities, policy, vocabulary=vocabulary).deliveries.get(
-            "calm"
-        )
+        space = await label_space(capabilities, policy, vocabulary=vocabulary)
+        return space.deliveries.get("calm")
 
-    assert written(None) == "reassuring"
-    assert written(["calm"]) == "calm"
-    assert written(["happy"]) is None
+    assert await written(None) == "reassuring"
+    assert await written(["calm"]) == "calm"
+    assert await written(["happy"]) is None

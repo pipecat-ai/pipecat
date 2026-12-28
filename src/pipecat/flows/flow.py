@@ -17,8 +17,9 @@ tool exists and has a valid direct-function signature, each ``function``
 action names a callable. Tool return values are checked at call time against
 the configured-flow contract: a tool returns ``(result, TRANSITION_IN_YAML)``
 and the config decides the next node. ``{{ key }}`` placeholders in prompts
-are left in place; :class:`~pipecat.flows.FlowManager` fills them from its
-state when it enters the node.
+are left in place and each node is built with ``render_placeholders`` set, so
+:class:`~pipecat.flows.FlowManager` fills them from its state when it enters
+the node.
 
 A config's subflows are flattened before anything is built: a subflow's nodes
 are copied in once for each node that runs it, under the name
@@ -27,7 +28,6 @@ leads to.
 """
 
 import inspect
-import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -152,6 +152,7 @@ class Flow:
             "name": name,
             "task_messages": [{"role": m.role, "content": m.content} for m in node.task_messages],
             "respond_immediately": node.respond_immediately,
+            "render_placeholders": True,
         }
         if node.role_message is not None:
             config["role_message"] = node.role_message

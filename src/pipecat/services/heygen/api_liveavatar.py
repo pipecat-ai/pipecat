@@ -17,6 +17,7 @@ from loguru import logger
 from pydantic import BaseModel
 
 from pipecat.services.heygen.base_api import BaseAvatarApi, StandardSessionResponse
+from pipecat.utils.security.redaction import redact_secrets
 
 
 class AvatarPersona(BaseModel):
@@ -296,7 +297,9 @@ class LiveAvatarApi(BaseAvatarApi):
                 "livekit_client_token": request_data.livekit_config.livekit_client_token,
             }
 
-        logger.debug(f"Creating LiveAvatar session token with params: {params}")
+        logger.debug(
+            f"Creating LiveAvatar session token with params: {redact_secrets(str(params))}"
+        )
         response = await self._request("POST", "/sessions/token", params)
         logger.debug("LiveAvatar session token created")
 

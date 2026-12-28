@@ -372,6 +372,28 @@ def _perception(frames) -> list:
     return [f.perception for f in frames if isinstance(f, TranscriptionFrame)]
 
 
+class ScaledWaitFor:
+    """The asyncio module, with ``wait_for`` timeouts recorded and scaled down."""
+
+    def __init__(self, scale: float):
+        self.scale = scale
+        self.timeouts: list[float | None] = []
+
+    def __getattr__(self, name: str):
+        return getattr(asyncio, name)
+
+    async def wait_for(self, aw, timeout: float | None):
+        self.timeouts.append(timeout)
+        return await asyncio.wait_for(aw, None if timeout is None else timeout * self.scale)
+
+
+def _scale_speech_end_wait(monkeypatch) -> ScaledWaitFor:
+    """Shorten the reader's wait for the user to stop speaking from 5 s to 0.1 s."""
+    waits = ScaledWaitFor(0.1 / 5.0)
+    monkeypatch.setattr(reader_module, "asyncio", waits)
+    return waits
+
+
 @pytest.mark.asyncio
 async def test_an_audio_classifier_hears_the_users_speech():
     classifier = FakeAudioClassifier()
@@ -937,7 +959,7 @@ async def test_transcriptions_of_the_same_speech_share_one_deadline():
 
 @pytest.mark.asyncio
 async def test_a_transcription_stops_waiting_for_a_user_who_keeps_speaking(monkeypatch):
-    monkeypatch.setattr(reader_module, "_SPEECH_END_WAIT_SECS", 0.1)
+    waits = _scale_speech_end_wait(monkeypatch)
 
     down, _ = await run_test(
         _reader(classifier=FakeAudioClassifier(), questions=AUDIO_QUESTIONS),
@@ -951,11 +973,12 @@ async def test_a_transcription_stops_waiting_for_a_user_who_keeps_speaking(monke
     )
 
     assert _perception(down) == [None]
+    assert waits.timeouts == [5.0]
 
 
 @pytest.mark.asyncio
 async def test_a_user_who_keeps_speaking_doesnt_get_their_earlier_speechs_reading(monkeypatch):
-    monkeypatch.setattr(reader_module, "_SPEECH_END_WAIT_SECS", 0.1)
+    waits = _scale_speech_end_wait(monkeypatch)
 
     down, _ = await run_test(
         _reader(classifier=FakeAudioClassifier(), questions=AUDIO_QUESTIONS),
@@ -973,6 +996,7 @@ async def test_a_user_who_keeps_speaking_doesnt_get_their_earlier_speechs_readin
     )
 
     assert _perception(down) == [None]
+    assert waits.timeouts == [5.0]
 
 
 @pytest.mark.asyncio

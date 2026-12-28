@@ -23,6 +23,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from loguru import logger
@@ -38,6 +39,7 @@ from pipecat.evals.client_transport import EvalClientRecorder, EvalClientTranspo
 from pipecat.evals.events import EvalEventStream
 from pipecat.evals.persona import EvalPersona
 from pipecat.evals.results import EvalTrace
+from pipecat.evals.scenario_config import EvalClientFunction
 from pipecat.evals.serializer import (
     EVAL_CANCEL_MESSAGE_TYPE,
     EVAL_CONFIGURE_MESSAGE_TYPE,
@@ -237,6 +239,10 @@ class _BotFrameSink(FrameProcessor):
     complete. The sink marks the closing turn complete in its place once the
     bot reports it stopped speaking, so a pause between two of the bot's
     sentences doesn't end it.
+
+    The sink also plays the bot's client for the scenario's client functions:
+    it answers each call to one with an ``llm-function-call-result``, sent
+    downstream to the bot.
     """
 
     def __init__(
@@ -245,6 +251,8 @@ class _BotFrameSink(FrameProcessor):
         *,
         persona: EvalPersona | None = None,
         persona_hears: bool = False,
+        client_functions: dict[str, EvalClientFunction] | None = None,
+        message: Callable[[str, dict], RTVI.Message] | None = None,
     ):
         """Initialize the sink.
 
@@ -253,11 +261,17 @@ class _BotFrameSink(FrameProcessor):
             persona: The simulated caller, else ``None``.
             persona_hears: Whether the persona hears the bot's responses through
                 the sink (text mode, with no aggregator to hand it the turn).
+            client_functions: The functions the sink answers the bot's calls
+                to, by name.
+            message: Builds an RTVI client message from its type and data; needed
+                with ``client_functions``.
         """
         super().__init__()
         self._stream = stream
         self._persona = persona
         self._persona_hears = persona_hears and persona is not None
+        self._client_functions = client_functions or {}
+        self._message = message
         # The closing turn's latest inference, marked complete once the bot
         # stopped speaking.
         self._closing_inference: LLMContextFrame | None = None
@@ -289,6 +303,7 @@ class _BotFrameSink(FrameProcessor):
                 if self._persona_hears and self._persona is not None:
                     await self._answer(self._persona.hear(event))
                 await self._maybe_complete_closing_turn()
+            self._maybe_answer_client_call(frame.message)
             return
         # Not one of the bot's RTVI messages, but activity on its side all the same.
         self._stream.touch()
@@ -311,7 +326,51 @@ class _BotFrameSink(FrameProcessor):
         """Push the frame that has the persona answer, unless there is none or it hung up."""
         if frame is None or self._persona is None or self._persona.hung_up:
             return
+        # Noted before the push, so a reply can't finish before it is owed.
+        self._stream.persona_asked()
         await self.push_frame(frame)
+
+    def _maybe_answer_client_call(self, message: Any) -> None:
+        """Answer the bot's call to a client function the scenario lists, in the background."""
+        if not self._client_functions or not isinstance(message, dict):
+            return
+        if message.get("type") != "llm-function-call-in-progress":
+            return
+        data = message.get("data") or {}
+        name = data.get("function_name")
+        if not isinstance(name, str) or name not in self._client_functions:
+            return
+        function = self._client_functions[name]
+        tool_call_id = str(data.get("tool_call_id", ""))
+        arguments = dict(data.get("arguments") or {})
+        self.create_task(
+            self._answer_client_call(name, tool_call_id, arguments, function),
+            f"answer-client-call-{tool_call_id}",
+        )
+
+    async def _answer_client_call(
+        self, name: str, tool_call_id: str, arguments: dict, function: EvalClientFunction
+    ) -> None:
+        """Send the client's answer to one call, after the function's delay, and record it."""
+        assert self._message is not None  # given with client_functions
+        if function.delay_ms:
+            await asyncio.sleep(function.delay_ms / 1000)
+        data = RTVI.LLMFunctionCallResultData(
+            function_name=name,
+            tool_call_id=tool_call_id,
+            arguments=arguments,
+            result=function.result,
+        )
+        message = self._message("llm-function-call-result", data.model_dump())
+        await self.push_frame(OutputTransportMessageUrgentFrame(message=message.model_dump()))
+        await self._stream.append(
+            {
+                "type": CLIENT_FUNCTION_RESULT_EVENT,
+                "name": name,
+                "tool_call_id": tool_call_id,
+                "result": function.result,
+            }
+        )
 
     async def _maybe_complete_closing_turn(self) -> None:
         """Mark the closing turn complete for the persona once the bot stopped speaking."""
@@ -328,6 +387,8 @@ class _BotFrameSink(FrameProcessor):
 # one the client appends when the bot ends the call by closing the connection.
 PERSONA_TURN_EVENT = "persona_turn"
 BOT_ENDED_EVENT = "bot_ended"
+# The harness answered one of the bot's calls to a client function.
+CLIENT_FUNCTION_RESULT_EVENT = "client_function_result"
 # The harness's own pipeline reported an error: a service in it (the persona
 # LLM, the user TTS, the bot STT) failed, not the bot.
 HARNESS_ERROR_EVENT = "harness_error"
@@ -412,6 +473,7 @@ class _PersonaTurnRelay(FrameProcessor):
 
     async def _end_reply(self) -> None:
         """Append what went out of the reply as a turn, then the end_call event held for it."""
+        self._stream.persona_answered()
         if self._spoken:
             await self._stream.append({"type": PERSONA_TURN_EVENT, "text": " ".join(self._spoken)})
         self._spoken = []
@@ -440,6 +502,8 @@ class EvalClientParams(BaseModel):
             emits.
         context: Messages the bot's context starts from, sent right after the
             handshake; empty sends nothing.
+        client_functions: The functions the harness runs for the bot, as its
+            client would, by name; the harness answers each call to one.
         trigger_disconnect: Whether the scenario itself asks a bot serving the
             server :class:`~pipecat.evals.transport.EvalTransport` to fire its
             ``on_client_disconnected`` handler when this connection ends; the
@@ -455,6 +519,7 @@ class EvalClientParams(BaseModel):
     vad_events: bool = False
     marker_events: bool = False
     context: list[dict] = Field(default_factory=list)
+    client_functions: dict[str, EvalClientFunction] = Field(default_factory=dict)
     trigger_disconnect: bool = False
 
 
@@ -846,6 +911,12 @@ class EvalClient:
         assert self._persona is not None
         self._persona.hang_up()
 
+    async def cut_off_persona(self) -> None:
+        """Cancel a reply the persona's LLM is still writing, so none of it reaches the bot."""
+        assert self._sink is not None  # pipeline built before the persona replies
+        if self._stream.persona_asked_at is not None:
+            await self._sink.inject(InterruptionFrame())
+
     async def report_end_call(self, event: dict) -> None:
         """Append the persona's ``end_call`` event once the reply that made the call has gone out.
 
@@ -989,7 +1060,13 @@ class EvalClient:
         context = persona.context if persona is not None else LLMContext()
         # With no STT there is no aggregator to hand the persona the bot's turns;
         # it hears them through the sink instead.
-        self._sink = _BotFrameSink(self._stream, persona=persona, persona_hears=bot_stt is None)
+        self._sink = _BotFrameSink(
+            self._stream,
+            persona=persona,
+            persona_hears=bot_stt is None,
+            client_functions=self._params.client_functions,
+            message=self._message,
+        )
 
         inbound: list = [transport.input()]
         if bot_stt is not None:
@@ -1041,8 +1118,8 @@ class EvalClient:
         # bot's turn, so the response comes from the aggregated turn text here
         # (not from a frame at the sink). Transcripts of audio from before an
         # interrupting send never reach it (see _BotSpeechGate); the stream
-        # still holds a turn back until the bot's LLM has answered the send
-        # (see EvalEventStream.bot_turn_stopped).
+        # marks a turn stale until the bot's LLM has answered the send (see
+        # EvalEventStream.bot_turn_stopped).
         @aggregator.event_handler("on_user_turn_started")
         async def _on_user_turn_started(_aggregator, _strategy):
             self._stream.bot_turn_started()

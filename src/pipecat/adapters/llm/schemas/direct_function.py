@@ -16,14 +16,17 @@ formats).
 import inspect
 import types
 from collections.abc import Awaitable, Callable, Mapping
+from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Literal,
     TypeAlias,
     Union,
     get_args,
     get_origin,
     get_type_hints,
+    is_typeddict,
 )
 
 import docstring_parser
@@ -135,7 +138,65 @@ class BaseDirectFunctionWrapper:
             self.function, docstring.params
         )
 
-    # TODO: maybe to better support things like enums, check if each type is a pydantic type and use its convert-to-jsonschema function
+        # Keep each parameter's type, to turn the LLM's arguments back into it
+        hints = get_type_hints(self.function)
+        self._arg_types = {name: hints.get(name) for name in self.properties}
+
+    def _from_json(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        """Turn the arguments an LLM passes into the types the function's parameters have.
+
+        JSON has no enums, so an LLM passes an enum's value: this gives the function the
+        member instead.
+
+        Args:
+            args: The arguments, as the LLM passed them.
+
+        Returns:
+            The arguments, with each enum value turned into its member.
+
+        Raises:
+            ValueError: If a value isn't one of its enum's.
+        """
+        return {
+            name: self._from_json_value(value, self._arg_types.get(name))
+            for name, value in args.items()
+        }
+
+    def _from_json_value(self, value: Any, type_hint: Any) -> Any:
+        """Turn one value an LLM passes into the type a parameter has.
+
+        Args:
+            value: The value, as the LLM passed it.
+            type_hint: The type it should have.
+
+        Returns:
+            The value, with each enum value in it turned into its member.
+        """
+        origin = get_origin(type_hint)
+        args = get_args(type_hint)
+
+        if isinstance(type_hint, type) and issubclass(type_hint, Enum):
+            return type_hint(value)
+        if origin is Literal:
+            members = (arg for arg in args if isinstance(arg, Enum) and arg.value == value)
+            return next(members, value)
+        if origin is Union or origin is types.UnionType:
+            others = [arg for arg in args if arg is not type(None)]
+            if value is None or len(others) != 1:
+                return value
+            return self._from_json_value(value, others[0])
+        if origin in (list, tuple, set) and args and isinstance(value, list):
+            return [self._from_json_value(item, args[0]) for item in value]
+        if origin is dict and len(args) == 2 and isinstance(value, dict):
+            return {key: self._from_json_value(item, args[1]) for key, item in value.items()}
+        if is_typeddict(type_hint) and isinstance(value, dict):
+            fields = get_type_hints(type_hint)
+            return {
+                key: self._from_json_value(item, fields.get(key)) for key, item in value.items()
+            }
+        return value
+
+    # TODO: maybe to better support complex types, check if each type is a pydantic type and use its convert-to-jsonschema function
     def _get_parameters_as_jsonschema(
         self, func: Callable, docstring_params: list[docstring_parser.DocstringParam]
     ) -> tuple[dict[str, Any], list[str]]:
@@ -220,6 +281,15 @@ class BaseDirectFunctionWrapper:
         origin = get_origin(type_hint)
         args = get_args(type_hint)
 
+        # Handle Literal and Enum types as a fixed set of values. Enum comes before the TypedDict
+        # check below, since an Enum class has __annotations__ too.
+        if origin is Literal:
+            return self._enum_to_jsonschema(
+                [arg.value if isinstance(arg, Enum) else arg for arg in args]
+            )
+        if isinstance(type_hint, type) and issubclass(type_hint, Enum):
+            return self._enum_to_jsonschema([member.value for member in type_hint])
+
         # Handle Optional/Union types
         if origin is Union or origin is types.UnionType:
             return {"anyOf": [self._typehint_to_jsonschema(arg) for arg in args]}
@@ -258,6 +328,32 @@ class BaseDirectFunctionWrapper:
         # Default to any type if we can't determine the specific schema
         return {}
 
+    def _enum_to_jsonschema(self, values: list[Any]) -> dict[str, Any]:
+        """Convert a fixed set of values to a JSON Schema.
+
+        Args:
+            values: The values a parameter can take.
+
+        Returns:
+            A JSON Schema with the values as its ``enum``, and their ``type`` when they all
+            share one.
+
+        Raises:
+            TypeError: If a value can't be written in JSON.
+        """
+        for value in values:
+            if value is not None and not isinstance(value, (str, int, float)):
+                raise TypeError(
+                    f"Direct function {self.name} takes {value!r}, which can't be written in JSON"
+                )
+        schema: dict[str, Any] = {"enum": values}
+        kinds = {type(value) for value in values}
+        if len(kinds) == 1:
+            json_type = self._typehint_to_jsonschema(kinds.pop()).get("type")
+            if json_type:
+                schema["type"] = json_type
+        return schema
+
 
 class DirectFunctionWrapper(BaseDirectFunctionWrapper):
     """Wrapper around a DirectFunction for LLM function calling.
@@ -287,8 +383,11 @@ class DirectFunctionWrapper(BaseDirectFunctionWrapper):
 
         Returns:
             The result of the function call.
+
+        Raises:
+            ValueError: If an argument isn't one of its enum's values.
         """
-        return await self.function(params=params, **args)
+        return await self.function(params=params, **self._from_json(args))
 
 
 def tool_options(

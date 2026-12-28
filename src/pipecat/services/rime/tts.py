@@ -63,6 +63,7 @@ def language_to_rime_language(language: Language) -> str:
         Language.HI: "hin",
         Language.IT: "ita",
         Language.JA: "jpn",
+        Language.NL: "nld",
         Language.PT: "por",
     }
     return resolve_language(language, LANGUAGE_MAP)
@@ -84,7 +85,7 @@ class RimeTTSSettings(TTSSettings):
         repetition_penalty: Token repetition penalty for Coda requests (1.0-2.0).
         temperature: Sampling temperature for Coda requests (0.0-1.0).
         top_p: Cumulative probability threshold for Coda requests (0.0-1.0).
-        timeScaleFactor: Audio playback speed factor for Coda requests.
+        timeScaleFactor: Audio playback speed factor, accepted by Coda and Mist v3.
             Values above 1.0 slow down the audio; values below 1.0 speed it up.
     """
 
@@ -344,6 +345,8 @@ class RimeTTSService(WebsocketTTSService):
             params["segment"] = self._settings.segment
         if self._settings.speedAlpha is not None:
             params["speedAlpha"] = self._settings.speedAlpha
+        if self._settings.timeScaleFactor is not None:
+            params["timeScaleFactor"] = self._settings.timeScaleFactor
 
         if self._settings.model == "coda":
             if self._settings.repetition_penalty is not None:
@@ -352,8 +355,6 @@ class RimeTTSService(WebsocketTTSService):
                 params["temperature"] = self._settings.temperature
             if self._settings.top_p is not None:
                 params["top_p"] = self._settings.top_p
-            if self._settings.timeScaleFactor is not None:
-                params["timeScaleFactor"] = self._settings.timeScaleFactor
         else:  # mistv2/mist
             if self._settings.reduceLatency is not None:
                 params["reduceLatency"] = self._settings.reduceLatency
@@ -445,8 +446,8 @@ class RimeTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Close websocket connection and clean up tasks."""
@@ -612,9 +613,6 @@ class RimeTTSService(WebsocketTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 if not self.audio_context_available(context_id):
                     await self.create_audio_context(context_id)
@@ -717,7 +715,7 @@ class RimeHttpTTSService(TTSService):
         default_settings = self.Settings(
             model="coda",
             voice=None,
-            language="eng",
+            language=Language.EN,
             segment=None,
             speedAlpha=None,
             reduceLatency=None,
@@ -820,6 +818,8 @@ class RimeHttpTTSService(TTSService):
             payload["speedAlpha"] = self._settings.speedAlpha
         if self._settings.inlineSpeedAlpha is not None:
             payload["inlineSpeedAlpha"] = self._settings.inlineSpeedAlpha
+        if self._settings.timeScaleFactor is not None:
+            payload["timeScaleFactor"] = self._settings.timeScaleFactor
 
         if self._settings.model == "coda":
             if self._settings.repetition_penalty is not None:
@@ -828,8 +828,6 @@ class RimeHttpTTSService(TTSService):
                 payload["temperature"] = self._settings.temperature
             if self._settings.top_p is not None:
                 payload["top_p"] = self._settings.top_p
-            if self._settings.timeScaleFactor is not None:
-                payload["timeScaleFactor"] = self._settings.timeScaleFactor
         else:  # mistv2/mist
             if self._settings.reduceLatency is not None:
                 payload["reduceLatency"] = self._settings.reduceLatency
@@ -1061,8 +1059,8 @@ class RimeNonJsonTTSService(InterruptibleTTSService):
         await super()._connect()
 
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Close WebSocket connection and clean up tasks."""
@@ -1169,8 +1167,6 @@ class RimeNonJsonTTSService(InterruptibleTTSService):
             Frame: Audio frames containing the synthesized speech.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
             try:
                 # Send bare text (not JSON)
                 await self._get_websocket().send(text)

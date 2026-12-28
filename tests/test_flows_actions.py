@@ -23,10 +23,16 @@ import asyncio
 import unittest
 import warnings
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from pipecat.flows.actions import ActionManager
-from pipecat.flows.exceptions import ActionError
+from pipecat.flows.exceptions import ActionError, FlowError
+from pipecat.flows.manager import FlowManager
+from pipecat.frames.frames import Frame, InterruptionFrame, TTSSpeakFrame
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker, WorkerParams
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.flows_test_helpers import (
     assert_end_frame_queued,
     assert_tts_speak_frames_queued,
@@ -69,11 +75,19 @@ class TestActionManager(unittest.IsolatedAsyncioTestCase):
         self.mock_flow_manager = AsyncMock()
         self.action_manager = ActionManager(self.mock_worker, self.mock_flow_manager)
 
-    async def test_initialization(self):
-        """Test ActionManager initialization and default handlers."""
-        # Verify built-in action handlers are registered
-        self.assertIn("tts_say", self.action_manager._action_handlers)
-        self.assertIn("end_conversation", self.action_manager._action_handlers)
+    async def run_custom_actions(self, handlers: dict[str, Any], actions: list[dict]):
+        """Register handlers on a FlowManager and run actions as a node's pre-actions.
+
+        Returns the FlowManager, which the handlers receive.
+        """
+        flow_manager = FlowManager(
+            worker=self.mock_worker, llm=MagicMock(), context_aggregator=MagicMock()
+        )
+        for action_type, handler in handlers.items():
+            flow_manager.register_action(action_type, handler)
+        await flow_manager.initialize()
+        await flow_manager.set_node_from_config({"task_messages": [], "pre_actions": actions})
+        return flow_manager
 
     async def test_tts_action(self):
         """Test basic TTS action execution."""
@@ -200,20 +214,41 @@ class TestActionManager(unittest.IsolatedAsyncioTestCase):
     async def test_action_handler_signatures(self):
         """Test both legacy and modern action handler signatures."""
 
-        # Test legacy single-parameter handler
+        calls = []
+
+        # Legacy single-parameter handler
         async def legacy_handler(action: dict):
-            self.assertEqual(action["data"], "legacy")
+            calls.append(("legacy", action["data"], None))
 
-        self.action_manager._register_action("legacy", legacy_handler)
-        await self.action_manager.execute_actions([{"type": "legacy", "data": "legacy"}])
-
-        # Test modern two-parameter handler
+        # Modern two-parameter handler
         async def modern_handler(action: dict, flow_manager: Any):
-            self.assertEqual(action["data"], "modern")
-            self.assertEqual(flow_manager, self.mock_flow_manager)
+            calls.append(("modern", action["data"], flow_manager))
 
-        self.action_manager._register_action("modern", modern_handler)
-        await self.action_manager.execute_actions([{"type": "modern", "data": "modern"}])
+        flow_manager = await self.run_custom_actions(
+            {"legacy": legacy_handler, "modern": modern_handler},
+            [{"type": "legacy", "data": "legacy"}, {"type": "modern", "data": "modern"}],
+        )
+
+        self.assertEqual(calls, [("legacy", "legacy", None), ("modern", "modern", flow_manager)])
+
+    async def test_builtin_actions_emit_no_deprecation_warning(self):
+        """Test that the built-in actions raise no deprecation warning."""
+
+        async def handler(action: dict, flow_manager: Any):
+            pass
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            await self.action_manager.execute_actions(
+                [
+                    {"type": "tts_say", "text": "Hello"},
+                    {"type": "function", "handler": handler},
+                    {"type": "end_conversation"},
+                ]
+            )
+        self.assertEqual(
+            [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)], []
+        )
 
     async def test_callable_instance_handler_is_awaited(self):
         """An object with an async __call__ runs, instead of its coroutine being dropped."""
@@ -223,8 +258,9 @@ class TestActionManager(unittest.IsolatedAsyncioTestCase):
             async def __call__(self, action: dict, flow_manager: Any) -> None:
                 calls.append(action)
 
-        self.action_manager._register_action("instance", Handler())
-        await self.action_manager.execute_actions([{"type": "instance", "data": "instance"}])
+        await self.run_custom_actions(
+            {"instance": Handler()}, [{"type": "instance", "data": "instance"}]
+        )
 
         self.assertEqual(calls, [{"type": "instance", "data": "instance"}])
 
@@ -238,8 +274,9 @@ class TestActionManager(unittest.IsolatedAsyncioTestCase):
         def wrapper(*args: Any, **kwargs: Any):
             return handler(*args, **kwargs)
 
-        self.action_manager._register_action("wrapped", wrapper)
-        await self.action_manager.execute_actions([{"type": "wrapped", "data": "wrapped"}])
+        await self.run_custom_actions(
+            {"wrapped": wrapper}, [{"type": "wrapped", "data": "wrapped"}]
+        )
 
         self.assertEqual(calls, [{"type": "wrapped", "data": "wrapped"}])
 
@@ -268,14 +305,18 @@ class TestActionManager(unittest.IsolatedAsyncioTestCase):
 
     def test_register_invalid_handler(self):
         """Test registering invalid action handlers."""
+        flow_manager = FlowManager(
+            worker=self.mock_worker, llm=MagicMock(), context_aggregator=MagicMock()
+        )
+
         # Test non-callable handler
         with self.assertRaises(ValueError) as context:
-            self.action_manager._register_action("invalid", "not_callable")
+            flow_manager.register_action("invalid", "not_callable")
         self.assertIn("must be callable", str(context.exception))
 
         # Test None handler
         with self.assertRaises(ValueError) as context:
-            self.action_manager._register_action("invalid", None)
+            flow_manager.register_action("invalid", None)
         self.assertIn("must be callable", str(context.exception))
 
     async def test_none_or_empty_actions(self):
@@ -312,7 +353,83 @@ class TestActionManager(unittest.IsolatedAsyncioTestCase):
         async def failing_handler(action):
             raise Exception("Handler error")
 
-        action_manager._register_action("failing_action", failing_handler)
+        with self.assertRaises(FlowError) as context:
+            await self.run_custom_actions(
+                {"failing_action": failing_handler}, [{"type": "failing_action"}]
+            )
+        self.assertIsInstance(context.exception.__cause__, ActionError)
 
-        with self.assertRaises(ActionError):
-            await action_manager.execute_actions([{"type": "failing_action"}])
+
+class HoldingSpeaker(FrameProcessor):
+    """Holds each TTSSpeakFrame, as a TTS service does while synthesizing it."""
+
+    def __init__(self):
+        super().__init__()
+        self.speaking = asyncio.Event()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TTSSpeakFrame):
+            self.speaking.set()
+            await asyncio.sleep(10)
+        await self.push_frame(frame, direction)
+
+
+class TestActionManagerInterruptions(unittest.IsolatedAsyncioTestCase):
+    """ActionManager on a running pipeline, where an interruption flushes queued frames."""
+
+    async def asyncSetUp(self):
+        self.speaker = HoldingSpeaker()
+        self.worker = PipelineWorker(Pipeline([self.speaker]), cancel_on_idle_timeout=False)
+        self.action_manager = ActionManager(self.worker, AsyncMock())
+        self.worker_task = asyncio.create_task(
+            self.worker.run(WorkerParams(task_manager=TaskManager()))
+        )
+
+    async def asyncTearDown(self):
+        await self.worker.cancel()
+        await asyncio.wait_for(self.worker_task, timeout=5.0)
+
+    async def _interrupt_while_speaking(self):
+        await asyncio.wait_for(self.speaker.speaking.wait(), timeout=1.0)
+        await self.worker.queue_frame(InterruptionFrame())
+
+    async def test_tts_action_finishes_when_interrupted(self):
+        """An interrupted tts_say still ends, so execute_actions() returns."""
+        actions = asyncio.create_task(
+            self.action_manager.execute_actions([{"type": "tts_say", "text": "Hello"}])
+        )
+        await self._interrupt_while_speaking()
+
+        await asyncio.wait_for(actions, timeout=1.0)
+
+    async def test_function_action_runs_when_interrupted(self):
+        """A function action queued behind interrupted speech still runs and ends."""
+        ran = asyncio.Event()
+
+        async def handler(action, flow_manager):
+            ran.set()
+
+        actions = asyncio.create_task(
+            self.action_manager.execute_actions(
+                [
+                    {"type": "tts_say", "text": "Hello"},
+                    {"type": "function", "handler": handler},
+                ]
+            )
+        )
+        await self._interrupt_while_speaking()
+
+        await asyncio.wait_for(actions, timeout=1.0)
+        self.assertTrue(ran.is_set())
+
+    async def test_function_action_finishes_when_handler_raises(self):
+        """A function action whose handler raises still ends."""
+
+        async def handler(action, flow_manager):
+            raise RuntimeError("handler failed")
+
+        await asyncio.wait_for(
+            self.action_manager.execute_actions([{"type": "function", "handler": handler}]),
+            timeout=1.0,
+        )
