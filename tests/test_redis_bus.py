@@ -7,6 +7,7 @@
 import asyncio
 import itertools
 import unittest
+from unittest.mock import patch
 
 from pipecat.bus import (
     BusAddWorkerMessage,
@@ -240,6 +241,30 @@ class TestRedisBus(unittest.IsolatedAsyncioTestCase):
         )
         await bus.send(BusDataMessage(source="a"))
         self.assertEqual(self.redis.published[0][0], "custom:channel")
+
+    async def test_reading_resumes_after_a_connection_error(self):
+        """A lost Redis connection doesn't end message delivery."""
+        received = []
+        await self.bus.subscribe(_make_sub(received))
+        listen, failures = FakePubSub.listen, 0
+
+        async def failing_once(pubsub):
+            nonlocal failures
+            if not failures:
+                failures += 1
+                raise ConnectionError("connection lost")
+            async for message in listen(pubsub):
+                yield message
+
+        with patch.object(FakePubSub, "listen", failing_once):
+            await self.bus.start()
+            await self.bus.send(BusDataMessage(source="a"))
+            async with asyncio.timeout(5):
+                while not received:
+                    await asyncio.sleep(0.01)
+            await self.bus.stop()
+
+        self.assertEqual(len(received), 1)
 
     async def test_stop_cleans_up(self):
         """stop() cancels the reader worker and unsubscribes from Redis."""
