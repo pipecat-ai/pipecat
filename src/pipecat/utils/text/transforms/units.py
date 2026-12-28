@@ -175,8 +175,9 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
     # A number as it is written before a unit, and as part of a range.
     # It starts at its first digit, so a long run of digits is tried only once. A
     # number right after a letter or an underscore is part of a code ("AB12KG"),
-    # unless the letter is the "x" of a multiplication ("4x100m").
-    number = rf"(?<!\d)(?:(?<![^\W\d])|(?<=\d[xX]))\d+(?:{d}\d+)?"
+    # unless the letter is the "x" of a multiplication ("4x100m"). Digits after a
+    # decimal mark never start a number, so the end of "AB12.5KG" isn't read alone.
+    number = rf"(?<!\d)(?<!\d{d})(?:(?<![^\W\d])|(?<=\d[xX]))\d+(?:{d}\d+)?"
     grouped = rf"\d[\d{g}]*(?:{d}\d+)?"
 
     # What follows the number of a quantity that expand_units will rewrite: a

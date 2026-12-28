@@ -568,7 +568,7 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
 
     async def test_code_ending_like_a_unit_unchanged(self):
         # A number right after a letter is part of a code, not an amount.
-        for code in ("AB12KG", "X7m", "ZX81g", "K9L", "hunter2gb", "disk_5gb"):
+        for code in ("AB12KG", "X7m", "ZX81g", "K9L", "hunter2gb", "disk_5gb", "AB12.5KG"):
             text = f"Your code is {code}."
             self.assertEqual(await expand_units(text, "*"), text)
         self.assertEqual(
