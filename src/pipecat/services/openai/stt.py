@@ -9,43 +9,67 @@
 Provides two STT services:
 
 - ``OpenAISTTService``: REST-based transcription using the Audio API
-  (Whisper / GPT-4o).
+  (Whisper / GPT transcription models).
 - ``OpenAIRealtimeSTTService``: WebSocket-based streaming transcription
   using the Realtime API in transcription-only mode.
 """
 
 import base64
 import json
-from typing import AsyncGenerator, Literal, Optional, Union
+from collections.abc import AsyncGenerator
+from dataclasses import dataclass, field
+from typing import Any, Literal, cast
 
 from loguru import logger
+from websockets.asyncio.client import connect as websocket_connect
+from websockets.protocol import State
 
-from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     Frame,
     InterimTranscriptionFrame,
-    StartFrame,
+    ProposedUserStartedSpeakingFrame,
+    ProposedUserStoppedSpeakingFrame,
+    STTMetadataFrame,
     TranscriptionFrame,
-    UserStartedSpeakingFrame,
-    UserStoppedSpeakingFrame,
-    VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
+from pipecat.services.openai._constants import OPENAI_REALTIME_WHISPER_MODEL, OPENAI_SAMPLE_RATE
+from pipecat.services.settings import STTSettings
+from pipecat.services.stt_latency import OPENAI_REALTIME_TTFS_P99, OPENAI_TTFS_P99
 from pipecat.services.stt_service import WebsocketSTTService
-from pipecat.services.whisper.base_stt import BaseWhisperSTTService, Transcription
+from pipecat.services.whisper.base_stt import (
+    BaseWhisperSTTService,
+    Transcription,
+)
 from pipecat.transcriptions.language import Language
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
-try:
-    from websockets.asyncio.client import connect as websocket_connect
-    from websockets.protocol import State
-except ModuleNotFoundError:
-    websocket_connect = None
-    State = None
+
+def _is_diarization_model(model: str) -> bool:
+    return "diarize" in model
+
+
+@dataclass
+class OpenAISTTSettings(BaseWhisperSTTService.Settings):
+    """Settings for the OpenAI STT service.
+
+    Parameters:
+        keywords: Words or phrases that guide transcription of the input audio, such
+            as product names or acronyms. Supported by ``"gpt-transcribe"``.
+        speaker_format: Optional format string for diarized speaker runs. Use ``{speaker}`` for the
+            speaker label, ``{text}`` for the transcript text, and ``{speaker_number}`` for the
+            speaker's order of first appearance in the session (``1``, ``2``, ...), e.g.
+            ``"{speaker}: {text}"``. If ``None``, transcript text is not modified.
+    """
+
+    keywords: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speaker_format: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class OpenAISTTService(BaseWhisperSTTService):
@@ -53,69 +77,187 @@ class OpenAISTTService(BaseWhisperSTTService):
 
     Uses OpenAI's transcription API to convert audio to text. Requires an OpenAI API key
     set via the api_key parameter or OPENAI_API_KEY environment variable.
+
+    With ``include_prob_metrics=True``, GPT transcription models report per-token
+    logprobs and Whisper models report per-segment logprobs. Diarization models
+    support neither, so they report no probabilities.
+
+    Diarization models (e.g. ``"gpt-4o-transcribe-diarize"``) label each speaker:
+    every contiguous speaker run of a segment is emitted as its own frame with
+    OpenAI's speaker label (e.g. ``"A"``) as ``speaker.label``.
     """
+
+    Settings = OpenAISTTSettings
+    _settings: Settings
 
     def __init__(
         self,
         *,
-        model: str = "gpt-4o-transcribe",
-        api_key: Optional[str] = None,
-        base_url: Optional[str] = None,
-        language: Optional[Language] = Language.EN,
-        prompt: Optional[str] = None,
-        temperature: Optional[float] = None,
+        model: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        language: Language | None = Language.EN,
+        prompt: str | None = None,
+        temperature: float | None = None,
+        settings: Settings | None = None,
+        ttfs_p99_latency: float | None = OPENAI_TTFS_P99,
         **kwargs,
     ):
         """Initialize OpenAI STT service.
 
         Args:
-            model: Model to use — either gpt-4o or Whisper. Defaults to "gpt-4o-transcribe".
+            model: Transcription model to use. Defaults to ``"gpt-transcribe"``.
+
+                .. deprecated:: 0.0.105
+                    Use ``settings=OpenAISTTService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
+
             api_key: OpenAI API key. Defaults to None.
             base_url: API base URL. Defaults to None.
             language: Language of the audio input. Defaults to English.
+
+                .. deprecated:: 0.0.105
+                    Use ``settings=OpenAISTTService.Settings(language=...)`` instead.
+                    Will be removed in 2.0.0.
+
             prompt: Optional text to guide the model's style or continue a previous segment.
+
+                .. deprecated:: 0.0.105
+                    Use ``settings=OpenAISTTService.Settings(prompt=...)`` instead.
+                    Will be removed in 2.0.0.
+
             temperature: Optional sampling temperature between 0 and 1. Defaults to 0.0.
+
+                .. deprecated:: 0.0.105
+                    Use ``settings=OpenAISTTService.Settings(temperature=...)`` instead.
+                    Will be removed in 2.0.0.
+
+            settings: Runtime-updatable settings. When provided alongside deprecated
+                parameters, ``settings`` values take precedence.
+            ttfs_p99_latency: P99 latency from speech end to final transcript in seconds.
+                Override for your deployment. See https://github.com/pipecat-ai/stt-benchmark
             **kwargs: Additional arguments passed to BaseWhisperSTTService.
         """
+        # --- 1. Hardcoded defaults ---
+        _language = language or Language.EN
+        default_settings = self.Settings(
+            model="gpt-transcribe",
+            language=_language,
+            prompt=None,
+            temperature=None,
+            keywords=None,
+            speaker_format=None,
+        )
+
+        # --- 2. Deprecated direct-arg overrides ---
+        if model is not None:
+            self._warn_init_param_moved_to_settings("model", "model")
+            default_settings.model = model
+        if prompt is not None:
+            self._warn_init_param_moved_to_settings("prompt", "prompt")
+            default_settings.prompt = prompt
+        if temperature is not None:
+            self._warn_init_param_moved_to_settings("temperature", "temperature")
+            default_settings.temperature = temperature
+
+        # --- 3. (no params object for this service) ---
+
+        # --- 4. Settings delta (canonical API, always wins) ---
+        if settings is not None:
+            default_settings.apply_update(settings)
+
         super().__init__(
-            model=model,
             api_key=api_key,
             base_url=base_url,
-            language=language,
-            prompt=prompt,
-            temperature=temperature,
+            settings=default_settings,
+            ttfs_p99_latency=ttfs_p99_latency,
             **kwargs,
         )
 
+        # Model already reported as unable to supply probabilities, so that
+        # warning is logged once per model rather than once per utterance.
+        self._prob_metrics_warned_model: str | None = None
+
     async def _transcribe(self, audio: bytes) -> Transcription:
-        assert self._language is not None  # Assigned in the BaseWhisperSTTService class
+        model = assert_given(self._settings.model)
+        assert model is not None
 
         # Build kwargs dict with only set parameters
         kwargs = {
             "file": ("audio.wav", audio, "audio/wav"),
-            "model": self.model_name,
-            "language": self._language,
+            "model": model,
         }
 
+        # With no language, the API detects it from the audio.
+        if self._settings.language:
+            kwargs["language"] = self._settings.language
+
+        if _is_diarization_model(model):
+            # Speakers come back only in "diarized_json", and diarization models
+            # require a chunking strategy for audio longer than 30 seconds.
+            kwargs["response_format"] = "diarized_json"
+            kwargs["chunking_strategy"] = "auto"
+
         if self._include_prob_metrics:
-            # GPT-4o-transcribe models only support logprobs (not verbose_json)
-            if self.model_name in ("gpt-4o-transcribe", "gpt-4o-mini-transcribe"):
+            # GPT transcription models return logprobs alongside a "json" response;
+            # Whisper models carry per-segment logprobs in "verbose_json" instead.
+            # Diarization models support neither and reject the logprobs request.
+            if model.startswith("whisper"):
+                kwargs["response_format"] = "verbose_json"
+            elif _is_diarization_model(model):
+                if self._prob_metrics_warned_model != model:
+                    self._prob_metrics_warned_model = model
+                    logger.warning(
+                        f"{self}: {model} does not support probability metrics; "
+                        "transcription results will carry no probability."
+                    )
+            else:
                 kwargs["response_format"] = "json"
                 kwargs["include"] = ["logprobs"]
-            else:
-                # Whisper models support verbose_json
-                kwargs["response_format"] = "verbose_json"
 
-        if self._prompt is not None:
-            kwargs["prompt"] = self._prompt
+        if self._settings.prompt is not None:
+            kwargs["prompt"] = self._settings.prompt
 
-        if self._temperature is not None:
-            kwargs["temperature"] = self._temperature
+        if self._settings.temperature is not None:
+            kwargs["temperature"] = self._settings.temperature
+
+        if self._settings.keywords:
+            kwargs["keywords"] = self._settings.keywords
 
         return await self._client.audio.transcriptions.create(**kwargs)
 
+    def _speaker_words(self, response: Transcription) -> list[tuple[str, Any]] | None:
+        """Return a diarized response's ``(segment text, speaker)`` pairs."""
+        # A diarized response's segments carry a speaker; Whisper's verbose
+        # segments don't. Read it by attribute so older openai releases, which
+        # lack the diarized response type, still work.
+        segments = getattr(response, "segments", None)
+        if not segments or getattr(segments[0], "speaker", None) is None:
+            return None
+        return [(segment.text.strip(), getattr(segment, "speaker", None)) for segment in segments]
 
-_OPENAI_SAMPLE_RATE = 24000
+
+@dataclass
+class OpenAIRealtimeSTTSettings(STTSettings):
+    """Settings for OpenAIRealtimeSTTService.
+
+    Parameters:
+        prompt: Optional prompt text to guide transcription style. Not supported by
+            ``"gpt-realtime-whisper"``.
+        noise_reduction: Noise reduction mode. ``"near_field"`` for close
+            microphones, ``"far_field"`` for distant microphones, or ``None``
+            to disable.
+        delay: How long the model waits before emitting transcription text, trading
+            latency for accuracy. Only supported by ``"gpt-realtime-whisper"``.
+    """
+
+    prompt: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    noise_reduction: Literal["near_field", "far_field"] | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    delay: Literal["minimal", "low", "medium", "high", "xhigh"] | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
 
 
 class OpenAIRealtimeSTTService(WebsocketSTTService):
@@ -133,10 +275,12 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
     audio buffer so that the server begins transcription for the completed
     speech segment.
 
-    **Server-side VAD** (``turn_detection=None``): The OpenAI server performs voice-activity
-    detection. The service broadcasts ``UserStartedSpeakingFrame`` and
-    ``UserStoppedSpeakingFrame`` when the server detects speech boundaries.
-    Do **not** use a separate VAD processor in the pipeline in this mode.
+    **Server-side VAD** (``turn_detection={"type": "server_vad"}``): The OpenAI server
+    performs voice-activity detection. The service proposes turn boundaries when the
+    server detects them, and recommends the external user turn strategies that resolve
+    those proposals into turn frames. Do **not** use a separate VAD processor in the
+    pipeline in this mode. Requires a model that supports turn detection —
+    ``gpt-transcribe`` does, the default ``gpt-realtime-whisper`` does not.
 
     Audio is sent as 24 kHz 16-bit mono PCM as required by the OpenAI Realtime
     API. If the pipeline runs at a different sample rate (e.g. 16 kHz for Silero
@@ -146,75 +290,159 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
 
         stt = OpenAIRealtimeSTTService(
             api_key="sk-...",
-            model="gpt-4o-transcribe",
-            noise_reduction="near_field",
+            settings=OpenAIRealtimeSTTService.Settings(
+                model="gpt-realtime-whisper",
+                noise_reduction="near_field",
+            ),
         )
     """
+
+    Settings = OpenAIRealtimeSTTSettings
+    _settings: Settings
 
     def __init__(
         self,
         *,
         api_key: str,
-        model: str = "gpt-4o-transcribe",
+        model: str | None = None,
         base_url: str = "wss://api.openai.com/v1/realtime",
-        language: Optional[Language] = Language.EN,
-        prompt: Optional[str] = None,
-        turn_detection: Optional[Union[dict, Literal[False]]] = False,
-        noise_reduction: Optional[Literal["near_field", "far_field"]] = None,
+        language: Language | None = Language.EN,
+        prompt: str | None = None,
+        turn_detection: dict | Literal[False] | None = False,
+        noise_reduction: Literal["near_field", "far_field"] | None = None,
         should_interrupt: bool = True,
+        settings: Settings | None = None,
+        ttfs_p99_latency: float | None = OPENAI_REALTIME_TTFS_P99,
         **kwargs,
     ):
         """Initialize the OpenAI Realtime STT service.
 
         Args:
             api_key: OpenAI API key for authentication.
-            model: Transcription model. Supported values are
-                ``"gpt-4o-transcribe"`` and ``"gpt-4o-mini-transcribe"``.
-                Defaults to ``"gpt-4o-transcribe"``.
+            model: Transcription model. For low-latency streaming
+                transcription, use ``"gpt-realtime-whisper"``. Other
+                supported transcription models include ``"gpt-transcribe"``
+                and ``"gpt-live-transcribe"``.
+
+                .. deprecated:: 0.0.105
+                    Use ``settings=OpenAIRealtimeSTTService.Settings(model=...)`` instead.
+                    Will be removed in 2.0.0.
+
             base_url: WebSocket base URL for the Realtime API.
                 Defaults to ``"wss://api.openai.com/v1/realtime"``.
             language: Language of the audio input. Defaults to English.
+
+                .. deprecated:: 0.0.105
+                    Use ``settings=OpenAIRealtimeSTTService.Settings(language=...)`` instead.
+                    Will be removed in 2.0.0.
+
             prompt: Optional prompt text to guide transcription style
-                or provide keyword hints.
+                or provide keyword hints. Not supported by
+                ``"gpt-realtime-whisper"``.
+
+                .. deprecated:: 0.0.105
+                    Use ``settings=OpenAIRealtimeSTTService.Settings(prompt=...)`` instead.
+                    Will be removed in 2.0.0.
+
             turn_detection: Server-side VAD configuration. Defaults to
                 ``False`` (disabled), which relies on a local VAD
-                processor in the pipeline. Pass ``None`` to use server
-                defaults (``server_vad``), or a dict with custom
+                processor in the pipeline. Pass a dict to enable it — at
+                minimum ``{"type": "server_vad"}``, optionally with custom
                 settings (e.g. ``{"type": "server_vad", "threshold": 0.5}``).
+                Requires a model that supports turn detection; see ``model``.
+                ``None`` omits the field entirely, leaving the session's own
+                default in place.
             noise_reduction: Noise reduction mode. ``"near_field"`` for
                 close microphones, ``"far_field"`` for distant
                 microphones, or ``None`` to disable.
+
+                .. deprecated:: 0.0.106
+                    Use ``settings=OpenAIRealtimeSTTService.Settings(noise_reduction=...)`` instead.
+                    Will be removed in 2.0.0.
+
             should_interrupt: Whether to interrupt bot output when
                 speech is detected by server-side VAD. Only applies when
-                turn detection is enabled. Defaults to True.
+                turn detection is enabled. Passed along to the user turn
+                strategies this service recommends, which own the interruption;
+                a user-supplied ``user_turn_strategies`` overrides the
+                recommendation and this setting with it. Defaults to True.
+            settings: Runtime-updatable settings. When provided alongside deprecated
+                parameters, ``settings`` values take precedence.
+            ttfs_p99_latency: P99 latency from speech end to final transcript in seconds.
+                Override for your deployment. See https://github.com/pipecat-ai/stt-benchmark
             **kwargs: Additional arguments passed to parent
                 WebsocketSTTService.
         """
         if websocket_connect is None:
             raise ImportError(
                 "websockets is required for OpenAIRealtimeSTTService. "
-                "Install it with: pip install pipecat-ai[openai]"
+                'Install it with: uv add "pipecat-ai[openai]"'
             )
 
-        super().__init__(**kwargs)
+        # --- 1. Hardcoded defaults ---
+        default_settings = self.Settings(
+            model=OPENAI_REALTIME_WHISPER_MODEL,
+            language=Language.EN,
+            prompt=None,
+            noise_reduction=None,
+            delay=None,
+        )
+
+        # --- 2. Deprecated direct-arg overrides ---
+        if model is not None:
+            self._warn_init_param_moved_to_settings("model", "model")
+            default_settings.model = model
+        if language is not None and language != Language.EN:
+            self._warn_init_param_moved_to_settings("language", "language")
+            default_settings.language = language
+        if prompt is not None:
+            self._warn_init_param_moved_to_settings("prompt", "prompt")
+            default_settings.prompt = prompt
+        if noise_reduction is not None:
+            self._warn_init_param_moved_to_settings(
+                "noise_reduction", "noise_reduction", deprecated_since="0.0.106"
+            )
+            default_settings.noise_reduction = noise_reduction
+
+        # --- 3. (no params object for this service) ---
+
+        # --- 4. Settings delta (canonical API, always wins) ---
+        if settings is not None:
+            default_settings.apply_update(settings)
+
+        self._omit_unsupported_prompt(default_settings)
+
+        super().__init__(
+            ttfs_p99_latency=ttfs_p99_latency,
+            settings=default_settings,
+            **kwargs,
+        )
 
         self._api_key = api_key
         self._base_url = base_url
-        self.set_model_name(model)
 
-        self._language_code = self._language_to_code(language) if language else None
-        self._prompt = prompt
         self._turn_detection = turn_detection
-        self._noise_reduction = noise_reduction
         self._should_interrupt = should_interrupt
 
         self._receive_task = None
         self._session_ready = False
-        self._resampler = create_stream_resampler()
 
         # Server-side VAD is disabled by default (turn_detection=False).
         # Set to None or a dict to enable server-side VAD.
         self._server_vad_enabled = turn_detection is not False
+
+    @staticmethod
+    def _omit_unsupported_prompt(settings: OpenAIRealtimeSTTSettings) -> dict[str, Any]:
+        """Drop prompt settings that are not accepted by the selected model."""
+        if settings.model == OPENAI_REALTIME_WHISPER_MODEL and settings.prompt:
+            old_prompt = settings.prompt
+            settings.prompt = None
+            logger.warning(
+                f"{OPENAI_REALTIME_WHISPER_MODEL} does not support the prompt parameter; "
+                "omitting prompt from OpenAI Realtime transcription session."
+            )
+            return {"prompt": old_prompt}
+        return {}
 
     @staticmethod
     def _language_to_code(language: Language) -> str:
@@ -226,8 +454,8 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         Returns:
             Two-letter ISO-639-1 language code.
         """
-        # Language.value is e.g. "en", "en-US", "fr", "zh".
-        return language.value.split("-")[0].lower()
+        # Language value is e.g. "en", "en-US", "fr", "zh".
+        return str(language).split("-")[0].lower()
 
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate processing metrics.
@@ -237,26 +465,58 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         """
         return True
 
-    async def set_language(self, language: Language):
-        """Set the language for speech recognition.
+    @property
+    def send_sample_rate(self) -> int:
+        """Get the rate audio is sent at, the 24 kHz the Realtime API takes.
 
-        If the session is already active, sends an updated configuration
-        to the server.
+        Returns:
+            The sample rate in Hz.
+        """
+        return OPENAI_SAMPLE_RATE
+
+    def service_metadata_frame(self) -> STTMetadataFrame:
+        """Request external turn strategies when server-side VAD drives turns.
+
+        With server-side VAD enabled the OpenAI server detects speech boundaries
+        and this service proposes turns from them, so the user aggregator resolves
+        those rather than running local VAD/smart-turn. With ``turn_detection=False``
+        (the default) the server emits no VAD events and the defaults are left in
+        place. Applied unless the user passed their own ``user_turn_strategies``.
+        """
+        frame = super().service_metadata_frame()
+        if self._server_vad_enabled:
+            frame.user_turn_strategies = ExternalUserTurnStrategies(
+                enable_interruptions=self._should_interrupt,
+            )
+        return frame
+
+    async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
+        """Apply a settings delta and send session update if needed.
+
+        Sends a ``session.update`` to the server when the session is active.
 
         Args:
-            language: The language to use for speech recognition.
+            delta: A :class:`STTSettings` (or ``OpenAIRealtimeSTTService.Settings``) delta.
+
+        Returns:
+            Dict mapping changed field names to their previous values.
         """
-        self._language_code = self._language_to_code(language)
-        if self._session_ready:
+        changed = await super()._update_settings(delta)
+        for field_name, previous_value in self._omit_unsupported_prompt(self._settings).items():
+            changed.setdefault(field_name, previous_value)
+
+        if changed and self._session_ready:
             await self._send_session_update()
 
-    async def start(self, frame: StartFrame):
-        """Start the service and establish WebSocket connection.
+        return changed
+
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and connect.
 
         Args:
-            frame: The start frame triggering service initialization.
+            setup: Configuration object containing setup parameters.
         """
-        await super().start(frame)
+        await super().setup(setup)
         await self._connect()
 
     async def stop(self, frame: EndFrame):
@@ -277,7 +537,7 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         await super().cancel(frame)
         await self._disconnect()
 
-    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send audio data to the transcription session.
 
         Audio is streamed over the WebSocket. Transcription results arrive
@@ -310,9 +570,7 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
 
         # Handle local VAD events when server-side VAD is disabled.
         if not self._server_vad_enabled:
-            if isinstance(frame, VADUserStartedSpeakingFrame):
-                await self.start_processing_metrics()
-            elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            if isinstance(frame, VADUserStoppedSpeakingFrame):
                 await self._commit_audio_buffer()
 
     # ------------------------------------------------------------------
@@ -323,7 +581,9 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         """Connect to the transcription endpoint and start receiving."""
         await super()._connect()
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
+        # Started even when the connection failed: with no socket the receive
+        # loop goes straight to its reconnect path, which retries the connect.
+        if not self._receive_task:
             self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
 
     async def _disconnect(self):
@@ -337,12 +597,15 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
     async def _connect_websocket(self):
         """Establish the WebSocket connection to the transcription endpoint."""
         try:
+            # `__init__` raises if websockets isn't installed, so these symbols
+            # are non-None by the time any method runs.
+            assert websocket_connect is not None and State is not None
             if self._websocket and self._websocket.state is State.OPEN:
                 return
 
             self._session_ready = False
             url = f"{self._base_url}?intent=transcription"
-            self._websocket = await websocket_connect(
+            self._websocket = await self._websocket_connect(
                 uri=url,
                 additional_headers={
                     "Authorization": f"Bearer {self._api_key}",
@@ -394,18 +657,25 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
 
     async def _send_session_update(self):
         """Send ``session.update`` to configure the transcription session."""
-        transcription: dict = {"model": self.model_name}
+        transcription: dict = {"model": self._settings.model}
 
-        if self._language_code:
-            transcription["language"] = self._language_code
+        # Technically `_settings.language` could be a raw string, but Language
+        # is a StrEnum so downstream handles either.
+        language = cast("Language | None", assert_given(self._settings.language))
+        language_code = self._language_to_code(language) if language else None
+        if language_code:
+            transcription["language"] = language_code
 
-        if self._prompt:
-            transcription["prompt"] = self._prompt
+        if self._settings.prompt:
+            transcription["prompt"] = self._settings.prompt
+
+        if self._settings.delay:
+            transcription["delay"] = self._settings.delay
 
         input_audio: dict = {
             "format": {
                 "type": "audio/pcm",
-                "rate": _OPENAI_SAMPLE_RATE,
+                "rate": OPENAI_SAMPLE_RATE,
             },
             "transcription": transcription,
         }
@@ -417,9 +687,9 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
             input_audio["turn_detection"] = self._turn_detection
 
         # Noise reduction
-        if self._noise_reduction:
+        if self._settings.noise_reduction:
             input_audio["noise_reduction"] = {
-                "type": self._noise_reduction,
+                "type": self._settings.noise_reduction,
             }
 
         await self._ws_send(
@@ -437,12 +707,9 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
     async def _send_audio(self, audio: bytes):
         """Send audio data via ``input_audio_buffer.append``.
 
-        Resamples from the pipeline sample rate to 24 kHz if needed.
-
         Args:
-            audio: Raw audio bytes at the pipeline sample rate.
+            audio: Raw audio bytes at 24 kHz.
         """
-        audio = await self._resampler.resample(audio, self.sample_rate, _OPENAI_SAMPLE_RATE)
         if not audio:
             return
         payload = base64.b64encode(audio).decode("utf-8")
@@ -471,6 +738,8 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         Called by ``WebsocketService._receive_task_handler`` which wraps
         this method with automatic reconnection on connection errors.
         """
+        if not self._websocket:
+            raise Exception("Websocket not connected")
         async for message in self._websocket:
             try:
                 evt = json.loads(message)
@@ -527,9 +796,9 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
     async def _handle_transcription_delta(self, evt: dict):
         """Handle incremental transcription text.
 
-        For ``gpt-4o-transcribe`` and ``gpt-4o-mini-transcribe``, deltas
-        contain streaming partial text. For ``whisper-1``, each delta
-        contains the full turn transcript.
+        For ``gpt-realtime-whisper``, ``gpt-live-transcribe``, and
+        ``gpt-transcribe``, deltas contain low-latency streaming
+        partial text.
 
         Args:
             evt: The delta event from the server.
@@ -556,6 +825,9 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
         """
         transcript = evt.get("transcript", "")
         if transcript:
+            # Report usage before the transcription frame so tracing can
+            # attach it to the STT span the frame closes.
+            await self.emit_stt_usage_metrics()
             await self.push_frame(
                 TranscriptionFrame(
                     transcript,
@@ -565,14 +837,13 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
                 )
             )
             await self._handle_transcription_trace(transcript, True)
-            await self.stop_processing_metrics()
 
     @traced_stt
     async def _handle_transcription_trace(
         self,
         transcript: str,
         is_final: bool,
-        language: Optional[Language] = None,
+        language: Language | None = None,
     ):
         """Record transcription result for tracing.
 
@@ -586,29 +857,26 @@ class OpenAIRealtimeSTTService(WebsocketSTTService):
     async def _handle_speech_started(self, evt: dict):
         """Handle server-side VAD speech start.
 
-        Broadcasts ``UserStartedSpeakingFrame`` and optionally triggers
-        interruption of current bot output.
+        Proposes a turn start, which the user turn strategies resolve into a
+        ``UserStartedSpeakingFrame`` and an interruption.
 
         Args:
             evt: The ``input_audio_buffer.speech_started`` event.
         """
         logger.debug("Server VAD: speech started")
-        await self.broadcast_frame(UserStartedSpeakingFrame)
-        if self._should_interrupt:
-            await self.push_interruption_task_frame_and_wait()
-        await self.start_processing_metrics()
+        await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
 
     async def _handle_speech_stopped(self, evt: dict):
         """Handle server-side VAD speech stop.
 
-        Broadcasts ``UserStoppedSpeakingFrame``. The audio buffer is
-        automatically committed by the server when VAD is enabled.
+        Proposes a turn stop. The audio buffer is automatically committed by the
+        server when VAD is enabled.
 
         Args:
             evt: The ``input_audio_buffer.speech_stopped`` event.
         """
         logger.debug("Server VAD: speech stopped")
-        await self.broadcast_frame(UserStoppedSpeakingFrame)
+        await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
 
     async def _handle_transcription_failed(self, evt: dict):
         """Handle a transcription failure for a speech segment.

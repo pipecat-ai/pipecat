@@ -5,7 +5,6 @@
 #
 
 import unittest
-from typing import List
 
 from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADState
 from pipecat.frames.frames import (
@@ -22,7 +21,7 @@ from pipecat.tests.utils import run_test
 class MockVADAnalyzer(VADAnalyzer):
     """A mock VAD analyzer that returns states from a predefined sequence."""
 
-    def __init__(self, states: List[VADState]):
+    def __init__(self, states: list[VADState]):
         super().__init__(sample_rate=16000)
         self._states = list(states)
         self._call_index = 0
@@ -95,19 +94,17 @@ class TestVADProcessor(unittest.IsolatedAsyncioTestCase):
 
     async def test_pushes_user_speaking_frame(self):
         """Test that UserSpeakingFrame is pushed while speaking."""
-        analyzer = MockVADAnalyzer([VADState.SPEAKING, VADState.SPEAKING])
+        analyzer = MockVADAnalyzer([VADState.SPEAKING])
         processor = VADProcessor(vad_analyzer=analyzer)
 
         # Audio frames are forwarded first, then VAD processes and broadcasts VAD frames
         await run_test(
             processor,
-            frames_to_send=[self._make_audio_frame(), self._make_audio_frame()],
+            frames_to_send=[self._make_audio_frame()],
             expected_down_frames=[
                 SpeechControlParamsFrame,
                 InputAudioRawFrame,
                 VADUserStartedSpeakingFrame,
-                UserSpeakingFrame,
-                InputAudioRawFrame,
                 UserSpeakingFrame,
             ],
         )

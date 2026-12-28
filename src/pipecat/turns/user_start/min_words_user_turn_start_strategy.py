@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
 )
 from pipecat.turns.user_start.base_user_turn_start_strategy import BaseUserTurnStartStrategy
+from pipecat.utils.text.word_count import count_spoken_words
 
 
 class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
@@ -24,6 +25,10 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
     This strategy signals the start of a user turn once the user has spoken at
     least a specified number of words, as determined from transcription frames.
     Optionally, interim transcriptions can be used for earlier detection.
+
+    A word is a whitespace-separated token. Chinese and Japanese text has no
+    spaces between words, so each of those characters counts as a word. See
+    :func:`pipecat.utils.text.word_count.count_spoken_words`.
 
     """
 
@@ -42,9 +47,12 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         self._use_interim = use_interim
         self._bot_speaking = False
 
-    async def reset(self):
-        """Reset the strategy to its initial state."""
-        await super().reset()
+    async def handle_user_turn_started(self):
+        """Ready the strategy for a new user turn.
+
+        Clears the bot-speaking flag so the next turn's word counting starts
+        from the single-word interruption threshold.
+        """
         self._bot_speaking = False
 
     async def process_frame(self, frame: Frame):
@@ -56,8 +64,6 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         Args:
             frame: The frame to be analyzed.
         """
-        await super().process_frame(frame)
-
         if isinstance(frame, BotStartedSpeakingFrame):
             await self._handle_bot_started_speaking(frame)
         elif isinstance(frame, BotStoppedSpeakingFrame):
@@ -88,14 +94,14 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         self._bot_speaking = False
 
     async def _handle_transcription(self, frame: TranscriptionFrame | InterimTranscriptionFrame):
-        """Handle a completed transcription frame and check word count.
+        """Handle a transcription frame and check word count.
 
         Args:
             frame: The transcription frame to be processed.
         """
         min_words = self._min_words if self._bot_speaking else 1
 
-        word_count = len(frame.text.split())
+        word_count = count_spoken_words(frame.text)
         should_trigger = word_count >= min_words
         is_interim = isinstance(frame, InterimTranscriptionFrame)
 
@@ -105,4 +111,6 @@ class MinWordsUserTurnStartStrategy(BaseUserTurnStartStrategy):
         )
 
         if should_trigger:
-            await self.trigger_user_turn_started()
+            await self.report_user_turn_started()
+        else:
+            await self.trigger_reset_aggregation()

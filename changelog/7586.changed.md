@@ -1,0 +1,1 @@
+- `PerplexityAgentHttpLLMService` can now set Perplexity's `language_preference`, the ISO 639-1 language the Agent API searches and answers in.

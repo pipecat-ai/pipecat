@@ -18,13 +18,16 @@ class VADUserTurnStartStrategy(BaseUserTurnStartStrategy):
 
     """
 
+    @property
+    def requires_vad(self) -> bool:
+        """This strategy decides from VAD frames, so it needs VAD."""
+        return True
+
     async def process_frame(self, frame: Frame):
         """Process an incoming frame to detect user turn start.
 
         Args:
             frame: The frame to be analyzed.
         """
-        await super().process_frame(frame)
-
         if isinstance(frame, VADUserStartedSpeakingFrame):
-            await self.trigger_user_turn_started()
+            await self.report_user_turn_started()

@@ -1,0 +1,35 @@
+{#
+Transport Setup Macro
+Emits the create_transport() call. create_transport builds whichever transport the
+runner arguments name, each with audio in and out; the keyword arguments add the
+settings every transport shares. Video settings appear only in projects whose main
+transport carries video, which init enforces. Shared by the unified bot() path
+(cascade and realtime) and the local-testing fallback of the Daily PSTN dial-out
+scenario.
+#}
+{% macro transport_params(enable_krisp, video_input, video_output) %}
+{% if enable_krisp or video_input or video_output %}
+transport = await create_transport(
+    runner_args,
+    {% if enable_krisp %}
+    audio_in_filter=krisp_filter,
+    {% endif %}
+    {% if video_input %}
+    video_in_enabled=True,
+    video_in_sources={
+        "camera": VideoInSourceParams(framerate=1),
+        # Uncomment to also receive the user's screen share.
+        # "screenVideo": VideoInSourceParams(framerate=1),
+    },
+    {% endif %}
+    {% if video_output %}
+    video_out_enabled=True,
+    video_out_is_live=True,
+    video_out_width=1024,
+    video_out_height=768,
+    {% endif %}
+)
+{% else %}
+transport = await create_transport(runner_args)
+{% endif %}
+{% endmacro %}

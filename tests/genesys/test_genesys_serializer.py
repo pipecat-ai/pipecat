@@ -6,12 +6,22 @@
 
 """Tests for the Genesys AudioHook serializer."""
 
+import asyncio
+import audioop
 import json
+import math
+import struct
 
 import pytest
 
-from pipecat.frames.frames import InputDTMFFrame, OutputTransportMessageUrgentFrame
+from pipecat.frames.frames import (
+    InputAudioRawFrame,
+    InputDTMFFrame,
+    OutputAudioRawFrame,
+    OutputTransportMessageUrgentFrame,
+)
 from pipecat.serializers.genesys import AudioHookChannel, GenesysAudioHookSerializer
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 class TestGenesysAudioHookSerializer:
@@ -33,7 +43,7 @@ class TestGenesysAudioHookSerializer:
         """Test creating serializer with custom parameters."""
         params = GenesysAudioHookSerializer.InputParams(
             channel=AudioHookChannel.BOTH,
-            sample_rate=16000,
+            audio_in_sample_rate=16000,
             supported_languages=["es-ES", "en-US"],
             selected_language="es-ES",
             start_paused=True,
@@ -76,22 +86,23 @@ class TestGenesysAudioHookSerializer:
 
         assert msg["type"] == "pong"
         assert msg["id"] == serializer.session_id
+        assert msg["parameters"] == {}
 
     def test_create_closed_response(self):
         """Test creating a closed response message."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
 
         msg = serializer.create_closed_response()
 
         assert msg["type"] == "closed"
         assert serializer.is_open is False
-        assert "parameters" not in msg  # No parameters when no output_variables
+        assert msg["parameters"] == {}  # Empty parameters when no output_variables
 
     def test_create_closed_response_with_output_variables(self):
         """Test creating a closed response with custom output variables."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
 
         msg = serializer.create_closed_response(
             output_variables={
@@ -106,15 +117,37 @@ class TestGenesysAudioHookSerializer:
         assert msg["parameters"]["outputVariables"]["customer_verified"] is True
         assert msg["parameters"]["outputVariables"]["summary"] == "Customer asked about their bill"
 
-    def test_create_resumed_response(self):
-        """Test creating a resumed response message."""
+    def test_create_pause_request(self):
+        """Test creating a pause request for Genesys."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_paused = True
 
-        msg = serializer.create_resumed_response()
+        msg = serializer.create_pause_request()
 
-        assert msg["type"] == "resumed"
+        assert msg["type"] == "pause"
+        assert msg["parameters"] == {}
+        # The session pauses when Genesys confirms with 'paused'.
         assert serializer.is_paused is False
+
+    def test_create_resume_request(self):
+        """Test creating a resume request for Genesys."""
+        serializer = GenesysAudioHookSerializer()
+        serializer.create_opened_response(start_paused=True)
+
+        msg = serializer.create_resume_request()
+
+        assert msg["type"] == "resume"
+        assert msg["parameters"] == {}
+        # The session resumes when Genesys confirms with 'resumed'.
+        assert serializer.is_paused is True
+
+    def test_create_resumed_response_is_deprecated(self):
+        """Test that create_resumed_response() warns and builds a resume request."""
+        serializer = GenesysAudioHookSerializer()
+
+        with pytest.warns(DeprecationWarning, match="create_resume_request"):
+            msg = serializer.create_resumed_response()
+
+        assert msg["type"] == "resume"
 
     def test_create_disconnect_message(self):
         """Test creating a disconnect message."""
@@ -164,7 +197,7 @@ class TestGenesysAudioHookSerializer:
         """Test handling an open message returns opened frame."""
         serializer = GenesysAudioHookSerializer()
 
-        result = await serializer.deserialize(json.dumps(sample_open_message))
+        [result] = await serializer.deserialize(json.dumps(sample_open_message))
 
         # Now returns OutputTransportMessageUrgentFrame with opened response
         assert isinstance(result, OutputTransportMessageUrgentFrame)
@@ -193,7 +226,7 @@ class TestGenesysAudioHookSerializer:
         )
         serializer = GenesysAudioHookSerializer(params=params)
 
-        result = await serializer.deserialize(json.dumps(sample_open_message))
+        [result] = await serializer.deserialize(json.dumps(sample_open_message))
 
         assert isinstance(result, OutputTransportMessageUrgentFrame)
         assert result.message["parameters"]["supportedLanguages"] == ["es-ES", "en-US"]
@@ -220,7 +253,7 @@ class TestGenesysAudioHookSerializer:
         """Test handling a ping message returns pong frame."""
         serializer = GenesysAudioHookSerializer()
 
-        result = await serializer.deserialize(json.dumps(sample_ping_message))
+        [result] = await serializer.deserialize(json.dumps(sample_ping_message))
 
         assert isinstance(result, OutputTransportMessageUrgentFrame)
         assert result.message["type"] == "pong"
@@ -229,9 +262,9 @@ class TestGenesysAudioHookSerializer:
     async def test_handle_close_message(self, sample_close_message):
         """Test handling a close message returns closed frame."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
 
-        result = await serializer.deserialize(json.dumps(sample_close_message))
+        [result] = await serializer.deserialize(json.dumps(sample_close_message))
 
         assert isinstance(result, OutputTransportMessageUrgentFrame)
         assert result.message["type"] == "closed"
@@ -241,14 +274,14 @@ class TestGenesysAudioHookSerializer:
     async def test_handle_close_message_includes_output_variables(self, sample_close_message):
         """Test that close response includes output variables when set."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
 
         # Set output variables before close
         serializer.set_output_variables(
             {"intent": "support", "resolved": True, "transfer_to": "agent_queue"}
         )
 
-        result = await serializer.deserialize(json.dumps(sample_close_message))
+        [result] = await serializer.deserialize(json.dumps(sample_close_message))
 
         assert isinstance(result, OutputTransportMessageUrgentFrame)
         assert result.message["type"] == "closed"
@@ -281,15 +314,131 @@ class TestGenesysAudioHookSerializer:
         assert serializer.output_variables["second"] == "value"
 
     @pytest.mark.asyncio
-    async def test_handle_pause_message(self, sample_pause_message):
-        """Test handling a pause message."""
+    async def test_handle_paused_message(self, sample_paused_message):
+        """Test that a paused message from Genesys pauses the session."""
         serializer = GenesysAudioHookSerializer()
-        serializer._is_open = True
+        serializer.create_opened_response()
+        paused = []
+        serializer.add_event_handler("on_paused", lambda s, message: paused.append(message))
 
-        result = await serializer.deserialize(json.dumps(sample_pause_message))
+        result = await serializer.deserialize(json.dumps(sample_paused_message))
+        await asyncio.sleep(0)
 
-        assert result is None  # Pause is handled internally
+        assert result == []
         assert serializer.is_paused is True
+        assert paused == [sample_paused_message]
+
+    @pytest.mark.asyncio
+    async def test_handle_resumed_message(self, sample_paused_message, sample_resumed_message):
+        """Test that a resumed message from Genesys resumes the session."""
+        serializer = GenesysAudioHookSerializer()
+        serializer.create_opened_response()
+        resumed = []
+        serializer.add_event_handler("on_resumed", lambda s, message: resumed.append(message))
+
+        await serializer.deserialize(json.dumps(sample_paused_message))
+        result = await serializer.deserialize(json.dumps(sample_resumed_message))
+        await asyncio.sleep(0)
+
+        assert result == []
+        assert serializer.is_paused is False
+        assert resumed == [sample_resumed_message]
+
+    @pytest.mark.asyncio
+    async def test_on_pause_is_deprecated_and_still_fires(self, sample_paused_message):
+        """Test that on_pause warns when registered and fires when Genesys pauses."""
+        serializer = GenesysAudioHookSerializer()
+        serializer.create_opened_response()
+        paused = []
+
+        with pytest.warns(DeprecationWarning, match="on_paused"):
+            serializer.add_event_handler("on_pause", lambda s, message: paused.append(message))
+
+        await serializer.deserialize(json.dumps(sample_paused_message))
+        await asyncio.sleep(0)
+
+        assert paused == [sample_paused_message]
+
+    @pytest.mark.asyncio
+    async def test_handle_discarded_message(self):
+        """Test that a discarded message is accepted without changing state."""
+        serializer = GenesysAudioHookSerializer()
+        serializer.create_opened_response()
+        message = {
+            "version": "2",
+            "type": "discarded",
+            "seq": 9,
+            "id": "test-session-123",
+            "parameters": {"start": "PT1.0S", "discarded": "PT0.5S"},
+        }
+
+        result = await serializer.deserialize(json.dumps(message))
+
+        assert result == []
+        assert serializer.is_paused is False
+
+    @pytest.mark.asyncio
+    async def test_open_with_start_paused_pauses_session(self, sample_open_message):
+        """Test that a session opened with start_paused stays paused until 'resumed'."""
+        serializer = GenesysAudioHookSerializer(
+            params=GenesysAudioHookSerializer.InputParams(start_paused=True)
+        )
+
+        await serializer.deserialize(json.dumps(sample_open_message))
+
+        assert serializer.is_open is True
+        assert serializer.is_paused is True
+
+    @pytest.mark.asyncio
+    async def test_audio_is_dropped_while_paused(
+        self, sample_open_message, sample_paused_message, sample_resumed_message
+    ):
+        """Test that audio stops in both directions between 'paused' and 'resumed'."""
+        serializer = GenesysAudioHookSerializer()
+        await serializer.setup(
+            frame_processor_setup(audio_in_sample_rate=8000, audio_out_sample_rate=8000)
+        )
+        caller_audio = b"\xff" * 160
+        bot_audio = OutputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=8000, num_channels=1)
+
+        await serializer.deserialize(json.dumps(sample_open_message))
+        [frame] = await serializer.deserialize(caller_audio)
+        assert isinstance(frame, InputAudioRawFrame)
+        assert await serializer.serialize(bot_audio) != []
+
+        await serializer.deserialize(json.dumps(sample_paused_message))
+        assert await serializer.deserialize(caller_audio) == []
+        assert await serializer.serialize(bot_audio) == []
+
+        await serializer.deserialize(json.dumps(sample_resumed_message))
+        [frame] = await serializer.deserialize(caller_audio)
+        assert isinstance(frame, InputAudioRawFrame)
+        assert await serializer.serialize(bot_audio) != []
+
+    @pytest.mark.asyncio
+    async def test_a_pause_drops_the_bot_audio_the_resampler_holds(
+        self, sample_open_message, sample_paused_message, sample_resumed_message
+    ):
+        """Bot audio held when Genesys pauses doesn't start the audio after it resumes."""
+        serializer = GenesysAudioHookSerializer()
+        await serializer.setup(
+            frame_processor_setup(audio_in_sample_rate=8000, audio_out_sample_rate=8000)
+        )
+        tone = b"".join(
+            struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * n / 24000)))
+            for n in range(480)
+        )
+        silence = b"\x00\x00" * 480
+
+        await serializer.deserialize(json.dumps(sample_open_message))
+        for _ in range(5):
+            await serializer.serialize(OutputAudioRawFrame(tone, 24000, 1))
+        await serializer.deserialize(json.dumps(sample_paused_message))
+        await serializer.deserialize(json.dumps(sample_resumed_message))
+        [written] = await serializer.serialize(OutputAudioRawFrame(silence, 24000, 1))
+
+        samples = struct.unpack(f"<{len(written)}h", audioop.ulaw2lin(written, 2))
+        assert max(abs(sample) for sample in samples) < 100
 
     @pytest.mark.asyncio
     async def test_handle_update_message(self, sample_update_message):
@@ -298,7 +447,7 @@ class TestGenesysAudioHookSerializer:
 
         result = await serializer.deserialize(json.dumps(sample_update_message))
 
-        assert result is None  # Update is handled internally
+        assert result == []  # Update is handled internally
         assert serializer.participant is not None
         assert serializer.participant["name"] == "John Doe"
 
@@ -309,7 +458,7 @@ class TestGenesysAudioHookSerializer:
 
         result = await serializer.deserialize(json.dumps(sample_error_message))
 
-        assert result is None  # Error is logged but returns None
+        assert result == []  # Error is logged but returns no frame
 
     # ==================== DTMF Tests ====================
 
@@ -318,7 +467,7 @@ class TestGenesysAudioHookSerializer:
         """Test handling a DTMF digit message."""
         serializer = GenesysAudioHookSerializer()
 
-        result = await serializer.deserialize(json.dumps(sample_dtmf_message))
+        [result] = await serializer.deserialize(json.dumps(sample_dtmf_message))
 
         assert isinstance(result, InputDTMFFrame)
         assert result.button.value == "5"
@@ -328,7 +477,7 @@ class TestGenesysAudioHookSerializer:
         """Test handling a DTMF star (*) message."""
         serializer = GenesysAudioHookSerializer()
 
-        result = await serializer.deserialize(json.dumps(sample_dtmf_star_message))
+        [result] = await serializer.deserialize(json.dumps(sample_dtmf_star_message))
 
         assert isinstance(result, InputDTMFFrame)
         assert result.button.value == "*"
@@ -338,7 +487,7 @@ class TestGenesysAudioHookSerializer:
         """Test handling a DTMF hash (#) message."""
         serializer = GenesysAudioHookSerializer()
 
-        result = await serializer.deserialize(json.dumps(sample_dtmf_hash_message))
+        [result] = await serializer.deserialize(json.dumps(sample_dtmf_hash_message))
 
         assert isinstance(result, InputDTMFFrame)
         assert result.button.value == "#"
@@ -358,7 +507,7 @@ class TestGenesysAudioHookSerializer:
 
         result = await serializer.deserialize(json.dumps(dtmf_msg))
 
-        assert result is None  # No digit provided
+        assert result == []  # No digit provided
 
     # ==================== Sequence Number Tests ====================
 

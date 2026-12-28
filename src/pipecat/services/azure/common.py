@@ -4,21 +4,30 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Language conversion utilities for Azure services."""
+"""Shared utilities for Azure services."""
 
-from typing import Optional
+from collections.abc import Awaitable, Callable
 
 from pipecat.transcriptions.language import Language, resolve_language
 
+AzureTokenProvider = Callable[[], Awaitable[str]]
+"""Async callable returning a Microsoft Entra ID bearer token.
 
-def language_to_azure_language(language: Language) -> Optional[str]:
+Matches :func:`azure.identity.aio.get_bearer_token_provider` used with the
+``https://ai.azure.com/.default`` scope.
+"""
+
+
+def language_to_azure_language(language: Language) -> str:
     """Convert a Language enum to Azure language code.
 
     Args:
         language: The Language enum value to convert.
 
     Returns:
-        The corresponding Azure language code, or None if not supported.
+        The corresponding Azure language code. If ``language`` is not in the
+        verified mapping, falls back to the full language code string and logs
+        a warning (via ``resolve_language(..., use_base_code=False)``).
     """
     LANGUAGE_MAP = {
         # Afrikaans

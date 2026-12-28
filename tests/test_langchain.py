@@ -6,15 +6,20 @@
 
 import unittest
 
-from langchain.prompts import ChatPromptTemplate
 from langchain_core.language_models import FakeStreamingListLLM
+from langchain_core.messages import AIMessageChunk
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableGenerator
 
 from pipecat.frames.frames import (
     InterruptionFrame,
     LLMContextAssistantTimestampFrame,
+    LLMContextAssistantTurnFrame,
     LLMContextFrame,
+    LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    SpeechControlParamsFrame,
     TextFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
@@ -24,10 +29,15 @@ from pipecat.frames.frames import (
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.processors.frameworks.langchain import LangchainProcessor
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 
 class TestLangchain(unittest.IsolatedAsyncioTestCase):
@@ -65,7 +75,12 @@ class TestLangchain(unittest.IsolatedAsyncioTestCase):
         self.mock_proc = self.MockProcessor("token_collector")
 
         context = LLMContext()
-        context_aggregator = LLMContextAggregatorPair(context)
+        context_aggregator = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(stop=[SpeechTimeoutUserTurnStopStrategy()])
+            ),
+        )
 
         pipeline = Pipeline(
             [context_aggregator.user(), proc, self.mock_proc, context_aggregator.assistant()]
@@ -79,13 +94,16 @@ class TestLangchain(unittest.IsolatedAsyncioTestCase):
             SleepFrame(sleep=1.0),
         ]
         expected_down_frames = [
+            SpeechControlParamsFrame,
             VADUserStartedSpeakingFrame,
             UserStartedSpeakingFrame,
             InterruptionFrame,
             VADUserStoppedSpeakingFrame,
             UserStoppedSpeakingFrame,
+            LLMContextUserTurnFrame,
             LLMContextFrame,
             LLMContextAssistantTimestampFrame,
+            LLMContextAssistantTurnFrame,
         ]
         await run_test(
             pipeline,
@@ -97,6 +115,29 @@ class TestLangchain(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             context_aggregator.assistant().messages[-1]["content"], self.expected_response
         )
+
+    async def test_langchain_content_blocks(self):
+        async def stream(_input):
+            for content in (
+                [],
+                [
+                    {"type": "reasoning", "reasoning": "Greet the user."},
+                    {"type": "text", "text": "Hello"},
+                ],
+                [{"type": "text", "text": " dear human", "extras": {"signature": "c2ln"}}],
+                [],
+            ):
+                yield AIMessageChunk(content=content)
+
+        context = LLMContext([{"role": "user", "content": "Hi"}])
+        down_frames, _ = await run_test(
+            LangchainProcessor(chain=RunnableGenerator(stream)),
+            frames_to_send=[LLMContextFrame(context)],
+            expected_down_frames=None,
+        )
+
+        text = "".join(f.text for f in down_frames if isinstance(f, TextFrame))
+        self.assertEqual(text, self.expected_response)
 
 
 if __name__ == "__main__":

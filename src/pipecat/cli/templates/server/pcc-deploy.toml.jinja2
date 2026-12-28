@@ -1,0 +1,20 @@
+agent_name = "{{ project_name }}"
+secret_set = "{{ project_name }}-secrets"
+{% if video_input and video_output %}
+agent_profile = "agent-3x"
+{% elif video_output %}
+agent_profile = "agent-2x"
+{% else %}
+agent_profile = "agent-1x"
+{% endif %}
+{% if enable_krisp %}
+[krisp_viva]
+	audio_filter = "tel"
+{% endif %}
+
+[scaling]
+	# Agents kept warm, so a session starts at once. Warm agents are billed while
+	# idle. With 0, the first session after a deploy or a quiet spell waits about
+	# 10 seconds for an agent to start. Change it here or with
+	# `pipecat cloud deploy --min-agents`.
+	min_agents = {{ min_agents }}
