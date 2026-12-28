@@ -791,6 +791,29 @@ async def test_interruption_during_a_voice_change():
     ]
 
 
+@pytest.mark.asyncio
+async def test_interruption_while_a_voice_change_waits_for_words():
+    """The words still due for the interrupted reply aren't waited for either."""
+    captured: dict = {"messages": []}
+    # Begin announces WordBoundaries, but none come.
+    handler = _server(captured, word_boundaries=False, configuration={"word_boundaries": True})
+    # Time stands still for the service, so only the interruption can end the wait.
+    with patch("pipecat.services.assemblyai.tts.asyncio", ModuleAsyncio(FakeClock())):
+        async with serve(handler, "127.0.0.1", 0) as server:
+            async with ServiceRun(_service(server)).running() as run:
+                await run.worker.queue_frame(LLMFullResponseStartFrame())
+                await run.worker.queue_frame(LLMTextFrame(text="This reply gets cut off. It "))
+                await run.worker.queue_frame(_change_voice())
+                await wait_until(
+                    lambda: len(run.downstream.of_type(TTSAudioRawFrame)) == 2, "the audio"
+                )
+                await run.worker.queue_frame(InterruptionFrame())
+                await wait_until(lambda: captured["connections"] == 2, "the new session")
+
+    assert not _sent(captured, "Cancel")
+    assert parse_qs(urlparse(captured["path"]).query)["voice_id"] == ["aai-jane"]
+
+
 def _error(code: int, error_type: str | None, text: str, **fields) -> dict:
     error = {"error_code": code, "error": text}
     if error_type:

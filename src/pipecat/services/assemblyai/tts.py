@@ -261,7 +261,7 @@ class AssemblyAITTSService(WebsocketTTSService):
         self._contexts: dict[str, _ContextState] = {}
         # Flush ID -> context, for the WordBoundaries that follows a FlushDone.
         self._word_contexts: dict[int, str] = {}
-        # Set by every message of the server.
+        # Set by every message of the server, and by an interruption.
         self._message_received = asyncio.Event()
 
     def can_generate_metrics(self) -> bool:
@@ -336,7 +336,8 @@ class AssemblyAITTSService(WebsocketTTSService):
             timeout = self._stop_frame_timeout_s if self._requests else _WORD_BOUNDARIES_GRACE_S
             self._message_received.clear()
             try:
-                await asyncio.wait_for(self._message_received.wait(), timeout)
+                async with asyncio.timeout(timeout):
+                    await self._message_received.wait()
             except TimeoutError:
                 logger.warning(f"{self}: no answer to the text sent for {timeout} s")
                 return
@@ -579,6 +580,8 @@ class AssemblyAITTSService(WebsocketTTSService):
                 except Exception as e:
                     logger.warning(f"{self}: error sending Cancel: {e}")
         await self._forget_context(context_id)
+        # A settings change may be waiting for what this just dropped.
+        self._message_received.set()
         await super().on_audio_context_interrupted(context_id)
 
     async def on_audio_context_completed(self, context_id: str):
