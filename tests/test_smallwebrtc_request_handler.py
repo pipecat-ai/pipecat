@@ -14,6 +14,7 @@ confirm the handler forwards `None` for empty markers instead of erroring out
 or silently dropping them.
 """
 
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -24,6 +25,7 @@ pytest.importorskip("aiortc")
 from aiortc import RTCPeerConnection  # noqa: E402
 
 from pipecat.transports.smallwebrtc.request_handler import (  # noqa: E402
+    ConnectionMode,
     IceCandidate,
     SmallWebRTCPatchRequest,
     SmallWebRTCRequest,
@@ -100,6 +102,31 @@ class TestHandlePatchRequest(unittest.IsolatedAsyncioTestCase):
         for call in [calls[1], calls[3], calls[4]]:
             (candidate,) = call.args
             self.assertIsNone(candidate)
+
+    async def test_restarted_connection_leaves_nothing_behind_when_closed(self):
+        """In single mode, a new client can connect after a restarted one is gone."""
+        handler = SmallWebRTCRequestHandler(connection_mode=ConnectionMode.SINGLE)
+        self.addAsyncCleanup(handler.close)
+        offer = self.client.localDescription
+        connections = []
+
+        async def on_connection(connection):
+            connections.append(connection)
+
+        async def request(**kwargs):
+            return await handler.handle_web_request(
+                SmallWebRTCRequest(sdp=offer.sdp, type=offer.type, **kwargs), on_connection
+            )
+
+        first = await request()
+        await request(pc_id=first["pc_id"], restart_pc=True)
+        closed = asyncio.Event()
+        connections[0].add_event_handler("closed", lambda connection: closed.set())
+        await connections[0].disconnect()
+        await asyncio.wait_for(closed.wait(), 5)
+
+        self.assertTrue(await request())
+        self.assertEqual(len(connections), 2)
 
     async def test_unknown_peer_connection_is_not_found(self):
         from fastapi import HTTPException

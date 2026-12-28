@@ -210,7 +210,9 @@ class SmallWebRTCRequestHandler:
                 @pipecat_connection.event_handler("closed")
                 async def handle_disconnected(webrtc_connection: SmallWebRTCConnection):
                     logger.info(f"Discarding peer connection for pc_id: {webrtc_connection.pc_id}")
-                    self._pcs_map.pop(webrtc_connection.pc_id, None)
+                    # A restarted connection is stored under each pc_id it has had.
+                    for pc_id in [k for k, v in self._pcs_map.items() if v is webrtc_connection]:
+                        del self._pcs_map[pc_id]
 
                 # Invoke callback provided in runner arguments
                 try:
