@@ -23,7 +23,10 @@ fetch itself, without :meth:`FileStorage.load` being involved at all).
 """
 
 import asyncio
+import contextlib
+import os
 import re
+import time
 import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -113,8 +116,14 @@ class LocalFileStorage(FileStorage):
         """Write `contents` to a new randomly-named file and return its ``pipecat:`` URL."""
         self._folder.mkdir(parents=True, exist_ok=True)
         suffix = uuid.uuid4().hex
-        async with aiofiles.open(self._folder / suffix, "wb") as f:
+        path = self._folder / suffix
+        async with aiofiles.open(path, "wb") as f:
             await f.write(contents)
+        # File systems can give files written in quick succession the same mtime,
+        # so set a precise one for trimming to tell which is oldest.
+        now = time.time_ns()
+        with contextlib.suppress(FileNotFoundError):  # trimmed by a concurrent save
+            os.utime(path, ns=(now, now))
         await asyncio.to_thread(self._trim)
         return f"{self._URL_PREFIX}{suffix}"
 

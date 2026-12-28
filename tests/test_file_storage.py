@@ -79,6 +79,16 @@ class TestLocalFileStorage(unittest.IsolatedAsyncioTestCase):
                 await storage.load(first)
             self.assertEqual(len(list(Path(tmpdir).iterdir())), 2)
 
+    async def test_trim_keeps_the_latest_of_files_saved_in_quick_succession(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            storage = LocalFileStorage(tmpdir, max_files=2)
+            urls = []
+            for i in range(50):
+                urls.append(await storage.save(f"{i}.txt", b"x"))
+
+                kept = {f"pipecat:{path.name}" for path in Path(tmpdir).iterdir()}
+                self.assertEqual(kept, set(urls[-2:]))
+
     async def test_trim_ignores_files_it_did_not_save(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             other = Path(tmpdir) / "notes.txt"
