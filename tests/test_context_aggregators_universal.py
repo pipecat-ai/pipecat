@@ -2754,6 +2754,498 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert len(context.get_messages()) == 2
 
+    async def test_an_append_owed_during_an_empty_paired_user_turn_is_pushed_when_the_turn_ends(
+        self,
+    ):
+        """An append held for an empty noise turn runs once that turn ends."""
+
+        @dataclass
+        class _TriggerAppend(DataFrame):
+            pass
+
+        class FakeLLM(FrameProcessor):
+            def __init__(self):
+                super().__init__()
+                self.runs = 0
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame):
+                    self.runs += 1
+                else:
+                    await self.push_frame(frame, direction)
+
+        class AppendAfterUserStart(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, _TriggerAppend):
+                    await self.push_frame(
+                        LLMMessagesAppendFrame(
+                            [{"role": "developer", "content": "The order has shipped."}],
+                            run_llm=True,
+                        )
+                    )
+                else:
+                    await self.push_frame(frame, direction)
+
+        context = LLMContext()
+        pair = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy()],
+                    stop=[SpeechTimeoutUserTurnStopStrategy()],
+                ),
+                user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT,
+            ),
+        )
+        llm = FakeLLM()
+        await run_test(
+            Pipeline([pair.user(), AppendAfterUserStart(), llm, pair.assistant()]),
+            frames_to_send=[
+                # Idle bot: an empty noise turn does not interrupt, so no recovery run fires.
+                BotStartedSpeakingFrame(),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(0.05),
+                VADUserStartedSpeakingFrame(),
+                SleepFrame(0.05),
+                # Sent after the turn-start InterruptionFrame has been processed.
+                _TriggerAppend(),
+                SleepFrame(0.05),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(USER_TURN_STOP_TIMEOUT + 0.3),
+            ],
+        )
+        self.assertEqual(llm.runs, 1)
+        self.assertEqual(
+            context.get_messages(),
+            [{"role": "developer", "content": "The order has shipped."}],
+        )
+
+    async def test_a_tool_result_beating_user_stopped_speaking_runs_once_when_the_turn_ends(self):
+        """A fast tool result that lands before UserStoppedSpeakingFrame still triggers its run."""
+
+        class FakeToolCallingLLM(FrameProcessor):
+            def __init__(self, context: LLMContext):
+                super().__init__()
+                self._context = context
+                self.runs = 0
+                self._tool_dispatched = False
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame):
+                    self.runs += 1
+                    if not self._tool_dispatched:
+                        self._tool_dispatched = True
+                        call = FunctionCallFromLLM(
+                            function_name="lookup",
+                            tool_call_id="call-1",
+                            arguments={},
+                            context=self._context,
+                        )
+                        await self.push_frame(LLMFullResponseStartFrame())
+                        await self.push_frame(FunctionCallsStartedFrame(function_calls=[call]))
+                        await self.push_frame(
+                            FunctionCallInProgressFrame(
+                                function_name="lookup",
+                                tool_call_id="call-1",
+                                arguments={},
+                            )
+                        )
+                        await self.push_frame(LLMFullResponseEndFrame())
+                else:
+                    await self.push_frame(frame, direction)
+
+        class ResultStopGate(FrameProcessor):
+            def __init__(self, result_before_stop: bool, result_handled: asyncio.Event):
+                super().__init__()
+                self._result_before_stop = result_before_stop
+                self._result_handled = result_handled
+
+            def _make_result_frame(self) -> FunctionCallResultFrame:
+                event = self._result_handled
+
+                async def on_context_updated():
+                    event.set()
+
+                return FunctionCallResultFrame(
+                    function_name="lookup",
+                    tool_call_id="call-1",
+                    arguments={},
+                    result={"status": "ok"},
+                    properties=FunctionCallResultProperties(on_context_updated=on_context_updated),
+                )
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMFullResponseEndFrame):
+                    await self.push_frame(frame, direction)
+                    # Mirrors turn completion closing the turn after the tool call starts.
+                    await self.push_frame(
+                        UserTurnInferenceCompletedFrame(),
+                        FrameDirection.UPSTREAM,
+                    )
+                elif (
+                    isinstance(frame, UserStoppedSpeakingFrame)
+                    and direction == FrameDirection.DOWNSTREAM
+                ):
+                    if self._result_before_stop:
+                        await self.push_frame(self._make_result_frame())
+                        await asyncio.wait_for(self._result_handled.wait(), timeout=2.0)
+                        await self.push_frame(frame, direction)
+                    else:
+                        await self.push_frame(frame, direction)
+                        await self.push_frame(self._make_result_frame())
+                        await asyncio.wait_for(self._result_handled.wait(), timeout=2.0)
+                else:
+                    await self.push_frame(frame, direction)
+
+        for result_before_stop in (True, False):
+            with self.subTest(result_before_stop=result_before_stop):
+                result_handled = asyncio.Event()
+                context = LLMContext()
+                pair = LLMContextAggregatorPair(
+                    context,
+                    user_params=LLMUserAggregatorParams(
+                        user_turn_strategies=UserTurnStrategies(
+                            start=[VADUserTurnStartStrategy()],
+                            stop=[
+                                SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.1),
+                                CompletionStopStrategy(),
+                            ],
+                        ),
+                        user_turn_stop_timeout=1.0,
+                    ),
+                )
+                llm = FakeToolCallingLLM(context)
+                await run_test(
+                    Pipeline(
+                        [
+                            pair.user(),
+                            llm,
+                            ResultStopGate(result_before_stop, result_handled),
+                            pair.assistant(),
+                        ]
+                    ),
+                    frames_to_send=[
+                        VADUserStartedSpeakingFrame(),
+                        TranscriptionFrame(text="check order", user_id="", timestamp="now"),
+                        SleepFrame(0.05),
+                        VADUserStoppedSpeakingFrame(),
+                        SleepFrame(0.8),
+                    ],
+                )
+                self.assertTrue(result_handled.is_set())
+                self.assertTrue(
+                    any(
+                        m.get("role") == "tool"
+                        and m.get("tool_call_id") == "call-1"
+                        and json.loads(m["content"]) == {"status": "ok"}
+                        for m in context.get_messages()
+                    )
+                )
+                self.assertEqual(llm.runs, 2)
+
+    async def test_a_tool_result_during_user_context_push_is_flushed_after_turn_end(self):
+        """A tool result handled before user push_context_frame returns still runs post-turn."""
+        result_handled = asyncio.Event()
+        context = LLMContext()
+
+        async def on_context_updated():
+            result_handled.set()
+
+        class FakeLLM(FrameProcessor):
+            def __init__(self):
+                super().__init__()
+                self.runs = 0
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame):
+                    self.runs += 1
+                else:
+                    await self.push_frame(frame, direction)
+
+        class ReenteringToolInjector(FrameProcessor):
+            """Direct-mode processor that handles the tool result before push_context_frame returns."""
+
+            def __init__(self):
+                super().__init__(enable_direct_mode=True)
+                self._injected = False
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame) and not self._injected:
+                    self._injected = True
+                    call = FunctionCallFromLLM(
+                        function_name="lookup",
+                        tool_call_id="reenter-1",
+                        arguments={},
+                        context=context,
+                    )
+                    await self.push_frame(LLMFullResponseStartFrame())
+                    await self.push_frame(FunctionCallsStartedFrame(function_calls=[call]))
+                    await self.push_frame(
+                        FunctionCallInProgressFrame(
+                            function_name="lookup",
+                            tool_call_id="reenter-1",
+                            arguments={},
+                        )
+                    )
+                    await self.push_frame(LLMFullResponseEndFrame())
+                    await self.push_frame(
+                        FunctionCallResultFrame(
+                            function_name="lookup",
+                            tool_call_id="reenter-1",
+                            arguments={},
+                            result={"status": "ok"},
+                            properties=FunctionCallResultProperties(
+                                on_context_updated=on_context_updated
+                            ),
+                        )
+                    )
+                    # Wait so the assistant marks the push owed while user.push_context_frame
+                    # is still suspended on this downstream direct-mode call.
+                    await asyncio.wait_for(result_handled.wait(), timeout=2.0)
+                    await self.push_frame(
+                        UserTurnInferenceCompletedFrame(), FrameDirection.UPSTREAM
+                    )
+                await self.push_frame(frame, direction)
+
+        pair = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy()],
+                    stop=[
+                        SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=0.1),
+                        CompletionStopStrategy(),
+                    ],
+                ),
+                user_turn_stop_timeout=1.0,
+            ),
+        )
+        llm = FakeLLM()
+        await run_test(
+            Pipeline([pair.user(), ReenteringToolInjector(), llm, pair.assistant()]),
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(),
+                TranscriptionFrame(text="check order", user_id="", timestamp="now"),
+                SleepFrame(0.05),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(0.8),
+            ],
+        )
+        self.assertTrue(result_handled.is_set())
+        self.assertEqual(llm.runs, 2)
+
+    async def test_external_speaking_frames_after_a_completed_turn_do_not_flush_owed_append(self):
+        """A previously finalized turn must not flush an append owed during a later unpaired speech."""
+
+        @dataclass
+        class _ExternalStart(DataFrame):
+            pass
+
+        @dataclass
+        class _ExternalAppend(DataFrame):
+            pass
+
+        @dataclass
+        class _ExternalStop(DataFrame):
+            pass
+
+        @dataclass
+        class _ExternalFollowUp(DataFrame):
+            pass
+
+        class FakeLLM(FrameProcessor):
+            def __init__(self):
+                super().__init__()
+                self.runs = 0
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame):
+                    self.runs += 1
+                else:
+                    await self.push_frame(frame, direction)
+
+        class ExternalSpeechInjector(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, _ExternalStart):
+                    await self.push_frame(UserStartedSpeakingFrame())
+                elif isinstance(frame, _ExternalAppend):
+                    await self.push_frame(
+                        LLMMessagesAppendFrame(
+                            [{"role": "developer", "content": "Later note."}],
+                            run_llm=True,
+                        )
+                    )
+                elif isinstance(frame, _ExternalStop):
+                    await self.push_frame(UserStoppedSpeakingFrame())
+                elif isinstance(frame, _ExternalFollowUp):
+                    await self.push_frame(
+                        LLMMessagesAppendFrame(
+                            [{"role": "developer", "content": "Follow-up."}],
+                            run_llm=False,
+                        )
+                    )
+                else:
+                    await self.push_frame(frame, direction)
+
+        context = LLMContext()
+        pair = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy()],
+                    stop=[SpeechTimeoutUserTurnStopStrategy()],
+                ),
+                user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT,
+            ),
+        )
+        llm = FakeLLM()
+        await run_test(
+            Pipeline([pair.user(), ExternalSpeechInjector(), llm, pair.assistant()]),
+            frames_to_send=[
+                # Complete turn 1 with no transcript and no recovery run.
+                BotStartedSpeakingFrame(),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(0.05),
+                VADUserStartedSpeakingFrame(),
+                SleepFrame(0.05),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(USER_TURN_STOP_TIMEOUT + 0.3),
+                # External speaking frames after turn 1 bypass pair.user().
+                _ExternalStart(),
+                SleepFrame(0.05),
+                _ExternalAppend(),
+                SleepFrame(0.05),
+                _ExternalStop(),
+                SleepFrame(0.05),
+                LLMFullResponseStartFrame(),
+                LLMFullResponseEndFrame(),
+                _ExternalFollowUp(),
+                SleepFrame(0.05),
+            ],
+        )
+        self.assertEqual(llm.runs, 0)
+        self.assertEqual(
+            context.get_messages(),
+            [
+                {"role": "developer", "content": "Later note."},
+                {"role": "developer", "content": "Follow-up."},
+            ],
+        )
+
+    async def test_a_mid_turn_append_or_tool_result_does_not_double_run_with_the_turn(self):
+        """A push owed mid-turn is settled by the user turn's own inference run."""
+
+        @dataclass
+        class _TriggerMidTurn(DataFrame):
+            pass
+
+        class FakeLLM(FrameProcessor):
+            def __init__(self):
+                super().__init__()
+                self.runs = 0
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame):
+                    self.runs += 1
+                else:
+                    await self.push_frame(frame, direction)
+
+        class InjectMidTurn(FrameProcessor):
+            def __init__(self, kind: str, handled: asyncio.Event):
+                super().__init__()
+                self._kind = kind
+                self._handled = handled
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, _TriggerMidTurn):
+                    if self._kind == "append":
+                        await self.push_frame(
+                            LLMMessagesAppendFrame(
+                                [{"role": "developer", "content": "Background result."}],
+                                run_llm=True,
+                            )
+                        )
+                    else:
+                        event = self._handled
+
+                        async def on_context_updated():
+                            event.set()
+
+                        await self.push_frame(
+                            FunctionCallResultFrame(
+                                function_name="lookup",
+                                tool_call_id="async-1",
+                                arguments={},
+                                result={"status": "ok"},
+                                properties=FunctionCallResultProperties(
+                                    on_context_updated=on_context_updated
+                                ),
+                            )
+                        )
+                else:
+                    await self.push_frame(frame, direction)
+
+        for kind in ("append", "tool_result"):
+            with self.subTest(kind=kind):
+                handled = asyncio.Event()
+                context = LLMContext()
+                pair = LLMContextAggregatorPair(
+                    context,
+                    user_params=LLMUserAggregatorParams(
+                        user_turn_strategies=UserTurnStrategies(
+                            start=[VADUserTurnStartStrategy()],
+                            stop=[SpeechTimeoutUserTurnStopStrategy()],
+                        ),
+                        user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT,
+                    ),
+                )
+                llm = FakeLLM()
+                frames = []
+                if kind == "tool_result":
+                    frames.extend(
+                        [
+                            FunctionCallInProgressFrame(
+                                function_name="lookup",
+                                tool_call_id="async-1",
+                                arguments={},
+                                cancel_on_interruption=False,
+                            ),
+                            SleepFrame(0.05),
+                        ]
+                    )
+                frames.extend(
+                    [
+                        VADUserStartedSpeakingFrame(),
+                        TranscriptionFrame(text="also check Boston", user_id="", timestamp="now"),
+                        SleepFrame(0.05),
+                        # Sent after the turn-start InterruptionFrame has been processed.
+                        _TriggerMidTurn(),
+                        SleepFrame(0.05),
+                        VADUserStoppedSpeakingFrame(),
+                        SleepFrame(USER_TURN_STOP_TIMEOUT + 0.3),
+                    ]
+                )
+                await run_test(
+                    Pipeline([pair.user(), InjectMidTurn(kind, handled), llm, pair.assistant()]),
+                    frames_to_send=frames,
+                )
+                if kind == "tool_result":
+                    self.assertTrue(handled.is_set())
+                self.assertEqual(llm.runs, 1)
+                self.assertTrue(
+                    any(m.get("content") == "also check Boston" for m in context.get_messages())
+                )
+
     async def test_a_transform_that_raises_releases_the_run_an_earlier_append_asked_for(self):
         """The append waits for the transform queued behind it, which then fails."""
 
