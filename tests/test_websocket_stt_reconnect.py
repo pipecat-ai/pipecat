@@ -13,7 +13,9 @@ the socket receiving audio is the socket the receive loop reads.
 """
 
 import asyncio
+import contextlib
 import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from http import HTTPStatus
 
@@ -21,13 +23,26 @@ import pytest
 from websockets.asyncio.client import connect as websocket_connect
 from websockets.asyncio.server import serve
 
-from pipecat.frames.frames import InputAudioRawFrame, STTUpdateSettingsFrame, TranscriptionFrame
+from pipecat.frames.frames import (
+    InputAudioRawFrame,
+    STTMuteFrame,
+    STTUpdateSettingsFrame,
+    TranscriptionFrame,
+)
 from pipecat.services.cartesia.stt import CartesiaSTTService
 from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService
 from pipecat.services.settings import STTSettings
 from pipecat.services.smallest.stt import SmallestSTTService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
+from tests.websocket_service_helpers import (
+    SAMPLE_RATE,
+    PeerConnection,
+    Refusal,
+    ServiceRun,
+    WebsocketServer,
+    running,
+)
 
 SERVICES = ["cartesia", "elevenlabs", "smallest"]
 
@@ -111,8 +126,6 @@ async def _run(
     seconds: float,
     monkeypatch,
     frames_before_settings: int | None = None,
-    audio_seconds: float = FRAME_SECONDS,
-    wait_after: float = 0.0,
 ) -> list[str]:
     async with serve(
         provider.handle, "127.0.0.1", 0, process_request=provider.process_request
@@ -123,14 +136,9 @@ async def _run(
             if i == frames_before_settings:
                 frames.append(STTUpdateSettingsFrame(delta=STTSettings(language=Language.FR)))
             frames.append(
-                InputAudioRawFrame(
-                    audio=b"\x00\x00" * int(16000 * audio_seconds),
-                    sample_rate=16000,
-                    num_channels=1,
-                )
+                InputAudioRawFrame(audio=b"\x00\x00" * 320, sample_rate=16000, num_channels=1)
             )
             frames.append(SleepFrame(sleep=FRAME_SECONDS))
-        frames.append(SleepFrame(sleep=wait_after))
         down, _ = await run_test(
             _make_service(provider.service, port, monkeypatch), frames_to_send=frames
         )
@@ -185,13 +193,111 @@ async def test_audio_survives_a_settings_reconnect_during_a_reconnect(monkeypatc
     assert sum(c.audio_messages for c in provider.connections) == int(1.5 / FRAME_SECONDS)
 
 
+class _PausedReplaySTTService(CartesiaSTTService):
+    """Waits for ``resume`` after sending the first frame of the second connection.
+
+    Args:
+        uri: The server to connect to.
+        server: The server, to tell when the second connection is up.
+    """
+
+    def __init__(self, uri: str, server: WebsocketServer):
+        super().__init__(
+            api_key="test-key",
+            base_url=uri.removesuffix("/listen"),
+            sample_rate=SAMPLE_RATE,
+            reconnect_backoff_min_wait=0.5,
+        )
+        self.resume = asyncio.Event()
+        self._server = server
+        self._paused = False
+
+    async def run_stt(self, audio: bytes):
+        async for frame in super().run_stt(audio):
+            yield frame
+        if len(self._server.connections) == 2 and not self._paused:
+            self._paused = True
+            await self.resume.wait()
+
+
+def _numbered_audio(number: int, seconds: float = FRAME_SECONDS) -> InputAudioRawFrame:
+    """An audio frame whose every byte is ``number``."""
+    return InputAudioRawFrame(
+        audio=bytes([number]) * 2 * int(SAMPLE_RATE * seconds),
+        sample_rate=SAMPLE_RATE,
+        num_channels=1,
+    )
+
+
+def _audio_numbers(connection: PeerConnection) -> list[int]:
+    """The numbers of the audio frames ``connection`` received, in order."""
+    return [message[0] for message in connection.received if isinstance(message, bytes)]
+
+
+@contextlib.asynccontextmanager
+async def _reconnecting_run() -> AsyncIterator[tuple[ServiceRun, WebsocketServer]]:
+    """Run the service up to the wait before its second attempt to reconnect."""
+    server = WebsocketServer()
+    async with running(server, lambda uri: _PausedReplaySTTService(uri, server)) as run:
+        first = await server.connection(0)
+        server.refuse(Refusal(503))
+        first.drop()
+        await server.wait_handshakes(2)
+        yield run, server
+
+
 @pytest.mark.asyncio
-async def test_a_long_outage_replays_only_its_most_recent_audio(monkeypatch):
-    provider = _FakeProvider("cartesia", drop_first_after=5, slow_handshake=2)
+async def test_a_long_outage_replays_only_its_most_recent_audio():
+    async with _reconnecting_run() as (run, server):
+        run.service.resume.set()
+        await run.send(*[_numbered_audio(n, seconds=1.0) for n in range(15)])
 
-    # One-second frames, so 20 seconds of audio arrive while the handshake is in flight.
-    await _run(provider, seconds=0.5, monkeypatch=monkeypatch, audio_seconds=1.0, wait_after=0.5)
+        second = await server.connection(1)
+        await second.wait_received(10)
+        await run.send(_numbered_audio(15))
+        await second.wait_received(11)
 
-    assert len(provider.connections) == 2
-    assert provider.connections[0].audio_messages == 5
-    assert provider.connections[1].audio_messages == 10
+    assert _audio_numbers(second) == list(range(5, 16))
+
+
+@pytest.mark.asyncio
+async def test_audio_arriving_while_muted_is_not_replayed():
+    async with _reconnecting_run() as (run, server):
+        run.service.resume.set()
+        await run.send(_numbered_audio(1), STTMuteFrame(mute=True))
+        await run.send(_numbered_audio(2), STTMuteFrame(mute=False))
+        await run.send(_numbered_audio(3))
+
+        second = await server.connection(1)
+        await second.wait_received(2)
+
+    assert _audio_numbers(second) == [1, 3]
+
+
+@pytest.mark.asyncio
+async def test_audio_arriving_during_the_replay_stays_behind_it():
+    async with _reconnecting_run() as (run, server):
+        await run.send(*[_numbered_audio(n) for n in (1, 2, 3)])
+
+        second = await server.connection(1)
+        await second.wait_received(1)
+        await run.send(_numbered_audio(4))
+        run.service.resume.set()
+        await second.wait_received(4)
+
+    assert _audio_numbers(second) == [1, 2, 3, 4]
+
+
+@pytest.mark.asyncio
+async def test_a_settings_reconnect_during_the_replay_sends_the_rest():
+    async with _reconnecting_run() as (run, server):
+        await run.send(*[_numbered_audio(n) for n in (1, 2, 3)])
+
+        second = await server.connection(1)
+        await second.wait_received(1)
+        await run.send(STTUpdateSettingsFrame(delta=STTSettings(language=Language.FR)))
+        third = await server.connection(2)
+        await third.wait_received(2)
+
+    assert _audio_numbers(second) == [1]
+    assert _audio_numbers(third) == [2, 3]

@@ -253,9 +253,12 @@ class STTService(AIService):
         # Whether a reconnect cycle is currently in progress.
         self._reconnecting: bool = False
         # Audio frames received while _reconnecting is True, replayed after
-        # reconnect. Holds the last _MAX_RECONNECT_AUDIO_SECS.
-        self._reconnect_audio_buffer: deque[tuple[InputAudioRawFrame, FrameDirection]] = deque()
+        # reconnect. Holds the last _MAX_RECONNECT_AUDIO_SECS of an outage.
+        self._reconnect_audio_buffer: deque[InputAudioRawFrame] = deque()
         self._reconnect_audio_secs: float = 0.0
+        # Whether the buffer is being replayed. Audio arriving meanwhile joins
+        # its end, so it stays behind the audio before it.
+        self._replaying_reconnect_audio: bool = False
 
         self._register_event_handler("on_connected")
         self._register_event_handler("on_disconnected")
@@ -667,7 +670,7 @@ class STTService(AIService):
         await super().cleanup()
         await self._cancel_ttfb_timeout()
         await self._cancel_keepalive_task()
-        self._take_reconnect_audio()
+        self._clear_reconnect_audio()
 
     async def stop(self, frame: EndFrame):
         """Stop the STT service on a graceful end.
@@ -737,16 +740,20 @@ class STTService(AIService):
             frame: The audio frame to process.
             direction: The direction of frame processing.
         """
-        if self._reconnecting:
-            # Buffered audio counts as activity, so keepalive doesn't send
-            # silence ahead of the replay.
-            self._last_audio_time = time.monotonic()
-            self._buffer_reconnect_audio(frame, direction)
-            return
-
         if self._muted:
             return
 
+        if self._reconnecting or self._replaying_reconnect_audio:
+            # Buffered audio counts as activity, so keepalive doesn't send
+            # silence ahead of the replay.
+            self._last_audio_time = time.monotonic()
+            self._buffer_reconnect_audio(frame)
+            return
+
+        await self._transcribe_audio_frame(frame)
+
+    async def _transcribe_audio_frame(self, frame: InputAudioRawFrame):
+        """Resample an audio frame and send it to the STT service."""
         # A service that can no longer work can't transcribe anything, and
         # services that connect on demand would attempt a handshake per chunk.
         if not self.is_usable:
@@ -1049,9 +1056,9 @@ class STTService(AIService):
         and the ``on_connection_error`` event handler.
         """
         logger.info(f"{self} reconnecting...")
-        # Keep audio already buffered by a reconnect still in progress.
-        if not self._reconnecting:
-            self._take_reconnect_audio()
+        # Keep audio buffered by a reconnect or replay still in progress.
+        if not self._reconnecting and not self._replaying_reconnect_audio:
+            self._clear_reconnect_audio()
         self._reconnecting = True
         self._need_reconnect = False
         try:
@@ -1064,28 +1071,42 @@ class STTService(AIService):
         finally:
             self._reconnecting = False
 
-        # Replay audio frames that arrived while the connection was down.
-        for buffered_frame, buffered_direction in self._take_reconnect_audio():
-            await self.process_audio_frame(buffered_frame, buffered_direction)
+        await self._replay_reconnect_audio()
 
-    def _buffer_reconnect_audio(self, frame: InputAudioRawFrame, direction: FrameDirection):
-        """Hold an audio frame for replay, dropping the oldest ones over the limit."""
-        self._reconnect_audio_buffer.append((frame, direction))
+    def _buffer_reconnect_audio(self, frame: InputAudioRawFrame):
+        """Hold an audio frame for replay, dropping an outage's oldest ones over the limit."""
+        self._reconnect_audio_buffer.append(frame)
         self._reconnect_audio_secs += frame.num_frames / frame.sample_rate
-        while self._reconnect_audio_secs > _MAX_RECONNECT_AUDIO_SECS:
-            oldest, _ = self._reconnect_audio_buffer.popleft()
-            self._reconnect_audio_secs -= oldest.num_frames / oldest.sample_rate
+        # A replay in progress has already sent the audio before the oldest frame,
+        # so dropping that frame would leave a gap.
+        while self._reconnecting and self._reconnect_audio_secs > _MAX_RECONNECT_AUDIO_SECS:
+            self._pop_reconnect_audio()
 
-    def _take_reconnect_audio(self) -> deque[tuple[InputAudioRawFrame, FrameDirection]]:
-        """Empty the reconnect buffer and return what it held.
+    def _pop_reconnect_audio(self) -> InputAudioRawFrame:
+        """Remove and return the oldest buffered frame."""
+        frame = self._reconnect_audio_buffer.popleft()
+        self._reconnect_audio_secs -= frame.num_frames / frame.sample_rate
+        return frame
 
-        A settings reconnect and the receive loop's run on different tasks and
-        share the buffer, so each replays the frames it took.
-        """
-        buffered = self._reconnect_audio_buffer
-        self._reconnect_audio_buffer = deque()
+    def _clear_reconnect_audio(self):
+        """Discard the buffered audio."""
+        self._reconnect_audio_buffer.clear()
         self._reconnect_audio_secs = 0.0
-        return buffered
+
+    async def _replay_reconnect_audio(self):
+        """Send the buffered audio in order, along with the audio arriving meanwhile.
+
+        A reconnect starting during the replay stops it. The audio left stays
+        buffered for the replay after that reconnect.
+        """
+        if self._replaying_reconnect_audio:
+            return
+        self._replaying_reconnect_audio = True
+        try:
+            while self._reconnect_audio_buffer and not self._reconnecting:
+                await self._transcribe_audio_frame(self._pop_reconnect_audio())
+        finally:
+            self._replaying_reconnect_audio = False
 
     async def _do_reconnect(self):
         """Perform the service-specific connection reset.
@@ -1549,18 +1570,19 @@ class WebsocketSTTService(STTService, WebsocketService):
         if self._reconnecting or not self._reconnect_on_error:
             return await super()._maybe_try_reconnect(error_message, report_error, error)
 
-        self._take_reconnect_audio()
+        # Keep audio a settings reconnect is still replaying.
+        if not self._replaying_reconnect_audio:
+            self._clear_reconnect_audio()
         self._reconnecting = True
         try:
             reconnected = await super()._maybe_try_reconnect(error_message, report_error, error)
         finally:
             self._reconnecting = False
 
-        buffered = self._take_reconnect_audio()
         if reconnected:
-            # Replay audio frames that arrived while the connection was down.
-            for buffered_frame, buffered_direction in buffered:
-                await self.process_audio_frame(buffered_frame, buffered_direction)
+            await self._replay_reconnect_audio()
+        else:
+            self._clear_reconnect_audio()
         return reconnected
 
     def _is_keepalive_ready(self) -> bool:
