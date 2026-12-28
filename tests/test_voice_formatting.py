@@ -566,6 +566,18 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("+/-2km", "*"), "+/-2 kilometers")
         self.assertEqual(await expand_units("5km/-3km", "*"), "5 kilometers/-3 kilometers")
 
+    async def test_code_ending_like_a_unit_unchanged(self):
+        # A number right after a letter is part of a code, not an amount.
+        for code in ("AB12KG", "X7m", "ZX81g", "K9L", "hunter2gb", "disk_5gb"):
+            text = f"Your code is {code}."
+            self.assertEqual(await expand_units(text, "*"), text)
+        self.assertEqual(
+            await VoiceFormatter()("Your code is AB12KG.", "*"), "Your code is AB12KG."
+        )
+        # The "x" of a multiplication is not a code's letter.
+        self.assertEqual(await expand_units("a 4x100m relay", "*"), "a 4x100 meters relay")
+        self.assertEqual(await expand_units("a 10X20cm tile", "*"), "a 10X20 centimeters tile")
+
     async def test_negative(self):
         # A leading minus sign is spoken, not left as a hyphen in front of the unit.
         self.assertEqual(await expand_units("-1°C", "*"), "minus 1 degree Celsius")
