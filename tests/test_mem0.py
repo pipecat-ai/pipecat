@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import unittest
 from unittest.mock import patch
 
@@ -105,6 +106,11 @@ class TestMem0UserRoleMemories(unittest.IsolatedAsyncioTestCase):
         reply = {"role": "assistant", "content": "Hi!"}
         question = {"role": "user", "content": "What do I like?"}
         await run_context(self.svc, [*first_turn, reply, question])
+
+        # The service stores each turn in the background.
+        async with asyncio.timeout(5):
+            while len(self.svc.memory_client.added) < 2:
+                await asyncio.sleep(0.01)
 
         self.assertEqual(
             self.svc.memory_client.added[-1]["messages"],
