@@ -3140,6 +3140,75 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_concurrent_stop_and_turn_ended_flush_owed_push_only_once(self):
+        """A stop frame arriving while the owed upstream push is suspended does not double-push."""
+
+        @dataclass
+        class _TriggerAppend(DataFrame):
+            pass
+
+        class AppendAfterUserStart(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, _TriggerAppend):
+                    await self.push_frame(
+                        LLMMessagesAppendFrame(
+                            [{"role": "developer", "content": "The order has shipped."}],
+                            run_llm=True,
+                        )
+                    )
+                else:
+                    await self.push_frame(frame, direction)
+
+        class ReenteringUpstreamLLM(FrameProcessor):
+            def __init__(self, assistant: LLMAssistantAggregator):
+                super().__init__(enable_direct_mode=True)
+                self._assistant = assistant
+                self.runs = 0
+                self._reentered = False
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame):
+                    self.runs += 1
+                    if not self._reentered:
+                        self._reentered = True
+                        # Re-enter via the stop-frame handler while the first upstream
+                        # context push from _UserTurnEndedFrame is still suspended.
+                        await self._assistant.process_frame(
+                            UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM
+                        )
+                else:
+                    await self.push_frame(frame, direction)
+
+        context = LLMContext()
+        pair = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy()],
+                    stop=[SpeechTimeoutUserTurnStopStrategy()],
+                ),
+                user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT,
+            ),
+        )
+        llm = ReenteringUpstreamLLM(pair.assistant())
+        await run_test(
+            Pipeline([pair.user(), AppendAfterUserStart(), llm, pair.assistant()]),
+            frames_to_send=[
+                BotStartedSpeakingFrame(),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(0.05),
+                VADUserStartedSpeakingFrame(),
+                SleepFrame(0.05),
+                _TriggerAppend(),
+                SleepFrame(0.05),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(USER_TURN_STOP_TIMEOUT + 0.3),
+            ],
+        )
+        self.assertEqual(llm.runs, 1)
+
     async def test_a_mid_turn_append_or_tool_result_does_not_double_run_with_the_turn(self):
         """A push owed mid-turn is settled by the user turn's own inference run."""
 

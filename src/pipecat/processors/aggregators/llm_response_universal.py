@@ -2173,6 +2173,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._owed_at_user_push_seq: int | None = None
         self._owed_after_ended_turn_seq: int | None = None
         self._last_ended_turn_seq: int = 0
+        self._flushing_owed_context_push: bool = False
         self._started: bool = False
 
         self._assistant_turn_start_timestamp = ""
@@ -2508,7 +2509,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._owed_after_ended_turn_seq = None
 
     async def _maybe_flush_owed_context_push(self):
-        if not self._context_push_owed or self._user_speaking:
+        if not self._context_push_owed or self._user_speaking or self._flushing_owed_context_push:
             return
         user = self._paired_user_aggregator
         if (
@@ -2519,7 +2520,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
             and self._last_ended_turn_seq == user._turn_seq
             and self._owed_at_user_push_seq == user._context_push_seq
         ):
-            await self._maybe_push_context()
+            # Guard re-entry across UserStoppedSpeakingFrame and _UserTurnEndedFrame
+            # while push_context_frame(UPSTREAM) is suspended (owed stays True until it returns).
+            self._flushing_owed_context_push = True
+            try:
+                await self._maybe_push_context()
+            finally:
+                self._flushing_owed_context_push = False
 
     async def _handle_llm_run(self, frame: LLMRunFrame):
         await self.push_context_frame(FrameDirection.UPSTREAM)
