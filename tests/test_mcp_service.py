@@ -343,6 +343,20 @@ class TestTools(MCPClientTestBase):
         )
         await client.close()
 
+    async def test_tools_follows_an_empty_string_cursor(self):
+        # ``next_cursor`` may be an empty string; only a missing cursor ends the list.
+        client, server = self._make_client([])
+        server.tool_pages = {
+            None: ([_tool("tool_a")], ""),
+            "": ([_tool("tool_b")], "page-3"),
+            "page-3": ([_tool("tool_c")], None),
+        }
+        tools_schema = await client.tools()
+        self.assertEqual(
+            [s.name for s in tools_schema.standard_tools], ["tool_a", "tool_b", "tool_c"]
+        )
+        await client.close()
+
     async def test_tools_stops_on_a_cursor_the_server_repeats(self):
         # A server that hands back a cursor it already served would page forever.
         client, server = self._make_client([])
