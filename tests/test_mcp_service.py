@@ -79,6 +79,7 @@ class _FakeServer:
         self.call_errors = []
         self.empty_results = False
         self.non_text_results = False
+        self.structured_results = None
         self.on_connect = None
         self.on_call_once = None
         self.on_exit_once = None
@@ -136,6 +137,8 @@ class _FakeSession:
             raise error
         if server.empty_results:
             return CallToolResult(content=[])
+        if server.structured_results is not None:
+            return CallToolResult(content=[], structured_content=server.structured_results)
         if server.non_text_results:
             # A block of another content type, carrying a text field the tool
             # response must still leave alone. No SDK block carries text outside
@@ -751,6 +754,16 @@ class TestCallErrors(MCPClientTestBase):
         tools_schema = await client.tools()
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         result_callback.assert_awaited_once_with("Sorry, could not call the MCP tool")
+        await client.close()
+
+    async def test_a_structured_result_reads_as_its_json(self):
+        # The MCP spec lets a tool answer with structured content alone, with no
+        # text block to join.
+        client, server = self._make_client([_tool("tool_a")])
+        server.structured_results = {"city": "Lisbon", "temperature_c": 21}
+        tools_schema = await client.tools()
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with('{"city": "Lisbon", "temperature_c": 21}')
         await client.close()
 
     async def test_a_long_error_is_cut_to_size(self):

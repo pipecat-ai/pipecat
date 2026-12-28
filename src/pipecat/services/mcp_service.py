@@ -650,21 +650,27 @@ class MCPClient(BaseObject):
         return results, error_msg
 
     def _results_text(self, function_name, results) -> str:
-        """Join the text chunks of a tool's results."""
+        """Join the text chunks of a tool's results.
+
+        A tool that answers with structured content alone has no text block to
+        join, so the JSON of that content is what the model reads.
+        """
         text = ""
         if results:
-            if results.content:
-                for i, content in enumerate(results.content):
-                    # The session is typed, so the result is too: only TextContent
-                    # carries a text field, on either SDK line.
-                    if isinstance(content, TextContent) and content.text:
-                        logger.debug(f"Tool response chunk {i}: {content.text}")
-                        text += content.text
-                    else:
-                        logger.debug(
-                            f"Tool response chunk {i} carries no text: {type(content).__name__}"
-                        )
-            else:
+            for i, content in enumerate(results.content or []):
+                # The session is typed, so the result is too: only TextContent
+                # carries a text field, on either SDK line.
+                if isinstance(content, TextContent) and content.text:
+                    logger.debug(f"Tool response chunk {i}: {content.text}")
+                    text += content.text
+                else:
+                    logger.debug(
+                        f"Tool response chunk {i} carries no text: {type(content).__name__}"
+                    )
+            structured = getattr(results, "structured_content", None)
+            if not text and structured is not None:
+                text = json.dumps(structured)
+            if not results.content and structured is None:
                 logger.error(f"Error getting content from {function_name} results.")
         return text
 
