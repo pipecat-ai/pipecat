@@ -766,6 +766,15 @@ class TestCallErrors(MCPClientTestBase):
         result_callback.assert_awaited_once_with('{"city": "Lisbon", "temperature_c": 21}')
         await client.close()
 
+    async def test_a_structured_result_keeps_non_ascii_text(self):
+        # The JSON goes into the LLM context, so non-ASCII text is not escaped.
+        client, server = self._make_client([_tool("tool_a")])
+        server.structured_results = {"city": "दिल्ली"}
+        tools_schema = await client.tools()
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with('{"city": "दिल्ली"}')
+        await client.close()
+
     async def test_a_long_error_is_cut_to_size(self):
         # The line goes into the LLM context, so it is cut to a fixed length.
         client, server = self._make_client([_tool("tool_a")])
