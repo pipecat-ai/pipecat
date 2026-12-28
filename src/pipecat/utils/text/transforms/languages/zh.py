@@ -22,12 +22,16 @@ _DATE = re.compile(
     r"(?![a-zA-Z0-9_日号/-]|\.[a-zA-Z0-9])"
 )
 _CLOCK = r"([0-9]{1,2})[:：]([0-9]{2})"
+_DASH = r"[ \t]*[-–—][ \t]*"
+# An invalid second endpoint must not let the first one match as a single time.
 _TIME = re.compile(
-    rf"(?<![a-zA-Z0-9_./=–—-])(?<![0-9:：][:：]){_CLOCK}(?:[ \t]*[-–—][ \t]*{_CLOCK})?"
-    r"(?![a-zA-Z0-9_/–—:-]|[.：][0-9])"
+    rf"(?<![a-zA-Z0-9_./=–—-])(?<![0-9:：][:：]){_CLOCK}(?:{_DASH}{_CLOCK})?"
+    rf"(?![a-zA-Z0-9_/–—:-]|[.：][0-9]|{_DASH}[0-9])"
 )
 
 _AM_PM = re.compile(r"\s+[ap]\.?\s?m(?![a-z])", re.IGNORECASE)
+
+_SCORE_OR_RATIO = re.compile(r"(?:(?<!可)以|(?:比分|比例|比率|宽高比)(?:是|为)?)[：:]?\s*$")
 
 # A bare "3:16" can also be a score, a ratio or a duration. Look on either
 # side for a day, a time of day or an activity scheduled for that time.
@@ -138,12 +142,15 @@ class Chinese(SpokenLanguage):
         """
         if category is not TransformCategory.TIMES:
             return super().is_sure(category, context)
+        before = context.before or ""
         after = context.after or ""
+        if _SCORE_OR_RATIO.search(before):
+            return False
         if _AM_PM.match(after) or after.lstrip().startswith(("小时", "分钟", "秒")):
             return False
         return (
             context.is_range
-            or _BEFORE_TIME.search(context.before or "") is not None
+            or _BEFORE_TIME.search(before) is not None
             or _AFTER_TIME.match(after) is not None
         )
 
