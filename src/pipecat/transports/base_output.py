@@ -831,10 +831,15 @@ class BaseOutputTransport(FrameProcessor):
             # Let's send a bot stopped speaking if we have to. The bot keeps
             # speaking while there's uninterruptible audio still to play (after
             # the reset, everything left in the queue, the buffer and the
-            # resampler is uninterruptible).
+            # resampler is uninterruptible). Audio held in the resampler only
+            # plays at the TTSStoppedFrame ending its run, which only TTS audio
+            # gets, and which comes for uninterruptible TTS audio.
+            tts_audio_held = self._resampler_fed and issubclass(
+                self._audio_buffer_cls, TTSAudioRawFrame
+            )
             if not (
                 self._audio_runs
-                or self._resampler_fed
+                or tts_audio_held
                 or self._audio_queue.has_frame(OutputAudioRawFrame)
             ):
                 await self._bot_stopped_speaking()

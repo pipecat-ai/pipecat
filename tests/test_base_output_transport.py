@@ -44,6 +44,7 @@ from pipecat.frames.frames import (
     OutputImageRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
+    SpeechOutputAudioRawFrame,
     SpriteFrame,
     StartFrame,
     TextFrame,
@@ -1032,6 +1033,32 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         samples = await self._play_protected_audio(interrupt=True)
         self.assertGreater(len(expected), 1600)
         np.testing.assert_array_equal(samples, expected)
+
+    async def test_interruption_stops_the_bot_with_only_non_tts_audio_in_the_resampler(self):
+        """Speech other than TTS held only in the resampler doesn't keep the bot speaking.
+
+        No TTSStoppedFrame ends such speech, so what the resampler holds of it
+        would never play, and the bot stops speaking at the interruption.
+        """
+        transport = await self._make_paced_transport()
+        try:
+            # 3200 samples at 16 kHz are 1600 at 8 kHz: exactly five chunks.
+            audio = (8000).to_bytes(2, "little", signed=True) * 640
+            for _ in range(5):
+                frame = SpeechOutputAudioRawFrame(audio, self.TTS_RATE, 1)
+                frame.interruptible = False
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            async with asyncio.timeout(1):
+                while len(_written_audio(transport)) < 5:
+                    await asyncio.sleep(0.005)
+            await asyncio.sleep(0.05)
+            self.assertTrue(_bot_speaking(transport))
+
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+            self.assertFalse(_bot_speaking(transport))
+        finally:
+            await transport.cancel(CancelFrame())
 
     async def test_a_turn_without_audio_writes_nothing(self):
         """A TTS turn that produced no audio writes nothing and starts no bot turn.
