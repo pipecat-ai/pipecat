@@ -751,7 +751,7 @@ async def test_voice_changes_when_the_audio_before_it_never_comes():
     """A server that stops answering holds back the change for a limited time only."""
     captured: dict = {"messages": []}
     async with serve(_server(captured, stall_first_flush=True), "127.0.0.1", 0) as server:
-        service = _service(server, stop_frame_timeout_s=0.2)
+        service = _service(server, stop_frame_timeout_s=1)
         async with ServiceRun(service).running() as run:
             await run.worker.queue_frame(LLMFullResponseStartFrame())
             await run.worker.queue_frame(LLMTextFrame(text="Never finished. Next "))
