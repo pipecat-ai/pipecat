@@ -9,6 +9,7 @@
 from collections.abc import Sequence
 
 from pipecat.utils.context.word_timestamp_tracker import WordTime, word_time_end
+from pipecat.utils.string import UNSPACED_SCRIPT_CHAR_RE
 from pipecat.utils.text.alnum_utils import has_alnum
 
 
@@ -29,7 +30,11 @@ class WordTokenBuffer:
     whitespace stays buffered until the next :meth:`add` continues or closes
     it, or until :meth:`flush` is called. Whitespace inside a single token
     (such as multi-word expression markup like ``"[calm and slow]"``) is
-    preserved intact.
+    preserved intact. Alphanumeric tokens containing characters from scripts
+    written without inter-word spaces (Chinese, Japanese, Thai) also close any
+    preceding alphanumeric word so per-token timestamps are preserved even when
+    the service language is omitted, while adjacent punctuation and combining
+    marks still attach.
     """
 
     def __init__(self):
@@ -71,6 +76,18 @@ class WordTokenBuffer:
             stripped = word.strip()
 
             if has_leading_space:
+                done = self._take_pending()
+                if done is not None:
+                    completed.append(done)
+            elif (
+                self._pending is not None
+                and has_alnum(stripped)
+                and has_alnum(self._pending[0])
+                and (
+                    UNSPACED_SCRIPT_CHAR_RE.search(stripped)
+                    or UNSPACED_SCRIPT_CHAR_RE.search(self._pending[0])
+                )
+            ):
                 done = self._take_pending()
                 if done is not None:
                     completed.append(done)

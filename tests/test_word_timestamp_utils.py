@@ -287,6 +287,53 @@ class TestWordTokenBuffer(unittest.TestCase):
         self.assertEqual(buf.flush(), [("9:", 0.1)])
         self.assertEqual(buf.flush(), [])
 
+    def test_unspaced_scripts_preserve_per_token_timestamps(self):
+        ja_tokens = [("こんにちは", 0.0), ("、", 0.2), ("世界", 0.3), ("。", 0.5)]
+        self.assertEqual(
+            merge_word_tokens(ja_tokens),
+            [("こんにちは、", 0.0), ("世界。", 0.3)],
+        )
+
+        zh_tokens = [("你好", 0.0), ("，", 0.2), ("世界", 0.3), ("。", 0.5)]
+        self.assertEqual(
+            merge_word_tokens(zh_tokens),
+            [("你好，", 0.0), ("世界。", 0.3)],
+        )
+
+        quoted = [("「", 0.0), ("歯", 0.1), ("科", 0.2), ("」", 0.3)]
+        self.assertEqual(
+            merge_word_tokens(quoted),
+            [("「歯", 0.0), ("科」", 0.2)],
+        )
+
+    def test_unspaced_scripts_across_chunks_and_mixed_with_numbers(self):
+        buf = WordTokenBuffer()
+        out = []
+        out.extend(buf.add([("こんにちは", 0.0)]))
+        out.extend(buf.add([("、", 0.2), ("世界", 0.3)]))
+        out.extend(buf.add([("。", 0.5)]))
+        out.extend(buf.flush())
+        self.assertEqual(out, [("こんにちは、", 0.0), ("世界。", 0.3)])
+
+        mixed = [
+            ("午前", 0.0),
+            ("9", 0.2),
+            (":", 0.25),
+            ("00", 0.3),
+            ("です", 0.4),
+            ("。", 0.5),
+        ]
+        self.assertEqual(
+            merge_word_tokens(mixed),
+            [("午前", 0.0), ("9:00", 0.2), ("です。", 0.4)],
+        )
+
+        thai = [("ด", 0.0), ("ี", 0.05), ("ค", 0.1), ("รับ", 0.2)]
+        self.assertEqual(
+            merge_word_tokens(thai),
+            [("ดี", 0.0), ("ค", 0.1), ("รับ", 0.2)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

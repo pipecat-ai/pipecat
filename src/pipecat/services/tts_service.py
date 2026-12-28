@@ -1763,6 +1763,7 @@ class TTSService(AIService):
                 logger.warning(f"{self} on_audio_context_interrupted failed for {context_id}: {e}")
             self._audio_context_manager.remove(context_id)
             self._tts_contexts.pop(context_id, None)
+            self._word_token_buffers.pop(context_id, None)
 
         if interrupt_playing:
             self.reset_active_audio_context()

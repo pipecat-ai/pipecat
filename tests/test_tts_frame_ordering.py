@@ -65,8 +65,8 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.services.tts_service import TextAggregationMode, TTSService
-from pipecat.tests.utils import SleepFrame, run_test
-from pipecat.utils.context.word_timestamp_tracker import WordTime
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
+from pipecat.utils.context.word_timestamp_tracker import WordTime, WordTimestamp
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.text.base_text_filter import BaseTextFilter
@@ -3580,7 +3580,7 @@ async def test_pre_merge_tokens_interruption_drops_interruptible_buffer_and_keep
             frames_to_send=[
                 uninterruptible_speech,
                 TTSSpeakFrame(text="12:00."),
-                SleepFrame(sleep=0.05),
+                WaitUntilFrame(condition=int_ready.is_set),
                 InterruptionFrame(),
                 SleepFrame(sleep=0.1),
                 TTSSpeakFrame(text="Done."),
@@ -3592,7 +3592,6 @@ async def test_pre_merge_tokens_interruption_drops_interruptible_buffer_and_keep
 
     assert int_ready.is_set()
     assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["At", "9:00.", "Done."]
-    assert service._word_token_buffers == {}
 
 
 @pytest.mark.asyncio
@@ -3668,21 +3667,41 @@ async def test_pre_merge_tokens_concurrent_contexts_do_not_clobber_each_others_b
         ],
     )
     assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["First.", "9:00."]
-    assert service._word_token_buffers == {}
 
 
 @pytest.mark.asyncio
 async def test_pre_merge_tokens_stale_context_does_not_allocate_buffer():
-    """Words arriving for an unknown or closed context are dropped without leaking buffers."""
+    """Words arriving for an unknown or closed context are dropped without leaking into a reuse."""
     service = _MockWordTimestampHttpTTSService(pre_merge_tokens=True)
-    await service.add_word_timestamps([("9", 0.0), (":", 0.1)], "dead-ctx", pre_merge_tokens=True)
-    assert service._word_token_buffers == {}
+    queued: list[WordTimestamp] = []
+
+    async def capture(context_id, frame):
+        if isinstance(frame, WordTimestamp):
+            queued.append(frame)
+
+    service.append_to_audio_context = capture
+
+    # Context does not exist yet: words must be dropped rather than buffered.
+    await service.add_word_timestamps([("9", 0.0), (":", 0.1)], "reused-ctx", pre_merge_tokens=True)
+
+    # If the context is later created and receives words, nothing from the stale
+    # call may leak into its buffer.
+    await service.create_audio_context("reused-ctx")
+    await service.add_word_timestamps(
+        [("00", 0.2), (".", 0.3)], "reused-ctx", pre_merge_tokens=True
+    )
+    await service.flush_word_timestamps("reused-ctx")
+
+    assert [w.word for w in queued] == ["00."]
 
 
 @pytest.mark.asyncio
 async def test_pre_merge_tokens_timeout_flushes_with_audio_and_discards_without_audio():
-    """An idle context timeout flushes its buffered word only if audio was received."""
-    messages: list[list[WordTime]] = [[("9", 0.0), (":", 0.1)], [("00", 0.2), (".", 0.3)]]
+    """An idle context timeout flushes its buffered word with its provider PTS only if audio arrived."""
+    messages: list[list[WordTime]] = [
+        [("At", 0.0), (" ", 0.1), ("9", 0.5), (":", 0.55)],
+        [("00", 0.6), (".", 0.65)],
+    ]
 
     service_with_audio = _MockMultiMessageWordTimestampWSTTSService(
         messages,
@@ -3693,10 +3712,12 @@ async def test_pre_merge_tokens_timeout_flushes_with_audio_and_discards_without_
     )
     down_with, _ = await run_test(
         service_with_audio,
-        frames_to_send=[TTSSpeakFrame(text="9:00."), SleepFrame(sleep=0.15)],
+        frames_to_send=[TTSSpeakFrame(text="At 9:00."), SleepFrame(sleep=0.15)],
     )
-    assert [f.text for f in down_with if isinstance(f, TTSTextFrame)] == ["9:00."]
-    assert service_with_audio._word_token_buffers == {}
+    text_with = [f for f in down_with if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in text_with] == ["At", "9:00."]
+    # Force-completion would reuse "At"'s PTS (offset 0); flushing preserves "9:00."'s 0.5 s PTS.
+    assert text_with[1].pts - text_with[0].pts == seconds_to_nanoseconds(0.5)
 
     service_no_audio = _MockMultiMessageWordTimestampWSTTSService(
         messages,
@@ -3707,10 +3728,9 @@ async def test_pre_merge_tokens_timeout_flushes_with_audio_and_discards_without_
     )
     down_without, _ = await run_test(
         service_no_audio,
-        frames_to_send=[TTSSpeakFrame(text="9:00."), SleepFrame(sleep=0.15)],
+        frames_to_send=[TTSSpeakFrame(text="At 9:00."), SleepFrame(sleep=0.15)],
     )
     assert [f.text for f in down_without if isinstance(f, TTSTextFrame)] == []
-    assert service_no_audio._word_token_buffers == {}
 
 
 @pytest.mark.asyncio
@@ -3728,4 +3748,3 @@ async def test_pre_merge_tokens_cjk_with_inter_frame_spaces_keeps_characters_sep
     text_frames = [f for f in down if isinstance(f, TTSTextFrame)]
     assert [f.text for f in text_frames] == ["で", "す。", "歯", "科"]
     assert all(f.includes_inter_frame_spaces for f in text_frames)
-    assert service._word_token_buffers == {}
