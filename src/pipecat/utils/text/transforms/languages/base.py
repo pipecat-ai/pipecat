@@ -78,6 +78,7 @@ class Currency(Enum):
     YEN = "yen"
     RUPEE = "rupee"
     LIRA = "lira"
+    SHILLING = "shilling"
 
 
 class Unit(Enum):
@@ -739,9 +740,10 @@ class SpokenLanguage:
             return result
         cents = int(fraction[:2].ljust(2, "0"))
         if cents > 0:
-            spoken_cents = self.count(cents, subunit.gender)
-            cent = subunit.form(self.plural_category(cents))
-            return " ".join(w for w in (result, self.cents_joiner, spoken_cents, cent) if w)
+            spoken_cents = self.with_noun(
+                self.count(cents, subunit.gender), subunit.form(self.plural_category(cents))
+            )
+            return " ".join(w for w in (result, self.cents_joiner, spoken_cents) if w)
         if fraction.strip("0"):
             # No whole cents but a non-zero fraction ("$0.0085"): "zero dollars" would
             # misstate the price, so read the amount as a decimal.
