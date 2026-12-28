@@ -12,7 +12,7 @@ from pipecat.services.cartesia.tts import CartesiaHttpTTSService, CartesiaTTSSer
 from pipecat.services.deepgram.flux.tts import DeepgramFluxHttpTTSService
 from pipecat.services.deepgram.tts import DeepgramHttpTTSService, DeepgramTTSService
 from pipecat.services.elevenlabs.tts import ElevenLabsHttpTTSService, ElevenLabsTTSService
-from pipecat.services.openai.tts import OpenAITTSService
+from pipecat.services.openai.tts import OpenAIRealtimeTTSService, OpenAITTSService
 from pipecat.services.tts_service import TTSService, WebsocketTTSService
 
 # Services whose run_tts completes synthesis before returning.
@@ -30,6 +30,7 @@ HANDS_OFF = [
     CartesiaTTSService,
     DeepgramTTSService,
     ElevenLabsTTSService,
+    OpenAIRealtimeTTSService,
 ]
 
 

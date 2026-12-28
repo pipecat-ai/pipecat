@@ -4,123 +4,132 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for AzureTTSService cross-thread audio delivery.
+"""Tests for the Azure TTS services.
 
-Azure's Speech SDK fires its synthesis callbacks from native (non-event-loop)
-threads. Those callbacks must deliver to the awaiting ``run_tts`` getter even when
-the event loop is otherwise idle — e.g. a headless pipeline with no output transport
-pumping audio. A bare ``asyncio.Queue.put_nowait()`` from another thread does NOT
-wake an idle selector, so the audio sits unread; the callbacks marshal onto the loop
-with ``asyncio.run_coroutine_threadsafe(queue.put(...), self.get_event_loop())``.
-
-These are deterministic regression tests: the getter is parked on an idle loop
-*first*, then the callback is fired from a real thread. With the fix the getter wakes
-in ~ms; without it the loop stays blocked in ``select()`` until the ``wait_for`` timer
-(seconds), so the elapsed assertion fails (or ``wait_for`` raises ``TimeoutError``).
+Azure's Speech SDK fires its synthesis callbacks from native threads. They must
+reach the awaiting ``run_tts`` even when the event loop is otherwise idle, as in a
+headless pipeline with no output transport pumping audio: a bare
+``asyncio.Queue.put_nowait()`` from another thread doesn't wake an idle selector,
+so the callbacks hand their items to the loop with
+``asyncio.run_coroutine_threadsafe``. The tests park ``run_tts`` on an idle loop
+first and then fire the callback from a thread, so a callback that doesn't wake
+the loop leaves ``run_tts`` waiting for the ``wait_for`` timer.
 """
 
 import asyncio
-import threading
-import time
-from unittest.mock import Mock
+from contextlib import asynccontextmanager
 
 import pytest
 
 pytest.importorskip("azure.cognitiveservices.speech")
 
-from azure.cognitiveservices.speech import CancellationReason  # noqa: E402
-
+from pipecat.frames.frames import (  # noqa: E402
+    ErrorFrame,
+    StartFrame,
+    TTSAudioRawFrame,
+    TTSSpeakFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection  # noqa: E402
 from pipecat.services.azure.tts import AzureHttpTTSService, AzureTTSService  # noqa: E402
+from pipecat.tests.utils import run_test  # noqa: E402
+from pipecat.utils.asyncio.task_manager import TaskManager  # noqa: E402
+from tests.azure_tts_helpers import AUDIO, fake_azure  # noqa: E402
+from tests.frame_processor_helpers import frame_processor_setup  # noqa: E402
 
 SSML_SERVICE_CLASSES = (AzureTTSService, AzureHttpTTSService)
 
-# The thread fires after this delay, by which point the awaiting getter has parked
-# the loop in select() — so only the callback itself can wake it.
-_FIRE_DELAY = 0.1
-# Generous wait so the buggy path blocks on the timer; tight bound so the fix (~ms
-# after _FIRE_DELAY) passes while the bug (~_WAIT) fails.
-_WAIT = 5.0
-_MAX_DELIVERY = 1.0
+# The synthesizer answers after this delay, by which point the awaiting
+# run_tts has parked the loop in select(), so only the callback can wake it.
+FIRE_DELAY = 0.1
+# Generous wait so a callback that doesn't wake the loop blocks on the timer;
+# tight bound so one that does (~ms after FIRE_DELAY) passes.
+WAIT = 5.0
+MAX_DELIVERY = 1.0
 
 
-def _make_service() -> AzureTTSService:
-    svc = AzureTTSService(api_key="test-key", region="eastus")
-    # The SDK callbacks call get_event_loop(); without a started pipeline there is no
-    # task manager, so point it at the running test loop.
-    loop = asyncio.get_running_loop()
-    svc.get_event_loop = lambda: loop
-    return svc
+@asynccontextmanager
+async def _started(service: AzureTTSService):
+    await service.setup(frame_processor_setup(TaskManager()))
+    try:
+        await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        yield
+    finally:
+        await service.cleanup()
 
 
-async def _assert_idle_loop_wakeup(get_coro, fire):
-    """Park ``get_coro`` on an idle loop, then ``fire()`` the callback from a thread.
+async def _first_frame_on_idle_loop(service: AzureTTSService):
+    """The first frame run_tts yields, or None if it ends; it must arrive promptly.
 
-    Returns the value the getter received; asserts it arrived promptly (i.e. the
-    cross-thread put woke the idle loop rather than waiting for the ``wait_for`` timer).
+    run_tts is the only thing awaiting on the loop, so the frame arrives
+    promptly only if the SDK callback woke the idle loop rather than waiting
+    for the ``wait_for`` timer.
     """
     loop = asyncio.get_running_loop()
-    task = asyncio.ensure_future(get_coro)
+    frames = service.run_tts("Hello there.", "ctx-1")
     t0 = loop.time()
-    threading.Thread(target=lambda: (time.sleep(_FIRE_DELAY), fire())).start()
-    result = await asyncio.wait_for(task, timeout=_WAIT)
-    assert loop.time() - t0 < _MAX_DELIVERY
-    return result
+    frame = await asyncio.wait_for(anext(frames, None), timeout=WAIT)
+    assert loop.time() - t0 < MAX_DELIVERY
+    await frames.aclose()
+    return frame
+
+
+async def _ssml(monkeypatch, service) -> str:
+    """The SSML the service sends for one spoken sentence."""
+    ssml = fake_azure(monkeypatch)
+    await run_test(service, frames_to_send=[TTSSpeakFrame("Hello there.")])
+    assert len(ssml) == 1
+    return ssml[0]
 
 
 @pytest.mark.asyncio
-async def test_synthesizing_audio_wakes_idle_loop():
-    """Audio pushed from an SDK thread reaches a parked getter on an idle loop."""
-    svc = _make_service()
+async def test_synthesizing_audio_wakes_idle_loop(monkeypatch):
+    """Audio pushed from an SDK thread reaches a parked run_tts on an idle loop."""
+    fake_azure(monkeypatch, lambda synthesizer: synthesizer.send_audio(), delay=FIRE_DELAY)
+    service = AzureTTSService(api_key="test-key", region="eastus")
 
-    audio = b"\x00\x01" * 256
-    evt = Mock()
-    evt.result.audio_data = audio
+    async with _started(service):
+        frame = await _first_frame_on_idle_loop(service)
 
-    data = await _assert_idle_loop_wakeup(
-        svc._audio_queue.get(), lambda: svc._handle_synthesizing(evt)
-    )
-    assert data == audio
+    assert isinstance(frame, TTSAudioRawFrame)
+    assert frame.audio == AUDIO
 
 
 @pytest.mark.asyncio
-async def test_canceled_error_wakes_idle_loop():
-    """A non-user cancellation delivers its error to a parked getter on an idle loop."""
-    svc = _make_service()
+async def test_canceled_error_wakes_idle_loop(monkeypatch):
+    """A non-user cancellation delivers its error to a parked run_tts on an idle loop."""
+    fake_azure(monkeypatch, lambda synthesizer: synthesizer.fail("boom"), delay=FIRE_DELAY)
+    service = AzureTTSService(api_key="test-key", region="eastus")
 
-    evt = Mock()
-    evt.result.cancellation_details.reason = CancellationReason.Error
-    evt.result.cancellation_details.error_details = "boom"
+    async with _started(service):
+        frame = await _first_frame_on_idle_loop(service)
 
-    item = await _assert_idle_loop_wakeup(svc._audio_queue.get(), lambda: svc._handle_canceled(evt))
-    assert isinstance(item, Exception)
-    assert "boom" in str(item)
+    assert isinstance(frame, ErrorFrame)
+    assert "boom" in frame.error
 
 
 @pytest.mark.asyncio
-async def test_completion_sentinel_wakes_idle_loop():
-    """The completion sentinel reaches the word-boundary getter on an idle loop.
+async def test_completion_sentinel_wakes_idle_loop(monkeypatch):
+    """Completion from an SDK thread ends a parked run_tts on an idle loop.
 
-    ``_handle_completed`` routes completion through the word-boundary queue, whose
-    getter is the (loop-side) word-processor task; that handoff is also a cross-thread
-    put and must wake an idle loop.
+    Completion goes through the word-boundary queue, whose getter is the
+    service's word-processor task, so that handoff must wake an idle loop too.
     """
-    svc = _make_service()
+    fake_azure(monkeypatch, lambda synthesizer: synthesizer.complete(), delay=FIRE_DELAY)
+    service = AzureTTSService(api_key="test-key", region="eastus")
 
-    evt = Mock()
-    evt.result.audio_duration = None  # skip duration bookkeeping
+    async with _started(service):
+        frame = await _first_frame_on_idle_loop(service)
 
-    item = await _assert_idle_loop_wakeup(
-        svc._word_boundary_queue.get(), lambda: svc._handle_completed(evt)
-    )
-    assert item is None
+    assert frame is None
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("service_class", SSML_SERVICE_CLASSES)
-def test_construct_ssml_default_has_no_lang_element(service_class):
+async def test_construct_ssml_default_has_no_lang_element(monkeypatch, service_class):
     """Default settings emit no <lang> element anywhere in the output."""
     service = service_class(api_key="test-key", region="eastus")
 
-    ssml = service._construct_ssml("Hello there.")
+    ssml = await _ssml(monkeypatch, service)
 
     assert "<lang" not in ssml
     assert ssml == (
@@ -134,8 +143,9 @@ def test_construct_ssml_default_has_no_lang_element(service_class):
     )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("service_class", SSML_SERVICE_CLASSES)
-def test_construct_ssml_force_locale_false_matches_default(service_class):
+async def test_construct_ssml_force_locale_false_matches_default(monkeypatch, service_class):
     """force_locale=False explicitly must match the unset default byte-for-byte."""
     default_service = service_class(api_key="test-key", region="eastus")
     explicit_false_service = service_class(
@@ -144,13 +154,14 @@ def test_construct_ssml_force_locale_false_matches_default(service_class):
         settings=service_class.Settings(force_locale=False),
     )
 
-    assert default_service._construct_ssml(
-        "Hello there."
-    ) == explicit_false_service._construct_ssml("Hello there.")
+    assert await _ssml(monkeypatch, default_service) == await _ssml(
+        monkeypatch, explicit_false_service
+    )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("service_class", SSML_SERVICE_CLASSES)
-def test_construct_ssml_force_locale_wraps_text_in_lang_element(service_class):
+async def test_construct_ssml_force_locale_wraps_text_in_lang_element(monkeypatch, service_class):
     """force_locale=True wraps the text in <lang xml:lang> inside <voice>."""
     service = service_class(
         api_key="test-key",
@@ -158,7 +169,7 @@ def test_construct_ssml_force_locale_wraps_text_in_lang_element(service_class):
         settings=service_class.Settings(language="en-GB", force_locale=True),
     )
 
-    ssml = service._construct_ssml("Hello there.")
+    ssml = await _ssml(monkeypatch, service)
 
     assert ssml == (
         "<speak version='1.0' xml:lang='en-GB' "
@@ -173,8 +184,11 @@ def test_construct_ssml_force_locale_wraps_text_in_lang_element(service_class):
     )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("service_class", SSML_SERVICE_CLASSES)
-def test_construct_ssml_force_locale_wraps_nested_style_and_prosody(service_class):
+async def test_construct_ssml_force_locale_wraps_nested_style_and_prosody(
+    monkeypatch, service_class
+):
     """force_locale=True wraps the entire nested style/prosody/emphasis block,
     not just the raw text.
     """
@@ -190,7 +204,7 @@ def test_construct_ssml_force_locale_wraps_nested_style_and_prosody(service_clas
         ),
     )
 
-    ssml = service._construct_ssml("Hello there.")
+    ssml = await _ssml(monkeypatch, service)
 
     assert ssml == (
         "<speak version='1.0' xml:lang='en-GB' "

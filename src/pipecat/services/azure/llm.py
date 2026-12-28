@@ -14,6 +14,7 @@ from openai import AsyncAzureOpenAI, AsyncOpenAI
 from pipecat.services.azure.common import AzureTokenProvider
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
+from pipecat.services.settings import is_given
 from pipecat.utils.deprecation import warn_deprecated
 
 V1_ENDPOINT_PATH = "/openai/v1"
@@ -78,7 +79,9 @@ class AzureLLMService(OpenAILLMService):
                 used instead of ``api_key`` when given. Build one with
                 :func:`azure.identity.aio.get_bearer_token_provider` and the
                 ``https://ai.azure.com/.default`` scope.
-            model: The model identifier to use. Defaults to "gpt-4.1".
+            model: The Azure OpenAI deployment name: the name you gave the deployment
+                on your Azure resource, not the model family. Required, here or in
+                ``settings``.
 
                 .. deprecated:: 0.0.105
                     Use ``settings=AzureLLMService.Settings(model=...)`` instead.
@@ -96,7 +99,8 @@ class AzureLLMService(OpenAILLMService):
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
 
         Raises:
-            ValueError: If neither ``api_key`` nor ``token_provider`` is given.
+            ValueError: If neither ``api_key`` nor ``token_provider`` is given, or if
+                no deployment name is given.
         """
         if api_key is None and token_provider is None:
             raise ValueError("Either `api_key` or `token_provider` is required.")
@@ -110,8 +114,9 @@ class AzureLLMService(OpenAILLMService):
                 stacklevel=2,
             )
 
-        # 1. Initialize default_settings with hardcoded defaults
-        default_settings = self.Settings(model="gpt-4.1")
+        # 1. Initialize default_settings. `model` has no default: Azure's is a
+        # deployment name, which each user chooses.
+        default_settings = self.Settings()
 
         # 2. Apply direct init arg overrides (deprecated)
         if model is not None:
@@ -123,6 +128,14 @@ class AzureLLMService(OpenAILLMService):
         # 4. Apply settings delta (canonical API, always wins)
         if settings is not None:
             default_settings.apply_update(settings)
+
+        if not is_given(default_settings.model) or not default_settings.model:
+            raise ValueError(
+                "AzureLLMService requires an explicit deployment name via "
+                "`settings=AzureLLMService.Settings(model='<your-deployment-name>')`. "
+                "On Azure OpenAI, `model` is the deployment name you chose on "
+                "your resource, not the model family."
+            )
 
         # Initialize variables before calling parent __init__() because that
         # will call create_client() and we need those values there.

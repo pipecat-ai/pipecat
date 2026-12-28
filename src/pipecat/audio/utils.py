@@ -152,6 +152,27 @@ def mix_channels(audio: bytes, num_channels: int) -> bytes:
     return samples.reshape(-1, num_channels).mean(axis=1).astype(np.int16).tobytes()
 
 
+def repeat_channels(audio: bytes, num_channels: int) -> bytes:
+    """Repeat mono audio across interleaved channels.
+
+    The audio is assumed to be 16-bit signed integer mono PCM data. Each
+    sample is written once per channel, so every output channel carries the
+    same signal. A trailing odd byte is dropped.
+
+    Args:
+        audio: Mono audio as raw bytes (16-bit signed integers).
+        num_channels: Number of interleaved channels to produce.
+
+    Returns:
+        Interleaved audio data as raw bytes.
+    """
+    if num_channels == 1:
+        return audio[: len(audio) & ~1]
+
+    samples = np.frombuffer(audio, dtype=np.int16, count=len(audio) // 2)
+    return np.repeat(samples, num_channels).tobytes()
+
+
 def pcm_to_wav(
     pcm: bytes | bytearray | memoryview, sample_rate: int, num_channels: int = 1
 ) -> bytes:

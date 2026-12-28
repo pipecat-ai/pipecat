@@ -21,6 +21,7 @@ from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.deepgram.tts import DeepgramTTSService
 from pipecat.services.sarvam.tts import SarvamTTSService
+from pipecat.utils.types import NOT_GIVEN
 
 
 @pytest.fixture
@@ -117,13 +118,16 @@ def test_no_base_class_takes_a_settings_name_as_a_kwarg():
         settings_cls = getattr(service_cls, "Settings", None)
         if not (settings_cls and is_dataclass(settings_cls)):
             continue
-        names = {f.name for f in fields(settings_cls)} | set(settings_cls._aliases)
+        field_names = {f.name for f in fields(settings_cls)}
         mro = service_cls.__mro__
         for base in mro[mro.index(AIService) :]:
             if "__init__" not in base.__dict__:
                 continue
             params = set(inspect.signature(base.__init__).parameters) - {"self", "settings"}
-            for name in sorted(names & params):
-                collisions.append(f"{service_cls.__name__}: {base.__name__}({name}=...)")
+            for name in sorted(params):
+                # A name that is neither a field nor an alias lands in ``extra``.
+                aliased = name not in settings_cls.from_mapping({name: NOT_GIVEN}).extra
+                if name in field_names or aliased:
+                    collisions.append(f"{service_cls.__name__}: {base.__name__}({name}=...)")
 
     assert collisions == []

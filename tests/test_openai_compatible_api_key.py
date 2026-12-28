@@ -8,8 +8,10 @@
 
 import importlib
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from openai import AsyncOpenAI
 
 import pipecat.services
 from pipecat.services.azure.llm import AzureLLMService
@@ -79,6 +81,20 @@ def _openai_key(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
 
 
+@pytest.fixture
+def client_api_keys():
+    """The API key of every OpenAI SDK client created during the test."""
+    keys = []
+    original_init = AsyncOpenAI.__init__
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        keys.append(self.api_key)
+
+    with patch.object(AsyncOpenAI, "__init__", init):
+        yield keys
+
+
 def _subclasses(cls):
     for subclass in cls.__subclasses__():
         yield subclass
@@ -121,19 +137,21 @@ def test_missing_api_key_raises(service_cls, api_key):
 
 
 @pytest.mark.parametrize("service_cls", [*PROVIDER_SERVICES, NvidiaLLMService])
-def test_explicit_api_key_is_used(service_cls):
-    service = service_cls(api_key="provider-key")
-    assert service._client.api_key == "provider-key"
+def test_explicit_api_key_is_used(service_cls, client_api_keys):
+    service_cls(api_key="provider-key")
+    assert client_api_keys == ["provider-key"]
 
 
-def test_openai_services_read_openai_api_key():
-    assert OpenAILLMService()._client.api_key == "openai-key"
-    assert OpenAISTTService()._client.api_key == "openai-key"
+def test_openai_services_read_openai_api_key(client_api_keys):
+    OpenAILLMService()
+    OpenAISTTService()
+    assert client_api_keys == ["openai-key", "openai-key"]
 
 
-def test_nvidia_local_nim_without_key_does_not_use_openai_key():
-    service = NvidiaLLMService(base_url="http://localhost:8000/v1")
-    assert service._client.api_key != "openai-key"
+def test_nvidia_local_nim_without_key_does_not_use_openai_key(client_api_keys):
+    NvidiaLLMService(base_url="http://localhost:8000/v1")
+    assert len(client_api_keys) == 1
+    assert client_api_keys[0] != "openai-key"
 
 
 def test_nvidia_local_nim_without_any_key_constructs(monkeypatch):

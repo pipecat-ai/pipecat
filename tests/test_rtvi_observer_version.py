@@ -6,31 +6,21 @@
 
 """Tests for the client version RTVIObserver serves before and after client-ready."""
 
+import asyncio
 import unittest
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, PropertyMock, patch
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
-from pipecat.frames.frames import LLMTextFrame, OutputTransportMessageUrgentFrame
+from pipecat.frames.frames import LLMTextFrame, OutputTransportMessageUrgentFrame, StartFrame
 from pipecat.observers.base_observer import FramePushed
-from pipecat.pipeline.capabilities import BotCapabilities
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi.observer import RTVIObserverParams
 from pipecat.processors.frameworks.rtvi.processor import RTVIProcessor
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 class TestRTVIObserverClientVersion(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        worker = SimpleNamespace(
-            capabilities=BotCapabilities(audio_in=True, audio_out=True),
-            flush_pipeline=AsyncMock(),
-        )
-        worker_patch = patch.object(
-            RTVIProcessor, "pipeline_worker", new_callable=PropertyMock, return_value=worker
-        )
-        worker_patch.start()
-        self.addCleanup(worker_patch.stop)
-
         self.processor = RTVIProcessor()
         # llm-raw-text is sent only to clients of 2.2.0 and later.
         self.observer = self.processor.create_rtvi_observer(
@@ -43,6 +33,8 @@ class TestRTVIObserverClientVersion(unittest.IsolatedAsyncioTestCase):
                 self.sent.append(frame.message["type"])
 
         self.processor.push_frame = push_frame
+        await self.processor.setup(frame_processor_setup(TaskManager()))
+        await self.processor.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
         self.source = FrameProcessor()
 
     async def asyncTearDown(self):
@@ -67,9 +59,16 @@ class TestRTVIObserverClientVersion(unittest.IsolatedAsyncioTestCase):
         self.assertIn("llm-raw-text", self.sent)
 
     async def test_after_client_ready_the_client_version_is_served(self):
-        await self.processor._handle_message(
+        ready = asyncio.Event()
+
+        @self.processor.event_handler("on_client_ready")
+        async def on_client_ready(processor):
+            ready.set()
+
+        await self.processor.handle_message(
             RTVI.Message(type="client-ready", id="ready", data={"version": "2.1.0"})
         )
+        await asyncio.wait_for(ready.wait(), timeout=5)
         await self._push_llm_text()
 
         self.assertNotIn("llm-raw-text", self.sent)

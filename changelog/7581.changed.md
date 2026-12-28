@@ -1,0 +1,1 @@
+- `InworldRealtimeLLMService` now accepts Inworld's `logitBias` token-likelihood adjustments through `TextGenerationConfig.logit_bias`.

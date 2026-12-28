@@ -48,7 +48,7 @@ as inline base64 bytes or as a URL, and both flow through to a
 """
 
 # -- Constants --
-PROTOCOL_VERSION = "2.4.0"
+PROTOCOL_VERSION = "2.5.0"
 
 # -- Version compatibility --
 # Any 1.x client is deprecated but still supported with the old bot-output format.
@@ -657,6 +657,10 @@ class BotOutputMessageData(TextMessageData):
             voice's baseline. They change within a segment where its delivery
             does, so a segment's ``"new"`` message has none. Present in
             expressive conversation (alpha).
+        speaker: **(2.5.0+)** Who says the text, when the bot speaks with
+            several voices, such as two podcast hosts: their name, and their
+            place among the bot's voices, numbered from 1. Every message about
+            one segment carries the same speaker.
     """
 
     output_type: TextType | str
@@ -670,6 +674,7 @@ class BotOutputMessageData(TextMessageData):
     spoken_status: SpokenStatus | None = None
     spoken_progress: SpokenProgressData | None = None
     delivery: list[str] | None = None
+    speaker: TranscriptionSpeaker | None = None
 
     @model_validator(mode="before")
     @classmethod

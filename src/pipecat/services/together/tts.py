@@ -57,13 +57,16 @@ def language_to_together_language(language: Language) -> str:
         The corresponding Together AI language code.
     """
     LANGUAGE_MAP = {
+        Language.DE: "de",
         Language.EN: "en",
         Language.ES: "es",
         Language.FR: "fr",
         Language.HI: "hi",
         Language.IT: "it",
         Language.JA: "ja",
+        Language.KO: "ko",
         Language.PT: "pt",
+        Language.RU: "ru",
         Language.ZH: "zh",
         Language.ZH_HK: "zh-hk",
     }
@@ -104,8 +107,8 @@ class TogetherTTSService(WebsocketTTSService):
         tts = TogetherTTSService(
             api_key="your-api-key",
             settings=TogetherTTSService.Settings(
-                voice="tara",
-                model="canopylabs/orpheus-3b-0.1-ft",
+                voice="ryan",
+                model="Qwen/Qwen3-TTS-12Hz-1.7B",
             ),
         )
     """
@@ -235,8 +238,8 @@ class TogetherTTSService(WebsocketTTSService):
         """Connect to the transcription endpoint and start receiving."""
         await super()._connect()
         await self._connect_websocket()
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         """Disconnect and clean up background tasks."""
@@ -486,9 +489,6 @@ class TogetherTTSService(WebsocketTTSService):
             Frame: Audio arrives via the WebSocket receive task.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 await self._ws_send({"type": "input_text_buffer.append", "text": text})
                 await self._ws_send({"type": "input_text_buffer.commit"})

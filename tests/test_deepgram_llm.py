@@ -7,7 +7,6 @@
 """Unit tests for the Deepgram LLM service's wire format."""
 
 import json
-import sys
 
 import pytest
 
@@ -17,6 +16,7 @@ from pipecat.frames.frames import LLMContextFrame, LLMTextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.deepgram.llm import DeepgramLLMService
 from pipecat.tests.utils import run_test
+from tests.openai_http_helpers import answered_by, http
 
 _CHUNK = {
     "id": "chatcmpl-1",
@@ -41,36 +41,29 @@ _COMPLETION = {
 }
 
 
-def _mock_http(service: DeepgramLLMService, requests: list):
-    """Answer the service's requests, streamed or not, recording each request."""
-    http = service._client._client
-    # openai < 3 is built on httpx, openai >= 3 on httpx2.
-    family = next(
-        module
-        for module in (sys.modules.get("httpx2"), sys.modules.get("httpx"))
-        if module is not None and isinstance(http, module.AsyncClient)
-    )
+def _service(requests: list, **kwargs) -> DeepgramLLMService:
+    """A service whose requests, streamed or not, are recorded and answered locally."""
 
     def handler(request):
         requests.append(request)
         if json.loads(request.content).get("stream"):
             body = f"data: {json.dumps(_CHUNK)}\n\ndata: [DONE]\n\n"
-            return family.Response(
+            return http.Response(
                 200, headers={"content-type": "text/event-stream"}, content=body.encode()
             )
-        return family.Response(200, json=_COMPLETION)
+        return http.Response(200, json=_COMPLETION)
 
-    http._transport = family.MockTransport(handler)
+    with answered_by("pipecat.services.deepgram.llm", handler):
+        return DeepgramLLMService(api_key="test-key", **kwargs)
 
 
 @pytest.mark.asyncio
 async def test_request_matches_what_think_accepts():
-    service = DeepgramLLMService(
-        api_key="test-key",
+    requests = []
+    service = _service(
+        requests,
         settings=DeepgramLLMService.Settings(temperature=0.2, max_tokens=20, top_p=0.5),
     )
-    requests = []
-    _mock_http(service, requests)
     context = LLMContext(messages=[{"role": "developer", "content": "Introduce yourself."}])
 
     down, _ = await run_test(service, frames_to_send=[LLMContextFrame(context)])
@@ -90,13 +83,10 @@ async def test_request_matches_what_think_accepts():
 
 @pytest.mark.asyncio
 async def test_reasoning_effort_mip_opt_out_and_tools_reach_the_request():
-    service = DeepgramLLMService(
-        api_key="test-key",
-        mip_opt_out=False,
-        settings=DeepgramLLMService.Settings(reasoning_effort="none"),
-    )
     requests = []
-    _mock_http(service, requests)
+    service = _service(
+        requests, mip_opt_out=False, settings=DeepgramLLMService.Settings(reasoning_effort="none")
+    )
     tool = FunctionSchema(
         name="get_weather",
         description="Get the weather.",
@@ -121,9 +111,8 @@ async def test_reasoning_effort_mip_opt_out_and_tools_reach_the_request():
 
 @pytest.mark.asyncio
 async def test_run_inference_leaves_out_max_tokens_and_response_format():
-    service = DeepgramLLMService(api_key="test-key")
     requests = []
-    _mock_http(service, requests)
+    service = _service(requests)
     context = LLMContext(messages=[{"role": "user", "content": "Say hi."}])
 
     result = await service.run_inference(context, max_tokens=10, response_schema={"type": "object"})

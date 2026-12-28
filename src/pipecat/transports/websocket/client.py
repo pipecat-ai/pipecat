@@ -28,8 +28,6 @@ from pipecat.frames.frames import (
     InputAudioRawFrame,
     InputTransportMessageFrame,
     OutputAudioRawFrame,
-    OutputTransportMessageFrame,
-    OutputTransportMessageUrgentFrame,
     StartFrame,
 )
 from pipecat.processors.frame_processor import FrameProcessorSetup
@@ -306,15 +304,13 @@ class WebsocketClientInputTransport(BaseInputTransport):
         """
         if not self._params.serializer:
             return
-        frame = await self._params.serializer.deserialize(message)
-        if not frame:
-            return
-        if isinstance(frame, InputAudioRawFrame) and self._params.audio_in_enabled:
-            await self.push_audio_frame(frame)
-        elif isinstance(frame, InputTransportMessageFrame):
-            await self._push_transport_message(frame)
-        else:
-            await self.push_frame(frame)
+        for frame in await self._params.serializer.deserialize(message):
+            if isinstance(frame, InputAudioRawFrame) and self._params.audio_in_enabled:
+                await self.push_audio_frame(frame)
+            elif isinstance(frame, InputTransportMessageFrame):
+                await self._push_transport_message(frame)
+            else:
+                await self.push_frame(frame)
 
     async def _push_transport_message(self, frame: InputTransportMessageFrame):
         """Hand a message from the server to the pipeline, in both directions.
@@ -351,7 +347,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         self._session = session
         self._params = params
 
-        # write_audio_frame() is called quickly, as soon as we get audio
+        # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
         # would be sending it to quickly. Instead, we want to block to emulate
         # an audio device, this is what the send interval is. It will be
@@ -411,17 +407,25 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         await self._session.disconnect()
         await self._transport.cleanup()
 
-    async def send_message(
-        self, frame: OutputTransportMessageFrame | OutputTransportMessageUrgentFrame
-    ):
-        """Send a transport message through the WebSocket.
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write a frame to the WebSocket through the serializer.
+
+        Audio is paced as if played by an audio device; any other frame is
+        handed to the serializer as it arrives.
 
         Args:
-            frame: The transport message frame to send.
-        """
-        await self._write_frame(frame)
+            frame: The frame to write.
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+        Returns:
+            Whether the transport took the frame.
+        """
+        if isinstance(frame, OutputAudioRawFrame):
+            written = await self._write_audio_frame(frame)
+        else:
+            written = await self._send_frame(frame)
+        return written
+
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Write an audio frame to the WebSocket with optional WAV header.
 
         Args:
@@ -446,7 +450,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
                 num_channels=frame.num_channels,
             )
 
-        if not await self._write_frame(frame):
+        if not await self._send_frame(frame):
             return False
 
         # Simulate audio playback with a sleep.
@@ -454,7 +458,7 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
 
         return True
 
-    async def _write_frame(self, frame: Frame) -> bool:
+    async def _send_frame(self, frame: Frame) -> bool:
         """Write a frame to the WebSocket after serialization.
 
         Returns:
@@ -467,14 +471,15 @@ class WebsocketClientOutputTransport(BaseOutputTransport):
         if not self._params.serializer:
             return False
 
-        payload = await self._params.serializer.serialize(frame)
-        if payload:
+        for payload in await self._params.serializer.serialize(frame):
             await self._session.send(payload)
 
         return True
 
     async def _write_audio_sleep(self):
         """Simulate audio playback timing with sleep delays."""
+        if self._params.audio_out_skip_pacing:
+            return
         # Simulate a clock.
         current_time = time.monotonic()
         sleep_duration = max(0, self._next_send_time - current_time)

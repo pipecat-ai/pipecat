@@ -5,135 +5,107 @@
 #
 
 import asyncio
+import contextlib
 import os
-import sys
-import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import numpy as np
 
-# Mock krisp_audio module BEFORE any pipecat imports
-# This allows tests to run without krisp_audio installed
-mock_krisp_audio = MagicMock()
-mock_krisp_audio.SamplingRate.Sr8000Hz = 8000
-mock_krisp_audio.SamplingRate.Sr16000Hz = 16000
-mock_krisp_audio.SamplingRate.Sr24000Hz = 24000
-mock_krisp_audio.SamplingRate.Sr32000Hz = 32000
-mock_krisp_audio.SamplingRate.Sr44100Hz = 44100
-mock_krisp_audio.SamplingRate.Sr48000Hz = 48000
-mock_krisp_audio.FrameDuration.Fd10ms = "10ms"
-mock_krisp_audio.FrameDuration.Fd15ms = "15ms"
-mock_krisp_audio.FrameDuration.Fd20ms = "20ms"
-mock_krisp_audio.FrameDuration.Fd30ms = "30ms"
-mock_krisp_audio.FrameDuration.Fd32ms = "32ms"
-mock_krisp_audio.getVersion.return_value.major = 1
-mock_krisp_audio.getVersion.return_value.minor = 12
-mock_krisp_audio.getVersion.return_value.patch = 0
+# First: it imports Pipecat's Krisp modules with a stand-in krisp_audio.
+from tests.krisp_helpers import install_fake_krisp, model_file  # isort: split
 
-# Install the mock in sys.modules before importing
-sys.modules["krisp_audio"] = mock_krisp_audio
+from pipecat.audio.filters.krisp_viva_filter import KrispVivaFilter
+from pipecat.frames.frames import (
+    FilterEnableFrame,
+    Frame,
+    InputAudioRawFrame,
+    StartFrame,
+    TextFrame,
+)
+from pipecat.observers.base_observer import BaseObserver, FramePushed
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.tests.utils import WaitUntilFrame, run_test
+from pipecat.transports.base_input import BaseInputTransport
+from pipecat.transports.base_transport import TransportParams
 
-# Mock pipecat_ai_krisp package
-mock_pipecat_krisp = MagicMock()
-sys.modules["pipecat_ai_krisp"] = mock_pipecat_krisp
-sys.modules["pipecat_ai_krisp.audio"] = MagicMock()
-sys.modules["pipecat_ai_krisp.audio.krisp_processor"] = MagicMock()
 
-# Now we can safely import. The version patch is scoped to just the import so
-# it doesn't leak across the test session and corrupt importlib.metadata.version
-# for other tests (e.g. transformers' import-time dependency checks).
-with patch("importlib.metadata.version", return_value="0.0.0-dev"):
-    from pipecat.audio.filters.krisp_viva_filter import KrispVivaFilter
-    from pipecat.frames.frames import FilterEnableFrame
+def _samples(num_samples: int, start: int = 0) -> np.ndarray:
+    """Distinct int16 samples, so a test can tell which ones were processed."""
+    return (np.arange(start, start + num_samples) % 20000 - 10000).astype(np.int16)
+
+
+def _halved(samples: np.ndarray) -> bytes:
+    """What the fake noise cancellation makes of the samples."""
+    return (samples // 2).tobytes()
+
+
+class ReadyInputTransport(BaseInputTransport):
+    """Input transport that reports itself ready as soon as it starts."""
+
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        await self.set_transport_ready(frame)
+
+
+class PushedFramesObserver(BaseObserver):
+    """Records the frames a processor pushes downstream."""
+
+    def __init__(self, source: BaseInputTransport):
+        super().__init__()
+        self.source = source
+        self.frames: list[Frame] = []
+
+    @property
+    def audio(self) -> list[bytes]:
+        return [f.audio for f in self.frames if isinstance(f, InputAudioRawFrame)]
+
+    async def on_push_frame(self, data: FramePushed):
+        if data.source is self.source and data.direction == FrameDirection.DOWNSTREAM:
+            self.frames.append(data.frame)
 
 
 class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
     """Test suite for KrispVivaFilter audio filter."""
 
     def setUp(self):
-        """Set up test fixtures before each test method."""
-        # Create a temporary .kef model file for testing
-        self.temp_model_file = tempfile.NamedTemporaryFile(suffix=".kef", delete=False)
-        self.temp_model_file.write(b"dummy model data")
-        self.temp_model_file.close()
-        self.model_path = self.temp_model_file.name
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.model_path = stack.enter_context(model_file())
+        self.krisp, self.sdk_manager = stack.enter_context(install_fake_krisp(version=(1, 12, 0)))
 
-        # Use the global mock_krisp_audio that was set up before imports
-        self.mock_krisp_audio = mock_krisp_audio
+    def nc_sessions(self):
+        return self.krisp.sessions_of("nc")
 
-        # Reset all mocks to clear call counts from previous tests
-        self.mock_krisp_audio.reset_mock()
-        self.mock_krisp_audio.ModelInfo.reset_mock()
-        self.mock_krisp_audio.NcSessionConfig.reset_mock()
-        self.mock_krisp_audio.NcInt16.reset_mock()
-
-        # Mock ModelInfo
-        self.mock_model_info = MagicMock()
-        self.mock_krisp_audio.ModelInfo.return_value = self.mock_model_info
-
-        # Mock NcSessionConfig
-        self.mock_nc_cfg = MagicMock()
-        self.mock_krisp_audio.NcSessionConfig.return_value = self.mock_nc_cfg
-
-        # Mock session
-        self.mock_session = MagicMock()
-        self.mock_session.process = MagicMock(side_effect=lambda x, level: x)
-        self.mock_krisp_audio.NcInt16.create.return_value = self.mock_session
-
-        # Patch krisp_audio in the module
-        self.sample_rates_patch = patch(
-            "pipecat.audio.filters.krisp_viva_filter.krisp_audio", self.mock_krisp_audio
-        )
-        self.sample_rates_patch.start()
-
-        # krisp_instance keeps the krisp_audio module from whichever test file
-        # imported it first, which may be another file's mock without a version.
-        self.krisp_instance_patch = patch(
-            "pipecat.audio.krisp_instance.krisp_audio", self.mock_krisp_audio
-        )
-        self.krisp_instance_patch.start()
-
-        # Patch KrispVivaSDKManager
-        self.sdk_manager_patcher = patch(
-            "pipecat.audio.filters.krisp_viva_filter.KrispVivaSDKManager"
-        )
-        self.mock_sdk_manager = self.sdk_manager_patcher.start()
-        self.mock_sdk_manager.acquire = MagicMock()
-        self.mock_sdk_manager.release = MagicMock()
-
-    def tearDown(self):
-        """Clean up test fixtures after each test method."""
-        # Stop all patchers
-        self.sample_rates_patch.stop()
-        self.krisp_instance_patch.stop()
-        self.sdk_manager_patcher.stop()
-
-        # Remove temporary model file
-        if os.path.exists(self.model_path):
-            os.unlink(self.model_path)
+    async def started_filter(self, sample_rate: int = 16000, **kwargs) -> KrispVivaFilter:
+        filter_instance = KrispVivaFilter(model_path=self.model_path, **kwargs)
+        await filter_instance.start(sample_rate)
+        return filter_instance
 
     async def test_initialization_with_model_path(self):
-        """Test filter initialization with explicit model path."""
+        """The filter uses the given model, filtering from the start at full suppression."""
         filter_instance = KrispVivaFilter(model_path=self.model_path)
 
-        # Verify SDK was NOT acquired during initialization (happens in start())
-        self.mock_sdk_manager.acquire.assert_not_called()
+        # The SDK is acquired in start(), not in the constructor.
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        self.assertEqual(self.krisp.sessions, [])
 
-        # Verify filter attributes
-        self.assertEqual(filter_instance._model_path, self.model_path)
-        self.assertTrue(filter_instance._filtering)  # Filtering starts enabled
-        self.assertEqual(filter_instance._noise_suppression_level, 100)
-        self.assertIsNotNone(filter_instance._audio_buffer)
+        await filter_instance.start(16000)
+        samples = _samples(160)
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), _halved(samples))
+
+        [session] = self.nc_sessions()
+        self.assertEqual(session.model_path, self.model_path)
+        self.assertEqual(session.calls[0][1], 100.0)
 
     async def test_initialization_with_env_variable(self):
         """Test filter initialization using KRISP_VIVA_FILTER_MODEL_PATH environment variable."""
         with patch.dict(os.environ, {"KRISP_VIVA_FILTER_MODEL_PATH": self.model_path}):
             filter_instance = KrispVivaFilter()
 
-            # Verify SDK was NOT acquired during initialization (happens in start())
-            self.mock_sdk_manager.acquire.assert_not_called()
-            self.assertEqual(filter_instance._model_path, self.model_path)
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        await filter_instance.start(16000)
+        self.assertEqual(self.nc_sessions()[0].model_path, self.model_path)
 
     async def test_initialization_with_deprecated_env_variable(self):
         """Test that the KRISP_VIVA_MODEL_PATH fallback works and warns."""
@@ -141,7 +113,8 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
             with self.assertWarnsRegex(DeprecationWarning, "KRISP_VIVA_MODEL_PATH"):
                 filter_instance = KrispVivaFilter()
 
-            self.assertEqual(filter_instance._model_path, self.model_path)
+        await filter_instance.start(16000)
+        self.assertEqual(self.nc_sessions()[0].model_path, self.model_path)
 
     async def test_initialization_without_model_path(self):
         """Test filter initialization fails without model path."""
@@ -149,648 +122,421 @@ class TestKrispVivaFilter(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError) as context:
                 KrispVivaFilter()
 
-            self.assertIn("Model path", str(context.exception))
-            # The SDK is acquired in start(), so a failed constructor neither
-            # acquires nor releases a reference.
-            self.mock_sdk_manager.acquire.assert_not_called()
-            self.mock_sdk_manager.release.assert_not_called()
+        self.assertIn("Model path", str(context.exception))
+        # The SDK is acquired in start(), so a failed constructor holds no reference.
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        self.assertFalse(self.sdk_manager.is_initialized())
 
     async def test_initialization_with_invalid_extension(self):
         """Test filter initialization fails with non-.kef file."""
-        with tempfile.NamedTemporaryFile(suffix=".txt", delete=False) as tmp:
-            tmp.write(b"dummy")
-            tmp_path = tmp.name
-
-        try:
+        with model_file(suffix=".txt") as path:
             with self.assertRaises(Exception) as context:
-                KrispVivaFilter(model_path=tmp_path)
+                KrispVivaFilter(model_path=path)
 
-            self.assertIn(".kef extension", str(context.exception))
-            # The SDK is acquired in start(), so a failed constructor neither
-            # acquires nor releases a reference.
-            self.mock_sdk_manager.acquire.assert_not_called()
-            self.mock_sdk_manager.release.assert_not_called()
-        finally:
-            os.unlink(tmp_path)
+        self.assertIn(".kef extension", str(context.exception))
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        self.assertFalse(self.sdk_manager.is_initialized())
 
     async def test_initialization_with_nonexistent_file(self):
         """Test filter initialization fails with non-existent model file."""
         with self.assertRaises(FileNotFoundError):
             KrispVivaFilter(model_path="/nonexistent/path/model.kef")
 
-        # The SDK is acquired in start(), so a failed constructor neither
-        # acquires nor releases a reference.
-        self.mock_sdk_manager.acquire.assert_not_called()
-        self.mock_sdk_manager.release.assert_not_called()
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        self.assertFalse(self.sdk_manager.is_initialized())
 
-    async def test_initialization_with_custom_noise_level(self):
-        """Test filter initialization with custom noise suppression level."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path, noise_suppression_level=50)
+    async def test_noise_suppression_level_type_follows_sdk_bindings(self):
+        """The level is a float for nanobind SDKs (1.11.0 and later) and an int before."""
+        for version, level in [((1, 12, 0), 75.5), ((1, 11, 0), 75.5), ((1, 10, 9), 75)]:
+            with self.subTest(version=version), install_fake_krisp(version=version) as (krisp, _):
+                filter_instance = KrispVivaFilter(
+                    model_path=self.model_path, noise_suppression_level=75.5
+                )
+                await filter_instance.start(16000)
+                await filter_instance.filter(_samples(320).tobytes())
 
-        self.assertEqual(filter_instance._noise_suppression_level, 50)
+                [session] = krisp.sessions_of("nc")
+                self.assertEqual([call[1] for call in session.calls], [level, level])
+                self.assertEqual([type(call[1]) for call in session.calls], [type(level)] * 2)
 
-    async def test_initialization_with_default_noise_level(self):
-        """Test filter initialization with default noise suppression level."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        self.assertEqual(filter_instance._noise_suppression_level, 100)
+    async def test_audio_is_writable_only_for_nanobind_sdks(self):
+        """nanobind SDKs get writable frames; pybind11 SDKs get a read-only view."""
+        for version, writable in [((1, 11, 0), True), ((1, 10, 0), False)]:
+            with self.subTest(version=version), install_fake_krisp(version=version) as (krisp, _):
+                filter_instance = KrispVivaFilter(model_path=self.model_path)
+                await filter_instance.start(16000)
+                await filter_instance.filter(_samples(320).tobytes())
 
-    async def test_start_with_supported_sample_rate(self):
-        """Test starting filter with a supported sample rate."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
+                self.assertEqual(krisp.sessions_of("nc")[0].writable, [writable, writable])
 
-        await filter_instance.start(16000)
+    async def test_start_configures_session_for_each_sample_rate(self):
+        """Each supported rate gets a session at that rate, fed 10 ms frames."""
+        for sample_rate in [8000, 16000, 24000, 32000, 44100, 48000]:
+            with self.subTest(sample_rate=sample_rate):
+                filter_instance = await self.started_filter(sample_rate)
 
-        # Verify SDK was acquired during start()
-        self.mock_sdk_manager.acquire.assert_called_once()
+                samples = _samples(sample_rate // 100)
+                self.assertEqual(await filter_instance.filter(samples.tobytes()), _halved(samples))
 
-        # Verify session was created
-        self.assertIsNotNone(filter_instance._session)
-        self.assertEqual(filter_instance._current_sample_rate, 16000)
-        self.assertEqual(filter_instance._samples_per_frame, 160)  # 16000 * 10ms / 1000
+                session = self.nc_sessions()[-1]
+                self.assertEqual(session.sample_rate, sample_rate)
+                self.assertEqual(session.output_sample_rate, sample_rate)
+                self.assertEqual(session.frame_duration, 10)
+                self.assertEqual(session.model_path, self.model_path)
+                self.assertEqual(len(session.calls), 1)
+                np.testing.assert_array_equal(session.frames[0], samples)
+                await filter_instance.stop()
 
-        # Verify NcSessionConfig was created and configured
-        # Note: Called once in start() (no preload session anymore)
-        self.assertEqual(self.mock_krisp_audio.NcSessionConfig.call_count, 1)
-        # Verify frame duration was set (hardcoded to 10ms in filter)
-        self.assertEqual(self.mock_nc_cfg.inputFrameDuration, "10ms")
-        # inputSampleRate and outputSampleRate are now set to the enum value
-        from pipecat.audio.krisp_instance import int_to_krisp_sample_rate
+    async def test_start_with_custom_frame_duration(self):
+        """The frame duration sets the session's duration and the frame size."""
+        filter_instance = await self.started_filter(16000, frame_duration=20)
 
-        expected_sample_rate = int_to_krisp_sample_rate(16000)
-        self.assertEqual(self.mock_nc_cfg.inputSampleRate, expected_sample_rate)
-        self.assertEqual(self.mock_nc_cfg.outputSampleRate, expected_sample_rate)
+        samples = _samples(320)
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), _halved(samples))
+
+        [session] = self.nc_sessions()
+        self.assertEqual(session.frame_duration, 20)
+        self.assertEqual(len(session.calls), 1)
 
     async def test_start_with_unsupported_sample_rate(self):
         """Test starting filter with an unsupported sample rate raises RuntimeError."""
         filter_instance = KrispVivaFilter(model_path=self.model_path)
 
         with self.assertRaises(RuntimeError) as context:
-            await filter_instance.start(12000)  # Unsupported sample rate
+            await filter_instance.start(12000)
 
         self.assertIn("Unsupported sample rate", str(context.exception))
+        self.assertEqual(self.nc_sessions(), [])
+        # Without a session, audio passes through untouched.
+        audio = _samples(160).tobytes()
+        self.assertEqual(await filter_instance.filter(audio), audio)
 
-    async def test_start_multiple_sample_rates(self):
-        """Test starting filter with multiple different sample rates."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
+    async def test_start_acquires_sdk_with_api_key(self):
+        """start() acquires the SDK, initializing it with the filter's API key."""
+        filter_instance = KrispVivaFilter(model_path=self.model_path, api_key="krisp-key")
+        self.assertFalse(self.sdk_manager.is_initialized())
 
-        for sample_rate in [8000, 16000, 24000, 32000, 44100, 48000]:
-            # Reset mock config for each iteration to verify frame duration is always set
-            mock_nc_cfg = MagicMock()
-            self.mock_krisp_audio.NcSessionConfig.return_value = mock_nc_cfg
-
-            await filter_instance.start(sample_rate)
-            self.assertEqual(filter_instance._current_sample_rate, sample_rate)
-            expected_samples = int((sample_rate * 10) / 1000)
-            self.assertEqual(filter_instance._samples_per_frame, expected_samples)
-
-            # Verify frame duration is always set to 10ms (hardcoded in filter)
-            self.assertEqual(mock_nc_cfg.inputFrameDuration, "10ms")
-
-    async def test_stop(self):
-        """Test stopping the filter."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
         await filter_instance.start(16000)
+
+        self.assertEqual(self.sdk_manager.get_reference_count(), 1)
+        self.assertEqual([init[:2] for init in self.krisp.global_inits], [("", "krisp-key")])
+        self.assertEqual(len(self.nc_sessions()), 1)
+
+    async def test_stop_releases_session_and_sdk(self):
+        """stop() drops the session and the SDK reference; audio then passes through."""
+        filter_instance = await self.started_filter()
 
         await filter_instance.stop()
 
-        # Verify session was cleared
-        self.assertIsNone(filter_instance._session)
+        [session] = self.nc_sessions()
+        self.assertTrue(session.released)
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
+        audio = _samples(160).tobytes()
+        self.assertEqual(await filter_instance.filter(audio), audio)
+        self.assertEqual(session.calls, [])
 
-    async def test_process_frame_enable(self):
-        """Test processing FilterEnableFrame to enable filtering."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        # Disable filtering first
-        filter_instance._filtering = False
+    async def test_stop_twice_releases_sdk_once(self):
+        """A second stop() doesn't release a reference the filter no longer holds."""
+        self.sdk_manager.acquire()
+        filter_instance = await self.started_filter()
 
-        enable_frame = FilterEnableFrame(enable=True)
-        await filter_instance.process_frame(enable_frame)
+        await filter_instance.stop()
+        await filter_instance.stop()
 
-        self.assertTrue(filter_instance._filtering)
+        self.assertEqual(self.sdk_manager.get_reference_count(), 1)
 
-    async def test_process_frame_disable(self):
-        """Test processing FilterEnableFrame to disable filtering."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
-        # After start, filtering should be enabled
-        self.assertTrue(filter_instance._filtering)
+    async def test_process_frame_enable_and_disable(self):
+        """FilterEnableFrame turns filtering off and back on."""
+        filter_instance = await self.started_filter()
+        samples = _samples(160)
 
-        disable_frame = FilterEnableFrame(enable=False)
-        await filter_instance.process_frame(disable_frame)
+        await filter_instance.process_frame(FilterEnableFrame(enable=False))
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), samples.tobytes())
 
-        self.assertFalse(filter_instance._filtering)
+        await filter_instance.process_frame(FilterEnableFrame(enable=True))
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), _halved(samples))
+
+        [session] = self.nc_sessions()
+        self.assertEqual(len(session.calls), 1)
 
     async def test_filter_when_disabled(self):
         """Test that filter returns audio unchanged when filtering is disabled."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
-        # Disable filtering
-        filter_instance._filtering = False
+        filter_instance = await self.started_filter()
+        await filter_instance.process_frame(FilterEnableFrame(enable=False))
 
         input_audio = b"\x00\x01\x02\x03\x04\x05"
-        output_audio = await filter_instance.filter(input_audio)
-
-        self.assertEqual(output_audio, input_audio)
+        self.assertEqual(await filter_instance.filter(input_audio), input_audio)
+        self.assertEqual(self.nc_sessions()[0].calls, [])
 
     async def test_filter_with_complete_frame(self):
         """Test filtering audio with exactly one complete frame."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
+        filter_instance = await self.started_filter()
+        samples = _samples(160)
 
-        # Create audio data for exactly one 10ms frame (160 samples = 320 bytes)
-        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        input_audio = samples.tobytes()
+        output_audio = await filter_instance.filter(samples.tobytes())
 
-        output_audio = await filter_instance.filter(input_audio)
-
-        # Verify audio was processed
-        self.assertIsInstance(output_audio, bytes)
-        self.assertEqual(len(output_audio), len(input_audio))
-
-        # Verify session.process was called
-        self.mock_session.process.assert_called()
+        self.assertEqual(output_audio, _halved(samples))
+        [session] = self.nc_sessions()
+        self.assertEqual(len(session.calls), 1)
+        np.testing.assert_array_equal(session.frames[0], samples)
 
     async def test_filter_with_multiple_frames(self):
         """Test filtering audio with multiple complete frames."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
+        filter_instance = await self.started_filter()
+        samples = _samples(480)
 
-        # Create audio data for 3 complete 10ms frames (480 samples = 960 bytes)
-        samples = np.random.randint(-32768, 32767, size=480, dtype=np.int16)
-        input_audio = samples.tobytes()
+        output_audio = await filter_instance.filter(samples.tobytes())
 
-        output_audio = await filter_instance.filter(input_audio)
-
-        # Verify audio was processed
-        self.assertIsInstance(output_audio, bytes)
-        self.assertEqual(len(output_audio), len(input_audio))
-
-        # Verify session.process was called 3 times
-        self.assertEqual(self.mock_session.process.call_count, 3)
+        self.assertEqual(output_audio, _halved(samples))
+        [session] = self.nc_sessions()
+        self.assertEqual(len(session.calls), 3)
+        for i, frame in enumerate(session.frames):
+            np.testing.assert_array_equal(frame, samples[i * 160 : (i + 1) * 160])
 
     async def test_filter_with_incomplete_frame(self):
         """Test filtering audio with incomplete frame data."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
+        filter_instance = await self.started_filter()
 
-        # Create audio data for less than one frame (100 samples = 200 bytes)
-        samples = np.random.randint(-32768, 32767, size=100, dtype=np.int16)
-        input_audio = samples.tobytes()
+        output_audio = await filter_instance.filter(_samples(100).tobytes())
 
-        output_audio = await filter_instance.filter(input_audio)
-
-        # Should return empty bytes since no complete frame
         self.assertEqual(output_audio, b"")
-
-        # Verify session.process was NOT called
-        self.mock_session.process.assert_not_called()
+        self.assertEqual(self.nc_sessions()[0].calls, [])
 
     async def test_filter_with_buffering(self):
-        """Test that filter properly buffers incomplete frames."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
+        """Audio short of a frame is kept until the rest of the frame arrives."""
+        filter_instance = await self.started_filter()
+        samples = _samples(160)
 
-        # First call: Send 100 samples (incomplete frame)
-        samples1 = np.random.randint(-32768, 32767, size=100, dtype=np.int16)
-        input_audio1 = samples1.tobytes()
-        output_audio1 = await filter_instance.filter(input_audio1)
+        self.assertEqual(await filter_instance.filter(samples[:100].tobytes()), b"")
+        output_audio = await filter_instance.filter(samples[100:].tobytes())
 
-        # Should buffer and return empty
-        self.assertEqual(output_audio1, b"")
-        self.assertEqual(len(filter_instance._audio_buffer), 200)
+        self.assertEqual(output_audio, _halved(samples))
+        [session] = self.nc_sessions()
+        self.assertEqual(len(session.calls), 1)
+        np.testing.assert_array_equal(session.frames[0], samples)
 
-        # Second call: Send 60 more samples (now we have 160 total = 1 complete frame)
-        samples2 = np.random.randint(-32768, 32767, size=60, dtype=np.int16)
-        input_audio2 = samples2.tobytes()
-        output_audio2 = await filter_instance.filter(input_audio2)
-
-        # Should process one frame and return 320 bytes
-        self.assertEqual(len(output_audio2), 320)
-        self.assertEqual(len(filter_instance._audio_buffer), 0)
-        self.mock_session.process.assert_called_once()
+        # Nothing is left over: the next frame is made of the next samples only.
+        next_samples = _samples(160, start=500)
+        self.assertEqual(
+            await filter_instance.filter(next_samples.tobytes()), _halved(next_samples)
+        )
+        np.testing.assert_array_equal(session.frames[1], next_samples)
 
     async def test_filter_with_partial_buffering(self):
-        """Test that filter keeps remainder in buffer after processing."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
+        """The remainder past the last complete frame starts the next frame."""
+        filter_instance = await self.started_filter()
+        samples = _samples(320)
 
-        # Send 250 samples (1 complete frame + 90 samples remainder)
-        samples = np.random.randint(-32768, 32767, size=250, dtype=np.int16)
-        input_audio = samples.tobytes()
+        output_audio = await filter_instance.filter(samples[:250].tobytes())
+        self.assertEqual(output_audio, _halved(samples[:160]))
 
-        output_audio = await filter_instance.filter(input_audio)
+        output_audio = await filter_instance.filter(samples[250:].tobytes())
+        self.assertEqual(output_audio, _halved(samples[160:]))
 
-        # Should process one frame (320 bytes)
-        self.assertEqual(len(output_audio), 320)
+        [session] = self.nc_sessions()
+        self.assertEqual(len(session.calls), 2)
+        np.testing.assert_array_equal(session.frames[1], samples[160:])
 
-        # Should keep remainder (90 samples = 180 bytes) in buffer
-        self.assertEqual(len(filter_instance._audio_buffer), 180)
+    async def test_filter_raises_processing_errors(self):
+        """Test that a processing error is raised for the transport to report."""
+        filter_instance = await self.started_filter()
+        self.krisp.process_error = RuntimeError("Processing error")
 
-        self.mock_session.process.assert_called_once()
-
-    async def test_filter_error_handling(self):
-        """Test that filter handles processing errors gracefully."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
-
-        # Make session.process raise an exception
-        self.mock_session.process.side_effect = Exception("Processing error")
-
-        # Create audio data for one complete frame
-        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        input_audio = samples.tobytes()
-
-        # Should return original audio on error
-        output_audio = await filter_instance.filter(input_audio)
-        self.assertEqual(output_audio, input_audio)
-
-    async def test_filter_different_sample_rates(self):
-        """Test filtering with different sample rates."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-
-        test_cases = [
-            (8000, 80),  # 8kHz: 80 samples per 10ms frame
-            (16000, 160),  # 16kHz: 160 samples per 10ms frame
-            (48000, 480),  # 48kHz: 480 samples per 10ms frame
-        ]
-
-        for sample_rate, expected_samples in test_cases:
-            await filter_instance.start(sample_rate)
-
-            # Create audio data for exactly one frame
-            samples = np.random.randint(-32768, 32767, size=expected_samples, dtype=np.int16)
-            input_audio = samples.tobytes()
-
-            output_audio = await filter_instance.filter(input_audio)
-
-            # Verify correct processing
-            self.assertEqual(len(output_audio), len(input_audio))
-
-    async def test_stop_releases_sdk(self):
-        """Test that stop() properly releases SDK reference."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
-
-        # Stop the filter
-        await filter_instance.stop()
-
-        # Verify SDK was released
-        self.mock_sdk_manager.release.assert_called_once()
-
-    async def test_int_to_sample_rate_conversion(self):
-        """Test sample rate conversion using the shared utility function."""
-        from pipecat.audio.krisp_instance import KRISP_SAMPLE_RATES, int_to_krisp_sample_rate
-
-        # Test valid sample rates - verify they return the correct enum values
-        for rate in [8000, 16000, 24000, 32000, 44100, 48000]:
-            result = int_to_krisp_sample_rate(rate)
-            # Check that result is from the KRISP_SAMPLE_RATES dict
-            self.assertEqual(result, KRISP_SAMPLE_RATES[rate])
-
-        # Test invalid sample rate
-        with self.assertRaises(ValueError) as context:
-            int_to_krisp_sample_rate(12000)
-
-        self.assertIn("Unsupported sample rate", str(context.exception))
+        with self.assertRaisesRegex(RuntimeError, "Processing error"):
+            await filter_instance.filter(_samples(160).tobytes())
 
     async def test_noise_suppression_level_applied(self):
         """Test that noise suppression level is passed to processing."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path, noise_suppression_level=75)
+        filter_instance = await self.started_filter(noise_suppression_level=75)
+
+        await filter_instance.filter(_samples(160).tobytes())
+
+        self.assertEqual(self.nc_sessions()[0].calls[0][1], 75.0)
+
+    async def test_noise_suppression_level_persists_across_restarts(self):
+        """The level set at construction is used again after stop() and start()."""
+        filter_instance = await self.started_filter(noise_suppression_level=75)
+        await filter_instance.stop()
         await filter_instance.start(16000)
 
-        # Create audio data for one frame
-        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        input_audio = samples.tobytes()
+        await filter_instance.filter(_samples(160).tobytes())
 
-        await filter_instance.filter(input_audio)
+        self.assertEqual(self.nc_sessions()[1].calls[0][1], 75.0)
 
-        # Verify noise suppression level was passed to process()
-        call_args = self.mock_session.process.call_args
-        self.assertEqual(call_args[0][1], 75)  # Second argument should be the level
-
-    async def test_start_acquires_sdk(self):
-        """Test that start() acquires SDK reference and creates session."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-
-        # Verify no session exists before start
-        self.assertIsNone(filter_instance._session)
-
-        # Start the filter
-        await filter_instance.start(16000)
-
-        # Verify SDK was acquired
-        self.mock_sdk_manager.acquire.assert_called_once()
-
-        # Verify session was created
-        self.assertIsNotNone(filter_instance._session)
-
-        # Verify NcSessionConfig was created and frame duration was set
-        self.mock_krisp_audio.NcSessionConfig.assert_called_once()
-        # Verify frame duration was set to 10ms (hardcoded in filter)
-        self.assertEqual(self.mock_nc_cfg.inputFrameDuration, "10ms")
-
-    async def test_filter_preserves_audio_data_integrity(self):
-        """Test that filter processing preserves data integrity."""
-        # Make mock session return the same data
-        self.mock_session.process.side_effect = lambda x, level: x.copy()
-
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
-
-        # Create deterministic audio data
-        samples = np.arange(160, dtype=np.int16)
-        input_audio = samples.tobytes()
-
-        output_audio = await filter_instance.filter(input_audio)
-
-        # Verify output matches input (since mock returns same data)
-        output_samples = np.frombuffer(output_audio, dtype=np.int16)
-        np.testing.assert_array_equal(output_samples, samples)
-
-    # ==================== Concurrency & Thread Safety Tests ====================
+    # ==================== Concurrency Tests ====================
 
     async def test_concurrent_filter_calls(self):
         """Test that concurrent filter calls are handled safely."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
+        filter_instance = await self.started_filter()
+        samples = _samples(160)
 
-        # Create audio data for one frame
-        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        input_audio = samples.tobytes()
+        results = await asyncio.gather(
+            *[filter_instance.filter(samples.tobytes()) for _ in range(10)]
+        )
 
-        # Create multiple concurrent filter calls
-        async def filter_audio():
-            return await filter_instance.filter(input_audio)
-
-        # Run 10 concurrent filter operations
-        tasks = [filter_audio() for _ in range(10)]
-        results = await asyncio.gather(*tasks)
-
-        # Verify all calls completed successfully
-        self.assertEqual(len(results), 10)
-        for result in results:
-            self.assertIsInstance(result, bytes)
-            self.assertEqual(len(result), len(input_audio))
-
-        # Verify session.process was called for each frame
-        self.assertEqual(self.mock_session.process.call_count, 10)
+        self.assertEqual(results, [_halved(samples)] * 10)
+        self.assertEqual(len(self.nc_sessions()[0].calls), 10)
 
     async def test_concurrent_enable_disable(self):
-        """Test rapid enable/disable toggling during filtering."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
+        """Each filter call follows the enable frame processed just before it."""
+        filter_instance = await self.started_filter()
+        samples = _samples(160)
 
-        # Create audio data
-        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        input_audio = samples.tobytes()
+        async def toggle_and_filter(enable: bool):
+            await filter_instance.process_frame(FilterEnableFrame(enable=enable))
+            return await filter_instance.filter(samples.tobytes())
 
-        # Concurrently toggle enable/disable while filtering
-        async def toggle_and_filter(toggle_enable):
-            enable_frame = FilterEnableFrame(enable=toggle_enable)
-            await filter_instance.process_frame(enable_frame)
-            return await filter_instance.filter(input_audio)
-
-        # Run concurrent enable/disable operations
-        tasks = [
+        results = await asyncio.gather(
             toggle_and_filter(True),
             toggle_and_filter(False),
             toggle_and_filter(True),
             toggle_and_filter(False),
-        ]
-        results = await asyncio.gather(*tasks)
+        )
 
-        # Verify all operations completed
-        self.assertEqual(len(results), 4)
-
-        # Verify final state is consistent (last operation was disable)
-        self.assertFalse(filter_instance._filtering)
+        processed, unprocessed = _halved(samples), samples.tobytes()
+        self.assertEqual(results, [processed, unprocessed, processed, unprocessed])
+        # The last frame disabled filtering.
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), unprocessed)
 
     async def test_concurrent_start_stop(self):
-        """Test concurrent start/stop operations."""
+        """A start and a stop gathered together leave the filter stopped and released."""
         filter_instance = KrispVivaFilter(model_path=self.model_path)
 
-        async def start_filter():
-            await filter_instance.start(16000)
+        await asyncio.gather(filter_instance.start(16000), filter_instance.stop())
 
-        async def stop_filter():
-            await filter_instance.stop()
-
-        # Run start and stop concurrently
-        await asyncio.gather(start_filter(), stop_filter())
-
-        # Verify final state (stop should clear session)
-        # Note: This tests that operations don't crash, final state may vary
-        # depending on which completes first
+        [session] = self.nc_sessions()
+        self.assertTrue(session.released)
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
 
     async def test_concurrent_filter_with_state_changes(self):
-        """Test filtering while state changes occur concurrently."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
+        """Filtering and enable frames gathered together all complete."""
+        filter_instance = await self.started_filter()
+        samples = _samples(160)
 
-        samples = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        input_audio = samples.tobytes()
+        results = await asyncio.gather(
+            *[filter_instance.filter(samples.tobytes()) for _ in range(5)],
+            *[filter_instance.process_frame(FilterEnableFrame(enable=e)) for e in (False, True)],
+        )
 
-        async def filter_operation():
-            return await filter_instance.filter(input_audio)
-
-        async def toggle_filtering():
-            # Toggle based on current filtering state
-            is_filtering = filter_instance._filtering
-            enable_frame = FilterEnableFrame(enable=not is_filtering)
-            await filter_instance.process_frame(enable_frame)
-
-        # Run filtering and toggling concurrently
-        filter_tasks = [filter_operation() for _ in range(5)]
-        toggle_tasks = [toggle_filtering() for _ in range(3)]
-
-        results = await asyncio.gather(*filter_tasks + toggle_tasks)
-
-        # Verify all operations completed without errors
-        self.assertEqual(len(results), 8)
+        self.assertEqual(results, [_halved(samples)] * 5 + [None, None])
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), _halved(samples))
 
     # ==================== State Transition Tests ====================
 
     async def test_multiple_start_stop_cycles(self):
-        """Test multiple start/stop cycles."""
+        """Each start creates a session at its rate, and each stop releases it."""
         filter_instance = KrispVivaFilter(model_path=self.model_path)
+        sample_rates = [16000, 24000, 48000, 8000, 32000, 44100]
 
-        # First cycle
-        await filter_instance.start(16000)
-        self.assertIsNotNone(filter_instance._session)
-        self.assertEqual(filter_instance._current_sample_rate, 16000)
+        for sample_rate in sample_rates:
+            await filter_instance.start(sample_rate)
+            samples = _samples(sample_rate // 100)
+            self.assertEqual(await filter_instance.filter(samples.tobytes()), _halved(samples))
+            self.assertEqual(self.sdk_manager.get_reference_count(), 1)
 
-        await filter_instance.stop()
-        self.assertIsNone(filter_instance._session)
+            await filter_instance.stop()
+            self.assertTrue(self.nc_sessions()[-1].released)
+            self.assertEqual(self.sdk_manager.get_reference_count(), 0)
 
-        # Second cycle
-        await filter_instance.start(24000)
-        self.assertIsNotNone(filter_instance._session)
-        self.assertEqual(filter_instance._current_sample_rate, 24000)
-
-        await filter_instance.stop()
-        self.assertIsNone(filter_instance._session)
-
-        # Third cycle
-        await filter_instance.start(48000)
-        self.assertIsNotNone(filter_instance._session)
-        self.assertEqual(filter_instance._current_sample_rate, 48000)
-
-        await filter_instance.stop()
-        self.assertIsNone(filter_instance._session)
-
-        # Verify session was created multiple times
-        self.assertGreaterEqual(self.mock_krisp_audio.NcInt16.create.call_count, 3)
-
-    async def test_sample_rate_change_during_operation(self):
-        """Test changing sample rate between start/stop cycles."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-
-        # Start with 16kHz
-        await filter_instance.start(16000)
-        self.assertEqual(filter_instance._current_sample_rate, 16000)
-        self.assertEqual(filter_instance._samples_per_frame, 160)
-
-        # Process some audio
-        samples_16k = np.random.randint(-32768, 32767, size=160, dtype=np.int16)
-        output_16k = await filter_instance.filter(samples_16k.tobytes())
-        self.assertEqual(len(output_16k), 320)  # 160 samples * 2 bytes
-
-        # Stop and change to 48kHz
-        await filter_instance.stop()
-        await filter_instance.start(48000)
-        self.assertEqual(filter_instance._current_sample_rate, 48000)
-        self.assertEqual(filter_instance._samples_per_frame, 480)
-
-        # Process audio at new sample rate
-        samples_48k = np.random.randint(-32768, 32767, size=480, dtype=np.int16)
-        output_48k = await filter_instance.filter(samples_48k.tobytes())
-        self.assertEqual(len(output_48k), 960)  # 480 samples * 2 bytes
-
-        await filter_instance.stop()
-
-    async def test_start_after_stop_with_different_sample_rate(self):
-        """Test starting with different sample rate after stop."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-
-        # Start with 8kHz
-        await filter_instance.start(8000)
-        self.assertEqual(filter_instance._current_sample_rate, 8000)
-        await filter_instance.stop()
-
-        # Start with 32kHz
-        await filter_instance.start(32000)
-        self.assertEqual(filter_instance._current_sample_rate, 32000)
-        await filter_instance.stop()
-
-        # Start with 44.1kHz
-        await filter_instance.start(44100)
-        self.assertEqual(filter_instance._current_sample_rate, 44100)
-        await filter_instance.stop()
+        self.assertEqual([session.sample_rate for session in self.nc_sessions()], sample_rates)
+        self.assertEqual(len(self.krisp.global_inits), 1)
 
     async def test_filter_state_persistence_across_start_stop(self):
-        """Test that filtering state persists across start/stop cycles."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
+        """Disabling and enabling filtering holds across stop() and start()."""
+        filter_instance = await self.started_filter()
+        samples = _samples(160)
 
-        # Filter starts with filtering enabled
-        self.assertTrue(filter_instance._filtering)
-
-        # Start the filter
-        await filter_instance.start(16000)
-        self.assertTrue(filter_instance._filtering)
-        self.assertIsNotNone(filter_instance._session)
-
-        # Disable filtering
-        disable_frame = FilterEnableFrame(enable=False)
-        await filter_instance.process_frame(disable_frame)
-        self.assertFalse(filter_instance._filtering)
-
-        # Stop the filter (cleanup)
+        await filter_instance.process_frame(FilterEnableFrame(enable=False))
         await filter_instance.stop()
-        self.assertIsNone(filter_instance._session)
-
-        # Enable filtering again
-        enable_frame = FilterEnableFrame(enable=True)
-        await filter_instance.process_frame(enable_frame)
-        self.assertTrue(filter_instance._filtering)
-
-        # Start the filter again
         await filter_instance.start(16000)
-        self.assertTrue(filter_instance._filtering)
-        self.assertIsNotNone(filter_instance._session)
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), samples.tobytes())
 
-    async def test_noise_suppression_level_persistence(self):
-        """Test that noise suppression level persists across start/stop."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path, noise_suppression_level=75)
-
-        self.assertEqual(filter_instance._noise_suppression_level, 75)
-
-        # Start and stop
-        await filter_instance.start(16000)
         await filter_instance.stop()
-
-        # Verify noise suppression level persisted
-        self.assertEqual(filter_instance._noise_suppression_level, 75)
+        await filter_instance.process_frame(FilterEnableFrame(enable=True))
+        await filter_instance.start(16000)
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), _halved(samples))
 
     async def test_buffer_cleared_on_stop(self):
-        """Test that audio buffer is cleared when stopping."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-        await filter_instance.start(16000)
+        """Audio short of a frame when stopped is dropped, not carried into the next start."""
+        filter_instance = await self.started_filter()
+        await filter_instance.filter(_samples(100).tobytes())
 
-        # Add incomplete frame to buffer
-        samples = np.random.randint(-32768, 32767, size=100, dtype=np.int16)
-        input_audio = samples.tobytes()
-        await filter_instance.filter(input_audio)
-
-        # Verify buffer has data
-        self.assertGreater(len(filter_instance._audio_buffer), 0)
-
-        # Stop should clear buffer (or at least not cause issues)
         await filter_instance.stop()
-
-        # Buffer state after stop - verify no errors on next start
         await filter_instance.start(16000)
-        # Should be able to filter after restart
-        output = await filter_instance.filter(input_audio)
-        self.assertIsInstance(output, bytes)
+
+        samples = _samples(160, start=1000)
+        self.assertEqual(await filter_instance.filter(samples[:100].tobytes()), b"")
+        self.assertEqual(await filter_instance.filter(samples[100:].tobytes()), _halved(samples))
+        np.testing.assert_array_equal(self.nc_sessions()[1].frames, [samples])
 
     async def test_multiple_starts_without_stop(self):
-        """Test behavior when start is called multiple times without stop."""
-        filter_instance = KrispVivaFilter(model_path=self.model_path)
-
-        # First start
-        await filter_instance.start(16000)
-        session1 = filter_instance._session
-        self.assertIsNotNone(session1)
-
-        # Second start without stop (should replace session)
+        """Starting again replaces the session with one at the new rate."""
+        filter_instance = await self.started_filter(16000)
         await filter_instance.start(24000)
-        session2 = filter_instance._session
-        self.assertIsNotNone(session2)
-        self.assertEqual(filter_instance._current_sample_rate, 24000)
-
-        # Third start
         await filter_instance.start(48000)
-        session3 = filter_instance._session
-        self.assertIsNotNone(session3)
-        self.assertEqual(filter_instance._current_sample_rate, 48000)
+
+        samples = _samples(480)
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), _halved(samples))
+
+        sessions = self.nc_sessions()
+        self.assertEqual([session.sample_rate for session in sessions], [16000, 24000, 48000])
+        self.assertEqual([session.released for session in sessions], [True, True, False])
+        self.assertEqual([len(session.calls) for session in sessions], [0, 0, 1])
 
         await filter_instance.stop()
+        self.assertTrue(sessions[2].released)
 
     async def test_stop_without_start(self):
         """Test that stop can be called safely without start."""
+        self.sdk_manager.acquire()
         filter_instance = KrispVivaFilter(model_path=self.model_path)
 
-        # Stop without starting should not raise an error
         await filter_instance.stop()
 
-        # Verify session is None
-        self.assertIsNone(filter_instance._session)
+        # The SDK is acquired in start(), so there is nothing to release.
+        self.assertEqual(self.sdk_manager.get_reference_count(), 1)
 
-        # The SDK is acquired in start(), so there is nothing to release
-        self.mock_sdk_manager.release.assert_not_called()
-
-        # Should be able to start after stop without start
         await filter_instance.start(16000)
-        self.assertIsNotNone(filter_instance._session)
+        samples = _samples(160)
+        self.assertEqual(await filter_instance.filter(samples.tobytes()), _halved(samples))
+
+    async def test_filters_input_transport_audio(self):
+        """In an input transport the filter runs at its rate and follows FilterEnableFrame."""
+        filter_instance = KrispVivaFilter(model_path=self.model_path)
+        transport = ReadyInputTransport(
+            TransportParams(
+                audio_in_enabled=True, audio_in_sample_rate=16000, audio_in_filter=filter_instance
+            )
+        )
+        observer = PushedFramesObserver(transport)
+        first, second = _samples(160), _samples(160, start=3000)
+        marker = TextFrame("marker")
+
+        def audio(samples: np.ndarray) -> InputAudioRawFrame:
+            return InputAudioRawFrame(audio=samples.tobytes(), sample_rate=16000, num_channels=1)
+
+        await run_test(
+            transport,
+            frames_to_send=[
+                audio(first),
+                WaitUntilFrame(lambda: len(observer.audio) == 1),
+                FilterEnableFrame(enable=False),
+                # Audio is a system frame and would overtake the enable frame,
+                # so it waits for a frame queued after it to come out.
+                marker,
+                WaitUntilFrame(lambda: marker in observer.frames),
+                audio(second),
+                WaitUntilFrame(lambda: len(observer.audio) == 2),
+            ],
+            expected_down_frames=None,
+            observers=[observer],
+        )
+
+        self.assertEqual(observer.audio, [_halved(first), second.tobytes()])
+        [session] = self.nc_sessions()
+        self.assertEqual(session.sample_rate, 16000)
+        self.assertTrue(session.released)
+        self.assertEqual(self.sdk_manager.get_reference_count(), 0)
 
 
 if __name__ == "__main__":

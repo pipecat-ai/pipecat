@@ -13,7 +13,7 @@ import pytest
 
 from pipecat.adapters.tts.base_expression_adapter import BaseExpressionAdapter
 from pipecat.adapters.tts.services.gemini_adapter import Gemini38ExpressionAdapter
-from pipecat.expressive.expression import DeliveryScope, ExpressionDelivery
+from pipecat.expressive.expression import DeliveryScope
 from pipecat.frames.frames import LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.google.tts import GeminiTTSService
@@ -56,6 +56,8 @@ class TestGemini38ExpressionAdapter:
 
 
 @patch("google.genai.Client")
+@patch("google.oauth2.service_account.Credentials.from_service_account_info")
+@patch("google.cloud.texttospeech_v1.TextToSpeechAsyncClient")
 @pytest.mark.parametrize(
     "model, use_genai, adapter",
     [
@@ -65,12 +67,14 @@ class TestGemini38ExpressionAdapter:
     ],
 )
 def test_expression_adapter_follows_the_model_and_backend(
-    mock_genai_client_class, model, use_genai, adapter
+    mock_gcp_client_class, mock_from_info, mock_genai_client_class, model, use_genai, adapter
 ):
-    with patch("pipecat.services.google.tts.GoogleBaseTTSService._create_client"):
-        service = GeminiTTSService(
-            api_key="key", use_genai=use_genai, settings=GeminiTTSService.Settings(model=model)
-        )
+    service = GeminiTTSService(
+        api_key="key",
+        credentials='{"type": "service_account"}',
+        use_genai=use_genai,
+        settings=GeminiTTSService.Settings(model=model),
+    )
     assert type(service.get_expression_adapter()) is adapter
 
 

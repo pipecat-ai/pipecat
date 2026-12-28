@@ -19,11 +19,28 @@ from pipecat.frames.frames import (
     FunctionCallResultFrame,
     FunctionCallResultProperties,
 )
+from pipecat.observers.base_observer import FramePushed
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi.observer import (
     RTVIFunctionCallReportLevel,
     RTVIObserver,
     RTVIObserverParams,
 )
+
+
+async def _push(observer: RTVIObserver, frame: Frame):
+    """Show the observer a frame pushed in the pipeline."""
+    source = FrameProcessor()
+    await observer.on_push_frame(
+        FramePushed(
+            source=source,
+            destination=source,
+            frame=frame,
+            direction=FrameDirection.DOWNSTREAM,
+            timestamp=0,
+            first_push=True,
+        )
+    )
 
 
 def _observer(levels: dict[str, RTVIFunctionCallReportLevel]) -> tuple[RTVIObserver, list]:
@@ -49,7 +66,7 @@ class TestExternalFunctionCalls(unittest.IsolatedAsyncioTestCase):
         observer, sent = _observer({"*": RTVIFunctionCallReportLevel.FULL})
 
         for phase in ("started", "in_progress", "stopped"):
-            await observer._report_function_call_frame(_external(phase))
+            await _push(observer, _external(phase))
 
         self.assertEqual(
             [m.type for m in sent],
@@ -67,13 +84,14 @@ class TestExternalFunctionCalls(unittest.IsolatedAsyncioTestCase):
         """The started frame carries every call announced at once, as the pipeline's own does."""
         observer, sent = _observer({"*": RTVIFunctionCallReportLevel.FULL})
 
-        await observer._report_function_call_frame(
+        await _push(
+            observer,
             ExternalFunctionCallsStartedFrame(
                 [
                     ExternalFunctionCall("get_weather", "toolu_1"),
                     ExternalFunctionCall("get_time", "toolu_2"),
                 ]
-            )
+            ),
         )
 
         self.assertEqual([m.type for m in sent], ["llm-function-call-started"] * 2)
@@ -83,23 +101,23 @@ class TestExternalFunctionCalls(unittest.IsolatedAsyncioTestCase):
         """Only a final result stops a call, the pipeline's own or an external one."""
         observer, sent = _observer({"*": RTVIFunctionCallReportLevel.FULL})
 
-        await observer._report_function_call_frame(
+        await _push(
+            observer,
             FunctionCallResultFrame(
                 function_name="get_weather",
                 tool_call_id="call_1",
                 arguments={},
                 result="62",
                 properties=FunctionCallResultProperties(is_final=False),
-            )
+            ),
         )
-        await observer._report_function_call_frame(
+        await _push(
+            observer,
             ExternalFunctionCallResultFrame(
                 "get_weather", "toolu_1", arguments={}, result="62", is_final=False
-            )
+            ),
         )
-        await observer._report_function_call_frame(
-            ExternalFunctionCallCancelFrame("get_weather", "toolu_1")
-        )
+        await _push(observer, ExternalFunctionCallCancelFrame("get_weather", "toolu_1"))
 
         self.assertEqual([m.type for m in sent], ["llm-function-call-stopped"])
         self.assertTrue(sent[0].data.cancelled)
@@ -109,7 +127,7 @@ class TestExternalFunctionCalls(unittest.IsolatedAsyncioTestCase):
             {"*": RTVIFunctionCallReportLevel.FULL, "get_weather": RTVIFunctionCallReportLevel.NAME}
         )
 
-        await observer._report_function_call_frame(_external("in_progress"))
+        await _push(observer, _external("in_progress"))
 
         self.assertEqual(sent[0].data.function_name, "get_weather")
         self.assertIsNone(sent[0].data.arguments)

@@ -22,6 +22,7 @@ from pipecat.audio.filters.base_audio_filter import BaseAudioFilter
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.utils.base_object import BaseObject
+from pipecat.utils.deprecation import warn_deprecated
 
 
 class VideoInSourceParams(BaseModel):
@@ -62,6 +63,13 @@ class TransportParams(BaseModel):
         audio_out_channels: Number of output audio channels.
         audio_out_bitrate: Output audio bitrate in bits per second.
         audio_out_10ms_chunks: Number of 10ms chunks to buffer for output.
+        audio_out_skip_pacing: Send audio as soon as it is produced instead of at the speed it
+            plays. For peers that buffer audio and need to be kept ahead of realtime, such as
+            some WebSocket media endpoints. The peer then sets when the audio plays, so the bot
+            stops speaking once its last audio is sent rather than once it has played.
+            Supported by the WebSocket transports and ``TavusTransport``; transports whose SDK
+            plays the audio, such as Daily, always send it at the speed it plays. Can't be
+            combined with ``audio_out_mixer``, which needs a paced output to mix into.
         audio_out_filter: Audio filter to apply to output audio of the default destination,
             before the mixer. Audio the transport generates itself (mixer audio, end silence,
             DTMF tones) is not filtered.
@@ -73,9 +81,12 @@ class TransportParams(BaseModel):
         audio_out_end_silence_secs: How much silence to send after an EndFrame (0 for no silence).
         audio_out_auto_silence: Insert silence frames when the audio output queue is empty.
             When False, the transport will wait for audio data instead of inserting silence.
-        audio_out_write_timeout_secs: How long a single write to the transport may take
-            before the peer is considered gone. A client that stops reading leaves the
-            write waiting with nothing to fail, so it would otherwise never return.
+        audio_out_write_timeout_secs: How long a single audio write to the transport may
+            take before the peer is considered gone.
+
+            .. deprecated:: 1.19.0
+                Use ``write_timeout_secs`` instead. Will be removed in 2.0.0.
+
         audio_in_enabled: Enable audio input streaming.
         audio_in_sample_rate: Input audio sample rate in Hz.
         audio_in_channels: Number of input audio channels.
@@ -106,6 +117,9 @@ class TransportParams(BaseModel):
         video_out_color_format: Video output color format string.
         video_out_codec: Preferred video codec for output (e.g., 'VP8', 'H264', 'H265').
         video_out_destinations: List of video output destination identifiers.
+        write_timeout_secs: How long a single write to the transport may take before
+            the peer is considered gone. A client that stops reading leaves the write
+            waiting with nothing to fail, so it would otherwise never return.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -115,13 +129,14 @@ class TransportParams(BaseModel):
     audio_out_channels: int = 1
     audio_out_bitrate: int = 96000
     audio_out_10ms_chunks: int = 4
+    audio_out_skip_pacing: bool = False
     audio_out_filter: BaseAudioFilter | None = None
     audio_out_volume: float = 1.0
     audio_out_mixer: BaseAudioMixer | Mapping[str | None, BaseAudioMixer] | None = None
     audio_out_destinations: list[str] = Field(default_factory=list)
     audio_out_end_silence_secs: int = 2
     audio_out_auto_silence: bool = True
-    audio_out_write_timeout_secs: float = 10.0
+    audio_out_write_timeout_secs: float | None = None
     audio_in_enabled: bool = False
     audio_in_sample_rate: int | None = None
     audio_in_channels: int = 1
@@ -139,6 +154,21 @@ class TransportParams(BaseModel):
     video_out_color_format: str = "RGB"
     video_out_codec: str | None = None
     video_out_destinations: list[str] = Field(default_factory=list)
+    write_timeout_secs: float = 10.0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _carry_audio_out_write_timeout_secs(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        if data.get("audio_out_write_timeout_secs") is not None:
+            warn_deprecated(
+                "`TransportParams.audio_out_write_timeout_secs` is deprecated since 1.19.0 "
+                "and will be removed in 2.0.0. Use `write_timeout_secs` instead.",
+                stacklevel=3,
+            )
+            data.setdefault("write_timeout_secs", data["audio_out_write_timeout_secs"])
+        return data
 
     @model_validator(mode="after")
     def _check_video_in_sources(self) -> "TransportParams":

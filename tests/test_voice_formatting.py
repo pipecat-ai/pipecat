@@ -234,6 +234,9 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
 
     async def test_horizontal_rules(self):
         cases = {
+            "First\r\n---\r\nSecond": "First\r\nSecond",
+            "* * *\r\nNext": "Next",
+            "___\r\n": "",
             "First part.\n\n---\n\nSecond part.": "First part.\n\n\nSecond part.",
             "* * *\ntext": "text",
             "___\ntext": "text",
@@ -478,9 +481,6 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_percentages()("0.25%", "*"), "zero point two five percent")
 
     async def test_deprecated_direct_call_keeps_default_output(self):
-        from pipecat.utils import deprecation
-
-        deprecation._warned_sites.clear()
         with self.assertWarnsRegex(DeprecationWarning, r"Use `expand_percentages\(\)` instead"):
             result = await expand_percentages("Up 1.0% and 1.10%", "*")
         self.assertEqual(result, "Up one percent and one point one percent")
@@ -508,9 +508,6 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
 
 class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
     async def test_deprecated_direct_call_keeps_default_output(self):
-        from pipecat.utils import deprecation
-
-        deprecation._warned_sites.clear()
         with self.assertWarnsRegex(DeprecationWarning, r"Use `expand_units\(\)` instead"):
             result = await expand_units("Run 5km at 100kph", "*")
         self.assertEqual(result, "Run 5 kilometers at 100 kilometers per hour")
@@ -699,6 +696,48 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units()("Add 200g of flour", "*"), "Add 200 grams of flour")
         self.assertEqual(await expand_units()("Buy 2L of milk", "*"), "Buy 2 liters of milk")
 
+    async def test_duration(self):
+        # After hours or before seconds, "m" is minutes rather than meters.
+        cases = {
+            "Your flight takes 1h 30m.": "Your flight takes 1 hour 30 minutes.",
+            "a 1h30m flight": "a 1 hour 30 minutes flight",
+            "about 1 h 30 m": "about 1 hour 30 minutes",
+            "1h 30min": "1 hour 30 minutes",
+            "1hr 1m or 2 Hours 5m": "1 hour 1 minute or 2 hours 5 minutes",
+            "Uptime is 1,234h 56m": "Uptime is 1,234 hours 56 minutes",
+            "He finished in 2h 0m 35s": "He finished in 2 hours 0 minutes 35 seconds",
+            "a 3m12.5s song": "a 3 minutes 12.5 seconds song",
+            "Hold for 5m 30 seconds": "Hold for 5 minutes 30 seconds",
+            "a 5m 1 Second delay": "a 5 minutes 1 Second delay",
+            "Hold it for 1 min 30 s": "Hold it for 1 minute 30 seconds",
+            "1h 15m – 1h 30m": "1 hour 15 minutes to 1 hour 30 minutes",
+            "a pace of 4m 30s/km": "a pace of 4 minutes 30 seconds/km",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units()(text, "*"), expected)
+
+    async def test_duration_lookalikes(self):
+        # Anywhere else "m" is meters, and a lone "2h" or "90s" is left as written.
+        cases = {
+            "The pool is 45m long": "The pool is 45 meters long",
+            "Sprint 100m 12s flat": "Sprint 100 meters 12s flat",
+            "Swim 50m 90s rest": "Swim 50 meters 90s rest",
+            "Walk 1 hour 500m north": "Walk 1 hour 500 meters north",
+            "It climbs 2.5m 10s after takeoff": "It climbs 2.5 meters 10s after takeoff",
+            "In 24h 30mm of rain fell": "In 24h 30 millimeters of rain fell",
+            "After 1h 5m/s winds": "After 1h 5 meters per second winds",
+            "In 24h 10m users joined": "In 24h 10m users joined",
+            "In 2H 30M units shipped": "In 2H 30M units shipped",
+            "2h-3h, 90s, 1h/day": "2h-3h, 90s, 1h/day",
+            "Team 5 HR 30m budget": "Team 5 HR 30 meters budget",
+            "a 1 hour 30 minute flight": "a 1 hour 30 minute flight",
+            "Run 30m 90 seconds apart": "Run 30 meters 90 seconds apart",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units()(text, "*"), expected)
+
     async def test_decimal_without_leading_zero(self):
         # ".1km" is "0.1km": a decimal, so the unit takes the plural.
         cases = {
@@ -807,6 +846,20 @@ class TestExpandUnitsUnambiguous(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units()("1 hr", "*"), "1 hour")
         self.assertEqual(await expand_units()("5 Mins", "*"), "5 minutes")
         self.assertEqual(await expand_units()("2.5 hrs", "*"), "2.5 hours")
+
+    async def test_all_caps_time_abbreviations_left_as_acronyms(self):
+        for text in (
+            "Please see the Q3 HR report.",
+            "Call our 24/7 HR helpline.",
+            "Read the 2024 SEC filing.",
+            "the 2025 MIN number",
+            "Open 24 HRS",
+            "Wait 10 MINS",
+            "5 SECS",
+            "30 SEC/MIN",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units()(text, "*"), text)
 
 
 class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):
@@ -1171,6 +1224,35 @@ class TestExpandCurrency(unittest.IsolatedAsyncioTestCase):
             "ten dollars to twenty dollars or 5 to ten percent",
         )
 
+    async def test_range_with_one_symbol(self):
+        cases = {
+            "$10-20": "ten dollars to twenty dollars",
+            "€5–8 each": "five euros to eight euros each",
+            "$1.50-2.50": "one dollar and fifty cents to two dollars and fifty cents",
+            "$5M-10M": "five million dollars to ten million dollars",
+            "$500k-1M": "five hundred thousand dollars to one million dollars",
+            # A scale written once applies to both amounts.
+            "$20-30 million": "twenty million dollars to thirty million dollars",
+            "$2-3bn": "two billion dollars to three billion dollars",
+            "₹2-3 lakh crore": "two lakh crore rupees to three lakh crore rupees",
+            "Rs 10-20": "ten rupees to twenty rupees",
+            # The second number is not a price.
+            "$10-20%": "ten dollars-20%",
+            "$50-3-day pass": "fifty dollars-3-day pass",
+            "$5–30–day pass": "five dollars–30–day pass",
+            "$3-4 million-a-year": "three dollars-4 million-a-year",
+            "$99-12 month plan": "ninety-nine dollars-12 month plan",
+            "$50 - 2 nights": "fifty dollars - 2 nights",
+            "$100-2026-01-05": "one hundred dollars-2026-01-05",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await expand_currency(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter()("It costs $10-20 a month", "*"),
+            "It costs ten dollars to twenty dollars a month",
+        )
+
     async def test_currency_codes(self):
         # "Rs" is how Indian amounts are written when no symbol is available.
         self.assertEqual(await expand_currency("Rs 500", "*"), "five hundred rupees")
@@ -1320,6 +1402,32 @@ class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
         for text, expected in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(await transform(text, "*"), expected)
+
+    async def test_indian_digit_grouping(self):
+        # Indian lakh/crore grouping (2-digit groups before the last 3 digits) must
+        # be read as a single quantity, matching expand_currency, rather than split
+        # at the first comma ("1,00,000" -> "one,zero").
+        transform = expand_numbers(digit_cutoff=2025)
+        cases = {
+            "1,00,000 people": "one hundred thousand people",
+            "2,50,000": "two hundred and fifty thousand",
+            "2,50,000.50": "two hundred and fifty thousand point five zero",
+            "10,00,000": "one million",
+            "1,23,45,678": (
+                "twelve million, three hundred and forty-five thousand, six hundred and seventy-eight"
+            ),
+            "-1,00,000": "minus one hundred thousand",
+            "1, 20, 300": "one, twenty, three hundred",
+            "1,2,3": "one,two,three",
+            "10,20,30": "ten,twenty,thirty",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await transform(text, "*"), expected)
+        self.assertEqual(
+            await VoiceFormatter(expand_numbers=True)("Population is 1,00,000.", "*"),
+            "Population is one hundred thousand.",
+        )
 
     async def test_cutoff_is_inclusive(self):
         # The cutoff uses `>` not `>=`, so a number equal to it is still expanded.

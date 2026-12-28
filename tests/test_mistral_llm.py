@@ -39,3 +39,27 @@ def test_unset_seed_is_not_sent():
 
     assert "random_seed" not in params
     assert "random_seed" not in params.get("extra_body", {})
+
+
+def test_seed_and_prompt_cache_key_keep_user_extra_body():
+    user_extra_body = {"safe_prompt": True}
+    params = _build_params(
+        MistralLLMService.Settings(
+            seed=42, prompt_cache_key="call-1", extra={"extra_body": user_extra_body}
+        )
+    )
+
+    assert params["extra_body"] == {
+        "random_seed": 42,
+        "prompt_cache_key": "call-1",
+        "safe_prompt": True,
+    }
+    assert user_extra_body == {"safe_prompt": True}
+
+
+def test_user_extra_body_wins():
+    params = _build_params(
+        MistralLLMService.Settings(seed=42, extra={"extra_body": {"random_seed": 7}})
+    )
+
+    assert params["extra_body"] == {"random_seed": 7}
