@@ -358,6 +358,16 @@ class WebsocketService(ABC):
         self._handshake_not_before = 0.0
         if isinstance(websocket, _BoundedConnection):
             websocket.send_timeout = self._ws_send_timeout
+        response = getattr(websocket, "response", None)
+        headers = getattr(response, "headers", None)
+        if (
+            headers is not None
+            and hasattr(self, "_extract_request_id_from_headers")
+            and hasattr(self, "_set_provider_session_id")
+        ):
+            handshake_id = self._extract_request_id_from_headers(headers)
+            if handshake_id:
+                self._set_provider_session_id(handshake_id)
         return websocket
 
     @property

@@ -55,6 +55,7 @@ from pipecat.utils.tracing.service_attributes import (
     add_gemini_live_span_attributes,
     add_llm_span_attributes,
     add_openai_realtime_span_attributes,
+    add_provider_id_attributes,
     add_stt_span_attributes,
     add_tts_span_attributes,
 )
@@ -310,6 +311,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
         def end_tts_span(service, context_id, *, interrupted=False):
             """End the TTS span for ``context_id`` if still open. Idempotent."""
             getattr(service, "_tts_texts", {}).pop(context_id, None)
+            getattr(service, "_tts_request_ids", {}).pop(context_id, None)
             entry = service._tts_spans.pop(context_id, None)
             if not entry:
                 return
@@ -373,6 +375,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
             service.__tts_tracing_patches_installed__ = True
             service._tts_spans = {}
             service._tts_texts = {}
+            service._tts_request_ids = {}
 
             orig_create = service.create_audio_context
             orig_append = service.append_to_audio_context
@@ -380,6 +383,8 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
             orig_completed = service.on_audio_context_completed
             orig_reset_active = service.reset_active_audio_context
             orig_push_frame = service.push_frame
+            orig_record_request_id = getattr(service, "_record_provider_request_id", None)
+            orig_set_session_id = getattr(service, "_set_provider_session_id", None)
 
             async def traced_create_audio_context(context_id):
                 if getattr(service, "_tracing_enabled", False):
@@ -397,15 +402,20 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                             voice_id=getattr(settings, "voice", "unknown"),
                             settings=settings,
                             operation_name="tts",
+                            provider_session_id=getattr(service, "_provider_session_id", None),
                         )
+                        if isinstance(context_id, str) and context_id:
+                            span.set_attribute("tts.context_id", context_id)
 
-                        # Apply any text buffered by run_tts before the span
-                        # existed — some services (e.g. the ElevenLabs
-                        # websocket path) create the audio context inside
-                        # run_tts, after the text-attach hook has run.
+                        # Apply any text or request IDs buffered before the span
+                        # existed — some services (e.g. ElevenLabs websocket)
+                        # create the audio context inside run_tts.
                         texts = service._tts_texts.get(context_id)
                         if texts:
                             apply_text_attributes(service, span, texts)
+                        req_ids = service._tts_request_ids.get(context_id)
+                        if req_ids:
+                            add_provider_id_attributes(span, provider_request_ids=req_ids)
                     except Exception as e:
                         logging.warning(f"Error opening TTS span: {e}")
                 return await orig_create(context_id)
@@ -418,6 +428,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                             entry["span"].end()
                             service._tts_spans.pop(context_id, None)
                             service._tts_texts.pop(context_id, None)
+                            service._tts_request_ids.pop(context_id, None)
                     except Exception as e:
                         logging.warning(f"Error updating TTS span: {e}")
                 return await orig_append(context_id, frame)
@@ -445,6 +456,7 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
 
             async def traced_remove_audio_context(context_id):
                 service._tts_texts.pop(context_id, None)
+                service._tts_request_ids.pop(context_id, None)
                 entry = service._tts_spans.pop(context_id, None)
                 if entry:
                     try:
@@ -463,12 +475,47 @@ def traced_tts(func: Callable | None = None, *, name: str | None = None) -> Call
                     end_tts_span(service, playing_id, interrupted=True)
                 return orig_reset_active()
 
+            def traced_record_provider_request_id(request_id, *, context_id=None, response_id=None):
+                if orig_record_request_id is not None:
+                    orig_record_request_id(
+                        request_id, context_id=context_id, response_id=response_id
+                    )
+                if not request_id or not getattr(service, "_tracing_enabled", False):
+                    return
+                try:
+                    target_ctx = context_id
+                    if target_ctx is None:
+                        target_ctx = service.get_active_audio_context_id()
+                    req_ids = service._tts_request_ids.setdefault(target_ctx, [])
+                    if request_id not in req_ids:
+                        req_ids.append(request_id)
+                    entry = service._tts_spans.get(target_ctx)
+                    if entry:
+                        add_provider_id_attributes(entry["span"], provider_request_ids=req_ids)
+                except Exception as e:
+                    logging.warning(f"Error recording TTS provider request ID: {e}")
+
+            def traced_set_provider_session_id(session_id):
+                if orig_set_session_id is not None:
+                    orig_set_session_id(session_id)
+                if not session_id or not getattr(service, "_tracing_enabled", False):
+                    return
+                try:
+                    for entry in service._tts_spans.values():
+                        add_provider_id_attributes(entry["span"], provider_session_id=session_id)
+                except Exception as e:
+                    logging.warning(f"Error recording TTS provider session ID: {e}")
+
             service.create_audio_context = traced_create_audio_context
             service.append_to_audio_context = traced_append_to_audio_context
             service.push_frame = traced_push_frame
             service.remove_audio_context = traced_remove_audio_context
             service.on_audio_context_completed = traced_on_audio_context_completed
             service.reset_active_audio_context = traced_reset_active_audio_context
+            if orig_record_request_id is not None:
+                service._record_provider_request_id = traced_record_provider_request_id
+            if orig_set_session_id is not None:
+                service._set_provider_session_id = traced_set_provider_session_id
 
         def patch_setup(owner):
             """Wrap ``owner.setup`` so audio-context patches install per-instance.
@@ -599,6 +646,20 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
         return _noop_decorator if func is None else _noop_decorator(func)
 
     def decorator(f):
+        def get_stt_state(service):
+            """Get or initialize the per-instance STT span state."""
+            state = getattr(service, "_stt_span_state", None)
+            if state is None:
+                state = {
+                    "span": None,
+                    "segment_start_time": None,
+                    "segments": [],
+                    "pending_usage": None,
+                    "pending_request_ids": [],
+                }
+                service._stt_span_state = state
+            return state
+
         def attach_pending_usage(state):
             """Attach accumulated usage to the open span and clear it.
 
@@ -666,7 +727,12 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                         model=_get_model_name(service),
                         settings=settings,
                         vad_enabled=getattr(service, "vad_enabled", False),
+                        provider_session_id=getattr(service, "_provider_session_id", None),
                     )
+                    if state["pending_request_ids"]:
+                        add_provider_id_attributes(
+                            span, provider_request_ids=state["pending_request_ids"]
+                        )
                 except Exception as e:
                     logging.warning(f"Error setting STT span baseline attributes: {e}")
                 state["span"] = span
@@ -749,6 +815,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                     # via the timeout path; re-check.
                     if state["span"] is None:
                         state["segments"] = []
+                        state["pending_request_ids"] = []
                         return
                     state["span"].set_attribute("stt.incomplete", True)
                     attach_pending_usage(state)
@@ -756,6 +823,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                     state["span"] = None
                     state["segment_start_time"] = None
                     state["segments"] = []
+                    state["pending_request_ids"] = []
                 elif isinstance(frame, MetricsFrame):
                     span = state["span"]
                     if span is None:
@@ -782,6 +850,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                         state["span"] = None
                         state["segment_start_time"] = None
                         state["segments"] = []
+                        state["pending_request_ids"] = []
                 elif isinstance(frame, TranscriptionFinalizedFrame):
                     # The finalization arrived after its text, so the span
                     # holding that text closes here rather than on a transcript.
@@ -794,18 +863,11 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                     state["span"] = None
                     state["segment_start_time"] = None
                     state["segments"] = []
+                    state["pending_request_ids"] = []
 
             @functools.wraps(original_push_frame)
             async def patched_push_frame(self, frame, direction=FrameDirection.DOWNSTREAM):
-                state = getattr(self, "_stt_span_state", None)
-                if state is None:
-                    state = {
-                        "span": None,
-                        "segment_start_time": None,
-                        "segments": [],
-                        "pending_usage": None,
-                    }
-                    self._stt_span_state = state
+                state = get_stt_state(self)
 
                 if getattr(self, "_tracing_enabled", False):
                     try:
@@ -863,6 +925,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                     state["span"] = None
                     state["segment_start_time"] = None
                     state["segments"] = []
+                    state["pending_request_ids"] = []
                 except Exception as e:
                     logging.warning(f"Error in STT stop_ttfb_metrics tracing: {e}")
 
@@ -886,15 +949,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                 if not getattr(self, "_tracing_enabled", False):
                     return
                 try:
-                    state = getattr(self, "_stt_span_state", None)
-                    if state is None:
-                        state = {
-                            "span": None,
-                            "segment_start_time": None,
-                            "segments": [],
-                            "pending_usage": None,
-                        }
-                        self._stt_span_state = state
+                    state = get_stt_state(self)
                     pending = state.get("pending_usage")
                     if pending is None:
                         state["pending_usage"] = usage.model_copy()
@@ -905,6 +960,56 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
 
             setattr(patched_start, "__stt_tracing_usage_wrapped__", True)  # noqa: B010
             owner.start_stt_usage_metrics = patched_start
+
+        def patch_provider_ids(owner):
+            """Wrap ``_record_provider_request_id`` and ``_set_provider_session_id``."""
+            original_record = getattr(owner, "_record_provider_request_id", None)
+            if original_record is not None and not getattr(
+                original_record, "__stt_tracing_record_id_wrapped__", False
+            ):
+
+                @functools.wraps(original_record)
+                def patched_record(self, request_id, *, context_id=None, response_id=None):
+                    original_record(
+                        self, request_id, context_id=context_id, response_id=response_id
+                    )
+                    if not request_id or not getattr(self, "_tracing_enabled", False):
+                        return
+                    try:
+                        state = get_stt_state(self)
+                        if request_id not in state["pending_request_ids"]:
+                            state["pending_request_ids"].append(request_id)
+                        if state["span"] is not None:
+                            add_provider_id_attributes(
+                                state["span"], provider_request_ids=state["pending_request_ids"]
+                            )
+                    except Exception as e:
+                        logging.warning(f"Error in STT provider request ID tracing: {e}")
+
+                setattr(patched_record, "__stt_tracing_record_id_wrapped__", True)  # noqa: B010
+                owner._record_provider_request_id = patched_record
+
+            original_set_session = getattr(owner, "_set_provider_session_id", None)
+            if original_set_session is not None and not getattr(
+                original_set_session, "__stt_tracing_session_id_wrapped__", False
+            ):
+
+                @functools.wraps(original_set_session)
+                def patched_set_session(self, session_id):
+                    original_set_session(self, session_id)
+                    if not session_id or not getattr(self, "_tracing_enabled", False):
+                        return
+                    try:
+                        state = getattr(self, "_stt_span_state", None)
+                        if state and state["span"] is not None:
+                            add_provider_id_attributes(
+                                state["span"], provider_session_id=session_id
+                            )
+                    except Exception as e:
+                        logging.warning(f"Error in STT provider session ID tracing: {e}")
+
+                setattr(patched_set_session, "__stt_tracing_session_id_wrapped__", True)  # noqa: B010
+                owner._set_provider_session_id = patched_set_session
 
         class _TracedSTTDescriptor:
             """Class-level descriptor that wires up STT tracing at class definition time.
@@ -923,6 +1028,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                 patch_push_frame(owner)
                 patch_stop_ttfb_metrics(owner)
                 patch_start_stt_usage_metrics(owner)
+                patch_provider_ids(owner)
                 setattr(owner, attr_name, f)
 
         return _TracedSTTDescriptor()
@@ -1015,6 +1121,46 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                             # Replace the method temporarily
                             self.start_llm_usage_metrics = wrapped_start_llm_usage_metrics
 
+                        llm_request_ids: list[str] = []
+                        llm_response_id: str | None = None
+                        original_record_request_id = getattr(
+                            self, "_record_provider_request_id", None
+                        )
+                        if original_record_request_id is not None:
+
+                            @functools.wraps(original_record_request_id)
+                            def wrapped_record_request_id(
+                                request_id, *, context_id=None, response_id=None
+                            ):
+                                nonlocal llm_response_id
+                                original_record_request_id(
+                                    request_id, context_id=context_id, response_id=response_id
+                                )
+                                if request_id and request_id not in llm_request_ids:
+                                    llm_request_ids.append(request_id)
+                                if response_id:
+                                    llm_response_id = response_id
+                                add_provider_id_attributes(
+                                    current_span,
+                                    provider_request_ids=llm_request_ids or None,
+                                    provider_response_id=llm_response_id,
+                                )
+
+                            self._record_provider_request_id = wrapped_record_request_id
+
+                        original_set_session_id = getattr(self, "_set_provider_session_id", None)
+                        if original_set_session_id is not None:
+
+                            @functools.wraps(original_set_session_id)
+                            def wrapped_set_session_id(session_id):
+                                original_set_session_id(session_id)
+                                if session_id:
+                                    add_provider_id_attributes(
+                                        current_span, provider_session_id=session_id
+                                    )
+
+                            self._set_provider_session_id = wrapped_set_session_id
+
                         try:
                             # Replace push_frame to capture output
                             self.push_frame = traced_push_frame
@@ -1075,6 +1221,7 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                                 "model": _get_model_name(self),
                                 "stream": True,  # Most LLM services use streaming
                                 "parameters": params,
+                                "provider_session_id": getattr(self, "_provider_session_id", None),
                             }
 
                             # Add optional attributes only if they exist
@@ -1108,6 +1255,18 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                             and original_start_llm_usage_metrics
                         ):
                             self.start_llm_usage_metrics = original_start_llm_usage_metrics
+
+                        if (
+                            "original_record_request_id" in locals()
+                            and original_record_request_id is not None
+                        ):
+                            self._record_provider_request_id = original_record_request_id
+
+                        if (
+                            "original_set_session_id" in locals()
+                            and original_set_session_id is not None
+                        ):
+                            self._set_provider_session_id = original_set_session_id
 
                         # Attach whatever output text we accumulated so
                         # far. Doing this in finally captures partial
@@ -1516,6 +1675,8 @@ class _RealtimeReply:
         self.had_audio = False
         self.ttfb: float | None = None
         self.usage: LLMTokenUsage | None = None
+        self.request_ids: list[str] = []
+        self.response_id: str | None = None
         self.grace_task: asyncio.Task | None = None
         self.exported = False
 
@@ -1559,6 +1720,8 @@ class _RealtimeLLMTraceState:
         self.held_text: list[tuple[str, bool]] = []
         self.held_tts_text: list[tuple[str, bool]] = []
         self.held_transcript: list[str] = []
+        self.held_request_ids: list[str] = []
+        self.held_response_id: str | None = None
         self.tool_spans: dict[str, Any] = {}
 
 
@@ -1615,6 +1778,8 @@ def traced_realtime_llm(cls: P) -> P:
         state.held_ttfb = None
         state.held_text = []
         state.held_tts_text = []
+        state.held_request_ids = []
+        state.held_response_id = None
 
     def export_reply(service, state: _RealtimeLLMTraceState, reply: _RealtimeReply):
         """Set the reply's attributes and end its span at the recorded end time."""
@@ -1644,6 +1809,12 @@ def traced_realtime_llm(cls: P) -> P:
                 span.set_attribute("gen_ai.response.time_to_first_chunk", reply.ttfb)
             if reply.usage is not None:
                 _add_token_usage_to_span(span, reply.usage)
+            add_provider_id_attributes(
+                span,
+                provider_request_ids=reply.request_ids or None,
+                provider_session_id=getattr(service, "_provider_session_id", None),
+                provider_response_id=reply.response_id,
+            )
             span.set_attribute("llm.interrupted", reply.interrupted)
         except Exception as e:
             logging.warning(f"Error setting realtime llm_response attributes: {e}")
@@ -1715,6 +1886,8 @@ def traced_realtime_llm(cls: P) -> P:
         reply.ttfb = state.held_ttfb
         reply.llm_text = list(state.held_text)
         reply.tts_text = list(state.held_tts_text)
+        reply.request_ids = list(state.held_request_ids)
+        reply.response_id = state.held_response_id
         if answers_speech and state.held_transcript:
             reply.input_pieces = list(state.held_transcript)
             state.held_transcript = []
@@ -1940,6 +2113,34 @@ def traced_realtime_llm(cls: P) -> P:
             close_all(self, get_state(self))
         except Exception as e:
             logging.warning(f"Error in realtime LLM cleanup tracing: {e}")
+
+    original_record_request_id = getattr(cls, "_record_provider_request_id", None)
+    if original_record_request_id is not None:
+
+        @functools.wraps(original_record_request_id)
+        def patched_record_request_id(self, request_id, *, context_id=None, response_id=None):
+            original_record_request_id(
+                self, request_id, context_id=context_id, response_id=response_id
+            )
+            if not getattr(self, "_tracing_enabled", False):
+                return
+            try:
+                state = get_state(self)
+                target = state.reply or state.pending
+                if target is not None:
+                    if request_id and request_id not in target.request_ids:
+                        target.request_ids.append(request_id)
+                    if response_id:
+                        target.response_id = response_id
+                else:
+                    if request_id and request_id not in state.held_request_ids:
+                        state.held_request_ids.append(request_id)
+                    if response_id:
+                        state.held_response_id = response_id
+            except Exception as e:
+                logging.warning(f"Error in realtime LLM request ID tracing: {e}")
+
+        cls._record_provider_request_id = patched_record_request_id  # type: ignore[method-assign]
 
     cls.push_frame = patched_push_frame  # type: ignore[method-assign]
     cls.start_llm_usage_metrics = patched_start_llm_usage_metrics  # type: ignore[method-assign]

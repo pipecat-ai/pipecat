@@ -10,7 +10,7 @@ Provides the foundation for all AI services in the Pipecat framework, including
 model management, settings handling, and frame processing lifecycle methods.
 """
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import fields
 from typing import Any
 
@@ -61,6 +61,7 @@ class AIService(FrameProcessor):
         self._session_properties: dict[str, Any] = {}
         self._tracing_enabled: bool = False
         self._tracing_context = None
+        self._provider_session_id: str | None = None
 
     @property
     def settings(self) -> ServiceSettings:
@@ -83,6 +84,59 @@ class AIService(FrameProcessor):
         self.set_core_metrics_data(
             MetricsData(processor=self.name, model=model if isinstance(model, str) else "")
         )
+
+    @staticmethod
+    def _extract_request_id_from_headers(headers: Mapping[str, str] | None) -> str | None:
+        """Extract a provider request ID from HTTP or WebSocket response headers.
+
+        Args:
+            headers: Response headers mapping (case-insensitive or plain dict).
+
+        Returns:
+            The first matching request ID header value, or None.
+        """
+        if not headers:
+            return None
+        header_names = ("x-request-id", "request-id", "dg-request-id", "x-amzn-requestid")
+        for name in header_names:
+            value = headers.get(name)
+            if value:
+                return value
+        # Fallback for plain dicts with mixed-case keys
+        lower_map = {str(k).lower(): v for k, v in headers.items()}
+        for name in header_names:
+            value = lower_map.get(name)
+            if value:
+                return value
+        return None
+
+    def _set_provider_session_id(self, session_id: str | None) -> None:
+        """Record the provider's connection or session ID for tracing spans.
+
+        Args:
+            session_id: Provider session or connection ID, or None to clear.
+        """
+        self._provider_session_id = session_id or None
+
+    def _record_provider_request_id(
+        self,
+        request_id: str | None,
+        *,
+        context_id: str | None = None,
+        response_id: str | None = None,
+    ) -> None:
+        """Record a provider request or response ID on the active tracing span.
+
+        Tracing decorators (``@traced_tts``, ``@traced_stt``, ``@traced_llm``,
+        and ``@traced_realtime_llm``) wrap this method to attach provider IDs
+        to OpenTelemetry spans.
+
+        Args:
+            request_id: Provider request ID from headers or response payloads.
+            context_id: Optional TTS audio context ID for correlating async chunks.
+            response_id: Optional provider response/completion ID (e.g. LLM).
+        """
+        pass
 
     def service_metadata_frame(self) -> ServiceMetadataFrame | None:
         """The metadata frame this service broadcasts at start, or None.
