@@ -23,6 +23,7 @@ from pipecat.frames.frames import (
     LLMUpdateSettingsFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.services.base_llm_extension import BaseLLMExtension
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.sarvam.llm import SarvamLLMService
 from pipecat.tests.utils import SleepFrame, run_test
@@ -1074,3 +1075,165 @@ async def test_sarvam_llm_sampling_fields_change_at_runtime():
         {"top_k": 5, "repetition_penalty": 1.1},
         {"repetition_penalty": 1.1},
     ]
+
+
+async def _sent_requests(
+    settings: SarvamLLMService.Settings,
+    *updates: SarvamLLMService.Settings,
+    base_url: str | None = None,
+) -> tuple[SarvamLLMService, list]:
+    """Send one request before and one after each settings update, capturing requests."""
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        chunk = (
+            '{"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m",'
+            ' "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop"}]}'
+        )
+        return http.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {chunk}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    with answered_by("pipecat.services.openai.base_llm", handler):
+        service = SarvamLLMService(api_key="test-key", base_url=base_url, settings=settings)
+
+    frames = [LLMContextFrame(_hello())]
+    for update in updates:
+        frames += [LLMUpdateSettingsFrame(delta=update), LLMContextFrame(_hello())]
+    await run_test(service, frames_to_send=frames)
+    assert len(requests) == len(updates) + 1
+    return service, requests
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_runtime_model_switch_to_v1_updates_base_url_and_preserves_headers():
+    _, requests = await _sent_requests(
+        SarvamLLMService.Settings(model="sarvam-105b"),
+        SarvamLLMService.Settings(model="sarvam-105b-conversations"),
+    )
+
+    assert str(requests[0].url) == "https://api.sarvam.ai/v2/chat/completions"
+    assert str(requests[1].url) == "https://api.sarvam.ai/v1/chat/completions"
+    body = json.loads(requests[1].content)
+    assert body["model"] == "sarvam-105b-conversations"
+    assert "reasoning_effort" not in body
+    assert requests[1].headers["api-subscription-key"] == "test-key"
+    assert requests[1].headers["user-agent"] == PIPECAT_USER_AGENT
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_runtime_model_switch_to_v2_updates_base_url_and_thinking_defaults():
+    _, requests = await _sent_requests(
+        SarvamLLMService.Settings(model="sarvam-105b-conversations"),
+        SarvamLLMService.Settings(model="gemma4"),
+    )
+
+    assert str(requests[0].url) == "https://api.sarvam.ai/v1/chat/completions"
+    assert str(requests[1].url) == "https://api.sarvam.ai/v2/chat/completions"
+    body = json.loads(requests[1].content)
+    assert body["model"] == "gemma4"
+    assert body["reasoning_effort"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_runtime_model_switch_round_trips_v2_v1_v2():
+    _, requests = await _sent_requests(
+        SarvamLLMService.Settings(model="sarvam-105b"),
+        SarvamLLMService.Settings(model="sarvam-105b-conversations"),
+        SarvamLLMService.Settings(model="gemma4"),
+    )
+
+    assert [str(r.url) for r in requests] == [
+        "https://api.sarvam.ai/v2/chat/completions",
+        "https://api.sarvam.ai/v1/chat/completions",
+        "https://api.sarvam.ai/v2/chat/completions",
+    ]
+    assert json.loads(requests[2].content)["reasoning_effort"] == "none"
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_runtime_model_switch_preserves_custom_base_url():
+    custom_url = "https://proxy.internal/v1/"
+    _, requests = await _sent_requests(
+        SarvamLLMService.Settings(model="sarvam-105b-conversations"),
+        SarvamLLMService.Settings(model="gemma4"),
+        base_url=custom_url,
+    )
+
+    assert str(requests[0].url) == "https://proxy.internal/v1/chat/completions"
+    assert str(requests[1].url) == "https://proxy.internal/v1/chat/completions"
+    assert "reasoning_effort" not in json.loads(requests[1].content)
+
+
+def _streaming_ok_handler(requests: list):
+    def handler(request):
+        requests.append(request)
+        chunk = (
+            '{"id": "1", "object": "chat.completion.chunk", "created": 0, "model": "m",'
+            ' "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": "stop"}]}'
+        )
+        return http.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {chunk}\n\ndata: [DONE]\n\n".encode(),
+        )
+
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_model", ["nonexistent-model", "", None])
+async def test_sarvam_llm_runtime_update_rejects_invalid_model_atomically(bad_model):
+    requests = []
+    with answered_by("pipecat.services.openai.base_llm", _streaming_ok_handler(requests)):
+        service = SarvamLLMService(
+            api_key="test-key", settings=SarvamLLMService.Settings(model="sarvam-105b")
+        )
+
+    _, up = await run_test(
+        service,
+        frames_to_send=[
+            LLMUpdateSettingsFrame(
+                delta=SarvamLLMService.Settings(model=bad_model, wiki_grounding=True)
+            ),
+            LLMContextFrame(_hello()),
+        ],
+    )
+
+    assert any(isinstance(frame, ErrorFrame) for frame in up)
+    assert service.settings.model == "sarvam-105b"
+    assert service.settings.wiki_grounding is None
+    assert len(requests) == 1
+    assert str(requests[0].url) == "https://api.sarvam.ai/v2/chat/completions"
+    assert json.loads(requests[0].content)["model"] == "sarvam-105b"
+
+
+@pytest.mark.asyncio
+async def test_sarvam_llm_syncs_base_url_when_super_update_raises_after_applying_model():
+    requests = []
+    with answered_by("pipecat.services.openai.base_llm", _streaming_ok_handler(requests)):
+        service = SarvamLLMService(
+            api_key="test-key", settings=SarvamLLMService.Settings(model="sarvam-105b")
+        )
+
+    _, up = await run_test(
+        service,
+        frames_to_send=[
+            LLMUpdateSettingsFrame(
+                delta=SarvamLLMService.Settings(
+                    model="sarvam-105b-conversations",
+                    extensions=[BaseLLMExtension(), BaseLLMExtension()],
+                )
+            ),
+            LLMContextFrame(_hello()),
+        ],
+    )
+
+    assert any(isinstance(frame, ErrorFrame) for frame in up)
+    assert service.settings.model == "sarvam-105b-conversations"
+    assert len(requests) == 1
+    assert str(requests[0].url) == "https://api.sarvam.ai/v1/chat/completions"
+    assert json.loads(requests[0].content)["model"] == "sarvam-105b-conversations"
