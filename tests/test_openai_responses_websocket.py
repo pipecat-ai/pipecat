@@ -1256,3 +1256,28 @@ class TestRetryOnTimeout:
         assert "previous_response_id" not in retry
         assert retry["input"] == later
         assert run.texts == ["Hello", "fine"]
+
+
+# ---------------------------------------------------------------------------
+# Invalid file cleanup
+# ---------------------------------------------------------------------------
+
+
+class TestInvalidFileCleanup:
+    @pytest.mark.asyncio
+    async def test_unresolvable_file_is_removed(self):
+        context = LLMContext(messages=[_user("hi")])
+        await context.add_file_frame_message(
+            type="url", format="application/pdf", file="pipecat:0123456789abcdef0123456789abcdef"
+        )
+
+        run = await _run(
+            _service(),
+            [LLMContextFrame(context), LLMContextFrame(context)],
+            FakeResponsesWebsocket(_answer("resp_1", "hello")),
+        )
+
+        assert len(run.errors) == 1
+        [request] = run.requests
+        assert request["input"] == [_user("hi")]
+        assert run.texts == ["hello"]

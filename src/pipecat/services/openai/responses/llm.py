@@ -19,7 +19,15 @@ from typing import Any, Literal
 
 from loguru import logger
 from openai import NOT_GIVEN as OPENAI_NOT_GIVEN
-from openai import APITimeoutError, AsyncOpenAI, AsyncStream, DefaultAsyncHttpxClient
+from openai import (
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    AsyncStream,
+    BadRequestError,
+    DefaultAsyncHttpxClient,
+    UnprocessableEntityError,
+)
 from openai._types import NotGiven as OpenAINotGiven
 from openai.types.responses import (
     ResponseCompletedEvent,
@@ -39,6 +47,7 @@ from openai.types.responses import (
 )
 from pydantic import BaseModel
 
+from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
 from pipecat.adapters.llm.services.open_ai_responses_adapter import (
     OpenAIResponsesLLMAdapter,
     OpenAIResponsesLLMInvocationParams,
@@ -1048,6 +1057,9 @@ class OpenAIResponsesLLMService(
                     self._draining_lanes.add(self._current_response_lane)
                     self._current_response_lane = None
                 raise
+            except LLMContextConversionError as e:
+                await self.push_error(error_msg=f"Error during inference: {e}", exception=e)
+                frame.context.remove_invalid_file_message()
             except Exception as e:
                 await self.push_error(error_msg=f"Error during inference: {e}", exception=e)
             finally:
@@ -1410,8 +1422,20 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
             except TIMEOUT_EXCEPTIONS as e:
                 await self._call_event_handler("on_completion_timeout")
                 await self.push_error(error_msg="LLM completion timeout", exception=e)
-            except Exception as e:
+            except LLMContextConversionError as e:
                 await self.push_error(error_msg=f"Error during inference: {e}", exception=e)
+                frame.context.remove_invalid_file_message()
+            except Exception as e:
+                removed = (
+                    isinstance(e, (BadRequestError, UnprocessableEntityError))
+                    or (isinstance(e, APIStatusError) and e.status_code == 413)
+                ) and frame.context.remove_invalid_file_message()
+                await self.push_error(
+                    error_msg=f"Error during inference: {e}",
+                    exception=e,
+                    category=classify_openai_error(e)
+                    or (ErrorCategory.APPLICATION if removed else None),
+                )
             finally:
                 await self.stop_processing_metrics()
                 await self.push_frame(LLMFullResponseEndFrame())
