@@ -89,6 +89,9 @@ OPENAI_MODEL_WITHOUT_RESPONSE_SCHEMA = re.compile(
     r"^(gpt-3\.5|gpt-4($|-)|gpt-4o-2024-05-13|chatgpt-4o|o1-mini|o1-preview)"
 )
 
+# OpenAI's reasoning models, gpt-5 onward and the o-series, reject max_tokens.
+OPENAI_MODEL_WITHOUT_MAX_TOKENS = re.compile(r"^(gpt-([5-9]|\d{2,})|o\d)")
+
 
 class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
     """Base class for all services that use the AsyncOpenAI client.
@@ -417,6 +420,14 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         params.update(params_from_context)
 
         params.update(self._settings.extra)
+
+        max_tokens = params.get("max_tokens")
+        if isinstance(max_tokens, int) and OPENAI_MODEL_WITHOUT_MAX_TOKENS.match(
+            str(params["model"])
+        ):
+            if not isinstance(params.get("max_completion_tokens"), int):
+                params["max_completion_tokens"] = max_tokens
+            params["max_tokens"] = OPENAI_NOT_GIVEN
 
         return params
 
