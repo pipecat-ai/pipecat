@@ -13,8 +13,10 @@ from pipecat.frames.frames import (
     LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMMarkerFrame,
     LLMTextFrame,
     TTSTextFrame,
+    UserFileRawFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -44,7 +46,8 @@ class Playback(FrameProcessor):
             if text:
                 await self.push_frame(TTSTextFrame(text, text_type=TextType.SENTENCE))
         elif (
-            isinstance(frame, LLMFullResponseEndFrame) and len(self.requests) <= self.interruptions
+            isinstance(frame, LLMFullResponseEndFrame)
+            and 0 < len(self.requests) <= self.interruptions
         ):
             self.waiting += 1
         elif isinstance(frame, LLMFullResponseEndFrame) and self.queue_next:
@@ -64,13 +67,17 @@ class TestAssistantReplyBuffer(unittest.IsolatedAsyncioTestCase):
         *,
         extra=None,
         enable=True,
-        twice=False,
+        second=None,
+        prior=False,
+        marker=False,
+        flush=False,
         early=False,
         queue_next=False,
     ):
         context = LLMContext([{"role": "user", "content": "Hours?"}])
         assistant = LLMAssistantAggregator(context)
-        playback = Playback([heard, "at"] if twice else [heard], queue_next=queue_next)
+        prefixes = [heard] if second is None else [heard, second]
+        playback = Playback(prefixes, queue_next=queue_next or prior)
         buffer = assistant.reply_buffer() if enable else None
         self.stops = []
         self.results = []
@@ -102,7 +109,7 @@ class TestAssistantReplyBuffer(unittest.IsolatedAsyncioTestCase):
             return [
                 WaitUntilFrame(condition=lambda: awaiting_playback(n)),
                 InterruptionFrame(),
-                WaitUntilFrame(condition=lambda: len(self.stops) == n),
+                WaitUntilFrame(condition=lambda: len(self.stops) == n + int(prior)),
                 LLMContextUserTurnFrame(text="Pass the salt", timestamp="now"),
                 WaitUntilFrame(condition=lambda: not buffer or len(self.results) == n * 2),
             ]
@@ -112,14 +119,45 @@ class TestAssistantReplyBuffer(unittest.IsolatedAsyncioTestCase):
             LLMTextFrame("Next reply."),
             LLMFullResponseEndFrame(),
         ]
+        previous = [
+            LLMFullResponseStartFrame(),
+            TTSTextFrame("Earlier.", text_type=TextType.SENTENCE),
+            LLMFullResponseEndFrame(),
+        ]
+        after_resume = (
+            [
+                WaitUntilFrame(condition=lambda: assistant.aggregation_string() == "at"),
+                UserFileRawFrame(
+                    file="data:application/pdf;base64,abc123",
+                    type="bytes",
+                    filename="doc.pdf",
+                    format="application/pdf",
+                    append_to_context=True,
+                    run_llm=False,
+                ),
+                WaitUntilFrame(condition=lambda: context.messages[-1]["role"] == "user"),
+                TTSTextFrame("six.", text_type=TextType.SENTENCE),
+                LLMFullResponseEndFrame(),
+            ]
+            if flush
+            else []
+        )
+        if second is not None and not flush:
+            after_resume = interrupt(2)
         await run_test(
             Pipeline([*([buffer] if buffer else []), Decide(), playback, assistant]),
             frames_to_send=[
+                *(previous if prior else []),
                 LLMFullResponseStartFrame(),
+                *(
+                    [LLMMarkerFrame(marker="●", append_to_context_immediately=False)]
+                    if marker
+                    else []
+                ),
                 LLMTextFrame("We open  at six."),
                 LLMFullResponseEndFrame(),
                 *interrupt(1),
-                *(interrupt(2) if twice else []),
+                *after_resume,
                 *(next_reply if queue_next else []),
             ],
         )
@@ -150,7 +188,7 @@ class TestAssistantReplyBuffer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.history, ["Hours?", "The shop opens", "Pass the salt"])
 
     async def test_resume_after_a_second_interruption(self):
-        await self.play(twice=True)
+        await self.play(second="at")
         self.assertEqual(self.results, [True, False, True, False])
         self.assertEqual(self.requests, ["We open  at six.", "at six.", "six."])
         self.assertEqual([m.content for m in self.stops], ["We open", "at", "six."])
@@ -174,3 +212,31 @@ class TestAssistantReplyBuffer(unittest.IsolatedAsyncioTestCase):
     async def test_next_response_queued_before_resume_finishes_playing(self):
         await self.play(queue_next=True)
         self.assertEqual(self.history, ["Hours?", "We open  at six.", "Next reply."])
+
+    async def test_previous_reply_committed_after_generation_started(self):
+        await self.play(prior=True)
+        self.assertEqual(self.results, [True, False])
+        self.assertEqual(self.history, ["Hours?", "Earlier.", "We open  at six."])
+
+    async def test_interrupted_before_resume_plays_a_word(self):
+        await self.play(second="")
+        self.assertEqual(self.results, [True, False, True, False])
+        self.assertEqual(self.requests, ["We open  at six.", "at six.", "at six."])
+        self.assertEqual(self.history, ["Hours?", "We open  at six."])
+
+    async def test_marker_is_kept_only_in_context(self):
+        await self.play(marker=True)
+        self.assertEqual(self.stops[0].content, "We open")
+        self.assertEqual(self.requests, ["We open  at six.", "at six."])
+        self.assertEqual(self.history, ["Hours?", "● We open  at six."])
+
+    async def test_file_flush_during_resume_keeps_one_assistant_message(self):
+        await self.play(second="at", flush=True)
+        self.assertEqual(self.history[:2], ["Hours?", "We open  at six."])
+        self.assertEqual(self.history[2][0]["type"], "file_base64")
+        self.assertEqual(len(self.history), 3)
+
+    async def test_mismatched_resume_cannot_replay_an_already_heard_word(self):
+        await self.play(second="at seven")
+        self.assertEqual(self.results, [True, False, False, False])
+        self.assertEqual(self.history, ["Hours?", "We open  at seven", "Pass the salt"])

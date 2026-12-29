@@ -3211,7 +3211,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
         interrupted = interrupted or self._assistant_turn_interrupted
         self._assistant_turn_interrupted = False
 
-        aggregation = await self.push_aggregation()
+        context_content = await self.push_aggregation()
+        aggregation = context_content
         if aggregation:
             # Strip turn completion markers from the transcript
             aggregation = self._maybe_strip_turn_completion_markers(aggregation)
@@ -3226,7 +3227,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             timestamp=self._assistant_turn_start_timestamp,
         )
         if self._reply_buffer and self._response_id is not None:
-            self._reply_buffer._finish(self._response_id, message)
+            self._reply_buffer._finish(self._response_id, message, context_content)
             self._response_id = None
         await self._call_event_handler("on_assistant_turn_stopped", message)
         if aggregation:

@@ -7,7 +7,7 @@
 """Keep a text reply across the delay between generation and playback."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pipecat.frames.frames import (
@@ -32,9 +32,24 @@ class _InterruptedReply:
     event: "AssistantTurnStoppedMessage"
     parent: LLMContextMessage
     index: int
-    prefix: str
+    parent_content: str
     separator: str
     remaining: str
+
+
+def _remainder(text: str, heard: str) -> tuple[str, str]:
+    """Keep the original separator and tail only after complete matching words."""
+    tokens = re.finditer(r"\S+", text)
+    end = 0
+    for word in heard.split():
+        token = next(tokens, None)
+        if token is None or token.group() != word:
+            return " ", ""
+        end = token.end()
+    tail = next(tokens, None)
+    if not tail:
+        return " ", ""
+    return text[end : tail.start()], text[tail.start() :]
 
 
 class AssistantReplyBuffer(FrameProcessor):
@@ -102,11 +117,12 @@ class AssistantReplyBuffer(FrameProcessor):
                 self._reset()
         await self.push_frame(frame, direction)
 
-    def _finish(self, response_id: int, message: "AssistantTurnStoppedMessage"):
-        prefix = ""
+    def _finish(
+        self, response_id: int, message: "AssistantTurnStoppedMessage", context_content: str
+    ):
+        reply = None
         if self._playing and self._playing[0] == response_id:
             reply = self._playing[1]
-            prefix = reply.prefix + reply.separator
             self._playing = None
         if self._response_id != response_id:
             return
@@ -114,26 +130,26 @@ class AssistantReplyBuffer(FrameProcessor):
         self._parts = []
         self._collecting = False
         self._response_id = None
-        if not message.interrupted or not message.content.strip():
+        if not message.interrupted:
             self._reset()
             return
-        # Compare complete words, so "six" cannot resume halfway through "sixteen".
-        text = "".join(parts).strip()
-        tokens = re.finditer(r"\S+", text)
-        end = 0
-        for word in message.content.split():
-            token = next(tokens, None)
-            if token is None or token.group() != word:
-                return
-            end = token.end()
-        tail = next(tokens, None)
-        prefix += message.content
-        parent = self._added({"role": "assistant", "content": prefix})
-        if not tail or parent is None:
+        if reply:
+            # Each flush already advanced playback. An interruption before the
+            # first word leaves the same remainder under the new stop event.
+            if reply.remaining:
+                message.unspoken = reply.remaining
+                self._stopped = replace(reply, event=message)
             return
-        message.unspoken = text[tail.start() :]
+        if not message.content.strip():
+            return
+        separator, remaining = _remainder("".join(parts).strip(), message.content)
+        # The stored message may include a turn marker absent from spoken text.
+        parent = self._added({"role": "assistant", "content": context_content})
+        if not remaining or parent is None:
+            return
+        message.unspoken = remaining
         self._stopped = _InterruptedReply(
-            message, parent, self._base_size, prefix, text[end : tail.start()], message.unspoken
+            message, parent, self._base_size, context_content, separator, remaining
         )
 
     async def resume(self, message: "AssistantTurnStoppedMessage") -> bool:
@@ -158,7 +174,7 @@ class AssistantReplyBuffer(FrameProcessor):
             or not any(m is reply.parent for m in added)
             or not any(m is self._user for m in added)
             or self._user != {"role": "user", "content": self._transcript}
-            or reply.parent != {"role": "assistant", "content": reply.prefix}
+            or reply.parent != {"role": "assistant", "content": reply.parent_content}
         ):
             return False
         self._stopped = None
@@ -167,7 +183,6 @@ class AssistantReplyBuffer(FrameProcessor):
         start = LLMFullResponseStartFrame()
         self._playing = (start.id, reply)
         self._response_id = start.id
-        self._parts = [reply.remaining]
         await self.push_frame(start)
         await self.push_frame(LLMTextFrame(reply.remaining))
         await self.push_frame(LLMFullResponseEndFrame())
@@ -175,17 +190,36 @@ class AssistantReplyBuffer(FrameProcessor):
 
     def _extend(self, response_id: int, heard: str) -> bool:
         if not self._playing or self._playing[0] != response_id:
+            # The aggregator is about to append a previous turn that was still
+            # playing when generation began. Never skip intervening context.
+            if (
+                self._response_id is not None
+                and response_id != self._response_id
+                and len(self._context.messages) == self._base_size
+            ):
+                self._base_size += 1
             return False
         reply = self._playing[1]
         messages = self._context.messages
         if (
             len(messages) <= reply.index
             or messages[reply.index] is not reply.parent
-            or reply.parent != {"role": "assistant", "content": reply.prefix}
+            or reply.parent != {"role": "assistant", "content": reply.parent_content}
         ):
+            self._playing = None
             return False
-        messages[reply.index] = {
-            "role": "assistant",
-            "content": reply.prefix + reply.separator + heard,
-        }
+        content = reply.parent_content + reply.separator + heard
+        parent: LLMContextMessage = {"role": "assistant", "content": content}
+        messages[reply.index] = parent
+        separator, remaining = _remainder(reply.remaining, heard)
+        self._playing = (
+            response_id,
+            replace(
+                reply,
+                parent=parent,
+                parent_content=content,
+                separator=separator,
+                remaining=remaining,
+            ),
+        )
         return True
