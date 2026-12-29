@@ -973,11 +973,11 @@ class BaseOutputTransport(FrameProcessor):
             # The resampler holds the tail of the audio it was fed, which
             # belongs at the end of this speech run.
             await self._buffer_resampler_tail()
+            await self._enqueue_buffered_audio()
 
-            if not self._audio_runs:
-                return
-
-            # The flushed tail can be longer than a chunk, so send whole chunks
+        async def _enqueue_buffered_audio(self):
+            """Queue all of `_audio_runs`, padding the last chunk with silence."""
+            # The buffer can hold more than a chunk, so send whole chunks
             # first and pad only what's left over.
             while self._buffered_audio_bytes >= self._audio_chunk_size:
                 audio, uninterruptible = self._take_audio_chunk()
@@ -1049,8 +1049,11 @@ class BaseOutputTransport(FrameProcessor):
 
             While uninterruptible audio is being fed, its stream keeps running
             and only the interruptible runs held before it are dropped.
-            Otherwise the stream ends here: the uninterruptible audio it still
-            holds goes into the buffer, and the rest is discarded.
+            Otherwise the stream ends here, and the uninterruptible audio fed
+            before the interrupted audio is over. If any of it is still to
+            play, what the resampler holds of it is queued after it now.
+            If not, those last few milliseconds are dropped, since nothing else
+            would play them and they would keep the bot speaking.
             """
             if not self._resampler or not self._resampler_fed:
                 return
@@ -1060,7 +1063,9 @@ class BaseOutputTransport(FrameProcessor):
             if self._resampler_uninterruptible:
                 return
             tail = await self._resampler.flush()
-            self._buffer_resampled(tail, uninterruptible=None)
+            if self._audio_runs or self._audio_queue.has_frame(OutputAudioRawFrame):
+                self._buffer_resampled(tail, uninterruptible=None)
+                await self._enqueue_buffered_audio()
             self._end_resampler_stream()
 
         async def _reset_resampler(self):

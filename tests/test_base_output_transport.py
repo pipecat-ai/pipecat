@@ -1000,6 +1000,34 @@ class TestBaseOutputTransportResampling(unittest.IsolatedAsyncioTestCase):
         finally:
             await transport.cancel(CancelFrame())
 
+    async def test_interruption_plays_the_end_of_uninterruptible_audio_without_a_stop_frame(self):
+        """The end of uninterruptible audio plays at the interruption, not at a later frame.
+
+        The uninterruptible audio is over once interruptible audio follows it,
+        so what is left of it plays at the interruption, even when no
+        TTSStoppedFrame ends it.
+        """
+        transport = await self._make_paced_transport()
+        try:
+            # Exactly five chunks, then too little interruptible audio to bring
+            # out the end of the uninterruptible audio held back.
+            for frame in self._protected_frames(8000, 3200):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            for frame in self._constant_frames(-8000, 32):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            async with asyncio.timeout(1):
+                while len(_written_audio(transport)) < 6:
+                    await asyncio.sleep(0.005)
+
+            last = np.frombuffer(_written_audio(transport)[5].audio, dtype=np.int16)
+            self.assertFalse(_written_audio(transport)[5].interruptible)
+            self.assertGreater(int(np.sum(last > 4000)), 0)
+            self.assertEqual(int(np.sum(last < -4000)), 0)
+        finally:
+            await transport.cancel(CancelFrame())
+
     async def _play_protected_audio(self, *, interrupt: bool) -> np.ndarray:
         """Play uninterruptible audio that fills whole chunks, then end it.
 
