@@ -128,6 +128,29 @@ class TestHandlePatchRequest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await request())
         self.assertEqual(len(connections), 2)
 
+    async def test_restarted_connection_is_not_found_by_any_pc_id_when_closed(self):
+        """In the default mode, no pc_id of a restarted connection outlives it."""
+        from fastapi import HTTPException
+
+        offer = self.client.localDescription
+        restarted = await self.handler.handle_web_request(
+            SmallWebRTCRequest(sdp=offer.sdp, type=offer.type, pc_id=self.pc_id, restart_pc=True),
+            AsyncMock(),
+        )
+        assert restarted
+        self.assertNotEqual(restarted["pc_id"], self.pc_id)
+        closed = asyncio.Event()
+        self.connection.add_event_handler("closed", lambda connection: closed.set())
+        await self.connection.disconnect()
+        await asyncio.wait_for(closed.wait(), 5)
+
+        for pc_id in (self.pc_id, restarted["pc_id"]):
+            with self.assertRaises(HTTPException) as raised:
+                await self.handler.handle_patch_request(
+                    SmallWebRTCPatchRequest(pc_id=pc_id, candidates=[])
+                )
+            self.assertEqual(raised.exception.status_code, 404)
+
     async def test_unknown_peer_connection_is_not_found(self):
         from fastapi import HTTPException
 
