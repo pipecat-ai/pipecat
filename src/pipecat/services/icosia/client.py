@@ -175,46 +175,57 @@ class IcosiaClient:
         publisher_token = cfg.publisher_token
         subscriber_token = cfg.subscriber_token
 
-        if not publisher_token or (not subscriber_token and cfg.api_key and cfg.api_secret):
+        if not publisher_token:
             if not cfg.api_key or not cfg.api_secret:
-                if not publisher_token:
-                    raise ValueError(
-                        "IcosiaLiveKitConfig requires either publisher_token or "
-                        "(api_key, api_secret)."
+                raise ValueError(
+                    "IcosiaLiveKitConfig requires either publisher_token or (api_key, api_secret)."
+                )
+            lk_api, _, _ = _import_livekit()
+            room_name = cfg.room_name or f"icosia-avatar-{uuid.uuid4().hex[:8]}"
+            publisher_token = str(
+                lk_api.AccessToken(cfg.api_key, cfg.api_secret)
+                .with_identity(cfg.avatar_identity)
+                .with_name(cfg.avatar_name)
+                .with_grants(
+                    lk_api.VideoGrants(
+                        room_join=True,
+                        room=room_name,
+                        can_publish=True,
+                        can_publish_data=True,
+                        can_subscribe=False,
                     )
-            else:
-                lk_api, _, _ = _import_livekit()
-                room_name = cfg.room_name or f"icosia-avatar-{uuid.uuid4().hex[:8]}"
-                if not publisher_token:
-                    publisher_token = str(
-                        lk_api.AccessToken(cfg.api_key, cfg.api_secret)
-                        .with_identity(cfg.avatar_identity)
-                        .with_name(cfg.avatar_name)
-                        .with_grants(
-                            lk_api.VideoGrants(
-                                room_join=True,
-                                room=room_name,
-                                can_publish=True,
-                                can_publish_data=True,
-                                can_subscribe=False,
-                            )
+                )
+                .to_jwt()
+            )
+            if not subscriber_token:
+                subscriber_token = str(
+                    lk_api.AccessToken(cfg.api_key, cfg.api_secret)
+                    .with_identity(cfg.subscriber_identity)
+                    .with_grants(
+                        lk_api.VideoGrants(
+                            room_join=True,
+                            room=room_name,
+                            can_publish=False,
+                            can_subscribe=True,
                         )
-                        .to_jwt()
                     )
-                if not subscriber_token:
-                    subscriber_token = str(
-                        lk_api.AccessToken(cfg.api_key, cfg.api_secret)
-                        .with_identity(cfg.subscriber_identity)
-                        .with_grants(
-                            lk_api.VideoGrants(
-                                room_join=True,
-                                room=room_name,
-                                can_publish=False,
-                                can_subscribe=True,
-                            )
-                        )
-                        .to_jwt()
+                    .to_jwt()
+                )
+        elif not subscriber_token and cfg.api_key and cfg.api_secret and cfg.room_name:
+            lk_api, _, _ = _import_livekit()
+            subscriber_token = str(
+                lk_api.AccessToken(cfg.api_key, cfg.api_secret)
+                .with_identity(cfg.subscriber_identity)
+                .with_grants(
+                    lk_api.VideoGrants(
+                        room_join=True,
+                        room=cfg.room_name,
+                        can_publish=False,
+                        can_subscribe=True,
                     )
+                )
+                .to_jwt()
+            )
 
         assert publisher_token is not None
         return publisher_token, subscriber_token

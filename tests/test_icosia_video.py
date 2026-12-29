@@ -886,3 +886,61 @@ async def test_drain_handles_sender_cancellation_without_skipping_stop():
 
     assert client.stopped
     assert service._send_task is None
+
+
+@pytest.mark.asyncio
+async def test_drain_times_out_stalled_sender_and_still_stops_client(monkeypatch):
+    """If the sender stalls during graceful shutdown, drain times out and stops the client."""
+    monkeypatch.setattr(icosia_video, "DRAIN_TIMEOUT_SECS", 0.05)
+    client = FakeIcosiaClient()
+
+    def _make_client(**kwargs: Any) -> FakeIcosiaClient:
+        client.callbacks = kwargs.get("callbacks")
+        return client
+
+    service = IcosiaVideoService(api_key="ik_test_secret", session=MagicMock())
+    task_manager = TaskManager(loop=asyncio.get_running_loop())
+    with patch("pipecat.services.icosia.video.IcosiaClient", side_effect=_make_client):
+        await service.setup(
+            FrameProcessorSetup(
+                clock=SystemClock(),
+                task_manager=task_manager,
+                pipeline_worker=MagicMock(),
+            )
+        )
+
+        async def _stalled_send() -> None:
+            await asyncio.Event().wait()
+
+        service._send_task = service.create_task(_stalled_send())
+        await service._drain_and_teardown()
+
+    assert client.stopped
+    assert service._send_task is None
+
+
+def test_build_livekit_tokens_does_not_mint_mismatched_subscriber_room():
+    """Do not mint a random-room subscriber token when publisher_token is given without room_name."""
+
+    async def _noop(*_args: Any) -> None:
+        pass
+
+    client = IcosiaClient(
+        api_key="ik_test_key",
+        session=MagicMock(),
+        params=TransportParams(),
+        callbacks=IcosiaCallbacks(
+            on_connected=_noop,
+            on_participant_connected=_noop,
+            on_participant_disconnected=_noop,
+        ),
+    )
+    cfg = IcosiaLiveKitConfig(
+        url="wss://lk.example.com",
+        publisher_token="pub_tok_room_a",
+        api_key="lk_key",
+        api_secret="lk_secret",
+    )
+    pub, sub = client._build_livekit_tokens(cfg)
+    assert pub == "pub_tok_room_a"
+    assert sub is None

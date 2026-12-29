@@ -58,6 +58,9 @@ from pipecat.transports.base_transport import TransportParams
 # Same utterance-end silence timeout used by BaseOutputTransport / HeyGenVideoService.
 AVATAR_VAD_STOP_SECS = 0.35
 
+# Maximum time to wait for queued speech to drain during graceful EndFrame shutdown.
+DRAIN_TIMEOUT_SECS = 5.0
+
 _SEND_QUEUE_STOP = object()
 
 
@@ -359,7 +362,10 @@ class IcosiaVideoService(AIService):
         if send_task is not None and not send_task.done():
             await self._queue.put(_SEND_QUEUE_STOP)
             try:
-                await send_task
+                await asyncio.wait_for(asyncio.shield(send_task), timeout=DRAIN_TIMEOUT_SECS)
+            except TimeoutError:
+                logger.warning("ICOSIA audio send task drain timed out; cancelling sender")
+                await self.cancel_task(send_task)
             except asyncio.CancelledError:
                 current = asyncio.current_task()
                 if current is not None and current.cancelling() > 0:
