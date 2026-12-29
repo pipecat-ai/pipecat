@@ -611,9 +611,19 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             self._assistant_is_responding = False
             await self._report_assistant_response_ended()
 
+        # User speech the model hasn't started answering isn't in the context yet. Keep it, unless
+        # it's the transcription of our own assistant response trigger.
+        pending_user_text = (
+            "" if self._waiting_for_trigger_transcription else self._user_text_buffer
+        )
+
         await self._disconnect()
         # The context is known, so connecting sets the new session up from it.
         await self._start_connecting()
+
+        if pending_user_text:
+            self._user_text_buffer = pending_user_text
+            self._sc.seed_history(Role.USER.value, pending_user_text)
 
     #
     # frame processing

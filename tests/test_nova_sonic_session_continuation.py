@@ -84,6 +84,46 @@ class TestNovaSonicSessionContinuationReset(unittest.IsolatedAsyncioTestCase):
         )
         await service._teardown()
 
+    async def test_reset_keeps_unanswered_user_speech_once(self):
+        mod, service = self._service()
+        context = LLMContext(messages=[{"role": "user", "content": "Hi"}])
+        await service._start_connecting()
+        await service._context_sync.handle_frame(
+            LLMContextFrame(context=context), FrameDirection.DOWNSTREAM
+        )
+
+        # The user's words reach the context once the model starts answering, and it hasn't.
+        await service._report_user_transcription_text_added("What's the weather?")
+        service._sc.on_content_end_user_final_text("What's the weather?")
+
+        with patch.object(mod.asyncio, "sleep", AsyncMock()):
+            await service.reset_conversation()
+            await service.reset_conversation()
+
+        self.assertEqual(
+            service._sc._conversation_history,
+            [{"role": "USER", "text": "Hi"}, {"role": "USER", "text": "What's the weather?"}],
+        )
+        # Still to be reported, so it reaches the context with the next answer.
+        self.assertEqual(service._user_text_buffer, "What's the weather?")
+        await service._teardown()
+
+    async def test_reset_drops_the_assistant_response_trigger(self):
+        mod, service = self._service()
+        await service._start_connecting()
+        await service._context_sync.handle_frame(
+            LLMContextFrame(context=LLMContext()), FrameDirection.DOWNSTREAM
+        )
+        service._waiting_for_trigger_transcription = True
+        await service._report_user_transcription_text_added("ready")
+
+        with patch.object(mod.asyncio, "sleep", AsyncMock()):
+            await service.reset_conversation()
+
+        self.assertEqual(service._sc._conversation_history, [])
+        self.assertEqual(service._user_text_buffer, "")
+        await service._teardown()
+
     async def test_disconnect_drops_a_pending_transition(self):
         _, service = self._service()
         helper = service._sc
@@ -98,4 +138,16 @@ class TestNovaSonicSessionContinuationReset(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(helper._waiting_for_audio_start)
         self.assertIsNone(helper._audio_start_wait_time)
-        self.assertFalse(helper._waiting_for_completion)
+
+    async def test_disconnect_drops_a_pending_completion_wait(self):
+        _, service = self._service()
+        helper = service._sc
+        helper.set_connected(time.time())
+        # The next session was ready and only waited for the old one to finish its response.
+        helper._waiting_for_completion = True
+
+        helper.set_disconnected()
+        helper.set_connected(time.time())
+
+        # The new session's first completion must not trigger a handoff.
+        self.assertFalse(helper.on_completion_end())
