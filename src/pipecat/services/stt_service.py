@@ -249,6 +249,7 @@ class STTService(AIService):
         self._reconnecting: bool = False
         # Audio frames received while _reconnecting is True, replayed after reconnect.
         self._reconnect_audio_buffer: list[tuple[InputAudioRawFrame, FrameDirection]] = []
+        self._reconnect_lock = asyncio.Lock()
 
         self._register_event_handler("on_connected")
         self._register_event_handler("on_disconnected")
@@ -734,6 +735,10 @@ class STTService(AIService):
             self._reconnect_audio_buffer.append((frame, direction))
             return
 
+        await self._send_audio_frame(frame, direction)
+
+    async def _send_audio_frame(self, frame: InputAudioRawFrame, direction: FrameDirection):
+        """Resample a frame and hand it to the provider, bypassing reconnect buffering."""
         if self._muted:
             return
 
@@ -1038,24 +1043,34 @@ class STTService(AIService):
         frames are replayed. On failure the error is reported via ``push_error``
         and the ``on_connection_error`` event handler.
         """
-        logger.info(f"{self} reconnecting...")
-        self._reconnect_audio_buffer.clear()
-        self._reconnecting = True
-        self._need_reconnect = False
-        try:
-            await self._do_reconnect()
-        except Exception as e:
-            logger.error(f"{self} reconnect failed: {e}")
-            await self._call_event_handler("on_connection_error", str(e))
-            await self.push_error(f"{self} reconnect failed: {e}", exception=e)
-            return
-        finally:
-            self._reconnecting = False
+        async with self._reconnect_lock:
+            logger.info(f"{self} reconnecting...")
+            self._reconnect_audio_buffer.clear()
+            self._reconnecting = True
+            self._need_reconnect = False
+            try:
+                await self._do_reconnect()
+            except Exception as e:
+                self._reconnecting = False
+                self._reconnect_audio_buffer.clear()
+                logger.error(f"{self} reconnect failed: {e}")
+                await self._call_event_handler("on_connection_error", str(e))
+                await self.push_error(f"{self} reconnect failed: {e}", exception=e)
+                return
+            await self._drain_reconnect_audio_buffer()
 
-        # Replay audio frames that arrived while the connection was down.
-        for buffered_frame, buffered_direction in self._reconnect_audio_buffer:
-            await self.process_audio_frame(buffered_frame, buffered_direction)
-        self._reconnect_audio_buffer.clear()
+    async def _drain_reconnect_audio_buffer(self):
+        """Replay buffered audio in order, then stop buffering newly arrived audio."""
+        index = 0
+        while True:
+            if index < len(self._reconnect_audio_buffer):
+                frame, direction = self._reconnect_audio_buffer[index]
+                index += 1
+                await self._send_audio_frame(frame, direction)
+                continue
+            self._reconnecting = False
+            self._reconnect_audio_buffer.clear()
+            return
 
     async def _do_reconnect(self):
         """Perform the service-specific connection reset.
