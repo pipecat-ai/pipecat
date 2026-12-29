@@ -360,14 +360,12 @@ class WebsocketService(ABC):
             websocket.send_timeout = self._ws_send_timeout
         response = getattr(websocket, "response", None)
         headers = getattr(response, "headers", None)
-        if (
-            headers is not None
-            and hasattr(self, "_extract_request_id_from_headers")
-            and hasattr(self, "_set_provider_session_id")
-        ):
-            handshake_id = self._extract_request_id_from_headers(headers)
+        extract_id = getattr(self, "_extract_request_id_from_headers", None)
+        set_session_id = getattr(self, "_set_provider_session_id", None)
+        if headers is not None and callable(extract_id) and callable(set_session_id):
+            handshake_id = extract_id(headers)
             if handshake_id:
-                self._set_provider_session_id(handshake_id)
+                set_session_id(handshake_id)
         return websocket
 
     @property
