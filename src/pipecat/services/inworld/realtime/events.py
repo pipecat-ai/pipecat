@@ -291,7 +291,7 @@ class SessionProperties(BaseModel):
 
     Parameters:
         type: Session type, always "realtime".
-        model: The LLM model to use (e.g. "openai/gpt-4.1-mini").
+        model: The LLM model to use (e.g. "openai/gpt-5.4").
         instructions: System instructions for the assistant.
         output_modalities: Output modalities (e.g. ["audio", "text"]).
         audio: Audio configuration including input (transcription, turn detection)

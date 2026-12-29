@@ -62,7 +62,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             ("human", "{input}"),
         ]
     )
-    chain = prompt | ChatOpenAI(model="gpt-4.1", temperature=0.7)
+    chain = prompt | ChatOpenAI(model="gpt-5.4", temperature=0.7)
     history_chain = RunnableWithMessageHistory(
         chain,
         get_session_history,

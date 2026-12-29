@@ -26,7 +26,7 @@ test while the provider, its settings, and its key live in code::
 
     # in the scenario
     judge:
-      eval: {factory: my_evals.judge, model: gpt-4o-mini}
+      eval: {factory: my_evals.judge, model: gpt-5.4}
     user:
       speech: {factory: my_evals.voice, voice: 71a7ad14-091c-4e8e-a314-022ece01c121}
 
@@ -349,7 +349,7 @@ def moonshine_service(config: dict) -> STTService:
 
 
 DEFAULT_OLLAMA_JUDGE_MODEL = "gemma4:12b"
-DEFAULT_OPENAI_MODEL = "gpt-4o"
+DEFAULT_OPENAI_MODEL = "gpt-5.4"
 
 # The default judge is thinking-capable, and only its JSON verdict is ever read,
 # so reasoning buys nothing while costing latency and eating into the token

@@ -34,7 +34,7 @@ class OpenAILLMService(BaseOpenAILLMService):
         """Initialize OpenAI LLM service.
 
         Args:
-            model: The OpenAI model name to use. Defaults to "gpt-4.1".
+            model: The OpenAI model name to use. Defaults to "gpt-5.4".
 
                 .. deprecated:: 0.0.105
                     Use ``settings=OpenAILLMService.Settings(model=...)`` instead.
@@ -53,7 +53,7 @@ class OpenAILLMService(BaseOpenAILLMService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="gpt-4.1",
+            model="gpt-5.4",
             system_instruction=None,
             frequency_penalty=OPENAI_NOT_GIVEN,
             presence_penalty=OPENAI_NOT_GIVEN,

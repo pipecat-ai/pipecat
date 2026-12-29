@@ -36,9 +36,9 @@ Manifest format (YAML)::
           path: scenarios/vision-cat.yaml        # passed to the bot as --runner-body
         scenarios: [vision_describe]
       - bot: examples/turns/filter-incomplete-turns.py
-        name: openai/gpt-4o-mini                 # this entry's label, the bot path by default
+        name: openai/gpt-5.4                    # this entry's label, the bot path by default
         runner_body:
-          data: {model: gpt-4o-mini}             # written to a file for the bot
+          data: {model: gpt-5.4}                  # written to a file for the bot
         scenarios: [turn_completion]
       - bot: examples/turns/filter-incomplete-turns.py
         name: groq/llama-3.3-70b

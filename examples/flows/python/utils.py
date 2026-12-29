@@ -58,12 +58,12 @@ def create_llm(provider: str | None = None, model: str | None = None) -> Any:
         "openai": {
             "service": "pipecat.services.openai.llm.OpenAILLMService",
             "api_key_env": "OPENAI_API_KEY",
-            "default_model": "gpt-4.1",
+            "default_model": "gpt-5.4",
         },
         "openai_responses": {
             "service": "pipecat.services.openai.responses.llm.OpenAIResponsesLLMService",
             "api_key_env": "OPENAI_API_KEY",
-            "default_model": "gpt-4.1",
+            "default_model": "gpt-5.4",
         },
         "anthropic": {
             "service": "pipecat.services.anthropic.llm.AnthropicLLMService",

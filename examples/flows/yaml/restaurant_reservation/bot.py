@@ -67,7 +67,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     )
     llm = OpenAIResponsesLLMService(
         api_key=os.getenv("OPENAI_API_KEY", ""),
-        settings=OpenAIResponsesLLMService.Settings(model="gpt-4.1"),
+        settings=OpenAIResponsesLLMService.Settings(model="gpt-5.4"),
     )
 
     context = LLMContext()
