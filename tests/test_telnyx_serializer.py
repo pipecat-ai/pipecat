@@ -88,6 +88,14 @@ class TestTelnyxDeserializeRobustness(unittest.IsolatedAsyncioTestCase):
             [],
         )
 
+    async def test_media_event_with_non_string_payload_is_ignored_not_raised(self):
+        self.assertEqual(
+            await self.serializer.deserialize(
+                json.dumps({"event": "media", "media": {"payload": 123}})
+            ),
+            [],
+        )
+
     async def test_dtmf_event_with_non_object_dtmf_is_ignored_not_raised(self):
         self.assertEqual(
             await self.serializer.deserialize(json.dumps({"event": "dtmf", "dtmf": "oops"})), []

@@ -180,7 +180,7 @@ class FrameSerializer(BaseObject):
         """Return the base64-decoded audio of a media message, or None if absent or malformed."""
         field = message.get(key)
         payload = field.get("payload") if isinstance(field, dict) else None
-        if not payload:
+        if not payload or not isinstance(payload, (str, bytes)):
             return None
         try:
             return base64.b64decode(payload)
