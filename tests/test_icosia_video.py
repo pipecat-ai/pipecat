@@ -851,3 +851,38 @@ async def test_setup_cancellation_releases_session():
             assert deleted_sessions == ["sess_cancel"]
     finally:
         await server.close()
+
+
+@pytest.mark.asyncio
+async def test_drain_handles_sender_cancellation_without_skipping_stop():
+    """If an interruption cancels _send_task during drain, client.stop() still runs."""
+    client = FakeIcosiaClient()
+
+    def _make_client(**kwargs: Any) -> FakeIcosiaClient:
+        client.callbacks = kwargs.get("callbacks")
+        return client
+
+    service = IcosiaVideoService(api_key="ik_test_secret", session=MagicMock())
+    task_manager = TaskManager(loop=asyncio.get_running_loop())
+    with patch("pipecat.services.icosia.video.IcosiaClient", side_effect=_make_client):
+        await service.setup(
+            FrameProcessorSetup(
+                clock=SystemClock(),
+                task_manager=task_manager,
+                pipeline_worker=MagicMock(),
+            )
+        )
+        blocker = asyncio.Event()
+
+        async def _slow_send() -> None:
+            await blocker.wait()
+
+        service._send_task = service.create_task(_slow_send())
+
+        drain_task = asyncio.create_task(service._drain_and_teardown())
+        await asyncio.sleep(0.01)
+        await service._handle_interruption()
+        await drain_task
+
+    assert client.stopped
+    assert service._send_task is None

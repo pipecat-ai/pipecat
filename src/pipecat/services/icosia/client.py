@@ -176,14 +176,15 @@ class IcosiaClient:
         subscriber_token = cfg.subscriber_token
 
         if not publisher_token or (not subscriber_token and cfg.api_key and cfg.api_secret):
-            if not cfg.api_key or not cfg.api_secret or not cfg.room_name:
+            if not cfg.api_key or not cfg.api_secret:
                 if not publisher_token:
                     raise ValueError(
                         "IcosiaLiveKitConfig requires either publisher_token or "
-                        "(room_name, api_key, api_secret)."
+                        "(api_key, api_secret)."
                     )
             else:
                 lk_api, _, _ = _import_livekit()
+                room_name = cfg.room_name or f"icosia-avatar-{uuid.uuid4().hex[:8]}"
                 if not publisher_token:
                     publisher_token = str(
                         lk_api.AccessToken(cfg.api_key, cfg.api_secret)
@@ -192,7 +193,7 @@ class IcosiaClient:
                         .with_grants(
                             lk_api.VideoGrants(
                                 room_join=True,
-                                room=cfg.room_name,
+                                room=room_name,
                                 can_publish=True,
                                 can_publish_data=True,
                                 can_subscribe=False,
@@ -207,7 +208,7 @@ class IcosiaClient:
                         .with_grants(
                             lk_api.VideoGrants(
                                 room_join=True,
-                                room=cfg.room_name,
+                                room=room_name,
                                 can_publish=False,
                                 can_subscribe=True,
                             )

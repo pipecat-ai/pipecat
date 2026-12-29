@@ -131,6 +131,7 @@ class IcosiaVideoService(AIService):
         self._queue: asyncio.Queue[Frame | object] = asyncio.Queue()
         self._resampler = create_stream_resampler(clear_after_secs=None)
         self._is_interrupting = False
+        self._stopping = False
         self._other_participant_has_joined = False
         self._clip_id: str | None = None
 
@@ -238,6 +239,7 @@ class IcosiaVideoService(AIService):
             frame: The pipeline start frame.
         """
         await super().start(frame)
+        self._stopping = False
         if not self._client:
             return
         await self._create_send_task()
@@ -346,21 +348,28 @@ class IcosiaVideoService(AIService):
         self._clip_id = None
         await self._client.interrupt()
         self._is_interrupting = False
-        await self._create_send_task()
+        if not self._stopping:
+            await self._create_send_task()
 
     async def _drain_and_teardown(self) -> None:
         """Drain accepted speech from the send queue, then stop the client."""
+        self._stopping = True
         self._other_participant_has_joined = False
-        if self._send_task is not None and not self._send_task.done():
+        send_task = self._send_task
+        if send_task is not None and not send_task.done():
             await self._queue.put(_SEND_QUEUE_STOP)
             try:
-                await self._send_task
+                await send_task
             except asyncio.CancelledError:
-                raise
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
+                logger.debug("ICOSIA audio send task was cancelled while draining")
             except Exception as e:
                 logger.error(f"Exception while draining ICOSIA audio send task: {e}")
             finally:
-                self._send_task = None
+                if self._send_task is send_task:
+                    self._send_task = None
         else:
             self._send_task = None
         if self._client:
@@ -368,6 +377,7 @@ class IcosiaVideoService(AIService):
 
     async def _teardown(self) -> None:
         """Idempotently stop the client and cancel the audio send task."""
+        self._stopping = True
         self._other_participant_has_joined = False
         await self._cancel_send_task()
         if self._client:

@@ -908,7 +908,7 @@ SERVICE_CONFIGS = {
         '        avatar_id=os.getenv("ICOSIA_AVATAR_ID"),\n'
         "        livekit_config=IcosiaLiveKitConfig(\n"
         '            url=os.environ["LIVEKIT_URL"],\n'
-        '            room_name=os.getenv("LIVEKIT_ROOM_NAME", "icosia-avatar"),\n'
+        '            room_name=os.getenv("LIVEKIT_ROOM_NAME") or None,\n'
         '            api_key=os.getenv("LIVEKIT_API_KEY"),\n'
         '            api_secret=os.getenv("LIVEKIT_API_SECRET"),\n'
         "        ),\n"
