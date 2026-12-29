@@ -7,7 +7,9 @@
 """Shared handling of how an amount is written, for the number-like transforms."""
 
 import re
+import unicodedata
 from collections.abc import Iterable
+from functools import cache
 
 
 def alternation(words: Iterable[str]) -> str:
@@ -16,6 +18,25 @@ def alternation(words: Iterable[str]) -> str:
     With no words, the alternation never matches.
     """
     return "|".join(re.escape(w) for w in sorted(words, key=len, reverse=True)) or "(?!)"
+
+
+@cache
+def word_character_class() -> str:
+    """Return a regex class of the characters that continue a word.
+
+    ``re`` doesn't count combining marks as word characters, but scripts such as
+    Devanagari and Tamil write their vowels with them. A word ending in a mark,
+    or continued by one, would otherwise look finished in the middle, so a scale
+    word such as Hindi "करोड़" would not match in full and "लाख" would still
+    match at the start of "लाखों". Variation selectors are marks too, but only
+    change how the character before them is drawn, so they stay out.
+    """
+    marks = "".join(
+        char
+        for char in map(chr, range(0x300, 0x20000))
+        if unicodedata.category(char) in ("Mn", "Mc") and not "\ufe00" <= char <= "\ufe0f"
+    )
+    return rf"[\w{marks}]"
 
 
 def grouped_digits(group: str, lakh: bool) -> str:

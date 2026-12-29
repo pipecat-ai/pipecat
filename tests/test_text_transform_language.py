@@ -15,6 +15,7 @@ import random
 
 import pytest
 from loguru import logger
+from num2words import num2words
 
 from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
@@ -46,6 +47,7 @@ from pipecat.utils.text.transforms.languages import (
     Currency,
     CurrencyName,
     EmailWords,
+    English,
     Noun,
     PluralCategory,
     Spanish,
@@ -765,3 +767,27 @@ def test_registering_a_language_again_replaces_it():
     register_language(Spanish)
     unregister_language(_Override)
     assert type(spoken_language(Language.ES_MX)) is Spanish
+
+
+@pytest.mark.asyncio
+async def test_a_scale_word_with_combining_marks_is_matched_whole():
+    class _HindiScales(English):
+        language = Language.HI
+        categories = frozenset({TransformCategory.CURRENCY})
+        scale_words = {"लाख": "lakh", "करोड\u093c": "crore"}
+
+        def cardinal(self, n: int) -> str:
+            return num2words(n)
+
+    register_language(_HindiScales)
+    try:
+        for written, spoken in {
+            "₹2 लाख": "two lakh rupees",
+            "₹2 करोड\u093c": "two crore rupees",
+            "₹2.5 करोड\u093c": "two point five crore rupees",
+        }.items():
+            assert await expand_currency(written, "*", Language.HI) == spoken
+        # A longer word that merely starts with a scale word is left whole.
+        assert await expand_currency("₹2 लाखों", "*", Language.HI) == "two rupees लाखों"
+    finally:
+        unregister_language(_HindiScales)
