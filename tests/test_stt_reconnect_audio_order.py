@@ -117,3 +117,65 @@ async def test_two_concurrent_reconnects_do_not_overlap():
     await second
 
     assert service.max_in_flight == 1
+
+
+class _NestedRequestSTTService(STTService):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._sample_rate = 16000
+        self._can_reconnect = True
+        self.inside_reconnect = asyncio.Event()
+        self.resume_reconnect = asyncio.Event()
+        self._requested = False
+
+    @property
+    def send_sample_rate(self) -> int:
+        return 16000
+
+    async def _resample_audio_frame(self, frame: InputAudioRawFrame) -> bytes:
+        return frame.audio
+
+    async def _do_reconnect(self):
+        self.inside_reconnect.set()
+        await self.resume_reconnect.wait()
+
+    async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+        if not self._requested:
+            self._requested = True
+            await self._request_reconnect()
+        return
+        yield
+
+
+@pytest.mark.asyncio
+async def test_nested_reconnect_request_during_replay_does_not_deadlock():
+    service = _NestedRequestSTTService()
+
+    reconnect = asyncio.create_task(service._reconnect())
+    await service.inside_reconnect.wait()
+
+    await service.process_audio_frame(_frame(R1), DOWN)
+    service.resume_reconnect.set()
+
+    await asyncio.wait_for(reconnect, timeout=2.0)
+
+    assert service._reconnecting is False
+    assert service._need_reconnect is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reconnect_clears_state():
+    service = _OrderRecordingSTTService()
+
+    reconnect = asyncio.create_task(service._reconnect())
+    await service.inside_reconnect.wait()
+
+    await service.process_audio_frame(_frame(R1), DOWN)
+    assert service._reconnecting is True
+
+    reconnect.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reconnect
+
+    assert service._reconnecting is False
+    assert service._reconnect_audio_buffer == []

@@ -1050,14 +1050,29 @@ class STTService(AIService):
             self._need_reconnect = False
             try:
                 await self._do_reconnect()
+            except asyncio.CancelledError:
+                self._abort_reconnect()
+                raise
             except Exception as e:
-                self._reconnecting = False
-                self._reconnect_audio_buffer.clear()
+                self._abort_reconnect()
                 logger.error(f"{self} reconnect failed: {e}")
                 await self._call_event_handler("on_connection_error", str(e))
                 await self.push_error(f"{self} reconnect failed: {e}", exception=e)
                 return
-            await self._drain_reconnect_audio_buffer()
+            try:
+                await self._drain_reconnect_audio_buffer()
+            except asyncio.CancelledError:
+                self._abort_reconnect()
+                raise
+            except Exception as e:
+                self._abort_reconnect()
+                logger.error(f"{self} reconnect replay failed: {e}")
+                await self.push_error(f"{self} reconnect replay failed: {e}", exception=e)
+
+    def _abort_reconnect(self):
+        """Clear reconnect state after a cancelled or failed reconnect cycle."""
+        self._reconnecting = False
+        self._reconnect_audio_buffer.clear()
 
     async def _drain_reconnect_audio_buffer(self):
         """Replay buffered audio in order, then stop buffering newly arrived audio."""
@@ -1088,10 +1103,13 @@ class STTService(AIService):
         Reconnection is unsafe while the user is speaking because the service is
         actively receiving audio. Calling this method while the user is speaking
         schedules a reconnect that fires as soon as ``UserStoppedSpeakingFrame``
-        is received.
+        is received. A request that arrives while a reconnect cycle is already
+        running is deferred the same way.
         """
         logger.debug(f"{self} requesting to reconnect!")
-        if self._can_reconnect:
+        if self._reconnect_lock.locked():
+            self._need_reconnect = True
+        elif self._can_reconnect:
             await self._reconnect()
         else:
             self._need_reconnect = True
