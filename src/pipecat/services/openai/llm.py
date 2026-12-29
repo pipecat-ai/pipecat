@@ -16,7 +16,6 @@ from pipecat.adapters.llm.services.open_ai_adapter import (
     openai_is_given,
 )
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
-from pipecat.utils.types import assert_given
 
 # The default model and its dated snapshots. Chat Completions accepts tools for
 # it only with ``reasoning_effort="none"``, and OpenAI's own default is "medium".
@@ -127,9 +126,12 @@ class OpenAILLMService(BaseOpenAILLMService):
             Dictionary of parameters for the chat completion request.
         """
         params = super().build_chat_completion_params(params_from_context)
-        model = assert_given(self._settings.model) or ""
-        configured = "reasoning_effort" in params or "reasoning_effort" in (
-            params.get("extra_body") or {}
+        # ``extra`` can replace the model, or set ``extra_body`` to None.
+        model = params.get("model") or ""
+        if params.get("extra_body") is None:
+            params.pop("extra_body", None)
+        configured = "reasoning_effort" in params or "reasoning_effort" in params.get(
+            "extra_body", {}
         )
         if not configured and _DEFAULT_MODEL_NAME.match(model):
             self._apply_thinking_default(

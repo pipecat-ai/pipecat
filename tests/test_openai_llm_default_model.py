@@ -84,6 +84,7 @@ async def test_configured_reasoning_wins(extra):
         Settings(model="gpt-6-luna-healthcare"),
         Settings(model="gpt-6-astra"),
         Settings(model="openai/gpt-6-luna"),
+        Settings(extra={"model": "gpt-4.1"}),
     ],
 )
 async def test_nothing_is_sent_otherwise(settings):
@@ -91,6 +92,14 @@ async def test_nothing_is_sent_otherwise(settings):
 
 
 @pytest.mark.asyncio
-async def test_dated_snapshot_is_treated_like_its_model():
-    body = await _request(Settings(model="gpt-6-luna-2026-10-01"))
+@pytest.mark.parametrize(
+    "settings",
+    [
+        Settings(model="gpt-6-luna-2026-10-01"),
+        Settings(model="gpt-4.1", extra={"model": "gpt-6-luna"}),
+        Settings(extra={"extra_body": None}),
+    ],
+)
+async def test_reasoning_is_off_however_the_model_is_chosen(settings):
+    body = await _request(settings)
     assert body["reasoning_effort"] == "none"
