@@ -38,11 +38,14 @@ async def _request(settings: Settings | None = None) -> dict:
             },
         )
 
-    service = OpenAILLMService(api_key="test-key", settings=settings)
-    await service._client.close()
-    service._client = AsyncOpenAI(
-        api_key="test-key", http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    )
+    class Service(OpenAILLMService):
+        def create_client(self, **kwargs):
+            return AsyncOpenAI(
+                api_key="test-key",
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+            )
+
+    service = Service(api_key="test-key", settings=settings)
     tool = FunctionSchema(name="lookup", description="Look up", properties={}, required=[])
     context = LLMContext(
         [{"role": "user", "content": "Hi"}], tools=ToolsSchema(standard_tools=[tool])

@@ -130,7 +130,7 @@ SERVICE_CONFIGS = {
         '        endpoint=os.environ["AZURE_CHATGPT_ENDPOINT"],\n'
         '        api_key=os.getenv("AZURE_CHATGPT_API_KEY"),\n'
         "        settings=AzureLLMService.Settings(\n"
-        '            model=os.getenv("AZURE_CHATGPT_MODEL") or "gpt-4.1",\n'
+        '            model=os.getenv("AZURE_CHATGPT_MODEL") or "gpt-6-luna",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "        ),\n"
         "    )\n"
@@ -918,7 +918,7 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
         "AWS_BEDROCK_MODEL": "us.amazon.nova-lite-v1:0",
     },
     "azure_llm": {
-        "AZURE_CHATGPT_MODEL": "gpt-4.1",
+        "AZURE_CHATGPT_MODEL": "gpt-6-luna",
     },
     "baseten_llm": {
         "BASETEN_MODEL": "zai-org/GLM-5.3",
