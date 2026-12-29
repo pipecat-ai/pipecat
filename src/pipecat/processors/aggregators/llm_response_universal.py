@@ -2577,6 +2577,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
             f"{self} FunctionCallInProgressFrame: [{frame.function_name}:{frame.tool_call_id}]"
         )
 
+        # Commit any text spoken before the call first, so it precedes the
+        # tool call (and its result) in the context instead of landing after
+        # them when the response ends. Context-only, like the mid-turn image
+        # and file flushes: the turn stays open and its frames fire at the
+        # turn's real end.
+        await self._add_aggregation_to_context()
+
         # Update context with the in-progress function call
         self._context.add_message(
             {
