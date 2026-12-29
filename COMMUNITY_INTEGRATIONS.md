@@ -122,7 +122,23 @@ Keep your service page lightweight: it should point readers to your repository a
 
 **Base class:** `OpenAILLMService`
 
-**Examples:**
+If only the URL, API key, and model ID differ, use `OpenAILLMService` directly. Pass the API root as `base_url`. The client appends `/chat/completions` and requests a stream with `stream_options.include_usage` enabled.
+
+For example, SpicyAPI lists chat and media models together. Choose a chat ID, including the `/chat` suffix, and set it in `Settings` so the service doesn't send its default OpenAI model.
+
+```python
+import os
+
+from pipecat.services.openai.llm import OpenAILLMService
+
+llm = OpenAILLMService(
+    api_key=os.environ["SPICY_API_KEY"],
+    base_url="https://api.spicyapi.ai/v1",
+    settings=OpenAILLMService.Settings(model="deepseek/v4.1-flash/chat"),
+)
+```
+
+**Examples of services that customize the base class:**
 
 - [AzureLLMService](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/azure/llm.py)
 - [GrokLLMService](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/grok/llm.py) - Shows overriding the base class where needed
