@@ -807,6 +807,29 @@ class TestConnectionLifecycle:
         assert run.texts == ["Hello", "fine"]
 
     @pytest.mark.asyncio
+    async def test_reconnect_after_text_does_not_replay_and_next_turn_uses_full_context(self):
+        first = FakeResponsesWebsocket(
+            _answer("resp_1", "Hello"),
+            [_delta("Your "), _delta("order"), ConnectionClosedError(None, None)],
+        )
+        second = FakeResponsesWebsocket(
+            _answer("resp_3", "Next answer"),
+            _answer("unexpected", "Unexpected retry"),
+        )
+        start = [_user("hi"), _assistant("Hello"), _user("order status")]
+        later = [*start, _assistant("Your order"), _user("continue")]
+        run = await _run(
+            _service(), [_turn(_user("hi")), _turn(*start), _turn(*later)], first, second
+        )
+
+        assert first.requests[1]["previous_response_id"] == "resp_1"
+        [next_request] = second.requests
+        assert "previous_response_id" not in next_request
+        assert len(next_request["input"]) == len(later)
+        assert run.texts == ["Hello", "Your ", "order", "Next answer"]
+        assert any("partial response text" in error for error in run.errors)
+
+    @pytest.mark.asyncio
     async def test_inference_fails_when_no_connection_can_be_established(self):
         service = _service(reconnect_backoff_min_wait=0.01, reconnect_backoff_max_wait=0.01)
         refused = [ConnectionRefusedError("refused") for _ in range(10)]
