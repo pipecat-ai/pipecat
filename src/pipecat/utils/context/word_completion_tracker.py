@@ -332,7 +332,9 @@ class WordCompletionTracker:
         there are no spans at all, so nothing is suppressed and every word is
         recorded from its spoken text as usual.
         """
-        return self._segment_map.in_transformed_segment or (
+        # Force completion leaves the segment map at its last reported word,
+        # but has attributed the entire remaining LLM span to this frame.
+        return (self._segment_map.in_transformed_segment and not self._force_completed) or (
             self._llm_text is not None and not (self._llm_consumed or "").strip()
         )
 

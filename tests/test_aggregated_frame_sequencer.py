@@ -2572,6 +2572,36 @@ class TestForceCompleteTransformedText(unittest.IsolatedAsyncioTestCase):
         forced = [f for f in frames if isinstance(f, TTSTextFrame)][-1]
         self.assertTrue((forced.raw_text or "").startswith("$5,"), forced.raw_text)
 
+    async def test_next_sentence_keeps_incomplete_rewrite_in_context(self):
+        cases = (
+            ("$5.", "five dollars.", ["five"]),
+            ("A-B-C.", 'A<break time="300ms"/>B<break time="300ms"/>C.', ["A"]),
+            ("$5.", "five dollars.", ["five", "dollars."]),
+        )
+        for llm, spoken, words in cases:
+            for append_to_context in (True, False):
+                with self.subTest(llm=llm, words=words, append=append_to_context):
+                    seq = _seq()
+                    frames = []
+                    for text, tts in ((llm, spoken), ("Next.", "Next.")):
+                        frames.extend(
+                            await seq.register_spoken(
+                                _spoken_frame(text),
+                                "ctx1",
+                                tts,
+                                append_to_context,
+                            )
+                        )
+                    for i, word in enumerate([*words, "Next."]):
+                        frames.extend(seq.process_word(word, (i + 1) * 100, "ctx1"))
+                    frames.extend(seq.force_complete("ctx1", 500))
+                    stored = [
+                        f.raw_text or f.text
+                        for f in frames
+                        if isinstance(f, TTSTextFrame) and f.append_to_context
+                    ]
+                    self.assertEqual(stored, [llm, "Next."] if append_to_context else [])
+
 
 if __name__ == "__main__":
     unittest.main()
