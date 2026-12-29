@@ -103,13 +103,15 @@ class English(SpokenLanguage):
     # Codes read as the currency they stand for, so "Rs 500" is rupees. "INR" is
     # left out: it is also the International Normalized Ratio ("Patient INR 3.1 on
     # warfarin"), and an unexpanded "INR 500" still reads fine as letters.
-    currency_codes = {"Rs": Currency.RUPEE}
+    # "R$" is the Brazilian real, not a dollar.
+    currency_codes = {"Rs": Currency.RUPEE, "R$": Currency.REAL}
     currency_names = {
         Currency.DOLLAR: CurrencyName(Noun("dollar", "dollars"), Noun("cent", "cents")),
         Currency.EURO: CurrencyName(Noun("euro", "euros"), Noun("cent", "cents")),
         Currency.POUND: CurrencyName(Noun("pound", "pounds"), Noun("penny", "pence")),
         Currency.YEN: CurrencyName(Noun("yen", "yen")),
         Currency.RUPEE: CurrencyName(Noun("rupee", "rupees"), Noun("paisa", "paise")),
+        Currency.REAL: CurrencyName(Noun("real", "reais"), Noun("centavo", "centavos")),
     }
     # Indian scales are always singular in speech, so "₹5 lakhs" reads "five lakh
     # rupees".

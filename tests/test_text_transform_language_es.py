@@ -141,6 +141,9 @@ CASES = {
         (Language.ES, "El plan 1 $20", "El plan 1 veinte dólares"),
         (Language.ES, "Son $ 5", "Son cinco dólares"),
         (Language.ES, "Son US$5", "Son cinco dólares"),
+        # "R$" is the Brazilian real, not a dollar.
+        (Language.ES, "Cuesta R$ 50", "Cuesta cincuenta reales"),
+        (Language.ES, "Cuesta R$50,90", "Cuesta cincuenta reales con noventa centavos"),
         # "$" is the dollar in the United States, and the peso where the peso is
         # the currency.
         (Language.ES_US, "Cuesta $1,234", "Cuesta mil doscientos treinta y cuatro dólares"),

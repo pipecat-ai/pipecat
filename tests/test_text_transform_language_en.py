@@ -66,6 +66,11 @@ CASES = {
         (Language.EN, "It costs $42.50", "It costs forty-two dollars and fifty cents"),
         (Language.EN, "It raised $2.5bn", "It raised two point five billion dollars"),
         (Language.EN, "Only ₹5 lakhs", "Only five lakh rupees"),
+        # "R$" is the Brazilian real, not a dollar.
+        (Language.EN, "It costs R$ 50", "It costs fifty reais"),
+        (Language.EN, "It costs R$1", "It costs one real"),
+        (Language.EN, "It costs R$50.90", "It costs fifty reais and ninety centavos"),
+        (Language.EN, "It raised R$ 2.5 million", "It raised two point five million reais"),
         (Language.EN, "From $10-20", "From ten dollars to twenty dollars"),
         # The currency's name after the amount isn't said twice.
         (Language.EN, "It costs $5 dollars", "It costs five dollars"),
