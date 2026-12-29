@@ -60,14 +60,16 @@ class German(SpokenLanguage):
     def is_sure(self, category: TransformCategory, context: Context) -> bool:
         """Leave inflected forms such as 'für einen Euro' and 'mit einem Prozent' to the voice."""
         if (context.before or "").lower() in _CASE_CUES:
-            # Remove grouping before distinguishing one euro from one thousand.
+            # Grouping and leading zeros don't change whether the noun is singular.
             amount = re.search(r"\d+(?:,\d+)?|,\d+", re.sub(r"[.\s]", "", context.written))
             if amount:
                 whole, _, fraction = amount[0].partition(",")
+                one = whole.lstrip("0") == "1"
                 if category is TransformCategory.CURRENCY:
-                    return whole != "1" and amount[0].rstrip("0") not in {"0,01", ",01"}
+                    # The cent can need a case ending even after several euros.
+                    return not one and fraction.rstrip("0") != "01"
                 if category is TransformCategory.PERCENTAGES:
-                    return whole != "1" or bool(fraction.strip("0"))
+                    return not one or bool(fraction.strip("0"))
         return super().is_sure(category, context)
 
     def count(self, n: int, gender: Gender | None) -> str:
