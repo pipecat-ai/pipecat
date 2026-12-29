@@ -28,6 +28,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    STTUpdateSettingsFrame,
     UserAudioRawFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
@@ -44,11 +45,13 @@ from pipecat.services.cartesia.turns.stt import CartesiaTurnsSTTService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService, ElevenLabsSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsHttpTTSService
+from pipecat.services.gladia.stt import GladiaSTTService
 from pipecat.services.google.interactions.llm import GoogleInteractionsLLMService
 from pipecat.services.google.llm import GoogleLLMService
 from pipecat.services.inworld.stt import InworldSTTService
 from pipecat.services.inworld.tts import InworldHttpTTSService
 from pipecat.services.meta.stt import MetaSTTService
+from pipecat.services.nvidia.llm import NvidiaLLMService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.openai.responses.llm import (
@@ -143,6 +146,7 @@ class _FakeHttpResponse:
         body: bytes = b"",
     ):
         self.status = 200
+        self.ok = True
         self.headers = headers
         self._json_data = json_data or {}
         self._body = body
@@ -1336,3 +1340,418 @@ async def test_resembleai_tts_records_request_id(span_exporter, monkeypatch):
 
     [span] = [s for s in span_exporter.get_finished_spans() if s.name == "tts"]
     assert span.attributes["provider.request_id"] == "0"
+
+
+@pytest.mark.asyncio
+async def test_websocket_reconnect_without_header_clears_stale_handshake_id(
+    span_exporter, monkeypatch
+):
+    ws_first = _FakeSTTWebsocket(
+        handshake_headers={"dg-request-id": "dg-conn-1"},
+        replies=[
+            {
+                "type": "Results",
+                "is_final": True,
+                "channel": {"alternatives": [{"transcript": "first turn", "words": []}]},
+                "metadata": {"model_info": {"name": "nova-3", "arch": "nova-3"}},
+            }
+        ],
+    )
+    ws_second = _FakeSTTWebsocket(
+        handshake_headers={},
+        replies=[
+            {
+                "type": "Results",
+                "is_final": True,
+                "channel": {"alternatives": [{"transcript": "second turn", "words": []}]},
+                "metadata": {"model_info": {"name": "nova-3", "arch": "nova-3"}},
+            }
+        ],
+    )
+    connections = [ws_first, ws_second]
+
+    async def fake_connect(*args, **kwargs):
+        return connections.pop(0)
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", fake_connect)
+
+    service = DeepgramSTTService(api_key="test-key", sample_rate=16000)
+    await _run_pipeline(
+        service,
+        [
+            VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.1),
+            UserAudioRawFrame(audio=AUDIO, sample_rate=16000, num_channels=1),
+            SleepFrame(0.05),
+            UserStoppedSpeakingFrame(),
+            STTUpdateSettingsFrame(delta=DeepgramSTTService.Settings(model="nova-2")),
+            SleepFrame(0.05),
+            VADUserStartedSpeakingFrame(timestamp=2.0, start_secs=0.1),
+            UserAudioRawFrame(audio=AUDIO, sample_rate=16000, num_channels=1),
+            SleepFrame(0.05),
+            UserStoppedSpeakingFrame(),
+            EndFrame(),
+        ],
+    )
+
+    spans = [s for s in span_exporter.get_finished_spans() if s.name == "stt"]
+    assert len(spans) == 2
+    assert spans[0].attributes["provider.session_id"] == "dg-conn-1"
+    assert "provider.session_id" not in spans[1].attributes
+
+
+@pytest.mark.asyncio
+async def test_gladia_stt_preserves_session_id_over_websocket_handshake_header(
+    span_exporter, monkeypatch
+):
+    class _FakeGladiaSession(_FakeHttpSession):
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def close(self):
+            pass
+
+    fake_session = _FakeGladiaSession(
+        _FakeHttpResponse(
+            headers={},
+            json_data={"id": "gladia-sess-1", "url": "wss://api.gladia.io/v2/live?token=1"},
+        )
+    )
+    monkeypatch.setattr(
+        "pipecat.services.gladia.stt.aiohttp.ClientSession", lambda *a, **kw: fake_session
+    )
+
+    fake_ws = _FakeSTTWebsocket(
+        handshake_headers={"x-request-id": "ws-handshake-should-not-win"},
+        replies=[
+            {
+                "type": "transcript",
+                "data": {"is_final": True, "utterance": {"text": "hello gladia", "language": "en"}},
+            }
+        ],
+    )
+
+    async def fake_connect(*args, **kwargs):
+        return fake_ws
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", fake_connect)
+
+    service = GladiaSTTService(api_key="test-key", sample_rate=16000)
+    await _run_pipeline(
+        service,
+        [
+            VADUserStartedSpeakingFrame(timestamp=1.0, start_secs=0.1),
+            UserAudioRawFrame(audio=AUDIO, sample_rate=16000, num_channels=1),
+            SleepFrame(0.05),
+            UserStoppedSpeakingFrame(),
+            EndFrame(),
+        ],
+    )
+
+    [span] = [s for s in span_exporter.get_finished_spans() if s.name == "stt"]
+    assert span.attributes["provider.session_id"] == "gladia-sess-1"
+
+
+@pytest.mark.asyncio
+async def test_nvidia_llm_records_request_id_before_stream_wrapping(span_exporter, monkeypatch):
+    class _FakeStream:
+        def __init__(self):
+            self.response = SimpleNamespace(headers={"x-request-id": "req_nvidia_1"})
+            self._chunks = [
+                SimpleNamespace(
+                    id="chatcmpl-nvidia-1",
+                    model="meta/llama-3.1-8b-instruct",
+                    usage=None,
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content="Hello!", tool_calls=None, audio=None)
+                        )
+                    ],
+                )
+            ]
+
+        def __aiter__(self):
+            self._idx = 0
+            return self
+
+        async def __anext__(self):
+            if self._idx >= len(self._chunks):
+                raise StopAsyncIteration
+            chunk = self._chunks[self._idx]
+            self._idx += 1
+            return chunk
+
+        async def close(self):
+            pass
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            return _FakeStream()
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            self.chat = SimpleNamespace(completions=_FakeCompletions())
+
+    monkeypatch.setattr("pipecat.services.openai.base_llm.AsyncOpenAI", _FakeAsyncOpenAI)
+
+    service = NvidiaLLMService(api_key="test-key")
+    await _run_pipeline(
+        service,
+        [
+            LLMContextFrame(LLMContext([{"role": "user", "content": "Hi"}])),
+            EndFrame(),
+        ],
+    )
+
+    [span] = [s for s in span_exporter.get_finished_spans() if s.name == "llm"]
+    assert span.attributes["provider.request_id"] == "req_nvidia_1"
+    assert span.attributes["gen_ai.response.id"] == "chatcmpl-nvidia-1"
+
+
+@pytest.mark.asyncio
+async def test_openai_responses_http_records_response_id_on_failed_event(
+    span_exporter, monkeypatch
+):
+    from openai.types.responses import ResponseFailedEvent
+
+    class _FakeStream:
+        def __init__(self):
+            self.response = SimpleNamespace(headers={"x-request-id": "req_resp_fail_1"})
+            self._events = [
+                ResponseFailedEvent.model_construct(
+                    type="response.failed",
+                    response=SimpleNamespace(
+                        id="resp_fail_1",
+                        model="gpt-4.1",
+                        usage=None,
+                        error=SimpleNamespace(message="boom"),
+                    ),
+                ),
+            ]
+
+        def __aiter__(self):
+            self._idx = 0
+            return self
+
+        async def __anext__(self):
+            if self._idx >= len(self._events):
+                raise StopAsyncIteration
+            ev = self._events[self._idx]
+            self._idx += 1
+            return ev
+
+        async def close(self):
+            pass
+
+    class _FakeAsyncOpenAI:
+        def __init__(self, **kwargs):
+            self.responses = SimpleNamespace(create=self._create)
+
+        async def _create(self, **kwargs):
+            return _FakeStream()
+
+    monkeypatch.setattr("pipecat.services.openai.responses.llm.AsyncOpenAI", _FakeAsyncOpenAI)
+
+    service = OpenAIResponsesHttpLLMService(api_key="test-key")
+    await _run_pipeline(
+        service,
+        [
+            LLMContextFrame(LLMContext([{"role": "user", "content": "Hi"}])),
+            EndFrame(),
+        ],
+    )
+
+    [span] = [s for s in span_exporter.get_finished_spans() if s.name == "llm"]
+    assert span.attributes["provider.request_id"] == "req_resp_fail_1"
+    assert span.attributes["gen_ai.response.id"] == "resp_fail_1"
+
+
+@pytest.mark.asyncio
+async def test_realtime_llm_pending_reply_keeps_its_own_response_and_session_ids(
+    span_exporter, monkeypatch
+):
+    class _FakeRealtimeWS:
+        def __init__(self):
+            self.state = State.OPEN
+            self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
+            self.incoming.put_nowait(
+                json.dumps(
+                    {
+                        "event_id": "evt_1",
+                        "type": "session.created",
+                        "session": {"id": "sess_1", "type": "realtime"},
+                    }
+                )
+            )
+
+        async def send(self, data: str):
+            msg = json.loads(data)
+            if msg.get("type") == "session.update":
+                self.incoming.put_nowait(
+                    json.dumps(
+                        {
+                            "event_id": "evt_2",
+                            "type": "session.updated",
+                            "session": {"id": "sess_1", "type": "realtime"},
+                        }
+                    )
+                )
+
+        def emit(self, ev: dict):
+            self.incoming.put_nowait(json.dumps(ev))
+
+        async def recv(self):
+            return await self.__anext__()
+
+        async def ping(self):
+            pass
+
+        async def close(self):
+            self.state = State.CLOSED
+            self.incoming.put_nowait(None)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            item = await self.incoming.get()
+            if item is None:
+                raise StopAsyncIteration
+            return item
+
+    fake_ws = _FakeRealtimeWS()
+
+    async def fake_connect(*args, **kwargs):
+        return fake_ws
+
+    monkeypatch.setattr("pipecat.services.openai.realtime.llm.websocket_connect", fake_connect)
+
+    service = OpenAIRealtimeLLMService(api_key="test-key")
+
+    async def drive():
+        worker = PipelineWorker(
+            Pipeline([service]),
+            enable_rtvi=False,
+            enable_tracing=True,
+            cancel_on_idle_timeout=False,
+        )
+        started = asyncio.Event()
+
+        @worker.event_handler("on_pipeline_started")
+        async def _on_started(w, frame):
+            started.set()
+
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+
+        async def script():
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+            # Mark speech end so reply A waits in the export grace period instead of exporting immediately.
+            await worker.queue_frame(VADUserStoppedSpeakingFrame(timestamp=1.0, stop_secs=0.1))
+            await asyncio.sleep(0.02)
+
+            # Reply A under sess_1
+            fake_ws.emit(
+                {
+                    "event_id": "evt_a1",
+                    "type": "response.created",
+                    "response": {"id": "resp_A"},
+                }
+            )
+            fake_ws.emit(
+                {
+                    "event_id": "evt_a2",
+                    "type": "conversation.item.added",
+                    "item": {"id": "item_A", "type": "message", "role": "assistant", "content": []},
+                }
+            )
+            fake_ws.emit(
+                {
+                    "event_id": "evt_a3",
+                    "type": "response.output_text.delta",
+                    "response_id": "resp_A",
+                    "item_id": "item_A",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "First",
+                }
+            )
+            fake_ws.emit(
+                {
+                    "event_id": "evt_a4",
+                    "type": "response.done",
+                    "response": {
+                        "id": "resp_A",
+                        "object": "realtime.response",
+                        "status": "completed",
+                        "status_details": None,
+                        "output": [],
+                        "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                    },
+                }
+            )
+            await asyncio.sleep(0.03)
+
+            # While A is still pending in grace period, session changes to sess_2 and response B starts
+            # BEFORE B's assistant item pushes LLMFullResponseStartFrame.
+            fake_ws.emit(
+                {
+                    "event_id": "evt_s2",
+                    "type": "session.created",
+                    "session": {"id": "sess_2", "type": "realtime"},
+                }
+            )
+            fake_ws.emit(
+                {
+                    "event_id": "evt_b1",
+                    "type": "response.created",
+                    "response": {"id": "resp_B"},
+                }
+            )
+            fake_ws.emit(
+                {
+                    "event_id": "evt_b2",
+                    "type": "conversation.item.added",
+                    "item": {"id": "item_B", "type": "message", "role": "assistant", "content": []},
+                }
+            )
+            fake_ws.emit(
+                {
+                    "event_id": "evt_b3",
+                    "type": "response.output_text.delta",
+                    "response_id": "resp_B",
+                    "item_id": "item_B",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "Second",
+                }
+            )
+            fake_ws.emit(
+                {
+                    "event_id": "evt_b4",
+                    "type": "response.done",
+                    "response": {
+                        "id": "resp_B",
+                        "object": "realtime.response",
+                        "status": "completed",
+                        "status_details": None,
+                        "output": [],
+                        "usage": {"input_tokens": 2, "output_tokens": 1, "total_tokens": 3},
+                    },
+                }
+            )
+            await asyncio.sleep(0.05)
+            await worker.queue_frame(EndFrame())
+
+        await asyncio.gather(script(), runner.run())
+
+    await drive()
+
+    spans = [s for s in span_exporter.get_finished_spans() if s.name == "llm_response"]
+    assert len(spans) == 2
+    assert spans[0].attributes["gen_ai.response.id"] == "resp_A"
+    assert spans[0].attributes["provider.session_id"] == "sess_1"
+    assert spans[1].attributes["gen_ai.response.id"] == "resp_B"
+    assert spans[1].attributes["provider.session_id"] == "sess_2"

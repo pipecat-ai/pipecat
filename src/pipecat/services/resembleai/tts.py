@@ -308,12 +308,12 @@ class ResembleAITTSService(WebsocketTTSService):
             # Convert request_id to string for audio context tracking
             context_id = self._request_id_to_context.get(request_id, str(request_id))
 
-            if request_id is not None:
-                self._record_provider_request_id(str(request_id), context_id=context_id)
-
             # Check if this message belongs to a valid audio context
             if not self.audio_context_available(context_id):
                 continue
+
+            if request_id is not None:
+                self._record_provider_request_id(str(request_id), context_id=context_id)
 
             if msg_type == "audio":
                 # Decode base64 audio content

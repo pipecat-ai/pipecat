@@ -1527,6 +1527,10 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
 
         async with _closing(stream) as event_iter:
             async for event in event_iter:
+                if resp_obj := getattr(event, "response", None):
+                    if resp_id := getattr(resp_obj, "id", None):
+                        self._record_provider_request_id(None, response_id=resp_id)
+
                 if isinstance(event, ResponseTextDeltaEvent):
                     await self.stop_ttfb_metrics()
                     has_text = has_text or bool(event.delta.strip())
@@ -1588,8 +1592,6 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
 
                 elif isinstance(event, ResponseCompletedEvent):
                     response = event.response
-                    if resp_id := getattr(response, "id", None):
-                        self._record_provider_request_id(None, response_id=resp_id)
                     await self._report_usage(response.usage)
 
                     # This field is used by @traced_llm for more detailed

@@ -1662,12 +1662,20 @@ class _RealtimeReply:
     the grace period runs out.
     """
 
-    def __init__(self, span, start_ns: int, answers_speech: bool, seq: int):
+    def __init__(
+        self,
+        span,
+        start_ns: int,
+        answers_speech: bool,
+        seq: int,
+        session_id: str | None = None,
+    ):
         self.span = span
         self.start_ns = start_ns
         self.end_ns: int | None = None
         self.answers_speech = answers_speech
         self.seq = seq
+        self.session_id = session_id
         self.interrupted = False
         self.input_pieces: list[str] = []
         self.llm_text: list[tuple[str, bool]] = []
@@ -1812,7 +1820,7 @@ def traced_realtime_llm(cls: P) -> P:
             add_provider_id_attributes(
                 span,
                 provider_request_ids=reply.request_ids or None,
-                provider_session_id=getattr(service, "_provider_session_id", None),
+                provider_session_id=reply.session_id,
                 provider_response_id=reply.response_id,
             )
             span.set_attribute("llm.interrupted", reply.interrupted)
@@ -1872,7 +1880,13 @@ def traced_realtime_llm(cls: P) -> P:
         start_ns = int(start_secs * 1e9)
         span = tracer.start_span("llm_response", context=parent, start_time=start_ns)
         state.seq += 1
-        reply = _RealtimeReply(span, start_ns, answers_speech, state.seq)
+        reply = _RealtimeReply(
+            span,
+            start_ns,
+            answers_speech,
+            state.seq,
+            session_id=getattr(service, "_provider_session_id", None),
+        )
         try:
             span.set_attribute(
                 "gen_ai.provider.name",
@@ -2126,12 +2140,11 @@ def traced_realtime_llm(cls: P) -> P:
                 return
             try:
                 state = get_state(self)
-                target = state.reply or state.pending
-                if target is not None:
-                    if request_id and request_id not in target.request_ids:
-                        target.request_ids.append(request_id)
+                if state.reply is not None:
+                    if request_id and request_id not in state.reply.request_ids:
+                        state.reply.request_ids.append(request_id)
                     if response_id:
-                        target.response_id = response_id
+                        state.reply.response_id = response_id
                 else:
                     if request_id and request_id not in state.held_request_ids:
                         state.held_request_ids.append(request_id)
@@ -2141,6 +2154,23 @@ def traced_realtime_llm(cls: P) -> P:
                 logging.warning(f"Error in realtime LLM request ID tracing: {e}")
 
         cls._record_provider_request_id = patched_record_request_id  # type: ignore[method-assign]
+
+    original_set_session_id = getattr(cls, "_set_provider_session_id", None)
+    if original_set_session_id is not None:
+
+        @functools.wraps(original_set_session_id)
+        def patched_set_session_id(self, session_id):
+            original_set_session_id(self, session_id)
+            if not session_id or not getattr(self, "_tracing_enabled", False):
+                return
+            try:
+                state = get_state(self)
+                if state.reply is not None:
+                    state.reply.session_id = session_id
+            except Exception as e:
+                logging.warning(f"Error in realtime LLM session ID tracing: {e}")
+
+        cls._set_provider_session_id = patched_set_session_id  # type: ignore[method-assign]
 
     cls.push_frame = patched_push_frame  # type: ignore[method-assign]
     cls.start_llm_usage_metrics = patched_start_llm_usage_metrics  # type: ignore[method-assign]

@@ -282,6 +282,7 @@ class WebsocketService(ABC):
     # Class-level default so `_websocket` reads None before `__init__` runs:
     # some subclasses initialize their other bases first.
     __websocket_connection: WebsocketConnection | None = None
+    _handshake_session_id: str | None = None
 
     @property
     def _websocket(self) -> WebsocketConnection | None:
@@ -362,10 +363,16 @@ class WebsocketService(ABC):
         headers = getattr(response, "headers", None)
         extract_id = getattr(self, "_extract_request_id_from_headers", None)
         set_session_id = getattr(self, "_set_provider_session_id", None)
-        if headers is not None and callable(extract_id) and callable(set_session_id):
-            handshake_id = extract_id(headers)
-            if handshake_id:
+        if callable(extract_id) and callable(set_session_id):
+            handshake_id = extract_id(headers) if headers is not None else None
+            prev_handshake_id = getattr(self, "_handshake_session_id", None)
+            if isinstance(handshake_id, str) and handshake_id:
+                self._handshake_session_id = handshake_id
                 set_session_id(handshake_id)
+            elif prev_handshake_id is not None:
+                if getattr(self, "_provider_session_id", None) == prev_handshake_id:
+                    set_session_id(None)
+                self._handshake_session_id = None
         return websocket
 
     @property

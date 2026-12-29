@@ -681,6 +681,8 @@ class GladiaSTTService(WebsocketSTTService):
             if self._session_url is None:
                 raise RuntimeError(f"{self} session URL is not initialized")
             self._websocket = await self._websocket_connect(self._session_url)
+            if self._session_id:
+                self._set_provider_session_id(self._session_id)
             self._connection_active = True
 
             # Reset byte tracking for new connection

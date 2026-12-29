@@ -374,15 +374,18 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
                 chunks = await asyncio.wait_for(
                     self._client.chat.completions.create(**params), timeout=self._retry_timeout_secs
                 )
-                return chunks
             except (TimeoutError, APITimeoutError):
                 # Retry, this time without a timeout so we get a response
                 logger.debug(f"{self}: Retrying chat completion due to timeout")
                 chunks = await self._client.chat.completions.create(**params)
-                return chunks
         else:
             chunks = await self._client.chat.completions.create(**params)
-            return chunks
+
+        if request_id := self._extract_request_id_from_headers(
+            getattr(getattr(chunks, "response", None), "headers", None)
+        ):
+            self._record_provider_request_id(request_id)
+        return chunks
 
     def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
         """Build parameters for chat completion request.

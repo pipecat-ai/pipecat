@@ -694,6 +694,7 @@ class CartesiaTTSService(WebsocketTTSService):
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
         finally:
             self._websocket = None
+            self._set_provider_session_id(None)
             await self._call_event_handler("on_disconnected")
 
     def _get_websocket(self):
