@@ -11,7 +11,7 @@ import io
 import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from loguru import logger
@@ -21,8 +21,7 @@ from loguru import logger
 pytest.importorskip("mcp")
 
 import anyio  # noqa: E402
-from mcp.client.session import ClientSession  # noqa: E402
-from mcp.client.session_group import StreamableHttpParameters  # noqa: E402
+from mcp import StdioServerParameters  # noqa: E402
 from mcp.shared.exceptions import MCPError  # noqa: E402
 from mcp.shared.memory import create_client_server_memory_streams  # noqa: E402
 from mcp.types import (  # noqa: E402
@@ -32,18 +31,30 @@ from mcp.types import (  # noqa: E402
     TextContent,
 )
 
-from pipecat.services import mcp_service  # noqa: E402
-from pipecat.services.llm_service import LLMService  # noqa: E402
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema  # noqa: E402
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema  # noqa: E402
+from pipecat.frames.frames import LLMContextFrame  # noqa: E402
+from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402
+from pipecat.processors.frame_processor import FrameDirection  # noqa: E402
+from pipecat.services.llm_service import (  # noqa: E402
+    FunctionCallFromLLM,
+    FunctionCallRegistryItem,
+    LLMService,
+)
 from pipecat.services.mcp_service import MCPClient  # noqa: E402
+from pipecat.utils.asyncio.task_manager import TaskManager  # noqa: E402
+from tests.frame_processor_helpers import frame_processor_setup  # noqa: E402
+
+#: How much of an error's message a failed call gives the model.
+MAX_ERROR_DETAIL = 200
 
 
-def _tool(name, properties=None, required=None, description="A tool."):
+def _tool(name, properties=None, required=None, description="A tool.", defs=None):
     """Build a fake MCP server tool as returned by ``session.list_tools()``."""
-    return SimpleNamespace(
-        name=name,
-        description=description,
-        input_schema={"properties": properties or {}, "required": required or []},
-    )
+    input_schema = {"properties": properties or {}, "required": required or []}
+    if defs:
+        input_schema["$defs"] = defs
+    return SimpleNamespace(name=name, description=description, input_schema=input_schema)
 
 
 class _FakeServer:
@@ -54,7 +65,9 @@ class _FakeServer:
     script a failure; ``on_connect``, ``on_call_once`` and ``on_exit_once`` run inside a
     connect, inside a tool call and inside a disconnect, to drive what those
     race with. The two once hooks run for one call and one disconnect, so a
-    hook that closes the client does not meet itself on the way out.
+    hook that closes the client does not meet itself on the way out. Each tool
+    call takes the next of ``call_errors`` as it starts, and raises it after
+    its hook. ``session_tasks`` holds the tasks the client opened sessions in.
     """
 
     def __init__(self, tools):
@@ -76,6 +89,8 @@ class _FakeServer:
         self.initializes = 0
         self.enter_task = None
         self.exit_task = None
+        self.connecting = asyncio.Event()
+        self.session_tasks = []
 
     def connect(self, read_stream, write_stream):
         """Mint the session for one connection, as ``ClientSession(...)`` does."""
@@ -113,11 +128,12 @@ class _FakeSession:
     async def call_tool(self, name, arguments=None):
         server = self._server
         server.calls.append((name, arguments))
+        error = server.call_errors.pop(0) if server.call_errors else None
         if server.on_call_once:
             hook, server.on_call_once = server.on_call_once, None
             await hook()
-        if server.call_errors:
-            raise server.call_errors.pop(0)
+        if error is not None:
+            raise error
         if server.empty_results:
             return CallToolResult(content=[])
         if server.non_text_results:
@@ -129,7 +145,7 @@ class _FakeSession:
 
 
 class _FakeTransport:
-    """Fake streamable-HTTP transport; records its enter and exit on the server."""
+    """Fake stdio transport; records its enter and exit on the server."""
 
     def __init__(self, server):
         self._server = server
@@ -138,6 +154,7 @@ class _FakeTransport:
         server = self._server
         server.enters += 1
         server.enter_task = asyncio.current_task()
+        server.connecting.set()
         if server.on_connect:
             await server.on_connect()
         if server.connect_delay:
@@ -179,6 +196,57 @@ def _connection_lost_errors():
     ]
 
 
+class _RecordingAsyncio:
+    """The asyncio module, recording each task created through it."""
+
+    def __init__(self, tasks):
+        self.tasks = tasks
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def create_task(self, coro, **kwargs):
+        """Create the task, and record it."""
+        task = asyncio.create_task(coro, **kwargs)
+        self.tasks.append(task)
+        return task
+
+
+class ToolsLLMService(LLMService):
+    """An LLM service that is handed tool sets and shows how it would run a call."""
+
+    async def advertise(self, tools):
+        """Advertise ``tools`` in a context frame, as every inference does."""
+        await self.process_frame(
+            LLMContextFrame(context=LLMContext(tools=tools)), FrameDirection.DOWNSTREAM
+        )
+
+    async def registration(self, function_name: str) -> FunctionCallRegistryItem:
+        """The registry item a call to ``function_name`` runs with.
+
+        Starts the call, reads it from the calls in flight and cancels it
+        before its handler runs.
+        """
+        await self.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name=function_name,
+                    tool_call_id="probe",
+                    arguments={},
+                    context=LLMContext(),
+                )
+            ]
+        )
+        [call] = self.running_function_calls()
+        await self.cancel_function_calls()
+        return call.registry_item
+
+
+def _server_params():
+    """Parameters for a server the fake transport stands in for."""
+    return StdioServerParameters(command="mcp-server")
+
+
 class MCPClientTestBase(unittest.IsolatedAsyncioTestCase):
     """Builds MCPClients against a fake MCP server."""
 
@@ -186,17 +254,35 @@ class MCPClientTestBase(unittest.IsolatedAsyncioTestCase):
         server = _FakeServer(tools)
         ctx = patch.multiple(
             "pipecat.services.mcp_service",
-            _streamable_http_transport=lambda params: _FakeTransport(server),
+            stdio_client=lambda params: _FakeTransport(server),
             ClientSession=server.connect,
+            asyncio=_RecordingAsyncio(server.session_tasks),
         )
         ctx.start()
         self.addCleanup(ctx.stop)
-        client = MCPClient(
-            server_params=StreamableHttpParameters(url="http://test/mcp"),
-            **client_kwargs,
-        )
+        client = MCPClient(server_params=_server_params(), **client_kwargs)
         self.addAsyncCleanup(client.close)
         return client, server
+
+    async def _make_service(self):
+        """Build a set-up LLM service, cleaned up after the test."""
+        service = ToolsLLMService()
+        await service.setup(frame_processor_setup(TaskManager()))
+        self.addAsyncCleanup(service.cleanup)
+        return service
+
+    def _capture_logs(self, level="WARNING"):
+        """Collect the log lines at ``level`` and above for the rest of the test."""
+        sink = io.StringIO()
+        handler_id = logger.add(sink, level=level, format="{message}")
+        self.addCleanup(logger.remove, handler_id)
+        return sink
+
+    def _assert_sessions_ended(self, server):
+        """Assert that every task the client opened a session in has ended."""
+        self.assertTrue(server.session_tasks)
+        for task in server.session_tasks:
+            self.assertTrue(task.done())
 
     async def _call_via_handler(self, tools_schema, name, arguments=None):
         """Invoke a tool the way the LLM service does, through its handler.
@@ -237,6 +323,82 @@ class TestTools(MCPClientTestBase):
         self.assertEqual(schema.required, ["x"])
         await client.close()
 
+    async def test_tools_inlines_schema_references(self):
+        order = {
+            "description": "An order.",
+            "properties": {"item": {"type": "string"}},
+            "required": ["item"],
+            "type": "object",
+        }
+        color = {"enum": ["red", "green"], "type": "string"}
+        properties = {
+            "order": {"$ref": "#/$defs/Order", "description": "The order."},
+            "colors": {"type": "array", "items": {"$ref": "#/$defs/Color"}},
+        }
+        client, _ = self._make_client(
+            [_tool("tool_a", properties=properties, defs={"Order": order, "Color": color})]
+        )
+        tools_schema = await client.tools()
+        schema = tools_schema.standard_tools[0]
+        self.assertEqual(
+            schema.properties,
+            {
+                "order": {**order, "description": "The order."},
+                "colors": {"type": "array", "items": color},
+            },
+        )
+        await client.close()
+
+    async def test_tools_accepts_any_value_where_a_schema_recurses(self):
+        node = {
+            "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/Node"}}},
+            "type": "object",
+        }
+        client, _ = self._make_client(
+            [_tool("tool_a", properties={"root": {"$ref": "#/$defs/Node"}}, defs={"Node": node})]
+        )
+        sink = io.StringIO()
+        handler_id = logger.add(sink, level="WARNING", format="{message}")
+        try:
+            tools_schema = await client.tools()
+        finally:
+            logger.remove(handler_id)
+        schema = tools_schema.standard_tools[0]
+        self.assertEqual(
+            schema.properties,
+            {
+                "root": {
+                    "properties": {"children": {"type": "array", "items": {}}},
+                    "type": "object",
+                }
+            },
+        )
+        self.assertIn("tool 'tool_a' has a recursive schema (#/$defs/Node)", sink.getvalue())
+        await client.close()
+
+    async def test_tools_skips_a_tool_whose_inlined_schema_is_too_large(self):
+        # Each definition refers to the next one twice, so inlining doubles at each level.
+        defs = {
+            f"D{i}": {
+                "properties": {
+                    "a": {"$ref": f"#/$defs/D{i + 1}"},
+                    "b": {"$ref": f"#/$defs/D{i + 1}"},
+                },
+                "type": "object",
+            }
+            for i in range(20)
+        }
+        defs["D20"] = {"type": "string"}
+        client, _ = self._make_client(
+            [
+                _tool("tool_a", properties={"x": {"$ref": "#/$defs/D0"}}, defs=defs),
+                _tool("tool_b", properties={"y": {"type": "string"}}),
+            ]
+        )
+        tools_schema = await client.tools()
+        self.assertEqual([t.name for t in tools_schema.standard_tools], ["tool_b"])
+        await client.close()
+
     async def test_tools_is_idempotent_on_connection(self):
         client, server = self._make_client([_tool("tool_a")])
         await client.tools()
@@ -275,6 +437,37 @@ class TestTools(MCPClientTestBase):
         tools_schema = await client.tools()
         result_callback = await self._call_via_handler(tools_schema, "tool_a", {"x": "y"})
         result_callback.assert_awaited_once_with("TOOL_A-RESULT")
+        await client.close()
+
+    async def test_handler_delivers_a_non_string_filter_output(self):
+        # The filter contract allows any return type, so a filter that shapes the
+        # output still owns a successful call.
+        client, server = self._make_client(
+            [_tool("tool_a")], tools_output_filters={"tool_a": lambda text: {"result": text}}
+        )
+        tools_schema = await client.tools()
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with({"result": "tool_a-RESULT"})
+        await client.close()
+
+    async def test_handler_delivers_an_empty_filter_output(self):
+        # A filter that redacts everything away still owns a successful call, so
+        # the model reads the empty output, not a failure line.
+        client, server = self._make_client(
+            [_tool("tool_a")], tools_output_filters={"tool_a": lambda text: ""}
+        )
+        tools_schema = await client.tools()
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with("")
+        await client.close()
+
+    async def test_a_filter_that_raises_reads_as_the_stock_line(self):
+        client, server = self._make_client(
+            [_tool("tool_a")], tools_output_filters={"tool_a": lambda text: text.missing}
+        )
+        tools_schema = await client.tools()
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with("Sorry, could not call the MCP tool")
         await client.close()
 
 
@@ -352,7 +545,11 @@ class TestCallErrors(MCPClientTestBase):
                 # request that never left and a lost answer as one error.
                 self.assertEqual(len(server.calls), 1)
                 self.assertEqual(server.enters, 1)
-                self.assertIsNone(client._active_session)
+                self.assertEqual(server.exits, 1)
+                # The next call connects again.
+                result_callback = await self._call_via_handler(tools_schema, "tool_a")
+                result_callback.assert_awaited_once_with("tool_a-RESULT")
+                self.assertEqual(server.enters, 2)
                 await client.close()
 
     async def test_a_failed_call_returns_the_error_to_the_model(self):
@@ -361,7 +558,7 @@ class TestCallErrors(MCPClientTestBase):
         server.call_errors.append(RuntimeError("upstream unavailable"))
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         result_callback.assert_awaited_once_with(
-            "Error calling mcp tool tool_a: upstream unavailable"
+            "Error calling MCP tool tool_a: upstream unavailable"
         )
         await client.close()
 
@@ -370,7 +567,7 @@ class TestCallErrors(MCPClientTestBase):
         tools_schema = await client.tools()
         server.call_errors.append(_connection_closed_error())
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
-        result_callback.assert_awaited_once_with("Error calling mcp tool tool_a: Connection closed")
+        result_callback.assert_awaited_once_with("Error calling MCP tool tool_a: Connection closed")
         await client.close()
 
     async def test_an_error_with_no_message_gives_its_class_name(self):
@@ -381,7 +578,7 @@ class TestCallErrors(MCPClientTestBase):
         server.call_errors.append(anyio.ClosedResourceError())
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         result_callback.assert_awaited_once_with(
-            "Error calling mcp tool tool_a: ClosedResourceError"
+            "Error calling MCP tool tool_a: ClosedResourceError"
         )
         await client.close()
 
@@ -394,7 +591,7 @@ class TestCallErrors(MCPClientTestBase):
         )
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         result_callback.assert_awaited_once_with(
-            "Error calling mcp tool tool_a: BrokenResourceError"
+            "Error calling MCP tool tool_a: BrokenResourceError"
         )
         await client.close()
 
@@ -417,26 +614,44 @@ class TestCallErrors(MCPClientTestBase):
         server.call_errors.append(ValueError("upstream unavailable"))
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         result_callback.assert_awaited_once_with(
-            "Error calling mcp tool tool_a: upstream unavailable"
+            "Error calling MCP tool tool_a: upstream unavailable"
         )
+        self.assertEqual(server.exits, 0)
+        # The next call runs on the same session.
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with("tool_a-RESULT")
         self.assertEqual(server.enters, 1)
-        self.assertIs(client._active_session, server.sessions[-1])
+        self.assertEqual(len(server.sessions), 1)
         await client.close()
 
-    async def test_dropping_a_session_another_call_replaced_closes_nothing(self):
+    async def test_a_lost_call_on_a_session_another_call_replaced_closes_nothing(self):
+        # Tool calls run concurrently, so a call can still hold the dead session
+        # another call already dropped and replaced.
         client, server = self._make_client([_tool("tool_a")])
         tools_schema = await client.tools()
-        replaced = server.sessions[0]
-        server.call_errors.append(_connection_closed_error())
-        await self._call_via_handler(tools_schema, "tool_a")
-        await self._call_via_handler(tools_schema, "tool_a")
-        self.assertEqual(server.enters, 2)
+        entered, release = asyncio.Event(), asyncio.Event()
 
-        # Tool calls run concurrently, so a second call can still hold the dead
-        # session the first one dropped.
-        await client._drop_session(replaced)
-        self.assertIs(client._active_session, server.sessions[-1])
+        async def hold():
+            entered.set()
+            await release.wait()
+
+        server.on_call_once = hold
+        server.call_errors += [_connection_closed_error(), _connection_closed_error()]
+        late = asyncio.create_task(self._call_via_handler(tools_schema, "tool_a"))
+        await entered.wait()
+        await self._call_via_handler(tools_schema, "tool_a")
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with("tool_a-RESULT")
+        self.assertEqual((server.enters, server.exits), (2, 1))
+
+        release.set()
+        result_callback = await late
+        result_callback.assert_awaited_once_with("Error calling MCP tool tool_a: Connection closed")
         self.assertEqual(server.exits, 1)
+        # The session that replaced the dead one still serves calls.
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with("tool_a-RESULT")
+        self.assertEqual(server.enters, 2)
         await client.close()
 
     async def test_a_closed_client_reports_the_lost_connection(self):
@@ -451,7 +666,7 @@ class TestCallErrors(MCPClientTestBase):
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         # The client stays closed. The call reports the connection it lost,
         # which differs from the setup error of a client that never started.
-        result_callback.assert_awaited_once_with("Error calling mcp tool tool_a: Connection closed")
+        result_callback.assert_awaited_once_with("Error calling MCP tool tool_a: Connection closed")
         self.assertEqual(server.enters, 1)
 
     async def test_a_teardown_meeting_a_drop_leaves_nothing_open(self):
@@ -469,10 +684,13 @@ class TestCallErrors(MCPClientTestBase):
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         await teardown
         # The teardown waits out the drop and finds the session already released.
-        result_callback.assert_awaited_once_with("Error calling mcp tool tool_a: Connection closed")
+        result_callback.assert_awaited_once_with("Error calling MCP tool tool_a: Connection closed")
         self.assertEqual(server.exits, server.enters)
-        self.assertIsNone(client._active_session)
-        self.assertIsNone(client._session_task)
+        self._assert_sessions_ended(server)
+        # The client is closed, so a call raises and opens no transport.
+        with self.assertRaises(RuntimeError):
+            await self._call_via_handler(tools_schema, "tool_a")
+        self.assertEqual(server.enters, 1)
 
     async def test_a_group_of_two_causes_still_drops_the_session(self):
         # The group names no single cause, so the model reads the group itself.
@@ -486,7 +704,7 @@ class TestCallErrors(MCPClientTestBase):
             )
         )
         await self._call_via_handler(tools_schema, "tool_a")
-        self.assertIsNone(client._active_session)
+        self.assertEqual(server.exits, 1)
         self.assertEqual(server.enters, 1)
         await client.close()
 
@@ -495,17 +713,20 @@ class TestCallErrors(MCPClientTestBase):
         tools_schema = await client.tools()
         server.transport_exit_error = RuntimeError("transport exit failed")
         server.call_errors.append(_connection_closed_error())
+        logs = self._capture_logs(level="ERROR")
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
 
         # The model reads the cause of its own call. The transport failure on
         # close goes to the log. The client holds no session, so the next call
         # connects.
-        result_callback.assert_awaited_once_with("Error calling mcp tool tool_a: Connection closed")
-        self.assertIsNone(client._active_session)
-        self.assertIsNone(client._session_task)
+        result_callback.assert_awaited_once_with("Error calling MCP tool tool_a: Connection closed")
+        self.assertIn("error dropping the dead session: transport exit failed", logs.getvalue())
+        self.assertEqual(server.exits, 1)
+        self._assert_sessions_ended(server)
         server.transport_exit_error = None
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         result_callback.assert_awaited_once_with("tool_a-RESULT")
+        self.assertEqual(server.enters, 2)
         await client.close()
 
     async def test_a_failed_connect_after_a_drop_reports_its_error_and_heals(self):
@@ -517,7 +738,7 @@ class TestCallErrors(MCPClientTestBase):
         # The connect the next call runs fails, and reports why.
         server.fail_initializes = 1
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
-        result_callback.assert_awaited_once_with("Error calling mcp tool tool_a: connect failed")
+        result_callback.assert_awaited_once_with("Error calling MCP tool tool_a: connect failed")
 
         # The call after it connects and runs.
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
@@ -529,17 +750,17 @@ class TestCallErrors(MCPClientTestBase):
         server.empty_results = True
         tools_schema = await client.tools()
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
-        result_callback.assert_awaited_once_with("Sorry, could not call the mcp tool")
+        result_callback.assert_awaited_once_with("Sorry, could not call the MCP tool")
         await client.close()
 
     async def test_a_long_error_is_cut_to_size(self):
         # The line goes into the LLM context, so it is cut to a fixed length.
         client, server = self._make_client([_tool("tool_a")])
         tools_schema = await client.tools()
-        server.call_errors.append(ValueError("x" * (mcp_service._MAX_ERROR_DETAIL * 2)))
+        server.call_errors.append(ValueError("x" * (MAX_ERROR_DETAIL * 2)))
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         result_callback.assert_awaited_once_with(
-            f"Error calling mcp tool tool_a: {'x' * mcp_service._MAX_ERROR_DETAIL}..."
+            f"Error calling MCP tool tool_a: {'x' * MAX_ERROR_DETAIL}..."
         )
         await client.close()
 
@@ -548,26 +769,8 @@ class TestCallErrors(MCPClientTestBase):
         server.non_text_results = True
         tools_schema = await client.tools()
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
-        result_callback.assert_awaited_once_with("Sorry, could not call the mcp tool")
+        result_callback.assert_awaited_once_with("Sorry, could not call the MCP tool")
         await client.close()
-
-
-class TestSDKConnectionErrors(unittest.IsolatedAsyncioTestCase):
-    """What a real SDK session raises once the transport under it is gone."""
-
-    async def test_a_call_on_a_closed_transport_reads_as_a_lost_connection(self):
-        # The SDK exposes no liveness on its session, on either line, so a lost
-        # connection is read from the error a call raises. The class of that
-        # error differs by line: anyio on 1.x, the SDK's own on 2.x.
-        async with create_client_server_memory_streams() as (client_streams, server_streams):
-            read_stream, write_stream = client_streams
-            async with ClientSession(read_stream, write_stream) as session:
-                for stream in (*server_streams, *client_streams):
-                    await stream.aclose()
-                await asyncio.sleep(0)
-                with self.assertRaises(Exception) as ctx:
-                    await session.call_tool("tool_a", arguments={})
-        self.assertTrue(mcp_service._is_connection_lost(ctx.exception))
 
 
 async def _serve(server_streams):
@@ -612,7 +815,8 @@ class TestRealSession(MCPClientTestBase):
         """Build a client whose transport mints real memory streams per connect.
 
         Returns:
-            The client, and the server end of each connection it opens.
+            The client, and both ends of each connection it opens: the client's
+            streams, then the server's.
         """
         connections = []
 
@@ -620,39 +824,44 @@ class TestRealSession(MCPClientTestBase):
         async def transport(params):
             async with create_client_server_memory_streams() as (client_streams, server_streams):
                 serving = asyncio.create_task(_serve(server_streams))
-                connections.append(server_streams)
+                connections.append((client_streams, server_streams))
                 try:
                     yield client_streams
                 finally:
                     serving.cancel()
 
-        ctx = patch.object(mcp_service, "_streamable_http_transport", transport)
+        ctx = patch("pipecat.services.mcp_service.stdio_client", transport)
         ctx.start()
         self.addCleanup(ctx.stop)
-        client = MCPClient(server_params=StreamableHttpParameters(url="http://test/mcp"))
+        client = MCPClient(server_params=_server_params())
         self.addAsyncCleanup(client.close)
         return client, connections
 
     async def test_a_real_transport_that_dies_drops_its_session_and_reconnects(self):
-        client, connections = self._make_real_client()
-        tools_schema = await client.tools()
-        result_callback = await self._call_via_handler(tools_schema, "tool_a", {})
-        result_callback.assert_awaited_once_with("tool_a-RESULT")
+        # The SDK exposes no liveness on its session, on either line, so a lost
+        # connection is read from the error a call raises. The class of that
+        # error differs by line, and by which end of the connection went away.
+        for ends in ("server", "both"):
+            with self.subTest(closed=ends):
+                client, connections = self._make_real_client()
+                tools_schema = await client.tools()
+                result_callback = await self._call_via_handler(tools_schema, "tool_a", {})
+                result_callback.assert_awaited_once_with("tool_a-RESULT")
 
-        # Kill the server end of the live connection, as a dropped connection does.
-        for stream in connections[-1]:
-            await stream.aclose()
+                client_streams, server_streams = connections[-1]
+                streams = server_streams if ends == "server" else (*server_streams, *client_streams)
+                for stream in streams:
+                    await stream.aclose()
 
-        result_callback = await self._call_via_handler(tools_schema, "tool_a", {})
-        delivered = result_callback.await_args.args[0]
-        self.assertIn("Error calling mcp tool tool_a:", delivered)
-        self.assertIsNone(client._active_session)
+                result_callback = await self._call_via_handler(tools_schema, "tool_a", {})
+                delivered = result_callback.await_args.args[0]
+                self.assertIn("Error calling MCP tool tool_a:", delivered)
 
-        # The call after it connects again, on a transport of its own.
-        result_callback = await self._call_via_handler(tools_schema, "tool_a", {})
-        result_callback.assert_awaited_once_with("tool_a-RESULT")
-        self.assertEqual(len(connections), 2)
-        await client.close()
+                # The call after it connects again, on a transport of its own.
+                result_callback = await self._call_via_handler(tools_schema, "tool_a", {})
+                result_callback.assert_awaited_once_with("tool_a-RESULT")
+                self.assertEqual(len(connections), 2)
+                await client.close()
 
 
 class TestLifecycle(MCPClientTestBase):
@@ -710,44 +919,60 @@ class TestLifecycle(MCPClientTestBase):
         client, server = self._make_client([_tool("tool_a")])
         server.connect_delay = 3600
         caller = asyncio.create_task(client.tools())
-        await asyncio.sleep(0.05)  # inside the connect window
-        session_task = client._session_task
+        await server.connecting.wait()
+        [session_task] = server.session_tasks
         caller.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await caller
 
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(session_task, timeout=5)
-        self.assertIsNone(client._active_session)
-        self.assertIsNone(client._session_task)
         # Nothing is left for close() to do, and it says so quietly.
         await client.close()
+        self.assertEqual(server.exits, 0)
+        # The client holds nothing, so the next tools() connects afresh.
+        server.connect_delay = 0
+        await client.tools()
+        self.assertEqual((server.enters, server.initializes), (2, 1))
+        await client.close()
+
+    async def _cancel_the_caller_while_connecting(self, server, client):
+        """Run tools() and cancel it from inside the connect, as that connect goes on."""
+        caller = None
+
+        async def cancel_the_caller():
+            caller.cancel()
+
+        server.on_connect = cancel_the_caller
+        caller = asyncio.create_task(client.tools())
+        with self.assertRaises(asyncio.CancelledError):
+            await caller
 
     async def test_connection_nobody_awaits_is_released(self):
         # The connect can still land in the window between the caller's
         # cancellation and start() reacting to it, leaving a session with no one
         # to hand it to. It has to release itself rather than sit open.
         client, server = self._make_client([_tool("tool_a")])
-        ready = asyncio.get_running_loop().create_future()
-        ready.cancel()
 
-        await client._run_session(ready, asyncio.Event())
+        await self._cancel_the_caller_while_connecting(server, client)
 
+        [session_task] = server.session_tasks
+        await session_task
+        self.assertEqual(server.initializes, 1)
         self.assertEqual(server.exits, 1)
-        self.assertIsNone(client._active_session)
 
     async def test_failed_connect_nobody_awaits_settles_quietly(self):
         # Same window, but the connect fails: with no one waiting, the failure has
         # nowhere to go and must not become an error of its own.
         client, server = self._make_client([_tool("tool_a")])
         server.fail_initializes = 1
-        ready = asyncio.get_running_loop().create_future()
-        ready.cancel()
 
-        await client._run_session(ready, asyncio.Event())
+        await self._cancel_the_caller_while_connecting(server, client)
 
+        [session_task] = server.session_tasks
+        await session_task
+        self.assertEqual(server.initializes, 0)
         self.assertEqual(server.exits, 1)
-        self.assertIsNone(client._active_session)
 
     async def test_close_before_start_and_double_close_are_safe(self):
         client, server = self._make_client([_tool("tool_a")])
@@ -771,6 +996,12 @@ class TestLifecycle(MCPClientTestBase):
         # No owner has asked for a session, so the call opens no transport.
         # The owner must start the client.
         client, server = self._make_client([_tool("tool_a")])
+        schema = FunctionSchema(name="tool_a", description="A tool.", properties={}, required=[])
+        llm = MagicMock()
+        with self.assertWarns(DeprecationWarning):
+            await client.register_tools_schema(ToolsSchema(standard_tools=[schema]), llm)
+        llm.register_function.assert_called_once_with("tool_a", ANY)
+        handler = llm.register_function.call_args.args[1]
         params = SimpleNamespace(
             function_name="tool_a",
             tool_call_id="call-1",
@@ -778,7 +1009,7 @@ class TestLifecycle(MCPClientTestBase):
             result_callback=AsyncMock(),
         )
         with self.assertRaises(RuntimeError):
-            await client._tool_wrapper(params)
+            await handler(params)
         self.assertEqual(server.enters, 0)
         params.result_callback.assert_not_awaited()
 
@@ -808,8 +1039,7 @@ class TestLifecycle(MCPClientTestBase):
         tools_schema = await client.tools()
         await asyncio.gather(client.start(), client.close())
         self.assertEqual(server.exits, server.enters)
-        self.assertIsNone(client._active_session)
-        self.assertIsNone(client._session_task)
+        self._assert_sessions_ended(server)
         # The client is closed, so the call raises and opens no transport.
         with self.assertRaises(RuntimeError):
             await self._call_via_handler(tools_schema, "tool_a")
@@ -872,15 +1102,15 @@ class TestAutoCloseOnCleanup(MCPClientTestBase):
     async def test_cleanup_closes_registered_client(self):
         client, server = self._make_client([_tool("tool_a")])
         tools_schema = await client.tools()
-        service = LLMService()
-        service._sync_registered_tool_handlers(tools_schema)
+        service = await self._make_service()
+        await service.advertise(tools_schema)
         await service.cleanup()
         self.assertEqual(server.exits, 1)
 
     async def test_cleanup_twice_is_safe(self):
         client, server = self._make_client([_tool("tool_a")])
-        service = LLMService()
-        service._sync_registered_tool_handlers(await client.tools())
+        service = await self._make_service()
+        await service.advertise(await client.tools())
         await service.cleanup()
         await service.cleanup()
         self.assertEqual(server.exits, 1)
@@ -889,9 +1119,9 @@ class TestAutoCloseOnCleanup(MCPClientTestBase):
         # e.g. two LLMs behind a switcher advertising the same context tools.
         client, server = self._make_client([_tool("tool_a")])
         tools_schema = await client.tools()
-        service_a, service_b = LLMService(), LLMService()
-        service_a._sync_registered_tool_handlers(tools_schema)
-        service_b._sync_registered_tool_handlers(tools_schema)
+        service_a, service_b = await self._make_service(), await self._make_service()
+        await service_a.advertise(tools_schema)
+        await service_b.advertise(tools_schema)
         await service_a.cleanup()
         await service_b.cleanup()
         self.assertEqual(server.exits, 1)
@@ -901,7 +1131,7 @@ class TestAutoCloseOnCleanup(MCPClientTestBase):
         # (no inference ran) is not auto-closed.
         client, server = self._make_client([_tool("tool_a")])
         await client.tools()
-        service = LLMService()
+        service = await self._make_service()
         await service.cleanup()
         self.assertEqual(server.exits, 0)
         await client.close()
@@ -910,7 +1140,7 @@ class TestAutoCloseOnCleanup(MCPClientTestBase):
     async def test_deprecated_register_tools_path_also_auto_closes(self):
         client, server = self._make_client([_tool("tool_a")])
         await client.start()
-        service = LLMService()
+        service = await self._make_service()
         with self.assertWarns(DeprecationWarning):
             await client.register_tools(service)
         await service.cleanup()
@@ -920,9 +1150,10 @@ class TestAutoCloseOnCleanup(MCPClientTestBase):
         # De-advertising a tool prunes its handler but must not close the
         # session mid-conversation; the close happens at teardown.
         client, server = self._make_client([_tool("tool_a")])
-        service = LLMService()
-        service._sync_registered_tool_handlers(await client.tools())
-        service._sync_registered_tool_handlers([])  # tool set replaced
+        service = await self._make_service()
+        await service.advertise(await client.tools())
+        await service.advertise([])  # tool set replaced
+        self.assertFalse(service.has_function("tool_a"))
         self.assertEqual(server.exits, 0)
         await service.cleanup()
         self.assertEqual(server.exits, 1)
@@ -934,27 +1165,24 @@ class TestLLMAutoRegistration(MCPClientTestBase):
     async def test_tools_auto_register_with_llm_service(self):
         client, server = self._make_client([_tool("tool_a")])
         tools_schema = await client.tools()
-        service = LLMService()
-        service._sync_registered_tool_handlers(tools_schema)
+        service = await self._make_service()
+        await service.advertise(tools_schema)
         self.assertTrue(service.has_function("tool_a"))
-        self.assertTrue(service._functions["tool_a"].auto_registered)
+        item = await service.registration("tool_a")
+        self.assertTrue(item.auto_registered)
         await client.close()
 
     async def test_deprecated_register_tools_path_does_not_warn_redundant(self):
         client, server = self._make_client([_tool("tool_a")])
         await client.start()
-        service = LLMService()
+        service = await self._make_service()
         with self.assertWarns(DeprecationWarning):
             tools_schema = await client.register_tools(service)
         # Advertising the handler-less schemas alongside the manual registration
         # must not trip the redundant-manual-registration advisory.
-        sink = io.StringIO()
-        handler_id = logger.add(sink, level="WARNING", format="{message}")
-        try:
-            service._sync_registered_tool_handlers(tools_schema)
-        finally:
-            logger.remove(handler_id)
-        self.assertEqual(sink.getvalue(), "")
+        logs = self._capture_logs()
+        await service.advertise(tools_schema)
+        self.assertEqual(logs.getvalue(), "")
         self.assertTrue(service.has_function("tool_a"))
         await client.close()
 

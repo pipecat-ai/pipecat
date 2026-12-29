@@ -36,6 +36,7 @@ from pipecat.services.heygen.api_liveavatar import (
 from pipecat.services.heygen.base_api import BaseAvatarApi, StandardSessionResponse
 from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
+from pipecat.utils.security.redaction import redact_secrets
 from pipecat.utils.shared import acquires, releases
 
 try:
@@ -169,7 +170,7 @@ class HeyGenClient:
         self._audio_task = None
         self._video_frame_callback = None
         self._audio_frame_callback = None
-        # write_audio_frame() is called quickly, as soon as we get audio
+        # write_frame() is called quickly, as soon as we get audio
         # (e.g. from the TTS), and since this is just a network connection we
         # would be sending it to quickly. Instead, we want to block to emulate
         # an audio device, this is what the send interval is. It will be
@@ -189,12 +190,8 @@ class HeyGenClient:
     async def _initialize(self):
         self._heyGen_session = await self._api.new_session(self._session_request)
         logger.debug(f"HeyGen sessionId: {self._heyGen_session.session_id}")
-        logger.debug(f"HeyGen realtime_endpoint: {self._heyGen_session.ws_url}")
+        logger.debug(f"HeyGen realtime_endpoint: {redact_secrets(self._heyGen_session.ws_url)}")
         logger.debug(f"HeyGen livekit URL: {self._heyGen_session.livekit_url}")
-        logger.debug(f"HeyGen livekit token: {self._heyGen_session.access_token}")
-        logger.info(
-            f"Full Link: https://meet.livekit.io/custom?liveKitUrl={self._heyGen_session.livekit_url}&token={self._heyGen_session.access_token}"
-        )
         logger.info("HeyGen session started")
 
     @acquires("client")
@@ -411,6 +408,22 @@ class HeyGenClient:
     def transport_ready(self) -> None:
         """Indicates that the output transport is ready and able to receive frames."""
         self._transport_ready = True
+
+    @property
+    def join_url(self) -> str | None:
+        """Get a LiveKit Meet link that joins the session as the user.
+
+        The link carries the session's client access token: anyone who has it
+        can join the session as the user while the token is valid, so hand it
+        only to that user and keep it out of logs.
+
+        Returns:
+            The link, or None while no session is active.
+        """
+        session = self._heyGen_session
+        if not session:
+            return None
+        return f"https://meet.livekit.io/custom?liveKitUrl={session.livekit_url}&token={session.access_token}"
 
     @property
     def out_sample_rate(self) -> int:

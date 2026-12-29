@@ -22,7 +22,7 @@ def _build(**settings):
 
 
 def test_a_voice_constructs():
-    assert _build(voice="Claribel Dervla")._settings.voice == "Claribel Dervla"
+    assert _build(voice="Claribel Dervla").settings.voice == "Claribel Dervla"
 
 
 @pytest.mark.parametrize("voice", [None, ""], ids=["none", "blank"])

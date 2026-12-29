@@ -15,6 +15,7 @@ from pipecat.frames.frames import (
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     STTMetadataFrame,
+    TranscriptionFinalizedFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -29,7 +30,12 @@ from pipecat.turns.user_stop import (
 )
 from pipecat.turns.user_stop.classifier_user_turn_stop_strategy import TURN_COMPLETION_QUESTION
 from pipecat.turns.user_turn_controller import UserTurnController
-from pipecat.turns.user_turn_strategies import ClassifierUserTurnStrategies, UserTurnStrategies
+from pipecat.turns.user_turn_strategies import (
+    ClassifierUserTurnStrategies,
+    MergeMode,
+    UserTurnStrategies,
+    UserTurnStrategiesParams,
+)
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -166,6 +172,20 @@ class TestClassifierUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
         await self._start("complete", stt_latency=1.0)
         await self._say()
         await self.strategy.process_frame(_said("book a table.", finalized=True))
+        await asyncio.sleep(SETTLE)
+
+        self.assertEqual(len(self.stopped), 1)
+
+    async def test_a_finalization_after_the_words_does_not_wait_for_the_stt_latency(self):
+        """An STT can deliver the words first and confirm they were the last after."""
+        await self._start("complete", stt_latency=1.0)
+        await self.strategy.process_frame(VADUserStartedSpeakingFrame())
+        await self.strategy.process_frame(_said("book a table."))
+        await self.strategy.process_frame(VADUserStoppedSpeakingFrame())
+        await asyncio.sleep(SETTLE)
+        self.assertEqual(self.stopped, [])
+
+        await self.strategy.process_frame(TranscriptionFinalizedFrame())
         await asyncio.sleep(SETTLE)
 
         self.assertEqual(len(self.stopped), 1)
@@ -411,10 +431,17 @@ class TestClassifierUserTurnStrategies(unittest.TestCase):
     def test_extending_a_service_adds_only_the_classifier_and_given_strategies(self):
         classifier = _FakeClassifier()
         strategies = ClassifierUserTurnStrategies(classifier=classifier)
-        extension = strategies._stop_extension or []
+        service_strategy = _VADStopStrategy()
+        recommended = UserTurnStrategies(stop=[service_strategy])
 
-        self.assertEqual(len(extension), 1)
-        self.assertIsInstance(extension[0], ClassifierUserTurnStopStrategy)
+        merged = strategies.merge_with(
+            recommended, UserTurnStrategiesParams(stop_merge_mode=MergeMode.EXTEND)
+        )
+
+        stop = merged.stop or []
+        self.assertEqual(len(stop), 2)
+        self.assertIs(stop[0], service_strategy)
+        self.assertIsInstance(stop[1], ClassifierUserTurnStopStrategy)
 
     def test_needs_a_classifier(self):
         with self.assertRaises(ValueError):

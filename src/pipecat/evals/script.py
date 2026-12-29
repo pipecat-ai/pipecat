@@ -24,8 +24,8 @@ The harness plays each turn and checks the events the bot emits back, in
 order. A scenario with a ``persona:`` instead of ``turns:`` is the other kind,
 a simulation, where an LLM plays the user (:mod:`pipecat.evals.simulation`).
 The keys below are a scenario's; the file-level ones (``user:``, ``judge:``,
-``context:``, ``stop_on_failure:``) may also sit at the top of the file as
-defaults for every scenario in it.
+``context:``, ``client_functions:``, ``stop_on_failure:``) may also sit at the
+top of the file as defaults for every scenario in it.
 
 Event names are the friendly names the harness maps RTVI server messages onto:
 ``user_started_speaking``, ``user_stopped_speaking``, ``vad_user_started_speaking``,
@@ -33,7 +33,7 @@ Event names are the friendly names the harness maps RTVI server messages onto:
 ``bot_stopped_speaking``, ``llm_started``, ``response``, ``llm_response``,
 ``llm_marker``, ``tts_response``, ``function_call``, ``function_call_stopped``,
 ``image``, ``bot_backchannel``, ``user_backchannel``, ``expression``, ``metrics``,
-``server_message``. The ``vad_*`` events are the raw VAD signal, useful as a timing anchor when a turn-detection strategy
+``server_message``, ``flow_node``. The ``vad_*`` events are the raw VAD signal, useful as a timing anchor when a turn-detection strategy
 gates or defers the turn-level ``user_stopped_speaking`` (e.g. filtering incomplete
 turns).
 
@@ -78,12 +78,25 @@ expectation records it in the run's result::
           - event: server_message
             text_contains: '"done": true'
 
+``flow_node`` is the bot's conversation flow, built with Pipecat Flows,
+entering a node. The event's text is the node's name, so ``text_matches``
+pins the node a turn leads to; a node of a subflow is named
+``<parent>.<node>``::
+
+    turns:
+      - user: "I'd like to book an appointment."
+        expect:
+          - event: flow_node
+            text_matches: ['^verify_to_book[.]']
+
 ``llm_marker`` is the sideband marker the bot's LLM emitted in a response, such
 as the turn-completion markers of ``filter_incomplete_user_turns``. It arrives
 when the response ends. ``marker:`` says which one: ``complete`` (the turn was
 finished and the bot answers), ``short`` (the user was cut off and the bot
-waits), ``long`` (the user asked for time), or ``incomplete`` (either of the
-last two). A bare ``llm_marker`` asserts only that the bot read a response.
+waits), ``long`` (the user asked for time), ``incomplete`` (either of the
+last two), or ``silent`` (the LLM answered with its silent mark and the bot
+dropped the reply unspoken). A bare ``llm_marker`` asserts only that the bot
+read a response.
 Markers never reach clients by default; a scenario that asserts on one asks the
 bot to report them::
 
@@ -192,6 +205,14 @@ Supported expectation fields (per event):
             - name: write_report
               args: { cancelled: true }
 
+    A call that finished also carries its ``result``, which must equal the
+    one given in full::
+
+        - event: function_call_stopped
+          calls:
+            - name: get_local_time
+              args: { cancelled: false, result: { time: "4:17 PM" } }
+
 ``eval: <str>``
     natural-language criterion the event's text content must satisfy, evaluated
     by the judge (see :mod:`pipecat.evals.judge`).
@@ -200,13 +221,25 @@ Supported expectation fields (per event):
     ``calls:`` (or the ``name:``/``args:`` shorthand) matches is put to the
     judge by name and arguments, over the conversation so far, which is how a
     scenario checks what ``args:`` cannot match verbatim. A
-    ``function_call_stopped`` carries no arguments, only how the call ended,
-    so it takes no ``eval:``::
+    ``function_call_stopped`` carries no arguments, only how the call ended
+    and its result, so it takes no ``eval:``::
 
         - event: function_call
           calls:
             - name: submit_session_suggestion
           eval: "a session about OpenTelemetry tracing, submitted for Jennifer Smith"
+
+``allow_continue: false``
+    with ``eval:`` — judge the reply yes or no, never ``continue``. The judge
+    answers ``continue`` for a reply on the way to its answer, a "let me check"
+    before the result, and the harness then waits for more of the reply.
+    Setting ``allow_continue: false`` forces the judge to consider the reply
+    as final, the thing to be judged, rather than skipping it: a wait
+    reassurance ("still working on it...") is judged that way::
+
+        - event: response
+          eval: "says it is still working on the task, reporting no result"
+          allow_continue: false
 
 ``absent: true``
     invert the expectation: assert that NO event of this type arrives before the
@@ -305,6 +338,39 @@ Top-level optional fields:
     sends them before driving turns (replacing the bot's context); omit to leave
     the bot's own context untouched.
 
+``client_functions:``
+    the functions the harness runs for the bot, as its client would: a bot
+    registers them with ``register_client_function()``, sends each call to its
+    client, and waits for the client's answer. Each one the scenario names is
+    answered with its ``result:`` (a mapping or a string), after an optional
+    ``delay_ms:``; a call to a function not named goes unanswered, so the bot's
+    own timeout cancels it. The ``function_call_stopped`` that settles the call
+    carries the result the bot took from the answer, and with a result the bot
+    can't guess, the reply shows whether the answer reached its LLM::
+
+        client_functions:
+          get_local_time:
+            result: {time: "4:17 PM", timezone: "Europe/Lisbon"}
+            delay_ms: 500
+
+        turns:
+          - user: "What time is it where I am?"
+            expect:
+              - event: function_call
+                calls:
+                  - name: get_local_time
+              - event: function_call_stopped
+                calls:
+                  - name: get_local_time
+                    args:
+                      cancelled: false
+                      result: {time: "4:17 PM", timezone: "Europe/Lisbon"}
+              - event: response
+                text_contains: "4:17"
+
+    Each answer is also recorded in the run's events as a
+    ``client_function_result`` (see :mod:`pipecat.evals.events`).
+
 ``stop_on_failure:``
     whether the first failed turn ends the scenario (default true). A failure
     leaves the conversation in an unknown state, so the remaining turns usually
@@ -377,6 +443,8 @@ from loguru import logger
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.evals.scenario_config import (
     _DEFAULT_JUDGE,
+    EvalClientFunction,
+    _parse_client_functions,
     _parse_judge_block,
     _parse_trigger_disconnect,
     _parse_user_block,
@@ -403,8 +471,9 @@ FUNCTION_CALL_EVENTS = ("function_call", "function_call_stopped")
 
 # What a ``marker:`` may name on an ``llm_marker`` expectation. The first three
 # are the kinds the turn-completion mixin stamps on its markers; ``incomplete``
-# accepts ``short`` or ``long``.
-MARKER_KINDS = ("complete", "short", "long", "incomplete")
+# accepts ``short`` or ``long``; ``silent`` is the LLM service's kind for a
+# reply it dropped as its silent mark.
+MARKER_KINDS = ("complete", "short", "long", "incomplete", "silent")
 
 # Where an expectation checks for its event from: where the expectation above
 # it was met, or the beginning of the turn.
@@ -482,6 +551,11 @@ class EvalExpectation:
             ``previous`` (the default), where the expectation above it was
             met; or ``turn_start``, the beginning of the turn, at events the
             expectations above it did not use.
+        allow_continue: With ``eval``, whether the judge may answer
+            ``continue`` and have the harness wait for more of the reply;
+            ``None`` leaves it to the judge's own setting. ``False`` forces
+            the judge to consider the reply as final, the thing to be judged,
+            rather than skipping it.
         absent: When True, the expectation is inverted: it passes only when NO
             event of this type arrives before the ``within_ms`` budget expires,
             and fails as soon as one does. Matches on event type only;
@@ -503,6 +577,7 @@ class EvalExpectation:
     metric: str | None = None
     processor: str | None = None
     check_from: str = "previous"
+    allow_continue: bool | None = None
     absent: bool = False
 
     @property
@@ -632,6 +707,9 @@ class EvalScriptScenario:
             context); bots without an LLM context aggregator ignore the frame.
             Omitted or empty (the default): the harness sends nothing and the
             bot keeps the context it set up itself.
+        client_functions: The functions the harness runs for the bot, as its
+            client would, by name: each call to one is answered with its
+            :class:`~pipecat.evals.scenario_config.EvalClientFunction` result.
         judge: Judge LLM configuration dict with keys ``service``, ``model``,
             optional ``endpoint``, and an optional ``extra`` mapping forwarded to
             the model as top-level request parameters. Defaults to
@@ -682,6 +760,7 @@ class EvalScriptScenario:
     name: str
     turns: list[EvalScriptTurn]
     context: list[dict] = field(default_factory=list)
+    client_functions: dict[str, EvalClientFunction] = field(default_factory=dict)
     judge: dict = field(default_factory=lambda: dict(_DEFAULT_JUDGE))
     bot_audio: bool = False
     transcriber: dict | None = None
@@ -722,7 +801,8 @@ class EvalScriptScenario:
         """The function-call report level the scenario's assertions need: ``full`` for args, ``name`` for names, else ``None``.
 
         A call with an ``eval:`` needs ``full`` too: the judge is asked about
-        the call's arguments.
+        the call's arguments. A run can ask for more with
+        :attr:`~pipecat.evals.session.EvalSessionParams.function_call_report_level`.
         """
         needs_name = False
         for turn in self.turns:
@@ -810,6 +890,7 @@ def _parse_script(data: dict, path: Path) -> EvalScriptScenario:
         name=name,
         turns=turns,
         context=context,
+        client_functions=_parse_client_functions(data.get("client_functions"), path),
         judge=judge,
         bot_audio=bot_audio,
         transcriber=transcriber,
@@ -1055,6 +1136,16 @@ def _parse_expectation(e: Any, path: Path, turn_idx: int, exp_idx: int) -> EvalE
             "Will run but is unlikely to be meaningful."
         )
 
+    allow_continue = e.get("allow_continue")
+    if allow_continue is not None and not isinstance(allow_continue, bool):
+        raise ValueError(
+            f"{path}: turn #{turn_idx} expectation #{exp_idx} 'allow_continue:' must be a boolean"
+        )
+    if allow_continue is not None and criterion is None:
+        raise ValueError(
+            f"{path}: turn #{turn_idx} expectation #{exp_idx} 'allow_continue:' "
+            f"only applies with 'eval:'"
+        )
     absent = e.get("absent", False)
     if not isinstance(absent, bool):
         raise ValueError(
@@ -1158,6 +1249,7 @@ def _parse_expectation(e: Any, path: Path, turn_idx: int, exp_idx: int) -> EvalE
         metric=e.get("metric"),
         processor=e.get("processor"),
         check_from=check_from,
+        allow_continue=allow_continue,
         absent=absent,
     )
 

@@ -25,207 +25,79 @@ import contextlib
 import time
 import unittest
 from collections.abc import Callable
-from typing import Any
-
-from google.genai import errors
-from google.genai.types import (
-    Blob,
-    Content,
-    LiveConnectConfig,
-    LiveServerContent,
-    LiveServerMessage,
-    Part,
-)
-from websockets.exceptions import ConnectionClosedError
-from websockets.frames import Close
 
 from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
     Frame,
+    InputAudioRawFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
 )
-from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy, WorkerParams
+from pipecat.pipeline.worker import ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.google.gemini_live.llm import MAX_CONSECUTIVE_FAILURES, GeminiLiveLLMService
-from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.services.google.gemini_live.llm import MAX_CONSECUTIVE_FAILURES
+from tests.gemini_live_helpers import (
+    BOT_AUDIO,
+    FakeLiveAPI,
+    FakeLiveSession,
+    LivePipeline,
+    api_error,
+    connection_closed,
+    connection_dropped,
+    shortened_sleeps,
+    wait_until,
+)
 
 RUN_TIMEOUT_SECS = 5
 
-# Replaces the service's 30 s EndFrame deferral in the mid-reply tests, so a
-# deferred EndFrame shows up as a slow end rather than a hung test.
+# The service's EndFrame deferral, and what the mid-reply tests shorten it to,
+# so a deferred EndFrame shows up as a slow end rather than a hung test.
+END_FRAME_DEFERRAL_DEFAULT_SECS = 30.0
 END_FRAME_DEFERRAL_SECS = 2.0
 
 
-def _api_error(code: int, reason: str) -> errors.APIError:
-    """What google-genai raises when the Live socket closes with ``code``."""
-    try:
-        errors.APIError.raise_error(code, reason, None)
-    except errors.APIError as e:
-        return e
-    raise AssertionError("APIError.raise_error did not raise")
-
-
-def _setup_rejected() -> errors.APIError:
+def _setup_rejected() -> Exception:
     """What google-genai raises when the server rejects the session setup."""
-    return _api_error(
+    return api_error(
         1008, "models/gemini-x is not found for API version v1beta, or is not supported"
     )
 
 
-def _connection_closed() -> ConnectionClosedError:
-    """What websockets raises when sending on a socket the server closed."""
-    return ConnectionClosedError(Close(1011, "internal error"), None)
-
-
-# A short chunk of bot audio, which starts a bot reply (TTSStartedFrame).
-_BOT_AUDIO = LiveServerMessage(
-    server_content=LiveServerContent(
-        model_turn=Content(
-            parts=[Part(inline_data=Blob(data=b"\0\0" * 2400, mime_type="audio/pcm;rate=24000"))]
-        )
-    )
-)
-
-
-class _FakeSession:
-    """A Live session that yields ``messages`` and then drops or stays open.
-
-    Args:
-        messages: Server messages to deliver first.
-        drop: Exception to raise from ``receive()`` after the messages; when
-            None the session stays open.
-        drop_when: If given, wait for this event before dropping.
-        send_error: Exception to raise from every send; when None sends succeed.
-    """
-
-    def __init__(
-        self,
-        messages: list[LiveServerMessage] | None = None,
-        drop: Exception | None = None,
-        drop_when: asyncio.Event | None = None,
-        send_error: Exception | None = None,
-    ):
-        self._messages = list(messages or [])
-        self._drop = drop
-        self._drop_when = drop_when
-        self._send_error = send_error
-
-    async def receive(self):
-        while self._messages:
-            yield self._messages.pop(0)
-        if self._drop:
-            if self._drop_when:
-                await self._drop_when.wait()
-            raise self._drop
-        await asyncio.Event().wait()
-
-    async def send_client_content(self, **kwargs):
-        if self._send_error:
-            raise self._send_error
-
-    async def send_realtime_input(self, **kwargs):
-        if self._send_error:
-            raise self._send_error
-
-    async def send_tool_response(self, **kwargs):
-        if self._send_error:
-            raise self._send_error
-
-    async def close(self):
-        pass
-
-
-class _FakeLive:
-    """Stands in for ``client.aio.live``.
-
-    ``script(attempt)`` is called for each connect attempt (starting at 1) and
-    returns the session to open, or the exception opening it raises.
-    """
-
-    def __init__(self, script: Callable[[int], _FakeSession | Exception]):
-        self._script = script
-        self.attempts = 0
-
-    @contextlib.asynccontextmanager
-    async def connect(self, *, model, config=None):
-        self.attempts += 1
-        step = self._script(self.attempts)
-        if isinstance(step, Exception):
-            raise step
-        yield step
-
-
-class _FakeClient:
-    def __init__(self, live: _FakeLive):
-        self.aio = type("_FakeAio", (), {"live": live})()
-
-
-class _FrameCollector(FrameProcessor):
-    """Records the frames the service pushes downstream."""
-
-    def __init__(self):
-        super().__init__()
-        self.frames: list[Frame] = []
-
-    async def process_frame(self, frame: Frame, direction: FrameDirection):
-        await super().process_frame(frame, direction)
-        if direction == FrameDirection.DOWNSTREAM:
-            self.frames.append(frame)
-        await self.push_frame(frame, direction)
-
-    def count(self, frame_type: type[Frame]) -> int:
-        return sum(isinstance(f, frame_type) for f in self.frames)
-
-
 class _PipelineTestCase(unittest.IsolatedAsyncioTestCase):
-    """Runs the service in a pipeline with a fake Live client.
+    """Runs the service in a pipeline with a fake Live API.
 
     The worker uses ``ProcessorUnusablePolicy.END``, so a failure the pipeline
     can act on shows up as an unusable-processor error and ends the run.
     """
 
     def setUp(self):
-        self.collector = _FrameCollector()
         self.unusable: list[ErrorFrame] = []
 
-    def make_worker(self, script: Callable[[int], _FakeSession | Exception]):
-        self.live = _FakeLive(script)
-        self.llm = GeminiLiveLLMService(api_key="test-key")
-        self.llm._client = _FakeClient(self.live)
-
-        worker = PipelineWorker(
-            Pipeline([self.llm, self.collector]),
-            processor_unusable_policy=ProcessorUnusablePolicy.END,
+    def make_pipeline(self, script: Callable[[int], FakeLiveSession | Exception]) -> LivePipeline:
+        self.live = FakeLiveAPI(script)
+        self.llm = self.live.service()
+        self.pipeline = LivePipeline(
+            self.llm, processor_unusable_policy=ProcessorUnusablePolicy.END
         )
+        self.collector = self.pipeline.downstream
 
-        @worker.event_handler("on_pipeline_error")
+        @self.pipeline.worker.event_handler("on_pipeline_error")
         async def on_pipeline_error(worker, frame):
             if frame.processor and not frame.processor.is_usable:
                 self.unusable.append(frame)
 
-        return worker
+        return self.pipeline
 
-    async def run_until_ended(self, worker: PipelineWorker, failure: str):
-        """Run the worker; fail with ``failure`` if it hasn't ended in time."""
+    async def run_until_ended(self, pipeline: LivePipeline, failure: str):
+        """Run the pipeline; fail with ``failure`` if it hasn't ended in time."""
         try:
             async with asyncio.timeout(RUN_TIMEOUT_SECS):
-                await worker.run(WorkerParams(task_manager=TaskManager()))
+                await pipeline.run()
         except TimeoutError:
             self.fail(f"{failure} (pipeline still running after {RUN_TIMEOUT_SECS}s)")
-
-    async def wait_for(self, predicate: Callable[[], bool], what: str):
-        try:
-            async with asyncio.timeout(RUN_TIMEOUT_SECS):
-                while not predicate():
-                    await asyncio.sleep(0.01)
-        except TimeoutError:
-            self.fail(f"timed out waiting for {what}")
 
     def assert_service_unusable(self):
         self.assertFalse(self.llm.is_usable, "service should be marked unusable")
@@ -238,36 +110,42 @@ class TestConnectionErrorsEndThePipeline(_PipelineTestCase):
 
     async def test_session_that_fails_to_open_is_retried_then_marks_service_unusable(self):
         """The server rejects the setup (1008), so no session ever opens."""
-        worker = self.make_worker(lambda attempt: _setup_rejected())
+        pipeline = self.make_pipeline(lambda attempt: _setup_rejected())
 
-        await self.run_until_ended(worker, "a session that fails to open should end the pipeline")
+        await self.run_until_ended(pipeline, "a session that fails to open should end the pipeline")
 
         self.assertEqual(self.live.attempts, MAX_CONSECUTIVE_FAILURES)
         self.assert_service_unusable()
 
     async def test_giving_up_after_max_failures_marks_service_unusable(self):
         """Every session drops right away (1011) until the service gives up."""
-        worker = self.make_worker(
-            lambda attempt: _FakeSession(drop=_api_error(1011, "Internal error encountered."))
-        )
 
-        await self.run_until_ended(worker, "giving up on reconnecting should end the pipeline")
+        def script(attempt: int) -> FakeLiveSession:
+            session = FakeLiveSession()
+            session.deliver(connection_dropped())
+            return session
+
+        pipeline = self.make_pipeline(script)
+
+        await self.run_until_ended(pipeline, "giving up on reconnecting should end the pipeline")
 
         self.assertEqual(self.live.attempts, MAX_CONSECUTIVE_FAILURES)
         self.assert_service_unusable()
 
     async def test_send_error_marks_service_unusable(self):
         """Sending the initial context fails because the socket is gone."""
-        worker = self.make_worker(lambda attempt: _FakeSession(send_error=_connection_closed()))
+        pipeline = self.make_pipeline(
+            lambda attempt: FakeLiveSession(send_error=connection_closed())
+        )
         context = LLMContext(messages=[{"role": "user", "content": "Hello!"}])
 
         async def send_context_once_connected():
-            await self.wait_for(lambda: self.llm._session is not None, "the session to open")
-            await worker.queue_frame(LLMContextFrame(context=context))
+            await self.live.connected()
+            await pipeline.worker.queue_frame(LLMContextFrame(context=context))
 
         sender = asyncio.create_task(send_context_once_connected())
         try:
-            await self.run_until_ended(worker, "a send error should end the pipeline")
+            await self.run_until_ended(pipeline, "a send error should end the pipeline")
         finally:
             await sender
 
@@ -283,37 +161,35 @@ class TestConnectionDroppedMidReply(_PipelineTestCase):
             self.collector.count(TTSStoppedFrame), 1, "the cut-off reply was never ended"
         )
         self.assertEqual(self.collector.count(LLMFullResponseEndFrame), 1)
-        self.assertFalse(self.llm._bot_is_responding)
 
     async def test_drop_mid_reply_ends_the_reply(self):
         """The session drops while the bot is speaking, and the reconnect succeeds."""
 
-        def script(attempt: int) -> _FakeSession:
+        def script(attempt: int) -> FakeLiveSession:
+            session = FakeLiveSession()
             if attempt == 1:
-                return _FakeSession(
-                    messages=[_BOT_AUDIO], drop=_api_error(1011, "Internal error encountered.")
-                )
-            return _FakeSession()
+                session.deliver(BOT_AUDIO, connection_dropped())
+            return session
 
-        worker = self.make_worker(script)
-        # Shorten the deferral (30 s by default) so a deferred EndFrame is
-        # released before the run times out, and measure how long it took.
-        self.llm._END_FRAME_DEFERRAL_TIMEOUT_SECS = END_FRAME_DEFERRAL_SECS
+        pipeline = self.make_pipeline(script)
         end_queued_at = None
 
         async def end_once_reconnected():
             nonlocal end_queued_at
-            await self.wait_for(lambda: self.live.attempts >= 2, "the reconnect")
-            await self.wait_for(lambda: self.llm._session is not None, "the new session")
+            await self.live.connected(attempts=2)
             end_queued_at = time.monotonic()
-            await worker.queue_frame(EndFrame())
+            await pipeline.worker.queue_frame(EndFrame())
 
-        ender = asyncio.create_task(end_once_reconnected())
-        try:
-            await self.run_until_ended(worker, "the pipeline should end after the EndFrame")
-        finally:
-            await ender
+        # Shorten the deferral so a deferred EndFrame is released before the
+        # run times out, and measure how long it took.
+        with shortened_sleeps(END_FRAME_DEFERRAL_DEFAULT_SECS, to=END_FRAME_DEFERRAL_SECS):
+            ender = asyncio.create_task(end_once_reconnected())
+            try:
+                await self.run_until_ended(pipeline, "the pipeline should end after the EndFrame")
+            finally:
+                await ender
 
+        assert end_queued_at is not None
         self.assertLess(
             time.monotonic() - end_queued_at,
             END_FRAME_DEFERRAL_SECS / 2,
@@ -324,34 +200,33 @@ class TestConnectionDroppedMidReply(_PipelineTestCase):
 
     async def test_end_frame_held_for_the_reply_is_released_when_it_drops(self):
         """An EndFrame waits for the bot's reply, then the session drops."""
-        drop = asyncio.Event()
 
-        def script(attempt: int) -> _FakeSession:
+        def script(attempt: int) -> FakeLiveSession:
+            session = FakeLiveSession()
             if attempt == 1:
-                return _FakeSession(
-                    messages=[_BOT_AUDIO],
-                    drop=_api_error(1011, "Internal error encountered."),
-                    drop_when=drop,
-                )
-            return _FakeSession()
+                session.deliver(BOT_AUDIO)
+            return session
 
-        worker = self.make_worker(script)
-        # Shorten the deferral (30 s by default): if the held EndFrame is lost,
-        # it is handed back to the service so the run can still end, and its
-        # deferral must run out before the run times out.
-        self.llm._END_FRAME_DEFERRAL_TIMEOUT_SECS = END_FRAME_DEFERRAL_SECS
+        pipeline = self.make_pipeline(script)
+        end_frame_processed = asyncio.Event()
+
+        @self.llm.event_handler("on_after_process_frame")
+        async def on_after_process_frame(processor, frame: Frame):
+            if isinstance(frame, EndFrame):
+                end_frame_processed.set()
+
         released = False
 
         async def end_then_drop():
             nonlocal released
-            await self.wait_for(lambda: self.llm._bot_is_responding, "the bot to start replying")
-            end_frame = EndFrame()
-            await worker.queue_frame(end_frame)
-            await self.wait_for(
-                lambda: self.llm._end_frame_pending_bot_turn_finished is not None,
-                "the EndFrame to be deferred",
+            await wait_until(
+                lambda: self.collector.count(TTSStartedFrame) > 0, "the bot to start replying"
             )
-            drop.set()
+            end_frame = EndFrame()
+            await pipeline.worker.queue_frame(end_frame)
+            # The service takes the EndFrame and holds it for the reply.
+            await asyncio.wait_for(end_frame_processed.wait(), RUN_TIMEOUT_SECS)
+            self.live.session.deliver(connection_dropped())
             try:
                 async with asyncio.timeout(END_FRAME_DEFERRAL_SECS / 2):
                     while not self.collector.count(EndFrame):
@@ -361,50 +236,67 @@ class TestConnectionDroppedMidReply(_PipelineTestCase):
                 # The worker is already closing and won't take a new EndFrame.
                 await self.llm.queue_frame(end_frame)
 
-        dropper = asyncio.create_task(end_then_drop())
-        try:
-            await self.run_until_ended(worker, "the pipeline should end after the EndFrame")
-        finally:
-            await dropper
+        # Shorten the deferral: if the held EndFrame is lost, it is handed back
+        # to the service so the run can still end, and its deferral must run
+        # out before the run times out.
+        with shortened_sleeps(END_FRAME_DEFERRAL_DEFAULT_SECS, to=END_FRAME_DEFERRAL_SECS):
+            dropper = asyncio.create_task(end_then_drop())
+            try:
+                await self.run_until_ended(pipeline, "the pipeline should end after the EndFrame")
+            finally:
+                await dropper
 
         self.assertTrue(released, "the EndFrame held for the cut-off reply was discarded")
         self.assert_reply_ended()
         self.assertEqual(self.live.attempts, 1, "no reconnect while the pipeline is ending")
 
 
-class TestErrorsWhileDisconnecting(unittest.IsolatedAsyncioTestCase):
+class TestErrorsWhileDisconnecting(_PipelineTestCase):
     """Failures caused by our own disconnect are expected and not reported."""
 
-    def setUp(self):
-        self.llm = GeminiLiveLLMService(api_key="test-key")
-        self.llm._disconnecting = True
-        self.pushed: list[dict[str, Any]] = []
-        self.reconnects = 0
-
-        async def push_error(**kwargs):
-            self.pushed.append(kwargs)
-
-        async def reconnect():
-            self.reconnects += 1
-
-        self.llm.push_error = push_error  # type: ignore[method-assign]
-        self.llm._reconnect = reconnect  # type: ignore[method-assign]
-
     async def test_failure_to_open_session_is_ignored(self):
-        self.llm._client = _FakeClient(_FakeLive(lambda attempt: _setup_rejected()))
+        """A connect that fails as the service cancels it is not reported or retried."""
+        connecting = asyncio.Event()
 
-        await self.llm._connection_task_handler(config=LiveConnectConfig())
+        class _CancelledConnect(FakeLiveAPI):
+            @contextlib.asynccontextmanager
+            async def connect(self, *, model, config):
+                self.attempts += 1
+                connecting.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    raise _setup_rejected() from None
+                yield FakeLiveSession()
 
-        self.assertEqual(self.pushed, [])
-        self.assertEqual(self.reconnects, 0)
-        self.assertEqual(self.llm._consecutive_failures, 0)
+        self.live = _CancelledConnect()
+        self.llm = self.live.service()
+        pipeline = LivePipeline(self.llm)
+        async with pipeline.running():
+            await asyncio.wait_for(connecting.wait(), RUN_TIMEOUT_SECS)
+
+        self.assertEqual(pipeline.upstream.count(ErrorFrame), 0)
+        self.assertEqual(self.live.attempts, 1)
 
     async def test_send_error_is_ignored(self):
-        self.llm._session = _FakeSession()
+        """A send cut off by the service reconnecting is not reported."""
 
-        await self.llm._handle_send_error(_connection_closed())
+        def script(attempt: int) -> FakeLiveSession:
+            return FakeLiveSession(hold_sends=attempt == 1)
 
-        self.assertEqual(self.pushed, [])
+        pipeline = self.make_pipeline(script)
+        audio = InputAudioRawFrame(audio=b"\0\0" * 160, sample_rate=16000, num_channels=1)
+        async with pipeline.running():
+            await self.live.connected()
+            await pipeline.send(LLMContextFrame(context=LLMContext()))
+            await pipeline.worker.queue_frame(audio)
+            await wait_until(lambda: self.live.session.realtime_inputs(), "the audio send")
+            self.live.session.deliver(connection_dropped())
+            await self.live.connected(attempts=2)
+            await pipeline.send(audio)
+
+        self.assertEqual(pipeline.upstream.count(ErrorFrame), 0)
+        self.assertTrue(self.llm.is_usable)
 
 
 if __name__ == "__main__":

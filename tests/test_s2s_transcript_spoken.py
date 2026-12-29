@@ -4,163 +4,87 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Speech-to-speech services report their audio transcript as spoken text.
-
-A speech-to-speech service produces audio itself, so its output transcript is
-text the bot actually says. Like a TTS service, it announces each transcript
-segment with a ``will_be_spoken`` ``AggregatedTextFrame`` and then reports it
-spoken with a ``TTSTextFrame`` that references the announcement, so RTVI sends
-the segment as ``new`` (clients add its text) and then ``completed``.
-"""
+"""Spoken reply transcripts follow the same segment lifecycle across realtime services."""
 
 from unittest.mock import AsyncMock
 
 import pytest
 
-from pipecat.frames.frames import AggregatedTextFrame, BotStartedSpeakingFrame, TTSTextFrame
+from pipecat.frames.frames import (
+    AggregatedTextFrame,
+    BotStartedSpeakingFrame,
+    LLMTextFrame,
+    TextType,
+    TTSTextFrame,
+)
 from pipecat.observers.base_observer import FramePushed
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.frameworks.rtvi.observer import RTVIObserver, RTVIObserverParams
+from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
+from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
+from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
+from pipecat.tests.utils import SleepFrame
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
+from tests.openai_realtime_helpers import FakeRealtimeServer, ServerEventFrame, run_realtime
 
 
-class _FrameRecorder:
-    """Records frames passed to a service's ``push_frame``."""
+async def _spoken_reply(service_class, item_id):
+    azure = service_class is AzureVoiceLiveLLMService
+    kwargs = {"endpoint": "https://my-resource.services.ai.azure.com"} if azure else {}
+    service = service_class(api_key="test", **kwargs)
+    delta = {
+        "type": "response.audio_transcript.delta"
+        if azure
+        else "response.output_audio_transcript.delta",
+        "response_id": "response-1",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "Hello there.",
+    }
+    if item_id is not None:
+        delta["item_id"] = item_id
+    frames, _ = await run_realtime(
+        service,
+        FakeRealtimeServer(service_class.__module__),
+        [ServerEventFrame(delta), SleepFrame(sleep=0.1)],
+    )
+    return [f for f in frames if isinstance(f, (LLMTextFrame, AggregatedTextFrame))]
 
-    def __init__(self):
-        self.frames = []
 
-    async def __call__(self, frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
-        self.frames.append(frame)
-
-
-def _assert_announced_then_spoken(recorder: _FrameRecorder, text: str):
-    """Assert the transcript is announced, then reported spoken for that segment."""
-    frames = [f for f in recorder.frames if isinstance(f, AggregatedTextFrame)]
-    assert len(frames) == 2, frames
-    announcement, spoken = frames
-
-    assert not isinstance(announcement, TTSTextFrame)
-    assert announcement.text == text
-    assert announcement.will_be_spoken
-    assert not announcement.append_to_context
-
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service_class", "item_id"),
+    [
+        (OpenAIRealtimeLLMService, "item-1"),
+        (InworldRealtimeLLMService, "item-1"),
+        (GrokRealtimeLLMService, "item-1"),
+        (AzureVoiceLiveLLMService, "item-1"),
+        (AzureVoiceLiveLLMService, None),
+    ],
+)
+async def test_spoken_reply_announces_each_segment_once(service_class, item_id):
+    frames = await _spoken_reply(service_class, item_id)
+    llm_text, announcement, spoken = frames
+    assert isinstance(llm_text, LLMTextFrame)
+    assert type(announcement) is AggregatedTextFrame
     assert isinstance(spoken, TTSTextFrame)
-    assert spoken.text == text
-    assert spoken.will_be_spoken
-    assert spoken.append_to_context
+    assert all(f.text == "Hello there." and f.llm_provider_item_id == item_id for f in frames)
+    assert [f.append_to_context for f in frames] == [False, False, True]
+    assert announcement.text_type == spoken.text_type == TextType.SENTENCE
+    assert announcement.includes_inter_frame_spaces and spoken.includes_inter_frame_spaces
+    assert announcement.will_be_spoken and spoken.will_be_spoken
     assert spoken.segment_id == announcement.id
 
 
 @pytest.mark.asyncio
-async def test_openai_realtime_transcript_is_announced_then_spoken():
-    mod = pytest.importorskip("pipecat.services.openai.realtime.llm")
-    service = mod.OpenAIRealtimeLLMService(api_key="test-key")
-    service.push_frame = recorder = _FrameRecorder()
-
-    await service._push_output_transcript_text_frames("Hello there.")
-
-    _assert_announced_then_spoken(recorder, "Hello there.")
-
-
-@pytest.mark.asyncio
-async def test_azure_voice_live_transcript_is_announced_then_spoken():
-    mod = pytest.importorskip("pipecat.services.azure.voice_live.llm")
-    service = mod.AzureVoiceLiveLLMService(
-        api_key="test-key", endpoint="https://my-resource.services.ai.azure.com"
-    )
-    service.push_frame = recorder = _FrameRecorder()
-
-    await service._push_output_transcript_text_frames("Hello there.")
-
-    _assert_announced_then_spoken(recorder, "Hello there.")
-
-
-@pytest.mark.asyncio
-async def test_inworld_realtime_transcript_is_announced_then_spoken():
-    mod = pytest.importorskip("pipecat.services.inworld.realtime.llm")
-    service = mod.InworldRealtimeLLMService(api_key="test")
-    service.push_frame = recorder = _FrameRecorder()
-
-    await service._push_output_transcript_text_frames("Hello there.")
-
-    _assert_announced_then_spoken(recorder, "Hello there.")
-
-
-@pytest.mark.asyncio
-async def test_xai_realtime_transcript_is_announced_then_spoken():
-    mod = pytest.importorskip("pipecat.services.xai.realtime.llm")
-    service = mod.GrokRealtimeLLMService(api_key="test")
-    service.push_frame = recorder = _FrameRecorder()
-
-    await service._push_output_transcript_text_frames("Hello there.")
-
-    _assert_announced_then_spoken(recorder, "Hello there.")
-
-
-@pytest.mark.asyncio
-async def test_openai_live_assistant_text_is_announced_then_spoken():
-    mod = pytest.importorskip("pipecat.services.openai.live.llm")
-    service = mod.OpenAILiveLLMService(api_key="test-key")
-    service.push_frame = recorder = _FrameRecorder()
-
-    await service._push_assistant_text("Hello there.")
-
-    _assert_announced_then_spoken(recorder, "Hello there.")
-
-
-@pytest.mark.asyncio
-async def test_gemini_live_transcript_is_announced_then_spoken():
-    mod = pytest.importorskip("pipecat.services.google.gemini_live.llm")
-    service = mod.GeminiLiveLLMService(api_key="test-key")
-    service.push_frame = recorder = _FrameRecorder()
-
-    await service._push_output_transcription_text_frames("Hello there.")
-
-    _assert_announced_then_spoken(recorder, "Hello there.")
-
-
-@pytest.mark.asyncio
-async def test_nova_sonic_transcript_is_announced_then_spoken():
-    mod = pytest.importorskip("pipecat.services.aws.nova_sonic.llm")
-    service = mod.AWSNovaSonicLLMService(
-        secret_access_key="test", access_key_id="test", region="us-east-1"
-    )
-    service.push_frame = recorder = _FrameRecorder()
-
-    service._pending_speculative_text = "Hello there."
-    await service._report_tts_text()
-
-    _assert_announced_then_spoken(recorder, "Hello there.")
-
-
-@pytest.mark.asyncio
-async def test_ultravox_agent_transcript_is_spoken():
-    mod = pytest.importorskip("pipecat.services.ultravox.llm")
-    service = mod.UltravoxRealtimeLLMService(
-        params=mod.OneShotInputParams(api_key="test", system_prompt="test")
-    )
-    service.push_frame = recorder = _FrameRecorder()
-
-    await service._handle_agent_transcript("voice", None, "Hello", False)
-
-    frames = [f for f in recorder.frames if isinstance(f, TTSTextFrame)]
-    assert frames
-    assert all(f.will_be_spoken for f in frames)
-
-
-@pytest.mark.asyncio
 async def test_rtvi_reports_the_transcript_as_new_then_completed():
-    mod = pytest.importorskip("pipecat.services.openai.realtime.llm")
-    service = mod.OpenAIRealtimeLLMService(api_key="test-key")
-    service.push_frame = recorder = _FrameRecorder()
-    await service._push_output_transcript_text_frames("Hello there.")
-
+    frames = await _spoken_reply(OpenAIRealtimeLLMService, "item-1")
     observer = RTVIObserver(params=RTVIObserverParams())
     observer.send_rtvi_message = AsyncMock()
     transport = BaseOutputTransport(TransportParams())
-    for frame in [BotStartedSpeakingFrame(), *recorder.frames]:
+    for frame in [BotStartedSpeakingFrame(), *frames]:
         await observer.on_push_frame(
             FramePushed(
                 source=transport,

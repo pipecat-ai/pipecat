@@ -163,6 +163,7 @@ class DeepgramSageMakerSTTService(STTService):
             profanity_filter=None,
             punctuate=True,
             redact=None,
+            redact_usage=None,
             replace=None,
             search=None,
             smart_format=False,
@@ -246,7 +247,7 @@ class DeepgramSageMakerSTTService(STTService):
         return True
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
-        """Apply a settings delta and warn about unhandled changes."""
+        """Apply a settings delta and reconnect if a connection setting changed."""
         if isinstance(delta, self.Settings):
             delta = delta.copy()
             delta._sync_extra_to_fields()
@@ -260,12 +261,8 @@ class DeepgramSageMakerSTTService(STTService):
         if isinstance(self._settings, self.Settings):
             self._settings._sync_extra_to_fields()
 
-        # TODO: someday we could reconnect here to apply updated settings.
-        # Code might look something like the below:
-        # await self._disconnect()
-        # await self._connect()
-
-        self._warn_unhandled_updated_settings(changed.keys() - self.Settings.LOCAL_FIELDS)
+        if changed.keys() - self.Settings.LOCAL_FIELDS:
+            await self._request_reconnect()
 
         return changed
 
@@ -447,6 +444,18 @@ class DeepgramSageMakerSTTService(STTService):
             logger.debug("Disconnected from Deepgram on SageMaker")
             await self._call_event_handler("on_disconnected")
 
+    async def _do_reconnect(self):
+        """Disconnect and reconnect with the current settings.
+
+        Waits for the new session to start, so the audio buffered during the
+        reconnect is replayed into it. A session that fails to start is reported
+        by :meth:`_connect_handler`.
+        """
+        await self._disconnect()
+        await self._connect()
+        if self._connection_task:
+            await asyncio.wait({self._connection_task})
+
     async def _send_keepalive(self):
         """Send periodic KeepAlive messages to maintain the connection.
 
@@ -511,14 +520,22 @@ class DeepgramSageMakerSTTService(STTService):
                 alternatives, transcript, and metadata.
         """
         alternatives = parsed.get("channel", {}).get("alternatives", [])
-        if not alternatives or not alternatives[0].get("transcript"):
+        if not alternatives:
             return
 
-        transcript = alternatives[0]["transcript"]
-        if not transcript.strip():
-            return
-
+        transcript = alternatives[0].get("transcript") or ""
         is_final = parsed.get("is_final", False)
+
+        if not transcript.strip():
+            if is_final and parsed.get("from_finalize", False):
+                # Deepgram's own endpointing already sent the transcript in a
+                # regular is_final, before it was asked to finalize, so the
+                # confirmation has no text to mark as finalized. Push it on its
+                # own: that finalizes those transcripts for the pipeline and
+                # reports the STT TTFB.
+                self.confirm_finalize()
+                await self._push_transcription_finalized()
+            return
 
         # Extract language if available
         language = None

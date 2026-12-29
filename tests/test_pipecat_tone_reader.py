@@ -9,6 +9,7 @@
 import pytest
 
 from pipecat.classifiers.base_classifier import BaseClassifier, YesNoQuestion, YesNoResult
+from pipecat.classifiers.tone import classifier as tone_classifier
 from pipecat.classifiers.tone import model as reader_model
 from pipecat.classifiers.tone.model import PipecatToneReaderModel
 from pipecat.expressive.perception import PerceptionSignal
@@ -27,7 +28,6 @@ from pipecat.frames.frames import (
     TranscriptionFrame,
 )
 from pipecat.tests.utils import run_test
-from pipecat.utils import models
 
 TAGS = {
     "emotion": {
@@ -59,8 +59,15 @@ class FakeReaderModel:
 
 @pytest.fixture(autouse=True)
 def _unshared_models(monkeypatch):
-    """Each test loads its own model."""
-    monkeypatch.setattr(models, "_models", {})
+    """Each test loads its own models, shared only within the test."""
+    loaded = {}
+
+    async def load_shared_model(key, load):
+        if key not in loaded:
+            loaded[key] = load()
+        return loaded[key]
+
+    monkeypatch.setattr(tone_classifier, "load_shared_model", load_shared_model)
 
 
 def _reader(monkeypatch, model: FakeReaderModel) -> PipecatToneReader:

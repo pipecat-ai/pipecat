@@ -6,6 +6,7 @@
 
 """RTVI observer for converting pipeline frames to outgoing RTVI messages."""
 
+import copy
 import inspect
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -78,6 +79,7 @@ from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi.frames import (
     RTVIConfigureObserverFrame,
+    RTVIFlowNodeEnteredFrame,
     RTVISendTextFrame,
     RTVIServerMessageFrame,
     RTVIServerResponseFrame,
@@ -305,7 +307,11 @@ class RTVIObserver(BaseObserver):
         """
         super().__init__(**kwargs)
         self._rtvi = rtvi
-        self._params = params or RTVIObserverParams()
+        # A copy: an RTVIConfigureObserverFrame changes this observer's
+        # settings, not those of every session the caller's params serve.
+        # Not a dataclasses.replace(), which would warn about deprecated
+        # fields a second time.
+        self._params = copy.copy(params) if params else RTVIObserverParams()
 
         self._ignored_sources: set[FrameProcessor] = set(self._params.ignored_sources)
 
@@ -359,9 +365,10 @@ class RTVIObserver(BaseObserver):
 
     def _client_is_at_least(self, version: list[int]) -> bool:
         """Return True when the connected client's protocol is ``version`` or later."""
-        if not self._rtvi:
-            # No client has negotiated a version, so assume the current protocol, as
-            # _is_legacy_client does.
+        if not self._rtvi or not self._rtvi.client_ready:
+            # No client has negotiated a version yet, so assume the current
+            # protocol: a bot may speak before client-ready, as when it greets
+            # on connect.
             return True
         return self._rtvi.client_version >= version
 
@@ -374,6 +381,11 @@ class RTVIObserver(BaseObserver):
     def _client_supports_expression(self) -> bool:
         """Return True when the connected client supports expression sounds and pauses (2.3.0+)."""
         return self._client_is_at_least([2, 3, 0])
+
+    @property
+    def _client_supports_bot_speakers(self) -> bool:
+        """Return True when the connected client supports the speaker of bot output (2.5.0+)."""
+        return self._client_is_at_least([2, 5, 0])
 
     @property
     def _client_supports_raw_text(self) -> bool:
@@ -563,7 +575,11 @@ class RTVIObserver(BaseObserver):
                 )
         elif isinstance(frame, FunctionCallInProgressFrame):
             await self._report_function_call(
-                "in_progress", frame.function_name, frame.tool_call_id, arguments=frame.arguments
+                "in_progress",
+                frame.function_name,
+                frame.tool_call_id,
+                arguments=frame.arguments,
+                client_function=frame.client_function,
             )
         elif isinstance(frame, FunctionCallCancelFrame):
             await self._report_function_call(
@@ -601,14 +617,25 @@ class RTVIObserver(BaseObserver):
         arguments: Mapping[str, Any] | None = None,
         result: Any = None,
         cancelled: bool = False,
+        client_function: bool = False,
     ):
         """Send the function-call message for a phase, as the report level allows.
 
         The pipeline's own calls and calls reported from elsewhere (the
         ``ExternalFunctionCall*Frame`` family) go through here alike, so both
-        obey the per-function report level.
+        obey the per-function report level. The one exception is the
+        in-progress message for a call the client executes: it is how the
+        client receives the call, so it carries at least the name and
+        arguments.
         """
         report_level = self._get_function_call_report_level(function_name)
+        if (
+            phase == "in_progress"
+            and client_function
+            and report_level
+            not in (RTVIFunctionCallReportLevel.ARGUMENTS, RTVIFunctionCallReportLevel.FULL)
+        ):
+            report_level = RTVIFunctionCallReportLevel.ARGUMENTS
         if report_level == RTVIFunctionCallReportLevel.DISABLED:
             return
         named = report_level in (
@@ -777,6 +804,9 @@ class RTVIObserver(BaseObserver):
         elif isinstance(frame, RTVIServerMessageFrame):
             message = RTVI.ServerMessage(data=frame.data)
             await self.send_rtvi_message(message)
+        elif isinstance(frame, RTVIFlowNodeEnteredFrame):
+            if self._client_is_at_least([2, 4, 0]):
+                await self.send_rtvi_message(RTVI.FlowNodeEnteredMessage(data=frame.data))
         elif isinstance(frame, RTVIUICommandFrame):
             message = RTVI.UICommandMessage(
                 data=RTVI.UICommandData(command=frame.command, payload=frame.payload)
@@ -945,9 +975,16 @@ class RTVIObserver(BaseObserver):
                         remaining_text=remaining,
                     ),
                     delivery=frame.delivery,
+                    speaker=self._bot_speaker(frame),
                 )
             )
             await self.send_rtvi_message(message)
+
+    def _bot_speaker(
+        self, frame: AggregatedTextFrame | AggregatedTextProgressFrame
+    ) -> TranscriptionSpeaker | None:
+        """The speaker who says the frame's text, for a client that supports it."""
+        return frame.speaker if self._client_supports_bot_speakers else None
 
     def _forget_interrupted_segments(self):
         """Forget the skipped segments an interruption cut off."""
@@ -1047,6 +1084,7 @@ class RTVIObserver(BaseObserver):
                 spoken_status=spoken_status,
                 spoken_progress=progress,
                 delivery=frame.delivery if isinstance(frame, TTSTextFrame) else None,
+                speaker=self._bot_speaker(frame),
             )
             message = RTVI.BotOutputMessage(data=data)
             await self.send_rtvi_message(message)

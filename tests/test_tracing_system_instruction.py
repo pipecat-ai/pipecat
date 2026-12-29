@@ -4,41 +4,92 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for system-instruction resolution in tracing.
+"""Tests for the system instruction an LLM span records.
 
 System instructions can live on the LLM service (``settings.system_instruction``,
-the norm) or arrive as an initial system message in the context. The
-``_get_system_instruction`` helper resolves the effective value with the
-service setting taking priority, matching service behavior.
+the norm) or arrive as an initial system message in the context. The span
+records the effective value, with the service setting taking priority,
+matching service behavior.
 """
 
-from types import SimpleNamespace
+import pytest
+
+try:
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    HAS_OPENTELEMETRY = True
+except ImportError:  # pragma: no cover
+    HAS_OPENTELEMETRY = False
 
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.services.llm_service import LLMService
+from pipecat.services.settings import LLMSettings
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.tracing.service_attributes import add_gemini_live_span_attributes
-from pipecat.utils.tracing.service_decorators import _get_system_instruction
+from pipecat.utils.tracing.service_decorators import traced_llm
+from pipecat.utils.tracing.tracing_context import TracingContext
+from tests.frame_processor_helpers import frame_processor_setup
+
+pytestmark = pytest.mark.skipif(not HAS_OPENTELEMETRY, reason="opentelemetry not installed")
 
 SYSTEM_CONTEXT = LLMContext(messages=[{"role": "system", "content": "from context"}])
 
-
-def _service(system_instruction=None):
-    return SimpleNamespace(settings=SimpleNamespace(system_instruction=system_instruction))
+exporter: "InMemorySpanExporter | None" = None
 
 
-def test_settings_system_instruction_takes_priority():
-    service = _service("from settings")
-    assert _get_system_instruction(service, SYSTEM_CONTEXT) == "from settings"
+class TracedLLMService(LLMService):
+    """Traces the contexts it runs, as LLM services do."""
+
+    @traced_llm
+    async def run_context(self, context: LLMContext):
+        pass
 
 
-def test_falls_back_to_context_system_message():
-    assert _get_system_instruction(_service(), SYSTEM_CONTEXT) == "from context"
+def _install_exporter() -> "InMemorySpanExporter":
+    global exporter
+    if exporter is None:
+        exporter = InMemorySpanExporter()
+        processor = SimpleSpanProcessor(exporter)
+        existing = trace.get_tracer_provider()
+        if isinstance(existing, TracerProvider):
+            existing.add_span_processor(processor)
+        else:
+            provider = TracerProvider()
+            provider.add_span_processor(processor)
+            trace.set_tracer_provider(provider)
+    return exporter
 
 
-def test_falls_back_when_service_has_no_settings():
-    assert _get_system_instruction(SimpleNamespace(), SYSTEM_CONTEXT) == "from context"
+async def _traced_system_instruction(context: LLMContext, system_instruction=None):
+    """The system instruction the span of a service running ``context`` records."""
+    spans = _install_exporter()
+    spans.clear()
+    service = TracedLLMService(settings=LLMSettings(system_instruction=system_instruction))
+    await service.setup(
+        frame_processor_setup(TaskManager(), enable_tracing=True, tracing_context=TracingContext())
+    )
+    await service.run_context(context)
+    await service.cleanup()
+    [span] = [s for s in spans.get_finished_spans() if s.name == "llm"]
+    assert span.attributes is not None
+    return span.attributes.get("gen_ai.system_instructions")
 
 
-def test_context_multipart_system_message():
+@pytest.mark.asyncio
+async def test_settings_system_instruction_takes_priority():
+    assert await _traced_system_instruction(SYSTEM_CONTEXT, "from settings") == "from settings"
+
+
+@pytest.mark.asyncio
+async def test_falls_back_to_context_system_message():
+    assert await _traced_system_instruction(SYSTEM_CONTEXT) == "from context"
+
+
+@pytest.mark.asyncio
+async def test_context_multipart_system_message():
     context = LLMContext(
         messages=[
             {
@@ -50,16 +101,14 @@ def test_context_multipart_system_message():
             }
         ]
     )
-    assert _get_system_instruction(_service(), context) == "part one. part two."
+    assert await _traced_system_instruction(context) == "part one. part two."
 
 
-def test_none_when_no_instruction_anywhere():
-    assert _get_system_instruction(_service(), LLMContext()) is None
-    assert _get_system_instruction(_service(), None) is None
-    assert (
-        _get_system_instruction(_service(), LLMContext(messages=[{"role": "user", "content": "x"}]))
-        is None
-    )
+@pytest.mark.asyncio
+async def test_none_when_no_instruction_anywhere():
+    assert await _traced_system_instruction(LLMContext()) is None
+    user_context = LLMContext(messages=[{"role": "user", "content": "x"}])
+    assert await _traced_system_instruction(user_context) is None
 
 
 def test_gemini_span_attributes_accept_dotted_kwarg():

@@ -12,13 +12,19 @@ dependencies = [
 {% if enable_observability %}
     "pipecat-ai-whisker",
 {% endif %}
-{% if 'twilio_daily_sip_dialin' in transports %}
-    "twilio",
-{% endif %}
 ]
 
 [dependency-groups]
 dev = [
+{% if enable_eval %}
+    # The `pipecat eval` command and the harness's local speech models. A dev
+    # dependency, so `uv sync --no-dev` leaves it out of the deployed image.
+    "{{ evals_dependency }}",
+{% endif %}
+{% if webrtc_dev_dependency %}
+    # SmallWebRTC, for talking to the bot locally at http://localhost:7860/client.
+    "{{ webrtc_dev_dependency }}",
+{% endif %}
     "pyright>=1.1.404,<2",
     "ruff>=0.12.11,<1",
 ]

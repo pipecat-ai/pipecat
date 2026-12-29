@@ -13,6 +13,7 @@ from loguru import logger
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.pipeline.llm_with_backend.connector import BackendConnector, ConnectorContext
+from pipecat.pipeline.llm_with_backend.llm_extension import BackendPairingLLMExtension
 from pipecat.pipeline.llm_with_backend.predictive_delegation import PredictiveDelegation
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.frame_processor import FrameProcessorSetup
@@ -94,19 +95,19 @@ class LLMWithBackend(Pipeline):
         self._frontend = frontend
         self._backend = backend
         self._connector = connector or BackendConnector()
-        frontend_is_realtime = frontend.service_metadata_frame().is_realtime_service
+        frontend_kind = frontend.service_metadata_frame().kind
         self._connector.bind(
             ConnectorContext(
                 backend_name=backend if isinstance(backend, str) else backend.name,
-                frontend_is_realtime=frontend_is_realtime,
+                frontend_kind=frontend_kind,
             )
         )
         if predictive_delegation is not None:
-            if frontend_is_realtime:
+            if frontend_kind.user_transcript_can_arrive_after_turn_end:
                 raise ValueError(
-                    "Predictive delegation needs a text frontend: a speech-to-speech frontend "
-                    "replies to the user's audio before the turn's transcript reaches its "
-                    "context, so there is no turn to classify in time."
+                    "Predictive delegation needs a frontend that takes the user's turn as text: "
+                    "one that hears the user's audio itself replies before the turn's transcript "
+                    "reaches its context, so there is no turn to classify in time."
                 )
             if self._connector.request_strategy.delegate_needs_arguments:
                 raise ValueError(
@@ -115,11 +116,11 @@ class LLMWithBackend(Pipeline):
                     "from. Use a strategy that needs none, such as "
                     "TranscriptBackendRequestStrategy."
                 )
-        if instruction := self._connector.frontend_instruction:
-            frontend.append_system_instruction(instruction)
-        for tool in self._connector.tools:
-            frontend.register_function(tool.name, tool.handler, cancel_on_interruption=False)
-            frontend.get_llm_adapter().builtin_tools[tool.name] = tool
+        frontend.add_extension(
+            BackendPairingLLMExtension(
+                instruction=self._connector.frontend_instruction, tools=self._connector.tools
+            )
+        )
         self._predictive_delegation = predictive_delegation
         self._session_task: asyncio.Task | None = None
         if predictive_delegation is not None:

@@ -2,4 +2,4 @@
 
 ## Reporting a Vulnerability
 
-Please email `disclosures@daily.co`.
+Please submit reports through the form at https://disclosures.daily.co/p/Send-a-report. See our policy at https://disclosures.daily.co/p/Policy.

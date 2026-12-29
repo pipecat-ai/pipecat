@@ -42,7 +42,7 @@ Examples:
 3. Establish the core explanation before choosing bullets:
    - What does the affected component do?
    - What limitation or need prompted this change?
-   - What will it do differently?
+   - What does this PR change?
    Use only the context needed to understand this PR. Don't invent a problem to
    justify a feature or refactor.
 
@@ -50,27 +50,27 @@ Examples:
    3 to 6 labeled bullets; use fewer for a small change. Group by behavior or system
    responsibility, not by file, helper function, or implementation step.
 
-5. Read the draft without consulting the diff. If the purpose or behavior is still
-   unclear, supply the missing context before adding more implementation detail.
+5. Read the draft without consulting the diff. Where the purpose, the behavior, or a
+   sentence's time frame is unclear, fix that before adding implementation detail.
 
 ## Format
 
-An opening paragraph, then labeled bullets. No Summary, Context, or Testing heading.
-Include Breaking Changes and Fixes only when applicable.
+One or two short opening paragraphs, then labeled bullets. No Summary, Context, or
+Testing heading. Include Breaking Changes and Fixes only when applicable.
 
 ```markdown
-Pipecat groups streamed LLM text into sentences before sending it to TTS. This
-replaces NLTK with `sentencex`, which includes its language rules and requires no
-data downloads or tokenizer warm-up.
+Pipecat groups streamed LLM text into sentences before sending it to TTS. Before
+this PR, it used NLTK's Punkt, which needs data downloads and a tokenizer warm-up.
+This PR replaces Punkt with `sentencex`, which includes its language rules.
 
 - **Streaming text.** Sentencex sometimes needs the complete word after a period
-  to distinguish an abbreviation from a sentence ending. Pipecat waits for that
-  word when needed, while sending sentences sooner when the ending is already clear.
+  to distinguish an abbreviation from a sentence ending. With this PR, Pipecat
+  waits for that word only when the ending is unclear.
 - **Quoted abbreviations.** Sentencex can split after `"Dr.` before the rest of the
-  quotation arrives. Pipecat rechecks these cases so it doesn't send an incomplete
-  fragment to TTS.
-- **TTS language.** Sentence grouping follows `Settings.language`, defaulting to
-  English when unspecified. Language updates take effect before subsequent text
+  quotation arrives. Pipecat now rechecks these cases so it doesn't send an
+  incomplete fragment to TTS.
+- **TTS language.** Sentence grouping now follows `Settings.language`, defaulting
+  to English when unspecified. Language updates take effect before subsequent text
   is processed.
 
 ## Breaking Changes
@@ -79,17 +79,18 @@ data downloads or tokenizer warm-up.
 - Pipeline workers no longer emit tokenizer warm-up events.
 ```
 
-### Opening paragraph
+### Opening paragraphs
 
-Explain what the component does, the relevant limitation or need, and what changes.
-The reader should understand the purpose of the PR from this paragraph alone.
-One sentence can be enough for a small change; use two or three when the reader
-needs context. Don't force all three ideas into one long sentence.
+First explain how things were before this PR, with only the background needed to
+understand the limitation or need. Give that its own paragraph only when the
+context is complex; otherwise it's a sentence or two. Then say briefly what this PR
+does. A link to an issue can support the explanation but must not substitute for it.
 
-Keep background directly relevant to the change. A replacement may need a brief
-explanation of how the current and proposed implementations differ, especially
-when that difference explains additional handling in the PR. A link to an issue
-can support the explanation but must not substitute for it.
+Throughout, the reader must be able to tell whether a sentence describes behavior
+before this PR, behavior this PR introduces, or behavior it leaves alone. Tense
+alone doesn't show this: present tense covers new and unchanged behavior alike, and
+past tense implies the behavior is gone. Where it isn't obvious, say so, with words
+such as "Before this PR", "With this PR", "now", "still" or "as before".
 
 ### Labeled bullets
 
@@ -165,8 +166,8 @@ explanation to make every bullet the same shape or length.
 
 ## Checklist
 
-- [ ] The opening establishes enough context to explain the purpose of the PR.
-- [ ] A reader can describe the relevant limitation and new behavior without opening the diff.
+- [ ] Without opening the diff, a reader can describe the limitation before this PR and what this PR changes.
+- [ ] Every sentence makes clear whether it describes behavior before this PR, introduced by it, or left alone by it.
 - [ ] Bullets cover distinct review concerns and lead with behavior or problems.
 - [ ] Technical terms are introduced, and difficult edge cases have an example where useful.
 - [ ] Reasons and before/after comparisons are grounded in available evidence.

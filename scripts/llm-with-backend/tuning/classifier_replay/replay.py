@@ -41,7 +41,7 @@ from pipecat.classifiers.base_classifier import YesNoQuestion  # noqa: E402
 from pipecat.classifiers.typesafe.jev.classifier import JevClassifier  # noqa: E402
 from pipecat.frames.frames import LLMContextFrame  # noqa: E402
 from pipecat.pipeline.llm_with_backend import LLMWithBackend, PredictiveDelegation  # noqa: E402
-from pipecat.pipeline.llm_with_backend.predictive_delegation import (  # noqa: E402
+from pipecat.pipeline.llm_with_backend.predictive_delegation.predictive_delegation import (  # noqa: E402
     _DELEGATION_PREDICTION_THRESHOLD,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402

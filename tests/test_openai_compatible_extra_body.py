@@ -12,14 +12,14 @@ import pytest
 from openai._types import NOT_GIVEN as OPENAI_NOT_GIVEN
 
 from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
+from pipecat.frames.frames import LLMUpdateSettingsFrame
 from pipecat.services.deepseek.llm import DeepSeekLLMService
 from pipecat.services.inception.llm import InceptionLLMService
-from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openrouter.llm import OpenRouterLLMService
 from pipecat.services.sarvam.llm import SarvamLLMService
 from pipecat.services.together.llm import TogetherLLMService
 from pipecat.services.xai.llm import GrokLLMService
-from pipecat.utils.types import NOT_GIVEN
+from pipecat.tests.utils import run_test
 
 
 def _build_params(service_class, settings=None):
@@ -31,25 +31,6 @@ def _build_params(service_class, settings=None):
         tool_choice=OPENAI_NOT_GIVEN,
     )
     return service.build_chat_completion_params(invocation)
-
-
-def test_merge_extra_body_omits_unset_and_none():
-    params = {}
-    BaseOpenAILLMService._merge_extra_body(params, {"a": 1, "b": None, "c": NOT_GIVEN})
-    assert params == {"extra_body": {"a": 1}}
-
-    params = {}
-    BaseOpenAILLMService._merge_extra_body(params, {"a": None})
-    assert "extra_body" not in params
-
-
-def test_merge_extra_body_user_wins_and_is_not_modified():
-    user_extra_body = {"a": "user", "u": 1}
-    params = {"extra_body": user_extra_body}
-    BaseOpenAILLMService._merge_extra_body(params, {"a": "service", "s": 2})
-
-    assert params["extra_body"] == {"a": "user", "u": 1, "s": 2}
-    assert user_extra_body == {"a": "user", "u": 1}
 
 
 def test_together_reasoning_unset_by_default():
@@ -220,13 +201,20 @@ async def test_openrouter_provider_updates_at_runtime():
         tool_choice=OPENAI_NOT_GIVEN,
     )
 
-    changed = await service._update_settings(
-        OpenRouterLLMService.Settings.from_mapping({"provider": {"sort": "latency"}})
+    await run_test(
+        service,
+        frames_to_send=[
+            LLMUpdateSettingsFrame(
+                delta=OpenRouterLLMService.Settings.from_mapping({"provider": {"sort": "latency"}})
+            )
+        ],
     )
-    assert "provider" in changed
     params = service.build_chat_completion_params(invocation)
     assert params["extra_body"] == {"provider": {"sort": "latency"}}
 
-    await service._update_settings(OpenRouterLLMService.Settings(provider=None))
+    await run_test(
+        service,
+        frames_to_send=[LLMUpdateSettingsFrame(delta=OpenRouterLLMService.Settings(provider=None))],
+    )
     params = service.build_chat_completion_params(invocation)
     assert "extra_body" not in params

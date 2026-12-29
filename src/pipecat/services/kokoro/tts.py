@@ -46,11 +46,20 @@ def _download_file(url: str, dest: Path):
     """Download a file from a URL to a destination path."""
     logger.debug(f"Downloading {url} to {dest}...")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    resp = requests.get(url, stream=True, timeout=300)
-    resp.raise_for_status()
-    with open(dest, "wb") as f:
-        for chunk in resp.iter_content(chunk_size=8192):
-            f.write(chunk)
+    # Download to a temporary file and move it into place only once it is
+    # complete, so an interrupted download never leaves a partial file at
+    # ``dest`` that later runs would take as a cached model.
+    tmp = dest.with_name(dest.name + ".part")
+    try:
+        resp = requests.get(url, stream=True, timeout=300)
+        resp.raise_for_status()
+        with open(tmp, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=8192):
+                f.write(chunk)
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     logger.debug(f"Downloaded {dest}")
 
 
