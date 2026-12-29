@@ -4,10 +4,13 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import unittest
 
 from pipecat.frames.frames import (
+    InputTextRawFrame,
     InterruptionFrame,
+    LLMContextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     TranscriptionFrame,
@@ -22,7 +25,8 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
     LLMUserAggregatorParams,
 )
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.processors.frame_processor import FrameProcessor
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.turns.user_turn_processor import UserTurnProcessor
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies, UserTurnStrategies
@@ -32,6 +36,202 @@ TRANSCRIPTION_TIMEOUT = 0.1
 
 
 class TestUserTurnProcessor(unittest.IsolatedAsyncioTestCase):
+    async def test_external_turn_start_overtakes_previous_stop(self):
+        class ExternalSTT(FrameProcessor):
+            def __init__(self):
+                super().__init__()
+                self.sent_stop = asyncio.Event()
+
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, InputTextRawFrame):
+                    await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
+                elif isinstance(frame, TranscriptionFrame):
+                    await self.push_frame(frame, direction)
+                    await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
+                    self.sent_stop.set()
+                else:
+                    await self.push_frame(frame, direction)
+
+        class TranscriptLookup(FrameProcessor):
+            def __init__(self, *, hold_first_transcript):
+                super().__init__()
+                self.hold_first_transcript = hold_first_transcript
+                self.second_start = asyncio.Event()
+
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, ProposedUserStartedSpeakingFrame):
+                    await self.push_frame(frame, direction)
+                    if stt.sent_stop.is_set():
+                        self.second_start.set()
+                    return
+                if isinstance(frame, TranscriptionFrame):
+                    if self.hold_first_transcript and frame.text == "First turn":
+                        await self.second_start.wait()
+                    await asyncio.sleep(0.02)
+                await self.push_frame(frame, direction)
+
+        class ContextRecorder(FrameProcessor):
+            def __init__(self):
+                super().__init__()
+                self.requests = []
+
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, LLMContextFrame):
+                    self.requests.append(
+                        [message["content"] for message in frame.context.get_messages()]
+                    )
+                await self.push_frame(frame, direction)
+
+        for gap in (0.2, 0):
+            with self.subTest(gap=gap):
+                aggregator = LLMUserAggregator(
+                    LLMContext(),
+                    params=LLMUserAggregatorParams(
+                        user_turn_strategies=ExternalUserTurnStrategies()
+                    ),
+                )
+                stt = ExternalSTT()
+                recorder = ContextRecorder()
+                down, _ = await run_test(
+                    Pipeline(
+                        [
+                            stt,
+                            TranscriptLookup(hold_first_transcript=gap == 0),
+                            aggregator,
+                            recorder,
+                        ]
+                    ),
+                    frames_to_send=[
+                        InputTextRawFrame("First turn"),
+                        SleepFrame(sleep=0.05),
+                        TranscriptionFrame("First turn", "user", "now", finalized=True),
+                        WaitUntilFrame(stt.sent_stop.is_set),
+                        SleepFrame(sleep=gap),
+                        InputTextRawFrame("Second turn"),
+                        SleepFrame(sleep=0.1),
+                        TranscriptionFrame("Second turn", "user", "now", finalized=True),
+                    ],
+                )
+
+                self.assertEqual(recorder.requests, [["First turn"], ["First turn", "Second turn"]])
+                for frame_type in (
+                    UserStartedSpeakingFrame,
+                    InterruptionFrame,
+                    UserStoppedSpeakingFrame,
+                ):
+                    self.assertEqual(sum(isinstance(frame, frame_type) for frame in down), 2)
+
+    async def test_deferred_start_replayed_before_queued_next_turn_frames(self):
+        processor = UserTurnProcessor(
+            user_turn_strategies=ExternalUserTurnStrategies(enable_interruptions=False)
+        )
+        first_start = ProposedUserStartedSpeakingFrame()
+        first_transcript = TranscriptionFrame("First turn", "user", "now", finalized=True)
+        first_stop = ProposedUserStoppedSpeakingFrame()
+        second_start = ProposedUserStartedSpeakingFrame()
+        second_transcript = TranscriptionFrame("Second turn", "user", "now", finalized=True)
+        second_stop = ProposedUserStoppedSpeakingFrame()
+        second_start_processed = asyncio.Event()
+        first_stop_processing = asyncio.Event()
+        second_turn_queued = asyncio.Event()
+
+        @processor.event_handler("on_after_process_frame")
+        async def on_after_process_frame(processor, frame):
+            if frame is second_start:
+                second_start_processed.set()
+
+        @processor.event_handler("on_before_process_frame")
+        async def on_before_process_frame(processor, frame):
+            if frame is first_stop:
+                first_stop_processing.set()
+                await second_turn_queued.wait()
+
+        def next_turn_is_queued():
+            if first_stop_processing.is_set() and processor.has_queued_frame(
+                ProposedUserStoppedSpeakingFrame
+            ):
+                second_turn_queued.set()
+            return second_turn_queued.is_set()
+
+        await run_test(
+            processor,
+            frames_to_send=[
+                first_start,
+                second_start,
+                # The deferred marker is queued before the first transcript and stop.
+                WaitUntilFrame(second_start_processed.is_set),
+                first_transcript,
+                first_stop,
+                second_transcript,
+                second_stop,
+                WaitUntilFrame(next_turn_is_queued),
+            ],
+            expected_down_frames=[
+                UserStartedSpeakingFrame,
+                TranscriptionFrame,
+                UserStoppedSpeakingFrame,
+                UserStartedSpeakingFrame,
+                TranscriptionFrame,
+                UserStoppedSpeakingFrame,
+            ],
+        )
+
+    async def test_interruption_preserves_deferred_external_turn_start(self):
+        processor = UserTurnProcessor(user_turn_strategies=ExternalUserTurnStrategies())
+        first_start = ProposedUserStartedSpeakingFrame()
+        second_start = ProposedUserStartedSpeakingFrame()
+        first_stop = ProposedUserStoppedSpeakingFrame()
+        first_stop.interruptible = False
+        interruption = InterruptionFrame()
+        first_start_processed = asyncio.Event()
+        second_start_processed = asyncio.Event()
+        stop_in_progress = asyncio.Event()
+        interruption_processed = asyncio.Event()
+
+        @processor.event_handler("on_before_process_frame")
+        async def on_before_process_frame(processor, frame):
+            if frame is first_stop:
+                stop_in_progress.set()
+                await interruption_processed.wait()
+
+        @processor.event_handler("on_after_process_frame")
+        async def on_after_process_frame(processor, frame):
+            if frame is first_start:
+                first_start_processed.set()
+            elif frame is second_start:
+                second_start_processed.set()
+            elif frame is interruption:
+                interruption_processed.set()
+
+        await run_test(
+            processor,
+            frames_to_send=[
+                first_start,
+                WaitUntilFrame(first_start_processed.is_set),
+                TranscriptionFrame("First turn", "user", "now", finalized=True),
+                first_stop,
+                WaitUntilFrame(stop_in_progress.is_set),
+                second_start,
+                WaitUntilFrame(second_start_processed.is_set),
+                TranscriptionFrame("Discarded", "user", "now", finalized=True),
+                WaitUntilFrame(lambda: processor.has_queued_frame(TranscriptionFrame)),
+                interruption,
+                WaitUntilFrame(interruption_processed.is_set),
+            ],
+            expected_down_frames=[
+                UserStartedSpeakingFrame,
+                InterruptionFrame,
+                TranscriptionFrame,
+                InterruptionFrame,
+                UserStoppedSpeakingFrame,
+                UserStartedSpeakingFrame,
+                InterruptionFrame,
+            ],
+        )
+
     async def test_default_user_turn_strategies(self):
         user_turn_processor = UserTurnProcessor(
             user_turn_strategies=UserTurnStrategies(

@@ -587,6 +587,89 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
 
         await controller.cleanup()
 
+    async def test_proposed_start_replayed_after_queued_stop(self):
+        controller = UserTurnController(user_turn_strategies=ExternalUserTurnStrategies())
+        await controller.setup(frame_processor_setup(self.task_manager))
+        starts = []
+        stops = []
+
+        @controller.event_handler("on_user_turn_started")
+        async def on_user_turn_started(controller, strategy, params):
+            starts.append((strategy, params))
+
+        @controller.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(controller, strategy, params):
+            stops.append(params)
+
+        self.assertIsNone(await controller.process_frame(ProposedUserStartedSpeakingFrame()))
+        marker = await controller.process_frame(ProposedUserStartedSpeakingFrame())
+        self.assertIsNotNone(marker)
+        self.assertFalse(marker.interruptible)
+        await controller.process_frame(ProposedUserStoppedSpeakingFrame())
+        await controller.process_frame(TranscriptionFrame("Hello", "", "now", finalized=True))
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(len(stops), 1)
+
+        await controller.process_frame(marker)
+        self.assertEqual(starts, [starts[0], starts[0]])
+        self.assertTrue(starts[1][1].enable_user_speaking_frames)
+        self.assertTrue(starts[1][1].enable_interruptions)
+        await controller.cleanup()
+
+    async def test_proposed_start_replayed_when_earlier_stop_arrives_after_marker(self):
+        controller = UserTurnController(user_turn_strategies=ExternalUserTurnStrategies())
+        await controller.setup(frame_processor_setup(self.task_manager))
+        self.addAsyncCleanup(controller.cleanup)
+        events = []
+
+        @controller.event_handler("on_user_turn_started")
+        async def on_user_turn_started(controller, strategy, params):
+            events.append("start")
+
+        @controller.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(controller, strategy, params):
+            events.append("stop")
+
+        first_start = ProposedUserStartedSpeakingFrame()
+        first_transcript = TranscriptionFrame("First turn", "user", "now", finalized=True)
+        first_stop = ProposedUserStoppedSpeakingFrame()
+        second_start = ProposedUserStartedSpeakingFrame()
+        second_transcript = TranscriptionFrame("Second turn", "user", "now", finalized=True)
+        second_stop = ProposedUserStoppedSpeakingFrame()
+
+        await controller.process_frame(first_start)
+        marker = await controller.process_frame(second_start)
+        self.assertIsNotNone(marker)
+        self.assertIsNone(await controller.process_frame(marker))
+        self.assertEqual(events, ["start"])
+
+        await controller.process_frame(first_transcript)
+        self.assertIsNone(await controller.process_frame(first_stop))
+        self.assertEqual(events, ["start", "stop", "start"])
+
+        await controller.process_frame(second_transcript)
+        await controller.process_frame(second_stop)
+        self.assertEqual(events, ["start", "stop", "start", "stop"])
+
+    async def test_repeat_proposed_start_expires_at_a_later_stop(self):
+        controller = UserTurnController(user_turn_strategies=ExternalUserTurnStrategies())
+        await controller.setup(frame_processor_setup(self.task_manager))
+        started = AsyncMock()
+        controller.add_event_handler("on_user_turn_started", started)
+
+        await controller.process_frame(ProposedUserStartedSpeakingFrame())
+        marker = await controller.process_frame(ProposedUserStartedSpeakingFrame())
+        self.assertIsNotNone(marker)
+        self.assertIsNone(await controller.process_frame(marker))
+        started.assert_awaited_once()
+
+        await controller.process_frame(TranscriptionFrame("Hello", "", "now", finalized=True))
+        self.assertIsNone(await controller.process_frame(ProposedUserStoppedSpeakingFrame()))
+        started.assert_awaited_once()
+        self.assertIsNone(await controller.process_frame(ProposedUserStartedSpeakingFrame()))
+        self.assertEqual(started.await_count, 2)
+        await controller.cleanup()
+
     async def test_real_turn_frames_drive_the_turn_but_suppress_emission(self):
         """The emitter already announced the turn, so the strategy emits nothing."""
         controller = UserTurnController(
