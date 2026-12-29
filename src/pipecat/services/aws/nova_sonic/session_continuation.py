@@ -236,8 +236,8 @@ class SessionContinuationHelper:
         """Called when the current session disconnects.
 
         Forgets the session's history and transition state. A reconnect seeds
-        the history again from the context, and ``reset_conversation`` adds the
-        user speech that isn't in the context yet.
+        the history again from the context and the user speech that isn't in it
+        yet.
         """
         self._wants_connection = False
         self._connected_time = None

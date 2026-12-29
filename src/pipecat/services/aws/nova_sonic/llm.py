@@ -611,19 +611,9 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             self._assistant_is_responding = False
             await self._report_assistant_response_ended()
 
-        # User speech the model hasn't started answering isn't in the context yet. Keep it, unless
-        # it's the transcription of our own assistant response trigger.
-        pending_user_text = (
-            "" if self._waiting_for_trigger_transcription else self._user_text_buffer
-        )
-
-        await self._disconnect()
+        await self._disconnect(keep_unreported_user_speech=True)
         # The context is known, so connecting sets the new session up from it.
         await self._start_connecting()
-
-        if pending_user_text:
-            self._user_text_buffer = pending_user_text
-            self._sc.seed_history(Role.USER.value, pending_user_text)
 
     #
     # frame processing
@@ -898,13 +888,21 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         # captured via real-time FINAL text events since they pre-date the session)
         for message in llm_connection_params["messages"]:
             self._sc.seed_history(message.role.value, message.text)
+        # User speech kept over a reset isn't in the context yet
+        self._sc.seed_history(Role.USER.value, self._user_text_buffer)
         self._sc.start_monitor()
 
         # If we need to, send assistant response trigger (depends on self._connected_time)
         if self._triggering_assistant_response:
             await self._send_assistant_response_trigger()
 
-    async def _disconnect(self):
+    async def _disconnect(self, *, keep_unreported_user_speech: bool = False):
+        """End the session and reset the connection state.
+
+        Args:
+            keep_unreported_user_speech: Whether to keep the user speech the model
+                hasn't started answering, which isn't in the context yet.
+        """
         try:
             logger.info("Disconnecting...")
 
@@ -943,10 +941,11 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             self._assistant_is_responding = False
             self._ready_to_send_context = False
             self._triggering_assistant_response = False
+            if not keep_unreported_user_speech or self._user_text_is_trigger_transcription():
+                self._user_text_buffer = ""
             self._waiting_for_trigger_transcription = False
             self._disconnecting = False
             self._connected_time = None
-            self._user_text_buffer = ""
             self._audio_input_started = False
             self._pending_speculative_text = None
             self._context_sync.session_ended()
@@ -1746,6 +1745,13 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         # chunk too late.
         self._user_text_buffer += f" {text}" if self._user_text_buffer else text
 
+    def _user_text_is_trigger_transcription(self) -> bool:
+        """Whether the buffered user text is only our own assistant response trigger."""
+        return (
+            self._waiting_for_trigger_transcription
+            and self._user_text_buffer.strip().lower() == "ready"
+        )
+
     async def _report_user_transcription_ended(self):
         if not self._context:  # should never happen
             return
@@ -1767,8 +1773,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         # would trigger an interruption, which would prevent us from
         # writing the assistant response to context.
         should_wrap_in_user_started_stopped_speaking_frames = (
-            self._waiting_for_trigger_transcription
-            and self._user_text_buffer.strip().lower() == "ready"
+            self._user_text_is_trigger_transcription()
         )
 
         # Start wrapping the upstream transcription in UserStarted/StoppedSpeakingFrames if needed
