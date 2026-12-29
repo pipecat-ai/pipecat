@@ -597,6 +597,7 @@ class ServiceRegistry:
             env_prefix="AZURE_CHATGPT",
             include_params=["api_key", "endpoint"],
             settings_params=["model", "system_instruction"],
+            param_defaults={"model": "gpt-4.1"},
         ),
         ServiceDefinition(
             value="baseten_llm",

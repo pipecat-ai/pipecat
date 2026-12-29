@@ -33,6 +33,10 @@ class OpenAILLMService(BaseOpenAILLMService):
 
     Settings = BaseOpenAILLMService.Settings
 
+    # Subclasses set this to False when ``model`` is a name the user chose, which
+    # says nothing about the model behind it.
+    _model_is_openai_name = True
+
     def __init__(
         self,
         *,
@@ -133,7 +137,8 @@ class OpenAILLMService(BaseOpenAILLMService):
         configured = "reasoning_effort" in params or "reasoning_effort" in params.get(
             "extra_body", {}
         )
-        if not configured and _DEFAULT_MODEL_NAME.match(model):
+        is_default_model = self._model_is_openai_name and _DEFAULT_MODEL_NAME.match(model)
+        if not configured and is_default_model:
             self._apply_thinking_default(
                 params,
                 model,

@@ -57,6 +57,9 @@ class AzureLLMService(OpenAILLMService):
 
     Settings = AzureLLMSettings
 
+    # On Azure, ``model`` is the deployment name.
+    _model_is_openai_name = False
+
     def __init__(
         self,
         *,
