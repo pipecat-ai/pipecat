@@ -190,9 +190,9 @@ async def test_word_transforms_leave_an_unsupported_language_unchanged(transform
 @pytest.mark.asyncio
 async def test_leaving_a_language_unchanged_warns_once(warnings):
     for _ in range(3):
-        await expand_currency("$5", "*", Language.DE)
+        await expand_currency("$5", "*", Language.FR_CA)
 
-    assert sum("expand_currency" in m and "de" in m for m in warnings) == 1
+    assert sum("expand_currency" in m and "fr-CA" in m for m in warnings) == 1
 
 
 # VoiceFormatter
@@ -370,7 +370,8 @@ def test_every_built_in_language_has_its_own_test_file(language_class):
 @pytest.mark.parametrize("language_class", registered_languages(), ids=lambda c: c.language.value)
 async def test_a_duration_takes_every_abbreviation_for_its_parts(language_class):
     language = language_class.language
-    own = spoken_language(language).unit_abbreviations
+    spoken = spoken_language(language)
+    own = spoken.unit_abbreviations
     hours, minutes, seconds = (
         [*shared, *(a for a, u in own.items() if u is unit)]
         for unit, shared in (
@@ -383,7 +384,8 @@ async def test_a_duration_takes_every_abbreviation_for_its_parts(language_class)
 
     for h, m, s in itertools.product(hours, minutes, seconds):
         written = f"2{h} 30{m} 10{s}"
-        assert await expand_units(written, "*", language) == expected, written
+        reading = expected if TransformCategory.UNITS in spoken.categories else written
+        assert await expand_units(written, "*", language) == reading, written
 
 
 # Text made of the pieces the transforms read, joined at random.
