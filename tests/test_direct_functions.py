@@ -9,6 +9,8 @@ import unittest
 from enum import Enum, IntEnum, StrEnum
 from typing import Any, Literal, TypedDict
 
+from typing_extensions import TypedDict as ExtensionsTypedDict
+
 from pipecat.adapters.llm.schemas.direct_function import DirectFunctionWrapper
 from pipecat.services.llm_service import FunctionCallParams
 
@@ -262,6 +264,20 @@ class TestDirectFunction(unittest.TestCase):
         self.assertEqual(received["setting"], {"mode": Mode.HEAT, "degrees": 20})
         self.assertIs(received["literal"], Mode.HEAT)
         self.assertEqual(received["name"], "heat")
+
+    def test_invoke_converts_enum_in_typing_extensions_typed_dict(self):
+        class Mode(Enum):
+            HEAT = "heat"
+            COOL = "cool"
+
+        class Setting(ExtensionsTypedDict):
+            mode: Mode
+
+        async def set_mode(params: FunctionCallParams, setting: Setting):
+            self.assertIs(setting["mode"], Mode.HEAT)
+
+        func = DirectFunctionWrapper(function=set_mode)
+        asyncio.run(func.invoke(args={"setting": {"mode": "heat"}}, params=None))  # type: ignore[arg-type]
 
     def test_invoke_refuses_a_value_outside_the_enum(self):
         class Mode(Enum):
