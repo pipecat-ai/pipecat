@@ -367,7 +367,11 @@ def test_every_built_in_language_has_its_own_test_file(language_class):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("language_class", registered_languages(), ids=lambda c: c.language.value)
+@pytest.mark.parametrize(
+    "language_class",
+    [c for c in registered_languages() if TransformCategory.UNITS in c.categories],
+    ids=lambda c: c.language.value,
+)
 async def test_a_duration_takes_every_abbreviation_for_its_parts(language_class):
     language = language_class.language
     own = spoken_language(language).unit_abbreviations
