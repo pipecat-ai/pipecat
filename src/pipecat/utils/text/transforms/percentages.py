@@ -165,17 +165,29 @@ def _percent_transform(
             fraction = fraction.rstrip("0")
         return spoken.spell_decimal(int(whole), fraction)
 
+    def _split_bound(spoken: SpokenLanguage, number: str) -> tuple[str, str]:
+        """Split a range bound into its spoken sign and its number written in full."""
+        sign = f"{spoken.minus} " if number[0] in "-−" else ""
+        digits = number.lstrip("-−")
+        if digits.startswith(spoken.decimal):
+            digits = f"0{digits}"
+        return sign, digits
+
     def _say_range(match: re.Match, spoken: SpokenLanguage, low: str, high: str) -> str:
         """Say a range whole, as the language says it, or leave it as written.
 
         A range with a number not written with the language's separators is left too.
         """
         number = _patterns(spoken.decimal, spoken.group).number
+        low_sign, low = _split_bound(spoken, low)
+        high_sign, high = _split_bound(spoken, high)
         if not (number.fullmatch(low) and number.fullmatch(high)):
             return match.group(0)
         word = spoken.range_word(word_after(match.string, match.end()))
-        said = spoken.say_percent_range(_spell(spoken, low), _spell(spoken, high), word)
-        return match.group(0) if said is None else said
+        said = spoken.say_percent_range(_spell(spoken, low), high_sign + _spell(spoken, high), word)
+        # The first number's sign goes in front of the whole range, as it does in
+        # front of a single percentage.
+        return match.group(0) if said is None else low_sign + said
 
     def _write_ranges(spoken: SpokenLanguage, patterns: _PercentPatterns, text: str) -> str:
         # A range the language says whole is said first; any other is read as any
@@ -189,18 +201,14 @@ def _percent_transform(
             is_range=True,
         )
 
-        def bound(number: str) -> str:
-            sign = f"{spoken.minus} " if number[0] in "-−" else ""
-            digits = number.lstrip("-−")
-            zero = "0" if digits.startswith(spoken.decimal) else ""
-            return f"{sign}{zero}{digits}"
-
         def dash(m: re.Match) -> str:
             if not _sure(spoken, m):
                 return m.group(0)
             word = spoken.range_word(word_after(m.string, m.end()))
             first = (m[1] + (m[2] or "")).rstrip()
-            return f"{bound(first)} {word} {bound(m[3])}{m[4]}"
+            low = "".join(_split_bound(spoken, first))
+            high = "".join(_split_bound(spoken, m[3]))
+            return f"{low} {word} {high}{m[4]}"
 
         def dash_first(m: re.Match) -> str:
             if not _sure(spoken, m):
