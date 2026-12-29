@@ -565,6 +565,10 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
 
         # Generate chat completions from LLMContext
         chunk_stream = await self.get_chat_completions(context)
+        if request_id := self._extract_request_id_from_headers(
+            getattr(getattr(chunk_stream, "response", None), "headers", None)
+        ):
+            self._record_provider_request_id(request_id)
 
         # Ensure stream and its async iterator are closed on cancellation/exception
         # to prevent socket leaks and uvloop crashes. Closing the iterator first
@@ -591,10 +595,14 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         # others a cumulative snapshot on every chunk. Holding the latest and
         # reporting it after the stream keeps that to one report per completion.
         token_usage: LLMTokenUsage | None = None
+        recorded_response_id = False
 
         try:
             async with _closing(chunk_stream) as chunk_iter:
                 async for chunk in chunk_iter:
+                    if not recorded_response_id and (chunk_id := getattr(chunk, "id", None)):
+                        self._record_provider_request_id(None, response_id=chunk_id)
+                        recorded_response_id = True
                     if chunk.usage:
                         token_usage = self._token_usage(chunk.usage)
 

@@ -367,6 +367,7 @@ class InworldSTTService(WebsocketSTTService):
                 raise
             self._turn_open = False
             self._websocket = websocket
+            self._set_provider_session_id(request_id)
             await self._call_event_handler("on_connected")
         except _SessionRejectedError as e:
             self._websocket = None

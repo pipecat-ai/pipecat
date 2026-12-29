@@ -459,6 +459,7 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
 
             self._connection_established_event.clear()
             self._request_id = None
+            self._set_provider_session_id(None)
             self._user_is_speaking = False
             self._last_stt_time = None
 
@@ -684,6 +685,7 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
 
     async def _handle_connected(self, data: dict):
         self._request_id = data.get("request_id")
+        self._set_provider_session_id(self._request_id)
         logger.info(f"Cartesia Ink-2 ASR connected (request_id={self._request_id})")
         self._connection_established_event.set()
 

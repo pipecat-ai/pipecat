@@ -626,6 +626,10 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
             params.update({"betas": ["interleaved-thinking-2025-05-14"]})
 
             response = await self._create_message_stream(self._client.beta.messages.create, params)
+            if request_id := self._extract_request_id_from_headers(
+                getattr(getattr(response, "response", None), "headers", None)
+            ):
+                self._record_provider_request_id(request_id)
 
             # Function calling
             tool_use_block = None
@@ -692,6 +696,8 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
                 # last. A field a message_delta leaves out keeps its earlier value.
                 usage = None
                 if event.type == "message_start":
+                    if msg_id := getattr(getattr(event, "message", None), "id", None):
+                        self._record_provider_request_id(None, response_id=msg_id)
                     usage = event.message.usage
                 elif event.type == "message_delta":
                     usage = event.usage

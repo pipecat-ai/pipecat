@@ -529,6 +529,8 @@ class GoogleInteractionsLLMService(LLMService[GeminiInteractionsLLMAdapter]):
 
         elif event_type == "interaction.completed":
             interaction = event.interaction
+            if interaction_id := getattr(interaction, "id", None):
+                self._record_provider_request_id(None, response_id=interaction_id)
             self._full_model_name = interaction.model
             if interaction.status not in ("completed", "requires_action"):
                 logger.warning(

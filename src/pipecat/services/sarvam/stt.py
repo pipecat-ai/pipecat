@@ -1569,6 +1569,7 @@ class SarvamRealtimeSTTService(WebsocketSTTService):
         event = message.get("event")
         if event == "session.begin":
             self._request_id = message.get("request_id")
+            self._set_provider_session_id(self._request_id)
             logger.info(f"{self} Sarvam realtime session.begin request_id={self._request_id}")
             self._connection_established_event.set()
         # Only the endpointer in charge gets to set turn boundaries. Under
@@ -1712,6 +1713,7 @@ class SarvamRealtimeSTTService(WebsocketSTTService):
     async def _handle_session_end(self, message: dict[str, Any]):
         if message.get("request_id"):
             self._request_id = message.get("request_id")
+            self._set_provider_session_id(self._request_id)
         await self._complete_active_utterance()
 
     async def _handle_error(self, message: dict[str, Any]):

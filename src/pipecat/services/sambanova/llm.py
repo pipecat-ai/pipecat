@@ -157,17 +157,25 @@ class SambaNovaLLMService(OpenAILLMService):
         await self.start_ttfb_metrics()
 
         chunk_stream = await self.get_chat_completions(context)
+        if request_id := self._extract_request_id_from_headers(
+            getattr(getattr(chunk_stream, "response", None), "headers", None)
+        ):
+            self._record_provider_request_id(request_id)
 
         # Providers differ in how often they send usage: some once at the end,
         # others a cumulative snapshot on every chunk. Holding the latest and
         # reporting it after the stream keeps that to one report per completion.
         token_usage: LLMTokenUsage | None = None
+        recorded_response_id = False
 
         try:
             # Use context manager to ensure stream is closed on cancellation/exception.
             # Without this, CancelledError during iteration leaves the underlying socket open.
             async with chunk_stream:
                 async for chunk in chunk_stream:
+                    if not recorded_response_id and (chunk_id := getattr(chunk, "id", None)):
+                        self._record_provider_request_id(None, response_id=chunk_id)
+                        recorded_response_id = True
                     if chunk.usage:
                         prompt_tokens_details = getattr(chunk.usage, "prompt_tokens_details", None)
                         cached_tokens = (

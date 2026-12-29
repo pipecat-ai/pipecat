@@ -359,6 +359,7 @@ class ElevenLabsSTTService(SegmentedSTTService):
         self._api_key = api_key
         self._base_url = base_url
         self._session = aiohttp_session
+        self._last_request_id: str | None = None
 
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate processing metrics.
@@ -421,6 +422,9 @@ class ElevenLabsSTTService(SegmentedSTTService):
             data.add_field("diarize", str(diarize).lower())
 
         async with self._session.post(url, data=data, headers=headers) as response:
+            self._last_request_id = self._extract_request_id_from_headers(
+                getattr(response, "headers", None)
+            )
             if response.status != 200:
                 error_text = await response.text()
                 logger.error(f"ElevenLabs transcription error: {error_text}")
@@ -458,6 +462,9 @@ class ElevenLabsSTTService(SegmentedSTTService):
             # Extract transcription text
             text = result.get("text", "").strip()
             if text:
+                if self._last_request_id:
+                    self._record_provider_request_id(self._last_request_id)
+                self._last_request_id = None
                 # Use the language_code returned by the API
                 detected_language = _code_to_language(result.get("language_code", "eng"))
 
@@ -912,6 +919,7 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             await self.push_error(error_msg=f"Error closing websocket: {e}", exception=e)
         finally:
             self._websocket = None
+            self._set_provider_session_id(None)
             await self._call_event_handler("on_disconnected")
 
     def _get_websocket(self):
@@ -949,6 +957,8 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
         if message_type == "session_started":
             logger.debug(f"ElevenLabs session started: {data}")
+            if session_id := data.get("session_id"):
+                self._set_provider_session_id(session_id)
 
         elif message_type == "partial_transcript":
             await self._on_partial_transcript(data)

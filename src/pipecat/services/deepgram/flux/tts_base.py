@@ -606,6 +606,8 @@ class DeepgramFluxTTSBase(TTSService):
         if msg_type == "Connected":
             self._reset_playback_state()
             await self._release_flush_probes()
+            if request_id := msg.get("request_id"):
+                self._set_provider_session_id(request_id)
             logger.debug(
                 f"{self}: connected (request_id: {msg.get('request_id')}, "
                 f"model: {msg.get('model_name')})"

@@ -1146,6 +1146,12 @@ class ElevenLabsHttpTTSService(TTSService):
             async with self._session.post(
                 url, json=payload, headers=headers, params=params
             ) as response:
+                request_id = self._extract_request_id_from_headers(
+                    getattr(response, "headers", None)
+                )
+                if request_id:
+                    self._record_provider_request_id(request_id, context_id=context_id)
+
                 if response.status != 200:
                     error_text = await response.text()
                     yield ErrorFrame(error=f"ElevenLabs API error: {error_text}")

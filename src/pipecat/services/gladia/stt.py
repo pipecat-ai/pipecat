@@ -639,6 +639,7 @@ class GladiaSTTService(WebsocketSTTService):
             response = await self._setup_gladia(settings)
             self._session_url = response["url"]
             self._session_id = response["id"]
+            self._set_provider_session_id(self._session_id)
             logger.info(f"{self} Session URL: {self._session_url}")
             for warning in response.get("warnings") or []:
                 logger.warning(

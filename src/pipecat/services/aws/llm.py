@@ -587,6 +587,8 @@ class AWSBedrockLLMService(LLMService[AWSBedrockLLMAdapter]):
             ) as client:
                 # Call AWS Bedrock with streaming
                 response = await self._create_converse_stream(client, request_params)
+                if request_id := (response.get("ResponseMetadata") or {}).get("RequestId"):
+                    self._record_provider_request_id(request_id)
 
                 # Process the streaming response. Bedrock emits each tool call as
                 # its own content block, identified by contentBlockIndex, so we key

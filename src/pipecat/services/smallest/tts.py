@@ -461,6 +461,7 @@ class SmallestTTSService(InterruptibleTTSService):
             )
         finally:
             self._websocket = None
+            self._set_provider_session_id(None)
             await self._call_event_handler("on_disconnected")
 
     def _get_websocket(self):
@@ -523,6 +524,13 @@ class SmallestTTSService(InterruptibleTTSService):
         async for message in self._get_websocket():
             msg = json.loads(message)
             status = msg.get("status")
+
+            if session_id := msg.get("session_id"):
+                self._set_provider_session_id(session_id)
+            if request_id := msg.get("request_id"):
+                self._record_provider_request_id(
+                    request_id, context_id=self.get_active_audio_context_id()
+                )
 
             if status == "complete":
                 await self.stop_all_metrics()

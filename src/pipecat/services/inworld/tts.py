@@ -477,6 +477,11 @@ class InworldHttpTTSService(TTSService):
             async with self._session.post(
                 self._base_url, json=payload, headers=headers
             ) as response:
+                resp_request_id = (
+                    self._extract_request_id_from_headers(getattr(response, "headers", None))
+                    or request_id
+                )
+                self._record_provider_request_id(resp_request_id, context_id=context_id)
                 if response.status != 200:
                     error_text = await response.text()
                     logger.error(f"Inworld API error (request_id={request_id}): {error_text}")
@@ -1090,6 +1095,7 @@ class InworldTTSService(WebsocketTTSService):
                 ("X-Request-Id", request_id),
             ]
             self._websocket = await self._websocket_connect(self._url, additional_headers=headers)
+            self._set_provider_session_id(request_id)
             await self._call_event_handler("on_connected")
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
