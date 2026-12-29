@@ -62,7 +62,11 @@ from pipecat.services.llm_service import (
     WebsocketLLMService,
     WebsocketReconnectedError,
 )
-from pipecat.services.openai._errors import classify_openai_error
+from pipecat.services.openai._errors import (
+    classify_openai_error,
+    classify_stream_error,
+    stream_error_code,
+)
 from pipecat.services.openai.base_llm import OPENAI_MODEL_WITHOUT_RESPONSE_SCHEMA
 from pipecat.services.settings import LLMSettings
 from pipecat.utils.errors import ErrorCategory
@@ -399,7 +403,7 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
         return True
 
     def _classify_error(self, exception: Exception) -> ErrorCategory | None:
-        """Classify a content-filter rejection as ``ErrorCategory.CONTENT_FILTERED``.
+        """Classify OpenAI stream errors and content-filter rejections.
 
         Args:
             exception: The exception to classify.
@@ -1368,6 +1372,15 @@ class OpenAIResponsesLLMService(
 # ---------------------------------------------------------------------------
 
 
+def _error_details(code: str | None, response_id: str | None = None) -> str:
+    details = []
+    if response_id:
+        details.append(f"response_id={response_id}")
+    if code:
+        details.append(f"code={code}")
+    return f" [{', '.join(details)}]" if details else ""
+
+
 class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
     """OpenAI Responses API LLM service using HTTP streaming transport.
 
@@ -1411,7 +1424,10 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
                 await self._call_event_handler("on_completion_timeout")
                 await self.push_error(error_msg="LLM completion timeout", exception=e)
             except Exception as e:
-                await self.push_error(error_msg=f"Error during inference: {e}", exception=e)
+                details = _error_details(stream_error_code(e))
+                await self.push_error(
+                    error_msg=f"Error during inference{details}: {e}", exception=e
+                )
             finally:
                 await self.stop_processing_metrics()
                 await self.push_frame(LLMFullResponseEndFrame())
@@ -1599,9 +1615,12 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
                     # are only as reliable as the server; coalesce to a generic
                     # message so a sparse payload still reports something.
                     error = event.response.error
-                    message = error.message if error else None
+                    message = (error.message if error else None) or "Response failed"
+                    code = error.code if error else None
+                    details = _error_details(code, event.response.id)
                     await self.push_error(
-                        error_msg=f"LLM response error: {message or 'Response failed'}"
+                        error_msg=f"LLM response error{details}: {message}",
+                        category=classify_stream_error(code),
                     )
                     stream_errored = True
                     break
@@ -1617,7 +1636,10 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
                     break
 
                 elif isinstance(event, ResponseErrorEvent):
-                    await self.push_error(error_msg=f"Responses API error: {event.message}")
+                    await self.push_error(
+                        error_msg=f"Responses API error{_error_details(event.code)}: {event.message}",
+                        category=classify_stream_error(event.code),
+                    )
                     stream_errored = True
                     break
 

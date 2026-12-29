@@ -691,7 +691,7 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
             await self.run_function_calls(function_calls)
 
     def _classify_error(self, exception: Exception) -> ErrorCategory | None:
-        """Classify a content-filter rejection as ``ErrorCategory.CONTENT_FILTERED``.
+        """Classify OpenAI stream errors and content-filter rejections.
 
         Args:
             exception: The exception to classify.
@@ -750,8 +750,9 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
                 await self.push_error(
                     error_msg=f"Error during completion: {e}",
                     exception=e,
-                    category=classify_openai_error(e)
-                    or (ErrorCategory.APPLICATION if removed else None),
+                    category=(classify_openai_error(e) or ErrorCategory.APPLICATION)
+                    if removed
+                    else None,
                 )
             finally:
                 await self.stop_processing_metrics()

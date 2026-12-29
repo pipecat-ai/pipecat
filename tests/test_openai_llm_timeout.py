@@ -7,6 +7,7 @@
 """Unit tests for OpenAI LLM error handling."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -28,7 +29,7 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.http import TIMEOUT_EXCEPTIONS
-from tests.openai_http_helpers import http
+from tests.openai_http_helpers import answered_by, http
 
 PDF_DATA_URL = "data:application/pdf;base64,ZmFrZSBwZGY="
 
@@ -471,6 +472,39 @@ async def test_openai_llm_usability_after_bad_request(code, expect_usable):
     assert service.is_usable is expect_usable
     assert category.is_permanent is not expect_usable
     assert (category == ErrorCategory.CONTENT_FILTERED) is (code == "content_filter")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code, category",
+    [
+        ("rate_limit_exceeded", ErrorCategory.RATE_LIMIT),
+        ("server_error", ErrorCategory.SERVER),
+        ("other_error", ErrorCategory.UNKNOWN),
+    ],
+)
+async def test_openai_llm_classifies_errors_inside_a_stream(code, category):
+    """Test that an error sent inside an open stream is classified by its code.
+
+    The SDK raises it without an HTTP status, since the response began as a 200.
+    """
+
+    def respond(request):
+        return http.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps({'error': {'code': code, 'message': 'Try later'}})}\n\n",
+        )
+
+    with answered_by("pipecat.services.openai.base_llm", respond):
+        service = OpenAILLMService(
+            api_key="test-key", settings=OpenAILLMService.Settings(model="gpt-4")
+        )
+    context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
+    _, errors = await _run_context(service, context)
+
+    assert [error.category for error in errors] == [category]
+    assert service.is_usable
 
 
 @pytest.mark.asyncio
