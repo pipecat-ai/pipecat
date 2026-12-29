@@ -161,11 +161,11 @@ class ExotelFrameSerializer(FrameSerializer):
             return []
 
         if message.get("event") == "media":
-            payload_base64 = message.get("media", {}).get("payload")
-            if not payload_base64:
+            payload = self._media_payload(message)
+            if payload is None:
                 return []
 
-            audio = await self._resample_audio_in(base64.b64decode(payload_base64))
+            audio = await self._resample_audio_in(payload)
             if not audio:
                 return []
 
@@ -177,7 +177,8 @@ class ExotelFrameSerializer(FrameSerializer):
                 )
             ]
         elif message.get("event") == "dtmf":
-            digit = message.get("dtmf", {}).get("digit")
+            dtmf = message.get("dtmf")
+            digit = dtmf.get("digit") if isinstance(dtmf, dict) else None
 
             try:
                 return [InputDTMFFrame(KeypadEntry(digit))]

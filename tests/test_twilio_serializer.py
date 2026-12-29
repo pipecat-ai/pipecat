@@ -56,6 +56,24 @@ class TestTwilioDeserializeRobustness(unittest.IsolatedAsyncioTestCase):
     async def test_message_missing_event_key_is_ignored_not_raised(self):
         self.assertEqual(await self.serializer.deserialize(json.dumps({"foo": "bar"})), [])
 
+    async def test_media_event_with_non_object_media_is_ignored_not_raised(self):
+        self.assertEqual(
+            await self.serializer.deserialize(json.dumps({"event": "media", "media": "oops"})), []
+        )
+
+    async def test_media_event_with_invalid_base64_is_ignored_not_raised(self):
+        self.assertEqual(
+            await self.serializer.deserialize(
+                json.dumps({"event": "media", "media": {"payload": "not_base64!"}})
+            ),
+            [],
+        )
+
+    async def test_dtmf_event_with_non_object_dtmf_is_ignored_not_raised(self):
+        self.assertEqual(
+            await self.serializer.deserialize(json.dumps({"event": "dtmf", "dtmf": "oops"})), []
+        )
+
 
 class TestConstructorCredentialValidation(unittest.TestCase):
     def test_api_key_sid_without_secret_is_rejected(self):

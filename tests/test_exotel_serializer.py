@@ -139,6 +139,24 @@ class TestExotelDeserialize(unittest.IsolatedAsyncioTestCase):
             with self.subTest(message=message):
                 self.assertEqual(await self.serializer.deserialize(json.dumps(message)), [])
 
+    async def test_media_event_with_non_object_media_is_ignored_not_raised(self):
+        self.assertEqual(
+            await self.serializer.deserialize(json.dumps({"event": "media", "media": "oops"})), []
+        )
+
+    async def test_media_event_with_invalid_base64_is_ignored_not_raised(self):
+        self.assertEqual(
+            await self.serializer.deserialize(
+                json.dumps({"event": "media", "media": {"payload": "not_base64!"}})
+            ),
+            [],
+        )
+
+    async def test_dtmf_event_with_non_object_dtmf_is_ignored_not_raised(self):
+        self.assertEqual(
+            await self.serializer.deserialize(json.dumps({"event": "dtmf", "dtmf": "oops"})), []
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

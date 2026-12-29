@@ -241,13 +241,9 @@ class PlivoFrameSerializer(FrameSerializer):
             return []
 
         if message.get("event") == "media":
-            media = message.get("media", {})
-            payload_base64 = media.get("payload")
-
-            if not payload_base64:
+            payload = self._media_payload(message)
+            if payload is None:
                 return []
-
-            payload = base64.b64decode(payload_base64)
 
             audio = await self._resample_audio_in(g711.ulaw_to_pcm(payload))
             if not audio:
@@ -255,8 +251,8 @@ class PlivoFrameSerializer(FrameSerializer):
 
             return [InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)]
         elif message.get("event") == "dtmf":
-            dtmf_data = message.get("dtmf", {})
-            digit = dtmf_data.get("digit")
+            dtmf_data = message.get("dtmf")
+            digit = dtmf_data.get("digit") if isinstance(dtmf_data, dict) else None
             if digit:
                 try:
                     return [InputDTMFFrame(KeypadEntry(digit))]

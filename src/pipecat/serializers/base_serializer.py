@@ -6,6 +6,7 @@
 
 """Frame serialization interfaces for Pipecat."""
 
+import base64
 import functools
 from abc import abstractmethod
 from typing import Any
@@ -173,6 +174,18 @@ class FrameSerializer(BaseObject):
             for more of it), several when it carries several.
         """
         pass
+
+    @staticmethod
+    def _media_payload(message: dict, key: str = "media") -> bytes | None:
+        """Return the base64-decoded audio of a media message, or None if absent or malformed."""
+        field = message.get(key)
+        payload = field.get("payload") if isinstance(field, dict) else None
+        if not payload:
+            return None
+        try:
+            return base64.b64decode(payload)
+        except ValueError:
+            return None
 
     async def _resample_audio_in(self, audio: bytes) -> bytes:
         """Convert audio received at `audio_in_sample_rate` to the pipeline's input rate."""
