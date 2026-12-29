@@ -98,6 +98,7 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.aggregators import async_tool_messages
+from pipecat.processors.aggregators.assistant_reply_buffer import AssistantReplyBuffer
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
@@ -417,12 +418,14 @@ class AssistantTurnStoppedMessage:
             were received or pushed)
         interrupted: Whether the assistant turn was interrupted.
         timestamp: When the assistant turn started.
+        unspoken: Remaining generated text, when a reply buffer can identify it.
 
     """
 
     content: str
     interrupted: bool
     timestamp: str
+    unspoken: str = ""
 
 
 @dataclass
@@ -2122,6 +2125,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._context_push_owed: bool = False
 
         self._assistant_turn_start_timestamp = ""
+        self._reply_buffer: AssistantReplyBuffer | None = None
+        self._response_id: int | None = None
         # Set when an interruption cuts the open turn short, until the turn closes.
         self._assistant_turn_interrupted = False
 
@@ -2405,6 +2410,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
             aggregation = strip_expression_tags(aggregation)
             if not aggregation:
                 return ""
+        if (
+            self._response_id is not None
+            and self._reply_buffer
+            and self._reply_buffer._extend(self._response_id, aggregation)
+        ):
+            return aggregation
         message: LLMContextMessage = {"role": "assistant", "content": aggregation}
         self._context.add_message(message)
         await self._push_realtime_message_written(
@@ -2903,7 +2914,19 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 role="assistant",
             )
 
-    async def _handle_llm_start(self, _: LLMFullResponseStartFrame):
+    def reply_buffer(self) -> AssistantReplyBuffer:
+        """Return the optional processor to insert between a text LLM and TTS.
+
+        Read ``unspoken`` on the interrupted turn and call the buffer's
+        ``resume(message)`` to continue instead of answering a stray user turn.
+        """
+        if self._reply_buffer is None:
+            self._reply_buffer = AssistantReplyBuffer(self._context)
+        return self._reply_buffer
+
+    async def _handle_llm_start(self, frame: LLMFullResponseStartFrame):
+        if self._reply_buffer and self._llm_kind == LLMServiceKind.CASCADE:
+            self._response_id = frame.id
         # Realtime mode treats LLMFullResponseStartFrame as the user
         # turn's end signal for context-writing purposes — see
         # _realtime_handle_llm_start.
@@ -3202,6 +3225,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
             interrupted=interrupted,
             timestamp=self._assistant_turn_start_timestamp,
         )
+        if self._reply_buffer and self._response_id is not None:
+            self._reply_buffer._finish(self._response_id, message)
+            self._response_id = None
         await self._call_event_handler("on_assistant_turn_stopped", message)
         if aggregation:
             await self.broadcast_frame(
