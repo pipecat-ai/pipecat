@@ -28,7 +28,8 @@ class TranscriptionLogger(FrameProcessor):
         await super().process_frame(frame, direction)
 
         if isinstance(frame, TranscriptionFrame):
-            print(f"Transcription: {frame.text}")
+            language = f" [{frame.language}]" if frame.language else ""
+            print(f"Transcription{language}: {frame.text}")
         elif isinstance(frame, InterimTranscriptionFrame):
             print(f"Interim transcription: {frame.text}")
 
@@ -39,7 +40,8 @@ class TranscriptionLogger(FrameProcessor):
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     logger.info("Starting bot")
 
-    stt = FunASRSTTService()
+    # Detect the language per utterance. Set language="en" to request English instead.
+    stt = FunASRSTTService(settings=FunASRSTTService.Settings(language="auto"))
 
     tl = TranscriptionLogger()
 

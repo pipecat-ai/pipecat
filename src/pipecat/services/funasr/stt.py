@@ -13,6 +13,7 @@ Japanese, Korean and more) with leading Chinese accuracy and non-autoregressive
 """
 
 import asyncio
+import re
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 
@@ -67,6 +68,18 @@ def language_to_funasr_language(language: Language | str | None) -> str:
 def funasr_language_to_frame_language(language: str | None) -> Language | None:
     """Map a FunASR language code back to a pipecat ``Language`` when possible."""
     return STTService._frame_language(language)
+
+
+def _detected_language(text: str) -> str | None:
+    """Read a single, unambiguous language from the raw SenseVoice segment tags."""
+    # A result can contain several segments. Ignore the text normalization tags.
+    tags = set(re.findall(r"<\|([a-z]+)\|>", text)) - {"withitn", "woitn"}
+    if len(tags) != 1:
+        return None
+    code = tags.pop()
+    if code in _FUNASR_LANGUAGES and code != "nospeech" and text.startswith(f"<|{code}|>"):
+        return code
+    return None
 
 
 @dataclass
@@ -174,20 +187,22 @@ class FunASRSTTService(SegmentedSTTService):
         # 16-bit signed PCM -> float32 in [-1, 1].
         audio_float = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
         language = language_to_funasr_language(assert_given(self._settings.language))
-        frame_language = funasr_language_to_frame_language(language)
         use_itn = assert_given(self._settings.use_itn)
 
-        def _transcribe() -> str:
+        def _transcribe() -> tuple[str, Language | None]:
             result = self._model.generate(
                 input=audio_float,
                 cache={},
                 language=language,
                 use_itn=use_itn,
             )
-            return rich_transcription_postprocess(result[0]["text"]).strip()
+            raw = result[0]["text"]
+            code = _detected_language(raw) if language == "auto" else language
+            text = rich_transcription_postprocess(raw).strip()
+            return text, funasr_language_to_frame_language(code)
 
         try:
-            text = await asyncio.to_thread(_transcribe)
+            text, frame_language = await asyncio.to_thread(_transcribe)
         except Exception as e:
             logger.error(f"{self} error running FunASR: {e}")
             await self.stop_processing_metrics()

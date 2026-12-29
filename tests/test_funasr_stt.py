@@ -138,6 +138,37 @@ async def test_run_stt_uses_settings_for_generation(funasr_module):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "language, raw, expected",
+    [
+        ("auto", "<|zh|><|NEUTRAL|><|Speech|><|withitn|>你好", Language.ZH),
+        ("auto", "<|yue|><|woitn|>你好", Language.YUE),
+        ("auto", "<|ja|>はい<|ja|>そうです", Language.JA),
+        ("auto", "<|ko|>안녕", Language.KO),
+        ("auto", "<|en|>hello", Language.EN),
+        ("auto", "<|zh|>你好<|en|>hello", None),
+        ("auto", "<|nospeech|><|Event_UNK|>", None),
+        ("auto", "<|fr|>bonjour", None),
+        ("auto", "plain text", None),
+        ("auto", "literal <|zh|> tag", None),
+        (Language.EN, "<|zh|>你好", Language.EN),
+    ],
+)
+async def test_run_stt_reports_transcript_language(funasr_module, language, raw, expected):
+    stt, fake_auto_model = funasr_module
+    service = stt.FunASRSTTService(settings=stt.FunASRSTTService.Settings(language=language))
+    fake_auto_model.instances[-1].generate = lambda **kwargs: [{"text": raw}]
+    stt.rich_transcription_postprocess = lambda text: "clean text"
+
+    frames = [frame async for frame in service.run_stt(b"\x00\x00" * 160)]
+
+    assert len(frames) == 1
+    assert isinstance(frames[0], TranscriptionFrame)
+    assert frames[0].text == "clean text"
+    assert frames[0].language == expected
+
+
+@pytest.mark.asyncio
 async def test_segment_reaches_the_model_as_raw_pcm(funasr_module):
     stt, fake_auto_model = funasr_module
     service = stt.FunASRSTTService(trailing_silence_secs=0)
