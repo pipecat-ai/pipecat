@@ -6,6 +6,7 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -16,11 +17,14 @@ from pipecat.frames.frames import (
     ErrorFrame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
+    MetricsFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
 )
+from pipecat.metrics.metrics import STTUsageMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.cartesia.turns.stt import CartesiaTurnsSTTService
-from pipecat.tests.utils import WaitUntilFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import (
     EagerUserTurnStrategies,
@@ -447,3 +451,100 @@ async def test_cartesia_turns_reports_an_eager_end_of_turn_only_when_enabled(
     )
 
     assert sum(isinstance(f, EagerTranscriptionFrame) for f in down) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("gap", "filled"), [(0.625, 0.625), (300, 1.0)])
+async def test_cartesia_turns_fills_a_gap_after_turn_end_on_request(monkeypatch, gap, filled):
+    """Ink can have more words buffered when it ends the first turn."""
+    now = 10.0
+    monkeypatch.setattr(
+        "pipecat.services.cartesia.turns.stt.time", SimpleNamespace(monotonic=lambda: now)
+    )
+    fake = _fake_cartesia(
+        monkeypatch,
+        replies=[
+            {"type": "turn.start", "transcript": "Sorry"},
+            {"type": "turn.end", "transcript": "Sorry."},
+        ],
+    )
+    service = _service(send_silence_between_turns=True)
+
+    @service.event_handler("on_turn_end")
+    async def on_end(service, transcript):
+        nonlocal now
+        if transcript == "Sorry.":
+            # The server releases the remaining words only on more audio.
+            fake.connections[0].replies = [
+                {"type": "turn.start", "transcript": "I"},
+                {"type": "turn.end", "transcript": "I was late."},
+            ]
+            now += gap
+
+    down, _ = await run_test(
+        service,
+        frames_to_send=[
+            _audio(),
+            WaitUntilFrame(
+                condition=lambda: (
+                    len(fake.connections[0].sent) >= 2 and fake.connections[0].answered
+                ),
+                timeout=2,
+            ),
+        ],
+        pipeline_params=PipelineParams(enable_usage_metrics=True),
+    )
+
+    audio = [chunk for chunk in fake.connections[0].sent if isinstance(chunk, bytes)]
+    assert audio == [_audio().audio, bytes(int(16000 * filled) * 2)]
+    assert [f.text for f in down if isinstance(f, TranscriptionFrame)] == ["Sorry.", "I was late."]
+    usage = [
+        d.value.audio_seconds
+        for f in down
+        if isinstance(f, MetricsFrame)
+        for d in f.data
+        if isinstance(d, STTUsageMetricsData)
+    ]
+    assert sum(usage) == pytest.approx(0.02 + filled)
+
+
+@pytest.mark.asyncio
+async def test_cartesia_turns_skips_gaps_between_turns_by_default(monkeypatch):
+    fake = _fake_cartesia(
+        monkeypatch,
+        replies=[
+            {"type": "turn.start", "transcript": "Done"},
+            {"type": "turn.end", "transcript": "Done."},
+        ],
+    )
+    await run_test(
+        _service(watchdog_min_timeout=0.05),
+        frames_to_send=[
+            _audio(),
+            WaitUntilFrame(condition=lambda: fake.connections[0].answered),
+            SleepFrame(sleep=0.25),
+        ],
+    )
+    assert [m for m in fake.connections[0].sent if isinstance(m, bytes)] == [_audio().audio]
+
+
+@pytest.mark.asyncio
+async def test_cartesia_turns_waits_for_input_after_reconnect_before_filling_gaps(monkeypatch):
+    fake = _fake_cartesia(monkeypatch)
+    await run_test(
+        _service(send_silence_between_turns=True, watchdog_min_timeout=0.05),
+        frames_to_send=[
+            _audio(),
+            _update(keyterm=["Ink 2"]),
+            WaitUntilFrame(
+                condition=lambda: len(fake.connections) == 2 and fake.connections[1].answered
+            ),
+            SleepFrame(sleep=0.25),
+        ],
+    )
+    assert not any(isinstance(m, bytes) for m in fake.connections[1].sent)
+
+
+def test_cartesia_turns_rejects_two_sources_of_idle_silence():
+    with pytest.raises(ValueError, match="keepalive_timeout"):
+        _service(send_silence_between_turns=True, keepalive_timeout=1)

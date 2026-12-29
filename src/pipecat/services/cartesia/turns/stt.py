@@ -176,6 +176,7 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
         sample_rate: int | None = None,
         should_interrupt: bool = True,
         watchdog_min_timeout: float = 0.5,
+        send_silence_between_turns: bool = False,
         enable_eager_end_of_turn: bool = False,
         connection_timeout: float = 10.0,
         extra_headers: dict[str, str] | None = None,
@@ -197,6 +198,12 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
             watchdog_min_timeout: Minimum idle timeout before sending silence to
                 prevent dangling turns. The actual threshold is
                 ``max(chunk_duration * 2, watchdog_min_timeout)``. Defaults to 0.5.
+            send_silence_between_turns: For transports that suppress silence,
+                fill audio gaps even when no turn is open. After the first
+                audio on each connection, the watchdog sends silence whenever
+                the idle threshold is exceeded, including while muted. This
+                counts toward STT usage. Leave ``keepalive_timeout`` unset to
+                avoid a second source of silence. Defaults to False.
             enable_eager_end_of_turn: Whether to answer the server's predicted
                 end of turn (``turn.eager_end``) ahead of the committed one, so
                 the gap between the two is spent generating a response rather
@@ -214,6 +221,9 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
             **kwargs: Additional arguments passed to the parent
                 :class:`WebsocketSTTService`.
         """
+        if send_silence_between_turns and kwargs.get("keepalive_timeout") is not None:
+            raise ValueError("send_silence_between_turns cannot be combined with keepalive_timeout")
+
         default_settings = self.Settings(
             model="ink-2",
             language=None,
@@ -241,6 +251,7 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
         self._url = url
         self._should_interrupt = should_interrupt
         self._watchdog_min_timeout = watchdog_min_timeout
+        self._send_silence_between_turns = send_silence_between_turns
         self._connection_timeout = connection_timeout
         self._extra_headers = dict(extra_headers) if extra_headers else {}
 
@@ -545,8 +556,9 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
     async def _watchdog_task_handler(self):
         """Prevent dangling turns by sending silence when audio stops flowing.
 
-        If we stop sending audio after a ``turn.start``, the server never
-        emits ``turn.end`` unless we resume sending audio.
+        Ink needs audio to finish an open turn. It can also have words
+        buffered after a ``turn.end`` that need more audio to start the next
+        turn on transports that suppress silence.
         """
         while self._websocket and self._websocket.state is State.OPEN:
             now = time.monotonic()
@@ -554,14 +566,18 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
             # the chunk size, whichever is larger) without sending new audio.
             threshold = max(self._last_audio_chunk_duration * 2, self._watchdog_min_timeout)
             if (
-                self._user_is_speaking
-                and self._last_stt_time
+                (self._user_is_speaking or self._send_silence_between_turns)
+                and self._last_stt_time is not None
                 and (elapsed := now - self._last_stt_time) > threshold
             ):
-                logger.warning(
-                    f"No audio received for {elapsed * 1000:.0f} ms. "
-                    "Sending silence to Cartesia to prevent a dangling turn"
-                )
+                if self._user_is_speaking:
+                    logger.warning(
+                        f"No audio received for {elapsed * 1000:.0f} ms. "
+                        "Sending silence to Cartesia to prevent a dangling turn"
+                    )
+                else:
+                    # Don't replay a long suspension as a single block of billable audio.
+                    elapsed = min(elapsed, max(threshold, 1.0))
                 try:
                     await self._send_silence(elapsed)
                 except Exception as e:
