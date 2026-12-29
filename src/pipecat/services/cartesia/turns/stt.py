@@ -41,14 +41,16 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
 
 _MAX_LANGUAGE_HINTS = 6
 
-# Connection-bound turn detection query parameters, named as Cartesia documents
-# them. A change to any of them is applied by reconnecting.
-_TURN_DETECTION_FIELDS = (
-    "turn_start_threshold",
-    "turn_eager_end_threshold",
-    "turn_end_threshold",
-    "turn_end_timeout_ms",
-)
+# Turn detection settings mapped to their Cartesia ``config.turn`` keys and
+# documented defaults. Sent on the open connection when updated, and passed as
+# URL query parameters (using the Pipecat field names) when connecting.
+_TURN_DETECTION_CONFIG: dict[str, tuple[str, float | int]] = {
+    "turn_start_threshold": ("start_threshold", 0.8),
+    "turn_eager_end_threshold": ("eager_end_threshold", 0.6),
+    "turn_end_threshold": ("end_threshold", 0.3),
+    "turn_end_timeout_ms": ("end_timeout_ms", 5600),
+}
+_TURN_DETECTION_FIELDS = tuple(_TURN_DETECTION_CONFIG)
 
 
 def _prepare_language_hints(hints: list[Language] | None | NotGiven) -> list[str]:
@@ -85,14 +87,16 @@ class CartesiaTurnsRequestError(Exception):
 class CartesiaTurnsSTTSettings(STTSettings):
     """Settings for CartesiaTurnsSTTService.
 
-    Language hints can be updated at runtime. The model is set at construction.
+    Language hints and the four ``turn_*`` fields can be updated at runtime on
+    the open connection. The model is set at construction.
 
-    The four ``turn_*`` fields tune server-side turn detection. Cartesia binds
-    them to a connection, so updating any of them at runtime triggers a
-    reconnect, and requires the three thresholds to stay in order:
-    ``turn_start_threshold`` > ``turn_eager_end_threshold`` >
-    ``turn_end_threshold``. See https://docs.cartesia.ai/use-the-api/stt/turns
-    for the Balanced, Responsive and Patient starting profiles.
+    The four ``turn_*`` fields tune server-side turn detection and require the
+    three thresholds to stay in order: ``turn_start_threshold`` >
+    ``turn_eager_end_threshold`` > ``turn_end_threshold``. Resetting one to
+    ``None`` sends Cartesia's documented default on the open connection while
+    keeping the setting as ``None``. See
+    https://docs.cartesia.ai/use-the-api/stt/turns for the Balanced, Responsive
+    and Patient starting profiles.
 
     Parameters:
         keyterm: Key terms or phrases to bias transcription towards, sent as
@@ -209,8 +213,9 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
                 failed. Defaults to 10.0.
             extra_headers: Optional additional HTTP headers to send with the
                 WebSocket handshake.
-            settings: Service settings, including language hints that can be
-                updated at runtime. The model is set at construction.
+            settings: Service settings, including language hints and turn
+                detection settings that can be updated at runtime. The model is
+                set at construction.
             **kwargs: Additional arguments passed to the parent
                 :class:`WebsocketSTTService`.
         """
@@ -326,9 +331,9 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
         """Apply a settings delta.
 
-        Keyterms and the turn detection thresholds are bound to a connection,
-        so a change to any of them is applied by reconnecting. Language hints
-        are replaced on the open connection. Model updates are reported as
+        Keyterms are bound to a connection, so a change to ``keyterm`` is
+        applied by reconnecting. Language hints and turn detection settings are
+        updated on the open connection. Model updates are reported as
         unhandled.
 
         Args:
@@ -342,32 +347,42 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
             _prepare_language_hints(delta.language_hints)
         changed = await super()._update_settings(delta)
 
-        connection_bound = {"keyterm", *_TURN_DETECTION_FIELDS}
+        connection_bound = {"keyterm"}
+        runtime_configurable = {"language_hints", *_TURN_DETECTION_FIELDS}
         self._warn_unhandled_updated_settings(
-            changed.keys() - connection_bound - {"language_hints"}
+            changed.keys() - connection_bound - runtime_configurable
         )
 
-        # A new connection takes the current hints from its URL.
+        # A new connection takes the current hints and turn settings from its URL.
         if changed.keys() & connection_bound:
             await self._request_reconnect()
-        elif "language_hints" in changed:
-            await self._send_language_hints()
+        elif changed.keys() & runtime_configurable:
+            await self._send_config(changed)
 
         return changed
 
-    async def _send_language_hints(self):
-        """Replace the open connection's language hints with a ``config`` message.
+    async def _send_config(self, changed: dict[str, Any]):
+        """Update language hints and/or turn detection on the open connection.
 
-        The server sends no reply on success, and an ``error`` event for hints
+        The server sends no reply on success, and an ``error`` event for values
         it rejects, which leaves the connection open.
         """
         if not (self._websocket and self._websocket.state is State.OPEN):
             return
-        hints = _prepare_language_hints(self._settings.language_hints)
+        payload: dict[str, Any] = {"type": "config"}
+        if "language_hints" in changed:
+            payload["language_hints"] = _prepare_language_hints(self._settings.language_hints)
+        turn: dict[str, float | int] = {}
+        for field_name, (key, default) in _TURN_DETECTION_CONFIG.items():
+            if field_name in changed:
+                value = getattr(self._settings, field_name)
+                turn[key] = default if value is None else value
+        if turn:
+            payload["turn"] = turn
         try:
-            await self._websocket.send(json.dumps({"type": "config", "language_hints": hints}))
+            await self._websocket.send(json.dumps(payload))
         except Exception as e:
-            await self.push_error(error_msg=f"Failed to send language hints: {e}", exception=e)
+            await self.push_error(error_msg=f"Failed to send config update: {e}", exception=e)
 
     # ------------------------------------------------------------------
     # Connection management
