@@ -192,7 +192,7 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         """Initialize the BaseOpenAILLMService.
 
         Args:
-            model: The OpenAI model name to use (e.g., "gpt-4.1", "gpt-4o").
+            model: The OpenAI model name to use (e.g., "gpt-6-luna").
 
                 .. deprecated:: 0.0.105
                     Use ``settings=BaseOpenAILLMService.Settings(model=...)`` instead.
@@ -229,7 +229,7 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
 
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="gpt-4.1",
+            model="gpt-6-luna",
             system_instruction=None,
             frequency_penalty=OPENAI_NOT_GIVEN,
             presence_penalty=OPENAI_NOT_GIVEN,

@@ -304,7 +304,7 @@ SERVICE_CONFIGS = {
         "OpenAILLMService(\n"
         '        api_key=os.getenv("OPENAI_API_KEY"),\n'
         "        settings=OpenAILLMService.Settings(\n"
-        '            model=os.getenv("OPENAI_MODEL") or "gpt-4.1",\n'
+        '            model=os.getenv("OPENAI_MODEL") or "gpt-6-luna",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "        ),\n"
         "    )\n"
@@ -313,7 +313,7 @@ SERVICE_CONFIGS = {
         "OpenAIResponsesLLMService(\n"
         '        api_key=os.getenv("OPENAI_API_KEY"),\n'
         "        settings=OpenAIResponsesLLMService.Settings(\n"
-        '            model=os.getenv("OPENAI_MODEL") or "gpt-4.1",\n'
+        '            model=os.getenv("OPENAI_MODEL") or "gpt-6-luna",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "        ),\n"
         "    )\n"
@@ -975,10 +975,10 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
         "OLLAMA_MODEL": "llama2",
     },
     "openai_llm": {
-        "OPENAI_MODEL": "gpt-4.1",
+        "OPENAI_MODEL": "gpt-6-luna",
     },
     "openai_responses_llm": {
-        "OPENAI_MODEL": "gpt-4.1",
+        "OPENAI_MODEL": "gpt-6-luna",
     },
     "openrouter_llm": {
         "OPENROUTER_MODEL": "openai/gpt-4.1",

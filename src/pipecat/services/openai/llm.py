@@ -6,10 +6,22 @@
 
 """OpenAI LLM service implementation with context aggregators."""
 
+import re
+from typing import Any
+
 from openai import NOT_GIVEN as OPENAI_NOT_GIVEN
 
-from pipecat.adapters.llm.services.open_ai_adapter import openai_is_given
+from pipecat.adapters.llm.services.open_ai_adapter import (
+    OpenAILLMInvocationParams,
+    openai_is_given,
+)
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
+from pipecat.utils.types import assert_given
+
+# The default model and its dated snapshots. Chat Completions accepts tools for
+# it only with ``reasoning_effort="none"``, and OpenAI's own default is "medium".
+_DEFAULT_MODEL = "gpt-6-luna"
+_DEFAULT_MODEL_NAME = re.compile(rf"^{re.escape(_DEFAULT_MODEL)}(-\d{{4}}-\d{{2}}-\d{{2}})?$")
 
 
 class OpenAILLMService(BaseOpenAILLMService):
@@ -34,7 +46,7 @@ class OpenAILLMService(BaseOpenAILLMService):
         """Initialize OpenAI LLM service.
 
         Args:
-            model: The OpenAI model name to use. Defaults to "gpt-4.1".
+            model: The OpenAI model name to use. Defaults to "gpt-6-luna".
 
                 .. deprecated:: 0.0.105
                     Use ``settings=OpenAILLMService.Settings(model=...)`` instead.
@@ -53,7 +65,7 @@ class OpenAILLMService(BaseOpenAILLMService):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="gpt-4.1",
+            model=_DEFAULT_MODEL,
             system_instruction=None,
             frequency_penalty=OPENAI_NOT_GIVEN,
             presence_penalty=OPENAI_NOT_GIVEN,
@@ -96,3 +108,36 @@ class OpenAILLMService(BaseOpenAILLMService):
             default_settings.apply_update(settings)
 
         super().__init__(service_tier=service_tier, settings=default_settings, **kwargs)
+
+    def build_chat_completion_params(
+        self, params_from_context: OpenAILLMInvocationParams
+    ) -> dict[str, Any]:
+        """Build parameters for chat completion request.
+
+        Turns reasoning off for ``gpt-6-luna``, the default model. A
+        ``reasoning_effort`` in ``extra`` is left as it is, and nothing is sent
+        when ``use_provider_thinking_default`` is set.
+
+        Args:
+            params_from_context: Parameters, derived from the LLM context, to
+                use for the chat completion. Contains messages, tools, and tool
+                choice.
+
+        Returns:
+            Dictionary of parameters for the chat completion request.
+        """
+        params = super().build_chat_completion_params(params_from_context)
+        model = assert_given(self._settings.model) or ""
+        configured = "reasoning_effort" in params or "reasoning_effort" in (
+            params.get("extra_body") or {}
+        )
+        if not configured and _DEFAULT_MODEL_NAME.match(model):
+            self._apply_thinking_default(
+                params,
+                model,
+                {"extra_body": {"reasoning_effort": "none"}},
+                can_think=True,
+                provider="OpenAI",
+                settings_fields='`extra={"reasoning_effort": ...}`',
+            )
+        return params

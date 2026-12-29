@@ -846,10 +846,11 @@ async def _params(settings=None) -> dict:
 
 class TestReasoningParams:
     @pytest.mark.asyncio
-    async def test_default_model_gets_no_reasoning(self):
-        """The default model (gpt-4.1) does not reason, so no reasoning param is set."""
+    async def test_default_model_does_not_reason(self):
+        """The default model (gpt-6-luna) can reason, so it is told not to."""
         params = await _params()
-        assert "reasoning" not in params
+        assert params["model"] == "gpt-6-luna"
+        assert params["reasoning"] == {"effort": "none"}
         assert "include" not in params
 
     @pytest.mark.asyncio

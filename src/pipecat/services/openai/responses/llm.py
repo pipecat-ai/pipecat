@@ -108,9 +108,8 @@ class OpenAIResponsesReasoningConfig(BaseModel):
     """Reasoning configuration for reasoning-capable OpenAI Responses models.
 
     Only reasoning-capable models use this — the mainline gpt series from gpt-5
-    onward and the o-series. The service's default model, ``gpt-4.1``, does not
-    reason, so this config has no effect there; select a reasoning-capable model
-    to use it. See OpenAI's reasoning guide
+    onward, including the service's default model, ``gpt-6-luna``, and the
+    o-series. This config has no effect on other models. See OpenAI's reasoning guide
     (https://platform.openai.com/docs/guides/reasoning) and model list
     (https://platform.openai.com/docs/models) to choose one and to check which
     effort levels it accepts.
@@ -155,7 +154,7 @@ class OpenAIResponsesLLMSettings(LLMSettings):
             the lowest effort OpenAI documents for the model, for the fastest
             responses, and logs what it sent. Models Pipecat doesn't list, and
             any model when ``use_provider_thinking_default`` is set, run at
-            OpenAI's default. The default model, ``gpt-4.1``, does not reason.
+            OpenAI's default.
     """
 
     # Override inherited LLMSettings fields to also accept the OpenAI SDK's
@@ -311,7 +310,7 @@ class _BaseOpenAIResponsesLLMService(LLMService[OpenAIResponsesLLMAdapter]):
             **kwargs: Additional arguments passed to the parent LLMService.
         """
         default_settings = self.Settings(
-            model="gpt-4.1",
+            model="gpt-6-luna",
             system_instruction=None,
             frequency_penalty=None,
             presence_penalty=None,
