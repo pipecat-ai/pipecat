@@ -182,8 +182,8 @@ class TestUserTurnProcessor(unittest.IsolatedAsyncioTestCase):
     async def test_interruption_preserves_deferred_external_turn_start(self):
         processor = UserTurnProcessor(user_turn_strategies=ExternalUserTurnStrategies())
         first_start = ProposedUserStartedSpeakingFrame()
-        second_start = ProposedUserStartedSpeakingFrame()
         first_stop = ProposedUserStoppedSpeakingFrame()
+        second_start = ProposedUserStartedSpeakingFrame()
         first_stop.interruptible = False
         interruption = InterruptionFrame()
         first_start_processed = asyncio.Event()

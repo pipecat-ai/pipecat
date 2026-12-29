@@ -56,6 +56,7 @@ class _ProposedTurnStartMarkerFrame(ControlFrame):
     proposal: ProposedUserStartedSpeakingFrame
     interruptible: bool = field(default=False, init=False)
     reached_queue_head: bool = field(default=False, init=False)
+    stop_proposal_id: int | None = field(default=None, init=False)
 
 
 class _UserTurnInference(Enum):
@@ -315,6 +316,7 @@ class UserTurnController(BaseObject):
         elif isinstance(frame, ProposedUserStoppedSpeakingFrame):
             deferred = self._deferred_proposed_start
             if deferred:
+                deferred.stop_proposal_id = frame.id
                 if frame.id < deferred.proposal.id:
                     overtaking_start = deferred
                 elif deferred.reached_queue_head:
@@ -747,6 +749,14 @@ class UserTurnController(BaseObject):
             return
 
         self._user_turn = False
+        # A proposed stop can end the turn once its transcript arrives.
+        deferred = self._deferred_proposed_start
+        if (
+            deferred
+            and deferred.stop_proposal_id is not None
+            and deferred.stop_proposal_id > deferred.proposal.id
+        ):
+            self._deferred_proposed_start = None
         self._user_turn_stop_decisions.clear()
         self._user_turn_inference = _UserTurnInference.NONE
         self._user_turn_stop_timeout_event.set()
