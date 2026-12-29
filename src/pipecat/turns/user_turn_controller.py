@@ -7,12 +7,13 @@
 """This module defines a controller for managing user turn lifecycle."""
 
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 from loguru import logger
 
 from pipecat.frames.frames import (
+    ControlFrame,
     Frame,
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
@@ -46,6 +47,15 @@ from pipecat.turns.user_turn_strategies import (
 )
 from pipecat.utils.base_object import BaseObject
 from pipecat.utils.deprecation import warn_deprecated
+
+
+@dataclass
+class _ProposedTurnStartMarkerFrame(ControlFrame):
+    """Check a deferred start after the owner's queued turn frames."""
+
+    proposal: ProposedUserStartedSpeakingFrame
+    interruptible: bool = field(default=False, init=False)
+    reached_queue_head: bool = field(default=False, init=False)
 
 
 class _UserTurnInference(Enum):
@@ -175,6 +185,7 @@ class UserTurnController(BaseObject):
         self._user_speaking = False
 
         self._user_turn = False
+        self._deferred_proposed_start: _ProposedTurnStartMarkerFrame | None = None
         self._user_turn_start_decisions: dict[BaseUserTurnStartStrategy, UserTurnStartedParams] = {}
         self._user_turn_stop_decisions: dict[BaseUserTurnStopStrategy, UserTurnStoppedParams] = {}
         # The inference triggered for the stop decisions made so far, if any.
@@ -229,6 +240,7 @@ class UserTurnController(BaseObject):
         Called at session end. The strategies may be shared, so cleaning
         them up waits for :meth:`cleanup`.
         """
+        self._deferred_proposed_start = None
         if self._user_turn_stop_timeout_task:
             await self.cancel_task(self._user_turn_stop_timeout_task)
             self._user_turn_stop_timeout_task = None
@@ -249,6 +261,7 @@ class UserTurnController(BaseObject):
         """
         await self._cleanup_strategies()
         self._user_turn_strategies = strategies
+        self._deferred_proposed_start = None
         self._user_turn_stop_strategies = self._stop_strategies_of(strategies)
         self._user_turn_start_decisions.clear()
         self._user_turn_stop_decisions.clear()
@@ -275,7 +288,7 @@ class UserTurnController(BaseObject):
         """
         return any(s.resolves_proposed_turn_stop_frames for s in self._user_turn_stop_strategies)
 
-    async def process_frame(self, frame: Frame):
+    async def process_frame(self, frame: Frame) -> Frame | None:
         """Process an incoming frame to detect user turn start or stop.
 
         The frame is passed to the configured user turn strategies, which are
@@ -285,7 +298,39 @@ class UserTurnController(BaseObject):
         Args:
             frame: The frame to be processed.
 
+        Returns:
+            A private marker for the owning processor to queue locally when a
+            proposed start may have overtaken a stop.
         """
+        if isinstance(frame, _ProposedTurnStartMarkerFrame):
+            await self._handle_proposed_turn_start_marker(frame)
+            return None
+
+        marker = None
+        overtaking_start = None
+        if isinstance(frame, ProposedUserStartedSpeakingFrame):
+            if self._user_turn and self.resolves_proposed_turn_start_frames:
+                marker = _ProposedTurnStartMarkerFrame(frame)
+                self._deferred_proposed_start = marker
+        elif isinstance(frame, ProposedUserStoppedSpeakingFrame):
+            deferred = self._deferred_proposed_start
+            if deferred:
+                if frame.id < deferred.proposal.id:
+                    overtaking_start = deferred
+                elif deferred.reached_queue_head:
+                    self._deferred_proposed_start = None
+
+        await self._process_frame(frame)
+
+        if overtaking_start and self._deferred_proposed_start is overtaking_start:
+            # If the stop holds the turn open for a transcript, restore the
+            # resumed speech before that transcript can end the turn.
+            # If the marker already ran, apply the start before the next frame.
+            if self._user_turn or overtaking_start.reached_queue_head:
+                await self._replay_proposed_turn_start(overtaking_start)
+        return marker
+
+    async def _process_frame(self, frame: Frame):
         if isinstance(frame, (UserStartedSpeakingFrame, ProposedUserStartedSpeakingFrame)):
             await self._handle_user_started_speaking(frame)
         elif isinstance(frame, (UserStoppedSpeakingFrame, ProposedUserStoppedSpeakingFrame)):
@@ -321,6 +366,21 @@ class UserTurnController(BaseObject):
         # here is the one they then wait for.
         if isinstance(frame, UserTurnResponseCancelFrame):
             await self._handle_user_turn_response_cancel()
+
+    async def _handle_proposed_turn_start_marker(self, marker: _ProposedTurnStartMarkerFrame):
+        if self._deferred_proposed_start is not marker:
+            return
+        if self._user_turn:
+            # An earlier stop can still be queued in a preceding processor.
+            # Frame IDs preserve creation order across the two queue priorities.
+            marker.reached_queue_head = True
+            return
+
+        await self._replay_proposed_turn_start(marker)
+
+    async def _replay_proposed_turn_start(self, marker: _ProposedTurnStartMarkerFrame):
+        self._deferred_proposed_start = None
+        await self._process_frame(marker.proposal)
 
     def _warn_process_frame_result(self):
         warn_deprecated(
@@ -501,6 +561,7 @@ class UserTurnController(BaseObject):
             return
 
         self._user_turn = True
+        self._deferred_proposed_start = None
         self._user_turn_start_decisions.clear()
         self._user_turn_stop_timeout_event.set()
         self._user_turn_enable_interruptions = params.enable_interruptions
