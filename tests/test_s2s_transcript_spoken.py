@@ -6,6 +6,7 @@
 
 """Spoken reply transcripts follow the same segment lifecycle across realtime services."""
 
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -24,7 +25,7 @@ from pipecat.services.azure.voice_live.llm import AzureVoiceLiveLLMService
 from pipecat.services.inworld.realtime.llm import InworldRealtimeLLMService
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.xai.realtime.llm import GrokRealtimeLLMService
-from pipecat.tests.utils import SleepFrame
+from pipecat.tests.utils import WaitUntilFrame
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
 from tests.openai_realtime_helpers import FakeRealtimeServer, ServerEventFrame, run_realtime
@@ -45,10 +46,19 @@ async def _spoken_reply(service_class, item_id):
     }
     if item_id is not None:
         delta["item_id"] = item_id
+
+    # Keep the pipeline open until the receive task pushes the final transcript frame.
+    transcript_pushed = asyncio.Event()
+
+    @service.event_handler("on_after_push_frame")
+    async def on_after_push_frame(processor, frame):
+        if isinstance(frame, TTSTextFrame):
+            transcript_pushed.set()
+
     frames, _ = await run_realtime(
         service,
         FakeRealtimeServer(service_class.__module__),
-        [ServerEventFrame(delta), SleepFrame(sleep=0.1)],
+        [ServerEventFrame(delta), WaitUntilFrame(condition=transcript_pushed.is_set)],
     )
     return [f for f in frames if isinstance(f, (LLMTextFrame, AggregatedTextFrame))]
 
@@ -80,11 +90,11 @@ async def test_spoken_reply_announces_each_segment_once(service_class, item_id):
 
 @pytest.mark.asyncio
 async def test_rtvi_reports_the_transcript_as_new_then_completed():
-    frames = await _spoken_reply(OpenAIRealtimeLLMService, "item-1")
+    llm_text, announcement, spoken = await _spoken_reply(OpenAIRealtimeLLMService, "item-1")
     observer = RTVIObserver(params=RTVIObserverParams())
     observer.send_rtvi_message = AsyncMock()
     transport = BaseOutputTransport(TransportParams())
-    for frame in [BotStartedSpeakingFrame(), *frames]:
+    for frame in [BotStartedSpeakingFrame(), llm_text, announcement, spoken]:
         await observer.on_push_frame(
             FramePushed(
                 source=transport,
@@ -105,4 +115,4 @@ async def test_rtvi_reports_the_transcript_as_new_then_completed():
         ("Hello there.", True, "new"),
         ("Hello there.", True, "completed"),
     ]
-    assert outputs[0].segment_id == outputs[1].segment_id
+    assert outputs[0].segment_id == outputs[1].segment_id == announcement.id
