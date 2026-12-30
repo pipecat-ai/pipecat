@@ -58,6 +58,10 @@ _ABBREVIATIONS = {
     "mb": Unit.MEGABYTE,
     "gb": Unit.GIGABYTE,
     "tb": Unit.TERABYTE,
+    "kbps": Unit.KILOBITS_PER_SECOND,
+    "mbps": Unit.MEGABITS_PER_SECOND,
+    "gbps": Unit.GIGABITS_PER_SECOND,
+    "tbps": Unit.TERABITS_PER_SECOND,
     "hz": Unit.HERTZ,
     "khz": Unit.KILOHERTZ,
     "mhz": Unit.MEGAHERTZ,
@@ -89,6 +93,16 @@ _PER_UNITS = {
     "second": Unit.SECOND,
     "min": Unit.MINUTE,
     "minute": Unit.MINUTE,
+}
+
+# In a rate per second, a lowercase "b" after its prefix is bits, not bytes: "Mb/s" is an
+# eighth of "MB/s". Only as written here, since "mb/s" doesn't say which one it is.
+_BIT_RATES = {
+    "kb": Unit.KILOBITS_PER_SECOND,
+    "Kb": Unit.KILOBITS_PER_SECOND,
+    "Mb": Unit.MEGABITS_PER_SECOND,
+    "Gb": Unit.GIGABITS_PER_SECOND,
+    "Tb": Unit.TERABITS_PER_SECOND,
 }
 
 # Units written with a letter or word that is also a common word, with how each is
@@ -127,6 +141,9 @@ def _is_last_group(text: str, pos: int, whole: str) -> bool:
 
 # Time units skipped in capitals, where they collide with acronyms ("the Q3 HR report").
 _NOT_ACRONYM_UNIT = r"(?!(?-i:HRS?|MINS?|SECS?)\b)"
+
+# "MBps" is bytes per second, unlike "Mbps", and is left as written.
+_NOT_BYTE_RATE = r"(?!(?-i:[kKMGT]Bps)\b)"
 
 
 @dataclass(frozen=True)
@@ -218,7 +235,10 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
             re.IGNORECASE,
         ),
         # Unambiguous units allow optional whitespace between the number and the unit.
-        unit=re.compile(rf"({number})\s*{_NOT_ACRONYM_UNIT}({unambiguous_units})\b", re.IGNORECASE),
+        unit=re.compile(
+            rf"({number})\s*{_NOT_ACRONYM_UNIT}{_NOT_BYTE_RATE}({unambiguous_units})\b",
+            re.IGNORECASE,
+        ),
         # Ambiguous units require the unit to follow the digit with no space, unless
         # the language allows one, and match case-sensitively: "5M" (million) and "5G"
         # (the network) are not meters or grams.
@@ -288,7 +308,11 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         return (f"{degrees} {scale}", None) if scale else (degrees, noun)
 
     def _replace_rate(match: re.Match) -> tuple[str, Noun]:
-        per_unit = names[rates[match.group(3).lower()]]
+        per = rates[match.group(3).lower()]
+        bits = _BIT_RATES.get(match.group(2)) if per is Unit.SECOND else None
+        if bits and bits in names:
+            return _quantity(match, names[bits])
+        per_unit = names[per]
         quantity, _ = _replace(match)
         words = (quantity, spoken.per, per_unit.form(PluralCategory.ONE))
         return " ".join(w for w in words if w), per_unit
@@ -348,6 +372,7 @@ async def expand_units(
     agreement with the unit (``"1 mi"`` is ``"una milla"``) and keeps a decimal.
 
     ``m`` is minutes in a duration (``"1h 30m"``, ``"5m 30s"``) and meters anywhere else.
+    ``Mb/s`` and ``Mbps`` are megabits per second, and ``MB/s`` is megabytes per second.
 
     Args:
         text: Input text possibly containing unit expressions.

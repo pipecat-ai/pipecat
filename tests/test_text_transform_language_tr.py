@@ -129,6 +129,8 @@ CASES = {
         (TR, "10-15 km", "on ila on beş kilometre"),
         (TR, "5 km/h", "beş kilometre saat"),
         (TR, "5 m/s", "beş metre saniye"),
+        (TR, "100 Mb/s", "yüz megabit saniye"),
+        (TR, "100 Mbps'lik", "yüz megabit saniyelik"),
         (TR, "25 °C", "yirmi beş derece Santigrat"),
         (TR, "2,5 km", "iki virgül beş kilometre"),
         (TR, "5 dk ve 30 sn", "beş dakika ve otuz saniye"),

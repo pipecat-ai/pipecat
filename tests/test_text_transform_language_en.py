@@ -90,6 +90,7 @@ CASES = {
         (Language.EN, "Within +/-1 km", "Within +/-1 kilometer"),
         (Language.EN, "Run 5km at 100kph", "Run 5 kilometers at 100 kilometers per hour"),
         (Language.EN, "It's 25°C", "It's 25 degrees Celsius"),
+        (Language.EN, "At 67Mb/s or 1 Gbps", "At 67 megabits per second or 1 gigabit per second"),
         (Language.EN, "It takes 1h 30m", "It takes 1 hour 30 minutes"),
         (Language.EN, "The call took 5m 30sec", "The call took 5 minutes 30 seconds"),
     ],
