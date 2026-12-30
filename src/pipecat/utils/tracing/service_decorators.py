@@ -1138,8 +1138,6 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                                         continue
                                     if isinstance(value, (int, float, bool, str)):
                                         params[key] = value
-                                    elif value is None:
-                                        params[key] = "NOT_GIVEN"
 
                             # Add all available attributes to the span
                             attribute_kwargs = {
