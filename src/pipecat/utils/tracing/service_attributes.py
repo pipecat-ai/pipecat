@@ -139,7 +139,6 @@ def add_stt_span_attributes(
     language: str | None = None,
     user_id: str | None = None,
     settings: Optional["ServiceSettings"] = None,
-    vad_enabled: bool = False,
     ttfb: float | None = None,
     **kwargs,
 ) -> None:
@@ -155,7 +154,6 @@ def add_stt_span_attributes(
         language: Detected or configured language.
         user_id: User ID associated with the audio being transcribed.
         settings: Service configuration settings.
-        vad_enabled: Whether voice activity detection is enabled.
         ttfb: Time to first byte in seconds.
         **kwargs: Additional attributes to add.
     """
@@ -163,7 +161,6 @@ def add_stt_span_attributes(
     span.set_attribute("gen_ai.provider.name", service_name.replace("STTService", "").lower())
     span.set_attribute("gen_ai.request.model", model)
     span.set_attribute("gen_ai.operation.name", operation_name)
-    span.set_attribute("vad_enabled", vad_enabled)
 
     # Add optional attributes
     if transcript:

@@ -738,7 +738,6 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                         service_name=service.__class__.__name__,
                         model=_get_model_name(service),
                         settings=settings,
-                        vad_enabled=getattr(service, "vad_enabled", False),
                     )
                 except Exception as e:
                     logging.warning(f"Error setting STT span baseline attributes: {e}")
