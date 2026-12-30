@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import base64
 import json
 import time
 from contextlib import asynccontextmanager
@@ -15,11 +16,16 @@ from websockets.protocol import State
 
 from pipecat.frames.frames import (
     ErrorFrame,
+    MetricsFrame,
     StartFrame,
+    TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
     TTSUpdateSettingsFrame,
 )
+from pipecat.metrics.metrics import TTSUsageMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.sarvam.tts import SarvamHttpTTSService, SarvamTTSService
 from pipecat.services.settings import TTSSettings
@@ -53,6 +59,10 @@ class _FakeWebsocket:
         self.sent.append(json.loads(message))
         if self._reply_to_text and self.sent[-1]["type"] == "text":
             self._replies.put_nowait(self._reply_to_text)
+
+    def queue_replies(self, replies: list[str]):
+        for reply in replies:
+            self._replies.put_nowait(reply)
 
     async def ping(self):
         pass
@@ -577,3 +587,227 @@ async def test_no_dict_id_is_sent_by_default(sarvam):
 
     assert "dict_id" not in sarvam.config
     assert "dict_id" not in payload
+
+
+def _audio_then_final_messages() -> list[str]:
+    pcm = base64.b64encode(b"\x00\x00" * 16).decode("ascii")
+    return [
+        json.dumps({"type": "audio", "data": {"audio": pcm}}),
+        json.dumps({"type": "event", "data": {"event_type": "final"}}),
+    ]
+
+
+def _reply_with_audio(conn: _FakeWebsocket):
+    original_send = conn.send
+
+    async def send_with_audio(message: str):
+        await original_send(message)
+        if json.loads(message).get("type") == "text":
+            asyncio.get_running_loop().call_later(
+                0.02, conn.queue_replies, _audio_then_final_messages()
+            )
+
+    conn.send = send_with_audio
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ws_state", ["closed", "none"])
+async def test_disconnected_send_reports_error_skips_usage_ends_turn_and_reconnects(
+    ws_state, sarvam, monkeypatch
+):
+    """When the socket drops or is absent right before send, run_tts must fail
+    fast, skip sentence-mode usage metrics and spoken text, end the turn, and
+    reconnect with audio playback resetting the zero-audio counter."""
+    service = SarvamTTSService(
+        api_key="test-key",
+        settings=SarvamTTSService.Settings(model=V4_FLASH),
+        stop_frame_timeout_s=3.0,
+        max_consecutive_zero_audio_contexts=2,
+    )
+    dropped_once = False
+    original_connect = sarvam.connect
+    connect_calls = 0
+
+    async def connect(url, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        if ws_state == "none" and connect_calls in (1, 2):
+            raise ConnectionError("initial connect failed")
+        conn = await original_connect(url, **kwargs)
+        if (ws_state == "closed" and connect_calls == 2) or (
+            ws_state == "none" and connect_calls == 3
+        ):
+            _reply_with_audio(conn)
+        return conn
+
+    if ws_state == "closed":
+        original_create_audio_context = service.create_audio_context
+
+        async def create_and_drop_socket(context_id: str | None = None) -> bool:
+            nonlocal dropped_once
+            created = await original_create_audio_context(context_id)
+            if not dropped_once:
+                dropped_once = True
+                sarvam.connections[0].state = State.CLOSED
+            return created
+
+        monkeypatch.setattr(service, "create_audio_context", create_and_drop_socket)
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+
+    down, up = await run_test(
+        service,
+        frames_to_send=[
+            TTSSpeakFrame("Unsent text."),
+            SleepFrame(sleep=0.6 if ws_state == "none" else 0.2),
+            TTSSpeakFrame("Recovered."),
+            SleepFrame(sleep=0.2),
+        ],
+        pipeline_params=PipelineParams(enable_usage_metrics=True),
+    )
+
+    send_errors = [
+        f for f in up if isinstance(f, ErrorFrame) and "not connected" in f.error.lower()
+    ]
+    assert len(send_errors) == 1
+    assert isinstance(send_errors[0].exception, ConnectionError)
+
+    zero_audio_errors = [
+        f for f in up if isinstance(f, ErrorFrame) and "completed with no audio" in f.error
+    ]
+    assert len(zero_audio_errors) == 1
+    assert service.is_usable is True
+
+    usage = [
+        d
+        for f in down
+        if isinstance(f, MetricsFrame)
+        for d in f.data
+        if isinstance(d, TTSUsageMetricsData)
+    ]
+    assert [u.value for u in usage] == [len("Recovered.")]
+
+    # Failed utterance must never escape downstream as spoken text.
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["Recovered."]
+    assert any(isinstance(f, TTSAudioRawFrame) for f in down)
+
+    stopped = [f for f in down if isinstance(f, TTSStoppedFrame)]
+    assert len(stopped) == 2
+    assert len({f.context_id for f in stopped}) == 2
+
+    # Reconnected and sent the second utterance on a fresh open connection.
+    assert len(sarvam.connections) == (2 if ws_state == "closed" else 1)
+    sent_texts = [
+        m["data"]["text"] for conn in sarvam.connections for m in conn.sent if m["type"] == "text"
+    ]
+    assert sent_texts == ["Recovered."]
+
+
+@pytest.mark.asyncio
+async def test_send_exception_skips_usage_ends_turn_and_reconnects(sarvam, monkeypatch):
+    """A WebSocket send failure must skip usage and spoken text, and reconnect."""
+    service = SarvamTTSService(
+        api_key="test-key",
+        settings=SarvamTTSService.Settings(model=V4_FLASH),
+        stop_frame_timeout_s=3.0,
+        max_consecutive_zero_audio_contexts=2,
+    )
+    connect_calls = 0
+    original_connect = sarvam.connect
+
+    async def connect(url, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        conn = await original_connect(url, **kwargs)
+        if connect_calls == 1:
+            original_send = conn.send
+
+            async def failing_send(message: str):
+                if json.loads(message).get("type") == "text":
+                    raise RuntimeError("socket dropped")
+                await original_send(message)
+
+            conn.send = failing_send
+        else:
+            _reply_with_audio(conn)
+        return conn
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+
+    down, up = await run_test(
+        service,
+        frames_to_send=[
+            TTSSpeakFrame("Boom."),
+            SleepFrame(sleep=0.2),
+            TTSSpeakFrame("After recovery."),
+            SleepFrame(sleep=0.2),
+        ],
+        pipeline_params=PipelineParams(enable_usage_metrics=True),
+    )
+
+    send_errors = [f for f in up if isinstance(f, ErrorFrame) and "socket dropped" in f.error]
+    assert len(send_errors) == 1
+    assert isinstance(send_errors[0].exception, RuntimeError)
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["After recovery."]
+    assert any(isinstance(f, TTSAudioRawFrame) for f in down)
+    zero_audio_errors = [
+        f for f in up if isinstance(f, ErrorFrame) and "completed with no audio" in f.error
+    ]
+    assert len(zero_audio_errors) == 1
+    assert service.is_usable is True
+    usage = [
+        d
+        for f in down
+        if isinstance(f, MetricsFrame)
+        for d in f.data
+        if isinstance(d, TTSUsageMetricsData)
+    ]
+    assert [u.value for u in usage] == [len("After recovery.")]
+    stopped = [f for f in down if isinstance(f, TTSStoppedFrame)]
+    assert len(stopped) == 2
+    assert len({f.context_id for f in stopped}) == 2
+    sent_texts = [
+        m["data"]["text"] for conn in sarvam.connections for m in conn.sent if m["type"] == "text"
+    ]
+    assert sent_texts == ["After recovery."]
+
+
+@pytest.mark.asyncio
+async def test_disconnected_send_when_reconnect_fails_progresses_cleanly(sarvam, monkeypatch):
+    """If reconnect also fails during recovery, the pipeline still completes
+    cleanly without emitting usage metrics or spoken text for the failed turn."""
+    service = SarvamTTSService(
+        api_key="test-key",
+        settings=SarvamTTSService.Settings(model=V4_FLASH),
+        stop_frame_timeout_s=3.0,
+    )
+    connect_calls = 0
+    original_connect = sarvam.connect
+
+    async def connect(url, **kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls in (1, 2, 3):
+            raise ConnectionError("network unreachable")
+        return await original_connect(url, **kwargs)
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+
+    down, up = await run_test(
+        service,
+        frames_to_send=[TTSSpeakFrame("Lost."), SleepFrame(sleep=0.2)],
+        pipeline_params=PipelineParams(enable_usage_metrics=True),
+    )
+
+    assert any(isinstance(f, ErrorFrame) and "not connected" in f.error.lower() for f in up)
+    assert any(isinstance(f, ErrorFrame) and "network unreachable" in f.error for f in up)
+    assert [f for f in down if isinstance(f, TTSTextFrame)] == []
+    usage = [
+        d
+        for f in down
+        if isinstance(f, MetricsFrame)
+        for d in f.data
+        if isinstance(d, TTSUsageMetricsData)
+    ]
+    assert usage == []
+    assert len([f for f in down if isinstance(f, TTSStoppedFrame)]) == 1

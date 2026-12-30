@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
     ErrorFrame,
     Frame,
     TTSAudioRawFrame,
@@ -1072,6 +1073,7 @@ class SarvamTTSService(InterruptibleTTSService):
         self._api_key = api_key
 
         self._receive_task = None
+        self._failed_context_id: str | None = None
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -1290,11 +1292,26 @@ class SarvamTTSService(InterruptibleTTSService):
 
     async def _send_text(self, text: str):
         """Send text to Sarvam WebSocket for synthesis."""
-        if self._websocket and self._websocket.state == State.OPEN:
-            msg = {"type": "text", "data": {"text": text}}
-            await self._websocket.send(json.dumps(msg))
-        else:
-            logger.warning("WebSocket not ready, cannot send text")
+        if not self._websocket or self._websocket.state != State.OPEN:
+            raise ConnectionError("Sarvam TTS WebSocket is not connected")
+        msg = {"type": "text", "data": {"text": text}}
+        await self._websocket.send(json.dumps(msg))
+
+    async def _push_spoken_text(
+        self,
+        src_frame: AggregatedTextFrame,
+        text: str,
+        context_id: str,
+        append_to_context: bool,
+    ):
+        """Skip emitting TTSTextFrame when the send failed and closed the context."""
+        if context_id == self._failed_context_id:
+            self._failed_context_id = None
+            await self._push_sequencer_frames(
+                self._aggregated_frame_sequencer.complete_spoken_slot(), context_id
+            )
+            return
+        await super()._push_spoken_text(src_frame, text, context_id, append_to_context)
 
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
@@ -1312,13 +1329,14 @@ class SarvamTTSService(InterruptibleTTSService):
         try:
             try:
                 await self._send_text(text)
-                await self.start_tts_usage_metrics(text)
             except Exception as e:
-                yield ErrorFrame(error=f"Unknown error occurred: {e}")
+                self._failed_context_id = context_id
+                yield ErrorFrame(error=f"Error sending text to Sarvam TTS: {e}", exception=e)
                 yield TTSStoppedFrame(context_id=context_id)
                 await self._disconnect()
                 await self._connect()
                 return
+            await self.start_tts_usage_metrics(text)
             yield None
         except Exception as e:
-            yield ErrorFrame(error=f"Unknown error occurred: {e}")
+            yield ErrorFrame(error=f"Unknown error occurred: {e}", exception=e)
