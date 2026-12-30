@@ -677,6 +677,8 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
         await self._ws_send(update)
         self._configuring = self._configuring or not self._listen_configured
         self._listen_configured = True
+        # The model's part of the session, which the ``llm_setup`` tracing span records.
+        return update["session"].get("think")
 
     def _build_session(
         self, *, instructions: str | None, tools: list[dict[str, Any]] | None
