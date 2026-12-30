@@ -7,6 +7,7 @@
 """Tests for the SIP transport's video plane."""
 
 import importlib.util
+import sys
 from unittest.mock import patch
 
 import numpy as np
@@ -23,8 +24,8 @@ from pipecat.frames.frames import InputImageRawFrame, OutputImageRawFrame  # noq
 from pipecat.transports.sip.transport import SIPParams, SIPTransport  # noqa: E402
 from tests.sip_transport_helpers import FakeBaresip, SIPCall, wait_until  # noqa: E402
 
-# The RGB/I420 conversions need OpenCV, which the ``sip`` extra installs;
-# tests that exercise them skip when it isn't installed.
+# A transport with video enabled needs OpenCV, which the ``sip`` extra installs;
+# tests that create one skip when it isn't installed.
 requires_cv2 = pytest.mark.skipif(
     importlib.util.find_spec("cv2") is None, reason="requires OpenCV (cv2)"
 )
@@ -87,6 +88,7 @@ async def test_video_round_trips_through_the_call_as_i420(baresip):
     assert max_error <= 8  # 4:2:0 chroma subsampling loss only
 
 
+@requires_cv2
 @pytest.mark.asyncio
 async def test_video_geometry_aligned_from_params_before_connect(baresip):
     connection = baresip.connection()
@@ -106,6 +108,7 @@ async def test_video_geometry_aligned_from_params_before_connect(baresip):
     assert baresip.runtime.config.video_fps == 15.0
 
 
+@requires_cv2
 @pytest.mark.asyncio
 async def test_video_geometry_mismatch_after_connect_raises(baresip):
     connection = baresip.connection(video_size=(640, 480))
@@ -128,6 +131,24 @@ async def test_audio_only_transport_leaves_video_geometry_alone(baresip):
     assert baresip.runtime.config.video_size == (640, 480)
 
 
+@pytest.mark.parametrize("direction", ["video_in_enabled", "video_out_enabled"])
+@pytest.mark.asyncio
+async def test_video_transport_loads_opencv_when_created(baresip, monkeypatch, direction):
+    # None makes ``import cv2`` fail, so creating the transport shows whether it imports it.
+    monkeypatch.setitem(sys.modules, "cv2", None)
+
+    with pytest.raises(ImportError, match="cv2"):
+        SIPTransport(baresip.connection(), SIPParams(**{direction: True}))
+
+
+@pytest.mark.asyncio
+async def test_audio_only_transport_does_not_load_opencv(baresip, monkeypatch):
+    monkeypatch.setitem(sys.modules, "cv2", None)
+
+    SIPTransport(baresip.connection(), SIPParams(audio_in_enabled=True, audio_out_enabled=True))
+
+
+@requires_cv2
 @pytest.mark.asyncio
 async def test_write_video_frame_rejects_non_rgb(baresip):
     sip = SIPCall(baresip, **VIDEO_PARAMS)
@@ -177,6 +198,7 @@ async def test_receive_video_pushes_rgb_frames(baresip):
     assert sip.errors() == []
 
 
+@requires_cv2
 @pytest.mark.asyncio
 async def test_receive_video_surfaces_unexpected_errors(baresip):
     sip = SIPCall(baresip, **VIDEO_PARAMS)
@@ -191,6 +213,7 @@ async def test_receive_video_surfaces_unexpected_errors(baresip):
     assert "runtime is dead" in error
 
 
+@requires_cv2
 @pytest.mark.asyncio
 async def test_request_keyframe_reaches_the_call(baresip):
     sip = SIPCall(baresip, **VIDEO_PARAMS)

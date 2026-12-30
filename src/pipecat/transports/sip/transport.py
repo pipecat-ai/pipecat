@@ -322,7 +322,7 @@ async def _convert_audio(
 
 
 def _get_cv2():
-    """Import OpenCV at point of use, so audio-only calls never load it."""
+    """Import OpenCV on demand, so audio-only calls never load it."""
     try:
         import cv2
 
@@ -1042,6 +1042,11 @@ class SIPTransport(BaseTransport):
                 (self._params.video_out_width, self._params.video_out_height),
                 float(self._params.video_out_framerate),
             )
+
+        # Importing OpenCV blocks the event loop, even from a thread, so load it
+        # before the call rather than on its first video frame.
+        if self._params.video_in_enabled or self._params.video_out_enabled:
+            _get_cv2()
 
         # Register supported handlers. The user will only be able to
         # register these handlers.
