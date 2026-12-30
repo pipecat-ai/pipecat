@@ -650,8 +650,8 @@ class MCPClient(BaseObject):
         return results, error_msg
 
     def _results_text(self, function_name, results) -> str:
-        """Join the text chunks of a tool's results."""
-        text = ""
+        """Join the text chunks of a tool's results, one per line."""
+        chunks: list[str] = []
         if results:
             if results.content:
                 for i, content in enumerate(results.content):
@@ -659,14 +659,14 @@ class MCPClient(BaseObject):
                     # carries a text field, on either SDK line.
                     if isinstance(content, TextContent) and content.text:
                         logger.debug(f"Tool response chunk {i}: {content.text}")
-                        text += content.text
+                        chunks.append(content.text)
                     else:
                         logger.debug(
                             f"Tool response chunk {i} carries no text: {type(content).__name__}"
                         )
             else:
                 logger.error(f"Error getting content from {function_name} results.")
-        return text
+        return "\n".join(chunks)
 
     def _tool_output(self, function_name, text, error_msg):
         """Pick what the model reads: the error, the filter's output, or the text.
