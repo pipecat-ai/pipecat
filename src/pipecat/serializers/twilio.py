@@ -11,7 +11,7 @@ import json
 from typing import Any, cast
 
 from loguru import logger
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
@@ -88,6 +88,7 @@ class TwilioFrameSerializer(FrameSerializer):
                     instead. Will be removed in 2.0.0.
 
             auto_hang_up: Whether to automatically terminate call on EndFrame.
+            hang_up_timeout_secs: How long to wait for the hang-up request before giving up.
             ignore_rtvi_messages: Inherited from base FrameSerializer, defaults to True.
         """
 
@@ -96,6 +97,7 @@ class TwilioFrameSerializer(FrameSerializer):
         twilio_sample_rate: int | None = None
         sample_rate: int | None = None
         auto_hang_up: bool = True
+        hang_up_timeout_secs: float = Field(default=10.0, gt=0, allow_inf_nan=False)
 
         @model_validator(mode="before")
         @classmethod
@@ -288,7 +290,8 @@ class TwilioFrameSerializer(FrameSerializer):
             params = {"Status": "completed"}
 
             # Make the POST request to update the call
-            async with aiohttp.ClientSession() as session:
+            timeout = aiohttp.ClientTimeout(total=self._params.hang_up_timeout_secs)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(endpoint, auth=auth, data=params) as response:
                     if response.status == 200:
                         logger.info(f"Successfully terminated Twilio call {call_sid}")
@@ -318,6 +321,11 @@ class TwilioFrameSerializer(FrameSerializer):
                             f"Status {response.status}, Response: {error_text}"
                         )
 
+        except TimeoutError:
+            logger.error(
+                f"Timed out hanging up Twilio call {call_sid} after "
+                f"{self._params.hang_up_timeout_secs}s"
+            )
         except Exception as e:
             logger.error(f"Failed to hang up Twilio call: {e}")
 
