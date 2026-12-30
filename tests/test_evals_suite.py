@@ -1041,6 +1041,19 @@ class TestScenarioRecords(unittest.IsolatedAsyncioTestCase):
             await _run_with_results(Path(tmp), [run], {"greet": _worker_json(result)})
         self.assertEqual(run.result, result)
 
+    async def test_script_result_conversation_roundtrips_through_the_worker_json(self):
+        result = dataclasses.replace(
+            self._result(),
+            conversation=[
+                {"role": "user", "content": "Book a table."},
+                {"role": "assistant", "content": "It is booked."},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self._run(Path(tmp))
+            await _run_with_results(Path(tmp), [run], {"greet": _worker_json(result)})
+        self.assertEqual(run.result, result)
+
     async def test_results_jsonl_record_keeps_what_each_expectation_matched(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

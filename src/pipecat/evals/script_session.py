@@ -40,7 +40,7 @@ from pipecat.evals.tts import CachingTTSService
 from pipecat.services.stt_service import STTService
 from pipecat.utils.deprecation import warn_deprecated
 
-_REPORT_LEVELS = (None, "name", "full")
+_REPORT_LEVELS = (None, "name", "arguments", "full")
 
 
 def _most_detailed(*levels: str | None) -> str | None:
@@ -109,7 +109,9 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
                 capture_bot_audio=scenario.wants_response(),
                 capture_bot_images=scenario.needs_bot_images(),
                 report_level=_most_detailed(
-                    scenario.required_report_level(), self._params.function_call_report_level
+                    scenario.required_report_level(),
+                    self._params.function_call_report_level,
+                    "arguments" if self._params.capture_conversation else None,
                 ),
                 vad_events=scenario.needs_vad_events(),
                 marker_events=scenario.needs_marker_events(),
@@ -133,6 +135,7 @@ class EvalScriptSession(EvalSession[EvalScriptResult]):
             judge=judge,
             trace=self._trace,
             progress=self._progress,
+            capture_conversation=self._params.capture_conversation,
         )
         if on_progress is not None:
             self._add_legacy_progress_callback(on_progress)

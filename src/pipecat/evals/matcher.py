@@ -65,9 +65,9 @@ class ExpectationMatcher:
         # a user transcript), surfaced to verbose progress. Empty for events with
         # no text (llm_started, function_call, speaking events).
         self.last_match_text: str = ""
-        # When the most recent expectation matched, so an absence check can tell
-        # a reply that began after it from the rest of the one it matched.
-        self._last_match_at: float = 0.0
+        # Events can arrive in the same clock tick as the match. Their position
+        # still distinguishes a new reply from the tail of the matched one.
+        self._last_match_position = 0
 
     def reset_turn(self) -> None:
         """Forget the previous turn's events."""
@@ -137,7 +137,7 @@ class ExpectationMatcher:
         judge_failure = await self._check_judge(event, expectation, turn_idx, exp_idx)
         if judge_failure is None:
             self.last_match_text = self._match_summary(event)
-            self._last_match_at = time.monotonic()
+            self._last_match_position = len(self._stream.events_seen)
         return judge_failure
 
     async def _match_metrics(
@@ -161,7 +161,7 @@ class ExpectationMatcher:
             "metrics", deadline, since=since, accept=lambda event: bool(wanted(event))
         )
         self.last_match_text = json.dumps(wanted(event), separators=(",", ":"))
-        self._last_match_at = time.monotonic()
+        self._last_match_position = len(self._stream.events_seen)
         return None
 
     async def _match_aggregating(
@@ -227,7 +227,7 @@ class ExpectationMatcher:
                 if unmatched is not None:
                     return unmatched
                 self.last_match_text = aggregate
-                self._last_match_at = time.monotonic()
+                self._last_match_position = len(self._stream.events_seen)
                 return None
             if status == "fail":
                 # Only the judge can affirmatively fail an aggregate, and only
@@ -325,9 +325,10 @@ class ExpectationMatcher:
 
     def _reply_began_after_last_match(self) -> bool:
         """Whether the bot started a reply since the most recent match, by its LLM or its speech."""
-        times = self._stream.latest_event_times
-        began = max(times.get("llm_started", 0.0), times.get("bot_started_speaking", 0.0))
-        return began > self._last_match_at
+        return any(
+            event["type"] in ("llm_started", "bot_started_speaking")
+            for event in self._stream.events_seen[self._last_match_position :]
+        )
 
     async def _match_function_calls(
         self,
@@ -398,7 +399,7 @@ class ExpectationMatcher:
             matched.append(str(event.get("name")))
 
         self.last_match_text = ", ".join(matched) or "function call"
-        self._last_match_at = time.monotonic()
+        self._last_match_position = len(self._stream.events_seen)
         return None
 
     async def _check_call_judge(
