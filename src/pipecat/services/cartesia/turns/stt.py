@@ -578,11 +578,14 @@ class CartesiaTurnsSTTService(EagerEndOfTurnSTTServiceMixin, WebsocketSTTService
                 else:
                     # Don't replay a long suspension as a single block of billable audio.
                     elapsed = min(elapsed, max(threshold, 1.0))
+                websocket = self._websocket
                 try:
                     await self._send_silence(elapsed)
                 except Exception as e:
                     logger.warning(f"Failed to send silence: {e}")
-                self._last_stt_time = time.monotonic()
+                # A receive-loop reconnect may have reset the new socket's clock mid-send.
+                if self._websocket is websocket:
+                    self._last_stt_time = time.monotonic()
             await asyncio.sleep(0.1)
 
     async def _receive_messages(self):

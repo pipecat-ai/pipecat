@@ -545,6 +545,39 @@ async def test_cartesia_turns_waits_for_input_after_reconnect_before_filling_gap
     assert not any(isinstance(m, bytes) for m in fake.connections[1].sent)
 
 
+@pytest.mark.asyncio
+async def test_cartesia_turns_old_silence_send_cannot_start_silence_on_new_socket(monkeypatch):
+    """A receive-loop reconnect can finish while the watchdog is still sending."""
+    fake = _fake_cartesia(monkeypatch)
+    service = _service(send_silence_between_turns=True, watchdog_min_timeout=0.05)
+    reconnected = asyncio.Event()
+    send = _FakeWebsocket.send
+
+    @service.event_handler("on_connected")
+    async def connected(service):
+        if len(fake.connections) == 2:
+            reconnected.set()
+
+    async def drop_during_silence(socket, message):
+        await send(socket, message)
+        if socket is fake.connections[0] and isinstance(message, bytes) and len(socket.sent) == 2:
+            # Hold the second write (watchdog silence) until the new socket is ready.
+            await socket.close()
+            await reconnected.wait()
+
+    monkeypatch.setattr(_FakeWebsocket, "send", drop_during_silence)
+    await run_test(
+        service,
+        frames_to_send=[
+            _audio(),
+            WaitUntilFrame(condition=reconnected.is_set),
+            SleepFrame(sleep=0.25),
+        ],
+    )
+
+    assert not any(isinstance(m, bytes) for m in fake.connections[1].sent)
+
+
 def test_cartesia_turns_rejects_two_sources_of_idle_silence():
     with pytest.raises(ValueError, match="keepalive_timeout"):
         _service(send_silence_between_turns=True, keepalive_timeout=1)
