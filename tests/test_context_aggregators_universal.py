@@ -3794,6 +3794,82 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
             for f in received_down
         )
 
+    async def test_user_image_frame_not_appended_mid_reply_keeps_reply_whole(self):
+        """A camera frame captured at a framerate isn't appended and commits nothing."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        stop_message = None
+
+        @aggregator.event_handler("on_assistant_turn_stopped")
+        async def on_assistant_turn_stopped(aggregator, message: AssistantTurnStoppedMessage):
+            nonlocal stop_message
+            stop_message = message
+
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Sure! "),
+                SleepFrame(),
+                UserImageRawFrame(image=b"\x00" * 3, size=(1, 1), format="RGB"),
+                LLMTextFrame("A red mug."),
+                LLMFullResponseEndFrame(),
+            ],
+        )
+
+        assert context.messages == [{"role": "assistant", "content": "Sure! A red mug."}]
+        assert stop_message.content == "Sure! A red mug."
+
+    async def test_user_image_frame_not_appended_after_last_text_keeps_transcript(self):
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        stop_message = None
+
+        @aggregator.event_handler("on_assistant_turn_stopped")
+        async def on_assistant_turn_stopped(aggregator, message: AssistantTurnStoppedMessage):
+            nonlocal stop_message
+            stop_message = message
+
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Sure! A red mug."),
+                SleepFrame(),
+                UserImageRawFrame(
+                    image=b"\x00" * 3, size=(1, 1), format="RGB", append_to_context=False
+                ),
+                LLMFullResponseEndFrame(),
+            ],
+            expected_down_frames=[
+                LLMContextFrame,
+                LLMContextAssistantTimestampFrame,
+                LLMContextAssistantTurnFrame,
+            ],
+        )
+
+        assert stop_message.content == "Sure! A red mug."
+
+    async def test_user_image_frame_appended_mid_reply_splits_reply(self):
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Sure! I can see "),
+                SleepFrame(),
+                UserImageRawFrame(
+                    image=b"\x00" * 3, size=(1, 1), format="RGB", append_to_context=True
+                ),
+                LLMTextFrame("a red mug."),
+                LLMFullResponseEndFrame(),
+            ],
+        )
+
+        assert [m["role"] for m in context.messages] == ["assistant", "user", "assistant"]
+
     async def test_user_image_frame_run_llm_false_does_not_run(self):
         context = LLMContext()
         aggregator = LLMAssistantAggregator(context)

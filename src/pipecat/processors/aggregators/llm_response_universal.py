@@ -2846,7 +2846,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
             # has been retrieved and the function call can now complete.
             if frame.request.result_callback:
                 await frame.request.result_callback(None)
-        else:
+        elif frame.append_to_context:
             # Commit any in-progress assistant aggregation before appending,
             # so the image message lands after it in the context. Context-only:
             # the turn stays open and its frames fire at the turn's real end.
