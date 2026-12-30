@@ -343,10 +343,9 @@ class TwilioFrameSerializer(FrameSerializer):
             return []
 
         if message.get("event") == "media":
-            payload_base64 = message.get("media", {}).get("payload")
-            if not payload_base64:
+            payload = self._media_payload(message)
+            if payload is None:
                 return []
-            payload = base64.b64decode(payload_base64)
 
             audio = await self._resample_audio_in(g711.ulaw_to_pcm(payload))
             if not audio:
@@ -354,7 +353,8 @@ class TwilioFrameSerializer(FrameSerializer):
 
             return [InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)]
         elif message.get("event") == "dtmf":
-            digit = message.get("dtmf", {}).get("digit")
+            dtmf = message.get("dtmf")
+            digit = dtmf.get("digit") if isinstance(dtmf, dict) else None
 
             try:
                 return [InputDTMFFrame(KeypadEntry(digit))]
