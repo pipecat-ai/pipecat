@@ -603,25 +603,44 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         return version is None or version < (3, 0) or version >= (3, 8)
 
     @property
+    def _is_gemini_live_1(self) -> bool:
+        """Whether this is Gemini Live 1, which has no Gemini version in its id."""
+        model = assert_given(self._settings.model) or ""
+        return model.rsplit("/", 1)[-1] == "gemini-live-1"
+
+    @property
     def _tools_default_to_non_blocking(self) -> bool:
         """Whether the model runs function calls NON_BLOCKING unless declared otherwise.
 
-        The 3.8 Live family flipped the default: function calls execute
-        NON_BLOCKING unless the declaration explicitly asks for BLOCKING.
+        The 3.8 Live family and Gemini Live 1 default to NON_BLOCKING unless
+        the declaration explicitly asks for BLOCKING.
         """
         version = self._gemini_version
-        return version is not None and version >= (3, 8)
+        return self._is_gemini_live_1 or (version is not None and version >= (3, 8))
 
     @property
     def _supports_blocking_tools(self) -> bool:
         """Whether the model accepts BLOCKING function declarations.
 
         Live thinking models run every function call NON_BLOCKING and don't
-        accept a BLOCKING declaration.
+        accept a BLOCKING declaration. Gemini Live 1 accepts BLOCKING only
+        at its default or MINIMAL thinking level.
         """
+        if self._is_gemini_live_1:
+            return self._live_1_supports_blocking_tools(self._resolved_thinking_config())
         return not self._expects_interaction_status
 
-    def _tag_tool_behaviors(self, tools: list) -> None:
+    @staticmethod
+    def _live_1_supports_blocking_tools(thinking: ThinkingConfig | None) -> bool:
+        """Whether the given Live 1 thinking configuration accepts BLOCKING."""
+        level = thinking.thinking_level if thinking else None
+        return level in (
+            None,
+            ThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
+            ThinkingLevel.MINIMAL,
+        )
+
+    def _tag_tool_behaviors(self, tools: list, *, supports_blocking: bool | None = None) -> None:
         """Set each function declaration's ``behavior`` for the current model.
 
         Tools registered with ``cancel_on_interruption=False`` are declared
@@ -631,11 +650,20 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         produces when it knows the result is async — so where NON_BLOCKING is
         the model's default they are explicitly declared BLOCKING. Live
         thinking models accept only NON_BLOCKING: synchronous tools can't
-        block there, which is warned about once.
+        block there, which is warned about once. A native Live 1 declaration
+        may explicitly opt out of the blocking default.
+
+        A connection can supply its own blocking capability, derived from the
+        thinking config being sent rather than settings that may have changed
+        during asynchronous context preparation.
 
         https://ai.google.dev/gemini-api/docs/live-api/tools#async-function-calling
         """
-        declare_blocking = self._tools_default_to_non_blocking and self._supports_blocking_tools
+        is_live_1 = self._is_gemini_live_1
+        defaults_to_non_blocking = self._tools_default_to_non_blocking
+        if supports_blocking is None:
+            supports_blocking = self._supports_blocking_tools
+        declare_blocking = defaults_to_non_blocking and supports_blocking
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
@@ -651,15 +679,19 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 if self._function_is_async(name):
                     decl["behavior"] = "NON_BLOCKING"
                 elif declare_blocking:
-                    decl["behavior"] = "BLOCKING"
-                elif self._tools_default_to_non_blocking and not self._sync_tool_warning_logged:
-                    self._sync_tool_warning_logged = True
-                    logger.warning(
-                        f"{self}: {self._settings.model} runs every function call "
-                        f"NON_BLOCKING; synchronous tools like '{name}' won't pause "
-                        f"the conversation while they execute, so the model may keep "
-                        f"talking before the result arrives."
-                    )
+                    if not (is_live_1 and decl.get("behavior") == "NON_BLOCKING"):
+                        decl["behavior"] = "BLOCKING"
+                elif defaults_to_non_blocking:
+                    if is_live_1 and decl.get("behavior") == "BLOCKING":
+                        del decl["behavior"]
+                    if not self._sync_tool_warning_logged:
+                        self._sync_tool_warning_logged = True
+                        logger.warning(
+                            f"{self}: {self._settings.model} runs every function call "
+                            f"NON_BLOCKING; synchronous tools like '{name}' won't pause "
+                            f"the conversation while they execute, so the model may keep "
+                            f"talking before the result arrives."
+                        )
 
     def __init__(
         self,
@@ -1581,7 +1613,31 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 config.system_instruction = system_instruction
             if tools:
                 if self._supports_non_blocking_tools:
-                    self._tag_tool_behaviors(tools)
+                    if self._is_gemini_live_1:
+                        # Live 1 can change blocking support between connections.
+                        # Copy the declarations we tag rather than mutating the
+                        # caller's tools or carrying stale tags into a reconnect.
+                        tools = list(tools)
+                        for index, tool in enumerate(tools):
+                            if not isinstance(tool, dict):
+                                continue
+                            decls = tool.get("function_declarations")
+                            if isinstance(decls, list):
+                                tools[index] = {
+                                    **tool,
+                                    "function_declarations": [
+                                        decl.copy() if isinstance(decl, dict) else decl
+                                        for decl in decls
+                                    ],
+                                }
+                    self._tag_tool_behaviors(
+                        tools,
+                        supports_blocking=(
+                            self._live_1_supports_blocking_tools(config.thinking_config)
+                            if self._is_gemini_live_1
+                            else None
+                        ),
+                    )
                 logger.debug(f"Setting tools: {tools}")
                 config.tools = tools
 

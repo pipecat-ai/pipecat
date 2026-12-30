@@ -36,6 +36,7 @@ from pipecat.frames.frames import (
     InterruptionFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
+    LLMUpdateSettingsFrame,
     TTSStoppedFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -477,7 +478,7 @@ async def test_sdk_warning_is_logged_once(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def _tool_service(live: FakeLiveAPI, model: str) -> GeminiLiveLLMService:
+def _tool_service(live: FakeLiveAPI, model: str, **settings) -> GeminiLiveLLMService:
     """A service with one sync and one async tool."""
     tools = ToolsSchema(
         standard_tools=[
@@ -485,7 +486,9 @@ def _tool_service(live: FakeLiveAPI, model: str) -> GeminiLiveLLMService:
             for name in ("sync_tool", "async_tool")
         ]
     )
-    service = live.service(settings=GeminiLiveLLMService.Settings(model=model), tools=tools)
+    service = live.service(
+        settings=GeminiLiveLLMService.Settings(model=model, **settings), tools=tools
+    )
     service.register_function("sync_tool", AsyncMock(), cancellable_by_llm=False)
     service.register_function("async_tool", AsyncMock(), cancel_on_interruption=False)
     return service
@@ -528,6 +531,231 @@ async def test_sync_tools_block_where_the_model_allows_it(model, sync_behavior):
 
     assert behaviors["sync_tool"] == sync_behavior
     assert behaviors["async_tool"] == "NON_BLOCKING"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, thinking, sync_behavior",
+    [
+        ("models/gemini-live-1", {}, "BLOCKING"),
+        ("gemini-live-1", {}, "BLOCKING"),
+        ("models/gemini-live-1", {"thinking_level": "MINIMAL"}, "BLOCKING"),
+        ("models/gemini-live-1", {"thinking_level": "LOW"}, None),
+        ("models/gemini-live-1", {"thinking_level": "MEDIUM"}, None),
+        ("models/gemini-live-1", {"thinking_level": "HIGH"}, None),
+        ("models/gemini-4-live", {}, "BLOCKING"),
+        ("gemini-live-2.5-flash-native-audio", {}, None),
+        ("tunedModels/gemini-voice-agent-2", {}, None),
+    ],
+)
+async def test_gemini_live_1_sync_tool_behavior(model, thinking, sync_behavior):
+    """Only explicitly documented models and thinking levels get BLOCKING declarations."""
+    live = FakeLiveAPI()
+    service = _tool_service(live, model, thinking=thinking)
+    async with LivePipeline(service).running():
+        await live.connected()
+
+    behaviors = _behaviors(live.configs[0])
+    assert behaviors["sync_tool"] == sync_behavior
+    assert behaviors["async_tool"] == "NON_BLOCKING"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("higher_level", ["LOW", "MEDIUM", "HIGH"])
+async def test_gemini_live_1_raw_tools_after_thinking_level_update(higher_level):
+    """Reconnects must rederive behavior from the original user-supplied declarations."""
+    tools = [
+        {
+            "function_declarations": [
+                {"name": "sync_tool", "description": "look up an item"},
+                {"name": "async_tool", "description": "run in the background"},
+            ]
+        }
+    ]
+    live = FakeLiveAPI()
+    service = live.service(
+        settings=GeminiLiveLLMService.Settings(model="models/gemini-live-1"),
+        tools=tools,
+    )
+    service.register_function("sync_tool", AsyncMock(), cancellable_by_llm=False)
+    service.register_function("async_tool", AsyncMock(), cancel_on_interruption=False)
+
+    async with LivePipeline(service).running() as pipeline:
+        await live.connected()
+        assert _behaviors(live.configs[0]) == {
+            "sync_tool": "BLOCKING",
+            "async_tool": "NON_BLOCKING",
+        }
+
+        await pipeline.send(
+            LLMUpdateSettingsFrame(
+                delta=GeminiLiveLLMService.Settings(thinking={"thinking_level": higher_level})
+            )
+        )
+        await _reconnect(live, 1)
+        assert live.configs[1].thinking_config.thinking_level == higher_level
+        assert _behaviors(live.configs[1]) == {
+            "sync_tool": None,
+            "async_tool": "NON_BLOCKING",
+        }
+
+        await pipeline.send(
+            LLMUpdateSettingsFrame(
+                delta=GeminiLiveLLMService.Settings(thinking={"thinking_level": "MINIMAL"})
+            )
+        )
+        await _reconnect(live, 1)
+        assert _behaviors(live.configs[2]) == {
+            "sync_tool": "BLOCKING",
+            "async_tool": "NON_BLOCKING",
+        }
+
+    assert _behaviors(live.configs[1])["sync_tool"] is None
+    assert all("behavior" not in decl for decl in tools[0]["function_declarations"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("higher_level", ["LOW", "MEDIUM", "HIGH"])
+async def test_gemini_live_1_explicit_blocking_raw_tools_at_higher_thinking(higher_level):
+    """Never send a BLOCKING override to a model that cannot accept it."""
+    tools = [
+        {
+            "function_declarations": [
+                {"name": "first", "behavior": "BLOCKING"},
+                {"name": "second", "behavior": "BLOCKING"},
+                {"name": "third", "behavior": "NON_BLOCKING"},
+            ]
+        }
+    ]
+    live = FakeLiveAPI()
+    service = live.service(
+        settings=GeminiLiveLLMService.Settings(
+            model="models/gemini-live-1", thinking={"thinking_level": higher_level}
+        ),
+        tools=tools,
+    )
+    for name in ("first", "second", "third"):
+        service.register_function(name, AsyncMock(), cancellable_by_llm=False)
+
+    with _warnings() as sink:
+        async with LivePipeline(service).running():
+            await live.connected()
+            await _reconnect(live, 1)
+
+    expected = {"first": None, "second": None, "third": "NON_BLOCKING"}
+    assert all(_behaviors(config) == expected for config in live.configs)
+    assert sink.getvalue().count("won't pause") == 1
+    assert [d["behavior"] for d in tools[0]["function_declarations"]] == [
+        "BLOCKING",
+        "BLOCKING",
+        "NON_BLOCKING",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thinking", [{}, {"thinking_level": "MINIMAL"}])
+async def test_gemini_live_1_keeps_explicit_non_blocking_raw_tools(thinking):
+    """A blocking default must not override an explicitly nonblocking native tool."""
+    tools = [
+        {
+            "function_declarations": [
+                {"name": "explicit_non_blocking", "behavior": "NON_BLOCKING"},
+                {"name": "default_sync"},
+                {"name": "explicit_blocking", "behavior": "BLOCKING"},
+                {"name": "registered_async", "behavior": "BLOCKING"},
+            ]
+        }
+    ]
+    live = FakeLiveAPI()
+    service = live.service(
+        settings=GeminiLiveLLMService.Settings(model="models/gemini-live-1", thinking=thinking),
+        tools=tools,
+    )
+    for name in ("explicit_non_blocking", "default_sync", "explicit_blocking"):
+        service.register_function(name, AsyncMock(), cancellable_by_llm=False)
+    service.register_function("registered_async", AsyncMock(), cancel_on_interruption=False)
+
+    async with LivePipeline(service).running():
+        await live.connected()
+        await _reconnect(live, 1)
+
+    expected = {
+        "explicit_non_blocking": "NON_BLOCKING",
+        "default_sync": "BLOCKING",
+        "explicit_blocking": "BLOCKING",
+        "registered_async": "NON_BLOCKING",
+    }
+    assert all(_behaviors(config) == expected for config in live.configs)
+    assert [d.get("behavior") for d in tools[0]["function_declarations"]] == [
+        "NON_BLOCKING",
+        None,
+        "BLOCKING",
+        "BLOCKING",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "initial_level, next_level, initial_behavior, next_behavior",
+    [
+        (None, "HIGH", "BLOCKING", None),
+        ("MINIMAL", "LOW", "BLOCKING", None),
+        ("HIGH", "MINIMAL", None, "BLOCKING"),
+    ],
+)
+async def test_gemini_live_1_thinking_update_during_reconnect(
+    initial_level, next_level, initial_behavior, next_behavior, monkeypatch
+):
+    """One handshake uses one thinking snapshot even if file preparation yields."""
+    thinking = {"thinking_level": initial_level} if initial_level else {}
+    live = FakeLiveAPI()
+    service = _tool_service(live, "models/gemini-live-1", thinking=thinking)
+    async with LivePipeline(service).running() as pipeline:
+        await live.connected()
+        await pipeline.send(
+            LLMContextFrame(context=LLMContext(messages=[{"role": "user", "content": "Hello"}]))
+        )
+        await wait_until(lambda: live.session.client_contents(), "context to be seeded")
+
+        # Pause only the asynchronous file preparation within the real adapter.
+        # A settings update can be consumed by the frame processor while the
+        # reconnect task waits for this I/O.
+        adapter = service.get_llm_adapter()
+        original_prepare = adapter.prepare_file_content
+        entered = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def paused_prepare(context):
+            entered.set()
+            await resume.wait()
+            await original_prepare(context)
+
+        monkeypatch.setattr(adapter, "prepare_file_content", paused_prepare)
+        live.session.deliver(connection_dropped())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            await pipeline.send(
+                LLMUpdateSettingsFrame(
+                    delta=GeminiLiveLLMService.Settings(thinking={"thinking_level": next_level})
+                )
+            )
+        finally:
+            resume.set()
+
+        await live.connected(attempts=2)
+        config = live.configs[1]
+        assert (config.thinking_config.thinking_level if config.thinking_config else None) == (
+            initial_level
+        )
+        assert _behaviors(config)["sync_tool"] == initial_behavior
+        assert _behaviors(config)["async_tool"] == "NON_BLOCKING"
+
+        # The subsequent connection uses the updated level and matching tags.
+        await _reconnect(live, 1)
+        config = live.configs[2]
+        assert config.thinking_config.thinking_level == next_level
+        assert _behaviors(config)["sync_tool"] == next_behavior
+        assert _behaviors(config)["async_tool"] == "NON_BLOCKING"
 
 
 @pytest.mark.asyncio
