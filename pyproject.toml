@@ -69,6 +69,7 @@ pc = "pipecat.cli.main:run"
 
 [project.optional-dependencies]
 aic = [ "aic-sdk~=4.0.0" ]
+ainestra = []
 anthropic = [ "anthropic>=0.49.0,<2" ]
 assemblyai = []
 asyncai = []

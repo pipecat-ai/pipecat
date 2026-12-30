@@ -107,6 +107,15 @@ SERVICE_CONFIGS = {
     "xai_stt": 'XAISTTService(api_key=os.environ["XAI_API_KEY"])',
     "zoom_ai_stt": 'ZoomAISTTService(api_key=os.environ["ZOOM_AI_API_KEY"])',
     # LLM Services
+    "ainestra_llm": (
+        "AinestraLLMService(\n"
+        '        api_key=os.environ["AINESTRA_API_KEY"],\n'
+        "        settings=AinestraLLMService.Settings(\n"
+        '            model=os.getenv("AINESTRA_MODEL") or "deepseek-v4.1-flash",\n'
+        '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
+        "        ),\n"
+        "    )\n"
+    ),
     "anthropic_llm": (
         "AnthropicLLMService(\n"
         '        api_key=os.environ["ANTHROPIC_API_KEY"],\n'
@@ -910,6 +919,9 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
     },
     "whisper_stt": {
         "WHISPER_MODEL": "Systran/faster-distil-whisper-medium.en",
+    },
+    "ainestra_llm": {
+        "AINESTRA_MODEL": "deepseek-v4.1-flash",
     },
     "anthropic_llm": {
         "ANTHROPIC_MODEL": "claude-sonnet-4-6",

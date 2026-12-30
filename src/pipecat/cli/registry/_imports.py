@@ -72,6 +72,7 @@ IMPORTS = {
     "xai_stt": ["from pipecat.services.xai.stt import XAISTTService"],
     "zoom_ai_stt": ["from pipecat.services.zoom_ai.stt import ZoomAISTTService"],
     # LLM Services
+    "ainestra_llm": ["from pipecat.services.ainestra.llm import AinestraLLMService"],
     "anthropic_llm": ["from pipecat.services.anthropic.llm import AnthropicLLMService"],
     "aws_bedrock_llm": ["from pipecat.services.aws.llm import AWSBedrockLLMService"],
     "azure_llm": ["from pipecat.services.azure.llm import AzureLLMService"],

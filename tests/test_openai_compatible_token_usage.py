@@ -22,6 +22,7 @@ from pipecat.frames.frames import InterruptionFrame, LLMContextFrame, MetricsFra
 from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.services.ainestra.llm import AinestraLLMService
 from pipecat.services.baseten.llm import BasetenLLMService
 from pipecat.services.novita.llm import NovitaLLMService
 from pipecat.services.nvidia.llm import NvidiaLLMService
@@ -35,6 +36,7 @@ from pipecat.tests.utils import SleepFrame, run_test
 # alongside the services that inherit the base one.
 SERVICES = [
     pytest.param(OpenAILLMService, {"api_key": "test-key"}, id="openai"),
+    pytest.param(AinestraLLMService, {"api_key": "test-key"}, id="ainestra"),
     pytest.param(BasetenLLMService, {"api_key": "test-key"}, id="baseten"),
     pytest.param(GrokLLMService, {"api_key": "test-key"}, id="grok"),
     pytest.param(NovitaLLMService, {"api_key": "test-key"}, id="novita"),
