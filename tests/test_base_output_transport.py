@@ -44,6 +44,7 @@ from pipecat.frames.frames import (
     OutputImageRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
+    SpeechOutputAudioRawFrame,
     SpriteFrame,
     StartFrame,
     TextFrame,
@@ -425,6 +426,199 @@ class TestBaseOutputTransportChunkInterruptibility(unittest.IsolatedAsyncioTestC
 
             written = _written_audio(transport)
             self.assertEqual([w.interruptible for w in written], [False, False, True])
+        finally:
+            await transport.cancel(CancelFrame())
+
+
+class TestBaseOutputTransportChunkFrameMetadata(unittest.IsolatedAsyncioTestCase):
+    """A chunk cut from the audio buffer keeps the metadata of the audio it starts with."""
+
+    async def test_mixed_frame_types_keep_the_type_of_the_oldest_audio(self):
+        transport = await _make_transport(mixer=None)
+        try:
+            chunk_size = transport.audio_chunk_size
+            half = chunk_size // 2
+
+            # A plain frame leaves half a chunk buffered. A speech frame then
+            # fills the chunk, but the chunk starts with the plain frame's
+            # audio, so it must stay a plain OutputAudioRawFrame.
+            plain = OutputAudioRawFrame(
+                audio=b"\x01" * half, sample_rate=transport.sample_rate, num_channels=1
+            )
+            speech_half = SpeechOutputAudioRawFrame(
+                audio=b"\x02" * half, sample_rate=transport.sample_rate, num_channels=1
+            )
+            speech_full = SpeechOutputAudioRawFrame(
+                audio=b"\x03" * chunk_size, sample_rate=transport.sample_rate, num_channels=1
+            )
+            for frame in (plain, speech_half, speech_full):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            written = _written_audio(transport)
+            self.assertEqual(len(written), 2)
+            self.assertIs(type(written[0]), OutputAudioRawFrame)
+            self.assertEqual(written[0].audio, b"\x01" * half + b"\x02" * half)
+            # The next chunk is all speech audio, so it keeps the speech type.
+            self.assertIs(type(written[1]), SpeechOutputAudioRawFrame)
+            self.assertEqual(written[1].audio, b"\x03" * chunk_size)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_mixed_channel_counts_keep_the_count_of_the_oldest_audio(self):
+        transport = await _make_transport(mixer=None, audio_out_channels=2)
+        try:
+            chunk_size = transport.audio_chunk_size
+            half = chunk_size // 2
+
+            for num_channels, byte in ((1, b"\x01"), (2, b"\x02")):
+                await transport.process_frame(
+                    OutputAudioRawFrame(
+                        audio=byte * half,
+                        sample_rate=transport.sample_rate,
+                        num_channels=num_channels,
+                    ),
+                    FrameDirection.DOWNSTREAM,
+                )
+            await asyncio.sleep(0.1)
+
+            written = _written_audio(transport)
+            self.assertEqual(len(written), 1)
+            self.assertEqual(written[0].num_channels, 1)
+            self.assertEqual(written[0].audio, b"\x01" * half + b"\x02" * half)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_speaking_ignores_non_speech_audio_in_mixed_chunk(self):
+        transport = await _make_transport(mixer=None, audio_out_sample_rate=16000)
+        try:
+            half = transport.audio_chunk_size // 2
+            non_silent = b"\x00\x10" * (half // 2)
+            for frame in (
+                OutputAudioRawFrame(audio=non_silent, sample_rate=16000, num_channels=1),
+                SpeechOutputAudioRawFrame(audio=bytes(half), sample_rate=16000, num_channels=1),
+            ):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            # The clip is non-silent, but the speech portion is silent.
+            self.assertNotIn(BotStartedSpeakingFrame, [type(frame) for frame in _pushed(transport)])
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_speaking_uses_only_speech_audio_in_mixed_chunk(self):
+        transport = await _make_transport(mixer=None, audio_out_sample_rate=16000)
+        try:
+            half = transport.audio_chunk_size // 2
+            non_silent = b"\x00\x10" * (half // 2)
+            for frame in (
+                SpeechOutputAudioRawFrame(audio=non_silent, sample_rate=16000, num_channels=1),
+                OutputAudioRawFrame(audio=bytes(half), sample_rate=16000, num_channels=1),
+            ):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            # The speech portion is non-silent, so speaking is reported.
+            self.assertIn(BotStartedSpeakingFrame, [type(frame) for frame in _pushed(transport)])
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_speaking_respects_volume_in_mixed_chunk(self):
+        transport = await _make_transport(
+            mixer=None, audio_out_sample_rate=16000, audio_out_volume=0.0
+        )
+        try:
+            half = transport.audio_chunk_size // 2
+            non_silent = b"\x00\x10" * (half // 2)
+            for frame in (
+                SpeechOutputAudioRawFrame(audio=non_silent, sample_rate=16000, num_channels=1),
+                OutputAudioRawFrame(audio=bytes(half), sample_rate=16000, num_channels=1),
+            ):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            # Volume scaling zeroes the speech audio, so speaking must not start.
+            self.assertNotIn(BotStartedSpeakingFrame, [type(frame) for frame in _pushed(transport)])
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_speaking_ignores_non_speech_audio_when_speech_is_silent(self):
+        transport = await _make_transport(mixer=None, audio_out_sample_rate=16000)
+        try:
+            half = transport.audio_chunk_size // 2
+            non_silent = b"\x00\x10" * (half // 2)
+            for frame in (
+                SpeechOutputAudioRawFrame(audio=bytes(half), sample_rate=16000, num_channels=1),
+                OutputAudioRawFrame(audio=non_silent, sample_rate=16000, num_channels=1),
+            ):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            # The chunk is a speech frame, but its speech audio is silent, so
+            # the non-silent plain audio must not count as speech.
+            self.assertNotIn(BotStartedSpeakingFrame, [type(frame) for frame in _pushed(transport)])
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_mixed_tts_chunk_still_reports_speaking(self):
+        transport = await _make_transport(mixer=None, audio_out_sample_rate=16000)
+        try:
+            half = transport.audio_chunk_size // 2
+            for frame in (
+                OutputAudioRawFrame(audio=b"\x01" * half, sample_rate=16000, num_channels=1),
+                TTSAudioRawFrame(
+                    audio=b"\x02" * half,
+                    sample_rate=16000,
+                    num_channels=1,
+                    context_id="ctx",
+                ),
+            ):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.1)
+
+            self.assertIn(BotStartedSpeakingFrame, [type(frame) for frame in _pushed(transport)])
+
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.1)
+
+            pushed = [type(frame) for frame in _pushed(transport)]
+            self.assertIn(BotStoppedSpeakingFrame, pushed)
+            written = _written_audio(transport)
+            self.assertEqual(len(written), 1)
+            self.assertIs(type(written[0]), OutputAudioRawFrame)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_flushed_mixed_tts_chunk_still_reports_speaking(self):
+        transport = await _make_transport(mixer=None, audio_out_sample_rate=16000)
+        try:
+            quarter = transport.audio_chunk_size // 4
+            for frame in (
+                OutputAudioRawFrame(audio=b"\x01" * quarter, sample_rate=16000, num_channels=1),
+                TTSAudioRawFrame(
+                    audio=b"\x02" * quarter,
+                    sample_rate=16000,
+                    num_channels=1,
+                    context_id="ctx",
+                ),
+            ):
+                await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            self.assertEqual(_written_audio(transport), [])
+
+            await transport.process_frame(
+                TTSStoppedFrame(context_id="ctx"), FrameDirection.DOWNSTREAM
+            )
+            await asyncio.sleep(0.1)
+
+            pushed = [type(frame) for frame in _pushed(transport)]
+            self.assertIn(BotStartedSpeakingFrame, pushed)
+            self.assertIn(BotStoppedSpeakingFrame, pushed)
+            written = _written_audio(transport)
+            self.assertEqual(len(written), 1)
+            self.assertIs(type(written[0]), OutputAudioRawFrame)
+            self.assertEqual(len(written[0].audio), transport.audio_chunk_size)
         finally:
             await transport.cancel(CancelFrame())
 
