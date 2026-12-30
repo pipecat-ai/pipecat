@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -24,6 +25,7 @@ from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
 from pipecat.tests.utils import run_test
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from tests.websocket_service_helpers import WebsocketServer, running
 
 SAMPLE_RATE = 16000
 
@@ -228,3 +230,34 @@ async def test_segments_without_speakers_are_not_split(openai_client):
     frames = await transcribe(service)
 
     assert [(f.speaker, f.text) for f in frames] == [(None, "Hi there. Hello.")]
+
+
+@pytest.mark.asyncio
+async def test_openai_realtime_interims_hold_the_transcript_so_far():
+    """The API sends only the new words, and items can overlap."""
+
+    def event(kind: str, item_id: str, **fields) -> str:
+        event_type = f"conversation.item.input_audio_transcription.{kind}"
+        return json.dumps({"type": event_type, "item_id": item_id, "content_index": 0, **fields})
+
+    server = WebsocketServer()
+    async with running(
+        server, lambda uri: OpenAIRealtimeSTTService(api_key="test-key", base_url=uri)
+    ) as run:
+        connection = await server.connection(0)
+        await connection.send(event("delta", "item_1", delta="Wait,"))
+        await connection.send(event("delta", "item_1", delta=" stop"))
+        await connection.send(event("delta", "item_2", delta="What"))
+        await connection.send(event("delta", "item_1", delta=" there."))
+        await connection.send(event("completed", "item_1", transcript="Wait, stop there."))
+        await connection.send(event("delta", "item_2", delta=" time"))
+        await run.wait_transcripts(6)
+
+        assert run.transcripts() == [
+            ("interim", "Wait,"),
+            ("interim", "Wait, stop"),
+            ("interim", "What"),
+            ("interim", "Wait, stop there."),
+            ("final", "Wait, stop there."),
+            ("interim", "What time"),
+        ]

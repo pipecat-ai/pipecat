@@ -123,7 +123,7 @@ async def test_greeting_then_a_turn_muse_detects():
 
     assert len(finals) == 1 and finals[0].text.startswith("user turn 1")
     assert finals[0].text == finals[0].text.strip()
-    assert c.up.of(InterimTranscriptionFrame)
+    assert c.up.of(InterimTranscriptionFrame)[-1].text == finals[0].text
     assert c.down.of(UserStartedSpeakingFrame) and c.down.of(UserStoppedSpeakingFrame)
     audio = c.down.of(TTSAudioRawFrame)
     assert audio and all(a.sample_rate == 24000 and a.num_channels == 1 for a in audio)

@@ -11,8 +11,9 @@ check the client events it sends. They cover the manual turn-detection
 (server-VAD-disabled) pre-roll behavior, where audio appended to the input
 buffer is also kept in a rolling pre-roll that is replayed after an
 interruption clears the input buffer; the server-VAD-enabled path, where no
-pre-roll is replayed; and resampling of pipeline audio to the session's fixed
-24 kHz input rate.
+pre-roll is replayed; resampling of pipeline audio to the session's fixed
+24 kHz input rate; and the interim transcripts pushed as that audio is
+transcribed.
 """
 
 import base64
@@ -23,9 +24,12 @@ from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
     Frame,
     InputAudioRawFrame,
+    InterimTranscriptionFrame,
     InterruptionFrame,
     SpeechControlParamsFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.realtime.events import (
     AudioConfiguration,
     AudioInput,
@@ -35,8 +39,9 @@ from pipecat.services.openai.realtime.llm import (
     AUTOSIZED_USER_AUDIO_PREROLL_MARGIN_SECS,
     OpenAIRealtimeLLMService,
 )
-from pipecat.tests.utils import SleepFrame
-from tests.openai_realtime_helpers import FakeRealtimeServer, run_realtime
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame
+from tests.openai_realtime_helpers import FakeRealtimeServer, ServerEventFrame, run_realtime
+from tests.websocket_service_helpers import FrameCollector
 
 # The session's fixed input rate.
 SAMPLE_RATE = 24000
@@ -242,3 +247,45 @@ async def test_preroll_holds_resampled_audio():
 
     # The default 0.5s window at 24kHz mono / 16-bit.
     assert len(_appended(server)[-1]) == 24000
+
+
+# ---------------------------------------------------------------------------
+# Transcripts of the user's audio
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_interim_transcripts_hold_the_transcript_so_far():
+    """The API sends only the new words, and items can overlap."""
+
+    def event(kind: str, item_id: str, **fields) -> ServerEventFrame:
+        event_type = f"conversation.item.input_audio_transcription.{kind}"
+        return ServerEventFrame(
+            {"type": event_type, "item_id": item_id, "content_index": 0, **fields}
+        )
+
+    upstream = FrameCollector(FrameDirection.UPSTREAM)
+    await run_realtime(
+        Pipeline([upstream, _make_service(manual_turn_detection=False)]),
+        FakeRealtimeServer(),
+        [
+            event("delta", "item_1", delta="Wait,"),
+            event("delta", "item_1", delta=" stop"),
+            event("delta", "item_2", delta="What"),
+            event("delta", "item_1", delta=" there."),
+            event("completed", "item_1", transcript="Wait, stop there."),
+            event("delta", "item_2", delta=" time"),
+            event("failed", "item_2", error={"type": "server_error", "message": "Failed"}),
+            event("delta", "item_2", delta="What day"),
+            WaitUntilFrame(lambda: len(upstream.of_type(InterimTranscriptionFrame)) == 6),
+        ],
+    )
+
+    assert [f.text for f in upstream.of_type(InterimTranscriptionFrame)] == [
+        "Wait,",
+        "Wait, stop",
+        "What",
+        "Wait, stop there.",
+        "What time",
+        "What day",
+    ]
