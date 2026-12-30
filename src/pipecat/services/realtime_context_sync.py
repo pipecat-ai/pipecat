@@ -612,6 +612,7 @@ class RealtimeContextSync(BaseObject):
             self._check_provider_takes(frame.messages)
         except _ConversationEditError as e:
             self._warn_context_only(frame, e)
+            self._messages_without_provider_item.extend(frame.messages)
         else:
             await self._append_messages(frame.messages, frame.run_llm)
             self._has_unanswered_content = True
@@ -798,19 +799,32 @@ class RealtimeContextSync(BaseObject):
         except _ConversationEditError as e:
             self._warn_context_only(frame, e)
             # The context gets the messages the patch adds, and the provider
-            # doesn't.
+            # doesn't. A message the patch only moves keeps whatever status it
+            # already had.
             added_messages = [
-                message for insertion in patch.insertions for message in insertion.messages
+                message
+                for insertion in patch.insertions
+                for message in insertion.messages
+                if not _holds(messages, message)
+                or (
+                    _holds(patch.removals, message)
+                    and _holds(self._messages_without_provider_item, message)
+                )
             ]
-            self._messages_without_provider_item.extend(added_messages)
-            return False
-        finally:
-            # The context loses the patch's removals either way.
             self._messages_without_provider_item = [
                 message
                 for message in self._messages_without_provider_item
                 if not _holds(patch.removals, message)
             ]
+            self._messages_without_provider_item.extend(added_messages)
+            return False
+
+        # The context loses the patch's removals either way.
+        self._messages_without_provider_item = [
+            message
+            for message in self._messages_without_provider_item
+            if not _holds(patch.removals, message)
+        ]
 
         if opening_system_message is not None:
             self._warn_opening_system_message_not_sent(frame)

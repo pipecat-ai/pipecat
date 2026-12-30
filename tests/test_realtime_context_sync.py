@@ -866,6 +866,40 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(self.sent, [("insert", "item_B", "item_first")])
         self.assertEqual(self.warnings, [warning])
 
+    async def test_a_message_with_no_item_moved_by_a_context_only_update_can_still_be_removed(
+        self,
+    ):
+        empty = _message("", role="assistant")
+        self.context.set_messages([self.first, self.second, empty])
+        await self._set_up_inserting_after_an_item_only()
+
+        frame = await self._update([empty, self.first, self.second])
+        self.context.apply_realtime_patch(frame.realtime_patch)
+        (warning,) = self.warnings
+        self.assertEqual(self.sent, [])
+
+        await self._update([self.first])
+
+        self.assertEqual(self.sent, [("delete", "item_second")])
+        self.assertEqual(self.warnings, [warning])
+
+    async def test_a_message_with_an_item_moved_by_a_context_only_update_keeps_its_item(self):
+        await self._set_up_inserting_after_an_item_only()
+        third = _message("And tomorrow?")
+        add_third = await self._update([self.first, self.second, third])
+        self.context.apply_realtime_patch(add_third.realtime_patch)
+        self.sent.clear()
+
+        frame = await self._update([third, self.first, self.second])
+        self.context.apply_realtime_patch(frame.realtime_patch)
+        (warning,) = self.warnings
+        self.assertEqual(self.sent, [])
+
+        await self._update([third, _message("A"), self.first, self.second])
+
+        self.assertEqual(self.sent, [("insert", "item_A", "item_And tomorrow?")])
+        self.assertEqual(self.warnings, [warning])
+
     async def test_a_system_message_added_anywhere_else_gets_an_item(self):
         await self._set_up()
 
@@ -1726,6 +1760,62 @@ class RealtimeContextSyncRolesTheProviderCannotAddTests(unittest.IsolatedAsyncio
 
         self.assertEqual(self.sent, [["It's sunny."]])
         self.assertEqual(self.warnings, [])
+
+    async def test_an_appended_message_the_provider_does_not_take_can_be_removed(self):
+        deleted: list[str] = []
+
+        async def delete_item(context_sync, item_id):
+            deleted.append(item_id)
+
+        self.context_sync.add_event_handler("on_delete_provider_item", delete_item)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
+        self.context_sync.record_provider_item("item_first", self.first)
+        self.context_sync.conversation_set_up()
+
+        answer = _message("It's sunny.", role="assistant")
+        follow_up = _message("And tomorrow?")
+        append = LLMMessagesAppendFrame(messages=[answer, follow_up])
+        await self.context_sync.handle_frame(append, FrameDirection.DOWNSTREAM)
+        self.context.apply_realtime_patch(append.realtime_patch)
+        (warning,) = self.warnings
+
+        await self.context_sync.handle_frame(
+            LLMMessagesUpdateFrame(messages=[]), FrameDirection.DOWNSTREAM
+        )
+
+        self.assertEqual(deleted, ["item_first"])
+        self.assertEqual(self.warnings, [warning])
+
+    async def test_a_message_goes_in_after_an_appended_message_the_provider_did_not_take(self):
+        inserted: list[tuple[str, str | None]] = []
+
+        async def insert_message(context_sync, message, previous_item_id):
+            item_id = f"item_{message['content']}"
+            context_sync.record_provider_item(item_id, message)
+            inserted.append((item_id, previous_item_id))
+
+        self.context_sync.add_event_handler("on_insert_message", insert_message)
+        await self.context_sync.handle_frame(
+            LLMContextFrame(context=self.context), FrameDirection.DOWNSTREAM
+        )
+        self.context_sync.record_provider_item("item_first", self.first)
+        self.context_sync.conversation_set_up()
+
+        answer = _message("It's sunny.", role="assistant")
+        append = LLMMessagesAppendFrame(messages=[answer])
+        await self.context_sync.handle_frame(append, FrameDirection.DOWNSTREAM)
+        self.context.apply_realtime_patch(append.realtime_patch)
+        (warning,) = self.warnings
+
+        await self.context_sync.handle_frame(
+            LLMMessagesUpdateFrame(messages=[self.first, answer, _message("And tomorrow?")]),
+            FrameDirection.DOWNSTREAM,
+        )
+
+        self.assertEqual(inserted, [("item_And tomorrow?", "item_first")])
+        self.assertEqual(self.warnings, [warning])
 
 
 if __name__ == "__main__":
