@@ -63,6 +63,12 @@ CASES = {
     ],
     "expand_currency": [
         (Language.EN, "Pay $10 000 now", "Pay $10 000 now"),
+        # Written another way, an amount is left whole, not read as another one.
+        (Language.EN, "Pay €1.250,50 now", "Pay €1.250,50 now"),
+        (None, "Only €1,50", "Only €1,50"),
+        (Language.EN, "It raised $3,5 million", "It raised $3,5 million"),
+        # A comma before a space only ends the amount.
+        (Language.EN, "$5, $10 and $20", "five dollars, ten dollars and twenty dollars"),
         (Language.EN, "It costs $42.50", "It costs forty-two dollars and fifty cents"),
         (Language.EN, "It raised $2.5bn", "It raised two point five billion dollars"),
         (Language.EN, "Only ₹5 lakhs", "Only five lakh rupees"),

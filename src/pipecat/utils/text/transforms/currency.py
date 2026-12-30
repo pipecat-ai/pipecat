@@ -25,7 +25,6 @@ from pipecat.utils.text.transforms._amount import (
 from pipecat.utils.text.transforms._matches import (
     is_sure_at,
     may_be_thousands,
-    number_separators,
     say_matches,
 )
 from pipecat.utils.text.transforms.languages import (
@@ -113,7 +112,6 @@ def _not_a_suffix(spoken: SpokenLanguage) -> str:
 def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     """Build the patterns for amounts written the way *spoken* writes them."""
     d, g = re.escape(spoken.decimal), re.escape(spoken.group)
-    joined = re.escape(number_separators(spoken))
     named = spoken.currency_names
     symbols = alternation(s for s, c in spoken.currency_symbols.items() if c in named)
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
@@ -145,12 +143,13 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     # read as cents. The whole amount accepts the language's grouping ("$1,000,000",
     # and in English also lakh/crore grouping, "₹1,00,000"), and may be left out
     # before a fraction ("$.99"); the lookbehind after the fraction keeps a bare
-    # symbol from matching.
+    # symbol from matching. An amount that runs on into more digits is written another
+    # way ("€1.250,50" in English) and is left whole.
     scale = rf"\s+({scale_word}(?:\s+{scale_word})*)\b"
     abbreviation = rf"|({abbreviations})\b"
     amount = re.compile(
         rf"({start})\s*({whole}|(?={d}\d))(?!\d)"
-        rf"(?:{point}(\d+))?(?<=\d)(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
+        rf"(?:{point}(\d+))?(?<=\d)(?![.,]\d){NOT_BEFORE_SPACE_GROUP}"
         rf"(?:{scale}{abbreviation})?(?!\w)",
         re.IGNORECASE,
     )
