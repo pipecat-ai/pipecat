@@ -68,7 +68,8 @@ Environment variables:
   call is closed as dead, so a hang-up that never arrives does not leave the
   session running; default 30, 0 turns it off.
 - SIP_AUDIO_CODECS (optional) - Comma-separated codec preference list by
-  stack name, e.g. "opus/48000/2,PCMU/8000/1".
+  stack name, e.g. "opus/48000/2,PCMU/8000/1". AMR-NB ("amr") and AMR-WB
+  ("amr-wb") are offered only when named: "amr-wb,pcmu".
 - SIP_AUTH_USER (optional) - Digest username when it differs from the user
   part of the address (credential-list trunks).
 - SIP_INSTANCE_ID (optional) - A stable UUID for RFC 5626 ``+sip.instance``.
