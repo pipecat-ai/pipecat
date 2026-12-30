@@ -741,6 +741,36 @@ class TestSimulationDriver(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result.failure, f"booking: {made}, expected book_table(party_size=2)")
 
+    async def test_function_call_args_do_not_take_a_boolean_for_a_number(self):
+        metrics = [
+            EvalSimulationMetric(
+                "booking",
+                measure="function_calls",
+                calls=[EvalFunctionCall(name="book_table", args={"party_size": 1})],
+            ),
+        ]
+        driver, stream, llm, _ = _driver(
+            _simulation(metrics=metrics), _FakeConversationJudge(["yes"])
+        )
+
+        async def conversation():
+            await stream.append({"type": "llm_response", "text": "Hello!"})
+            await stream.append({"type": PERSONA_TURN_EVENT, "text": "A table for one."})
+            await stream.append(
+                {"type": "function_call", "name": "book_table", "args": {"party_size": True}}
+            )
+            await stream.append({"type": "llm_response", "text": "Booked."})
+            await _end_call(llm, success=True, reason="booked")
+
+        task = asyncio.create_task(conversation())
+        await driver.run()
+        await task
+        result = driver.result(
+            failures=[], duration_ms=10, events_seen=stream.events_seen, debug_log=[]
+        )
+        (booking,) = result.metrics
+        self.assertFalse(booking.passed)
+
     async def test_a_bot_that_should_call_nothing_passes_when_it_calls_nothing(self):
         metrics = [EvalSimulationMetric("hands_off", measure="function_calls", calls=[])]
         driver, stream, llm, _ = _driver(

@@ -65,8 +65,7 @@ def _call_matches(spec: EvalFunctionCall, call: EvalFunctionCall) -> bool:
     """
     if spec.name != call.name:
         return False
-    actual = call.args or {}
-    return all(actual.get(key) == value for key, value in (spec.args or {}).items())
+    return spec.args_match(call.args)
 
 
 class EvalSimulationDriver(BaseEvalDriver[EvalSimulationResult]):

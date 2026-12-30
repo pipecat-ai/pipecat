@@ -22,21 +22,18 @@ from loguru import logger
 from pipecat.evals.events import EvalBotEndedError, EvalEventStream
 from pipecat.evals.judge import EvalJudge, JudgeVerdict
 from pipecat.evals.results import EvalAssertionFailure, EvalTrace
-from pipecat.evals.script import FUNCTION_CALL_EVENTS, EvalExpectation
+from pipecat.evals.script import FUNCTION_CALL_EVENTS, EvalExpectation, EvalFunctionCall
 
 # How long a judge's "no" waits for more of the reply once the bot has stopped
 # speaking: the transcription of its last sentence lands after the stop.
 JUDGE_NO_GRACE_S = 2.0
 
 
-def _call_matches(event: dict, name: str | None, args: dict | None) -> bool:
+def _call_matches(event: dict, spec: EvalFunctionCall) -> bool:
     """Whether a call event is the one a ``calls:`` entry names, with the arguments it gives."""
-    if name is not None and event.get("name") != name:
+    if spec.name is not None and event.get("name") != spec.name:
         return False
-    if args is None:
-        return True
-    actual = event.get("args") or {}
-    return all(actual.get(k) == v for k, v in args.items())
+    return spec.args_match(event.get("args"))
 
 
 class ExpectationMatcher:
@@ -363,7 +360,7 @@ class ExpectationMatcher:
                     expectation.event,
                     deadline,
                     since=since,
-                    accept=lambda ev, name=spec.name, args=want: _call_matches(ev, name, args),
+                    accept=lambda ev, spec=spec: _call_matches(ev, spec),
                 )
             except TimeoutError:
                 # A call of the right name with the wrong arguments is a different
