@@ -57,6 +57,9 @@ CASES = {
         (Language.EN, "Up 12,5%", "Up 12,5%"),
         (Language.EN, "In 2023 100% renewed", "In 2023 one hundred percent renewed"),
         (Language.EN, "Up 10 000%", "Up 10 000%"),
+        (Language.EN, "Up 1,00,000%", "Up one hundred thousand percent"),
+        (Language.EN, "Up 1,00,000 %", "Up one hundred thousand percent"),
+        (Language.EN_IN, "Up 12,34,567%", "Up one million, two hundred and thirty-four thousand, five hundred and sixty-seven percent"),
     ],
     "expand_percentages(read_trailing_zeros=True)": [
         (Language.EN, "Up 1.10%", "Up one point one zero percent"),
