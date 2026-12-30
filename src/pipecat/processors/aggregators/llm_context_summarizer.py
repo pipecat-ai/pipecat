@@ -303,6 +303,14 @@ class LLMContextSummarizer(BaseObject):
             )
             return False
 
+        if self._summary_message is not None:
+            # Overlapping calls can leave only the previous summary before the cutoff.
+            selected = LLMContextSummarizationUtil.get_messages_to_summarize(
+                self._context, self._auto_config.summary_config.min_messages_after_summary
+            )
+            if len(selected.messages) == 1 and selected.messages[0] is self._summary_message:
+                return False
+
         reason = []
         if token_limit_exceeded:
             reason.append(f"~{total_tokens} tokens (>={token_limit} limit)")

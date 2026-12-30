@@ -8,6 +8,7 @@
 
 import asyncio
 import base64
+import platform
 import struct
 import unittest
 from unittest.mock import AsyncMock
@@ -545,6 +546,27 @@ class TestFunctionCallHandling(unittest.TestCase):
         result = LLMContextSummarizationUtil.get_messages_to_summarize(context, 1)
 
         self.assertEqual(result.last_summarized_index, 5)
+
+    def test_summary_keeps_overlapping_async_calls_with_their_results(self):
+        """Keeping the second call must not split the first call from its later result."""
+        context = LLMContext()
+        lookups = (platform.system, platform.release)
+        for lookup in lookups:
+            name = lookup.__name__
+            call = {"id": name, "type": "function", "function": {"name": name, "arguments": "{}"}}
+            context.add_message({"role": "assistant", "tool_calls": [call]})
+            context.add_message(async_tool_messages.build_started_message(name))
+        for lookup in lookups:
+            context.add_message(
+                async_tool_messages.build_final_result_message(lookup.__name__, lookup())
+            )
+
+        result = LLMContextSummarizationUtil.get_messages_to_summarize(context, 1)
+        self.assertEqual(result.messages, [])
+        self.assertEqual(result.last_summarized_index, -1)
+
+        result = LLMContextSummarizationUtil.get_messages_to_summarize(context, 0)
+        self.assertEqual(result.messages, context.messages)
 
     def test_multiple_function_calls_in_progress(self):
         """Test handling of multiple function calls in progress."""
