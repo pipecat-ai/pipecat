@@ -16,7 +16,7 @@ from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationPar
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.llm_service import FunctionCallFromLLM
-from pipecat.services.openai.base_llm import BaseOpenAILLMService
+from pipecat.services.openai.base_llm import BaseOpenAILLMService, merge_tool_call_deltas
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.utils.tracing.service_decorators import traced_llm
 
@@ -146,13 +146,7 @@ class SambaNovaLLMService(OpenAILLMService):
         Args:
             context: OpenAI LLM context containing conversation state and tools.
         """
-        functions_list = []
-        arguments_list = []
-        tool_id_list = []
-        func_idx = 0
-        function_name = ""
-        arguments = ""
-        tool_call_id = ""
+        tool_calls: list[dict[str, Any]] = []
 
         await self.start_ttfb_metrics()
 
@@ -218,21 +212,10 @@ class SambaNovaLLMService(OpenAILLMService):
                         # the response is done, we package up all the arguments and the function name and
                         # yield a frame containing the function name and the arguments.
 
-                        tool_call = chunk.choices[0].delta.tool_calls[0]
-                        if tool_call.index != func_idx:
-                            functions_list.append(function_name)
-                            arguments_list.append(arguments)
-                            tool_id_list.append(tool_call_id)
-                            function_name = ""
-                            arguments = ""
-                            tool_call_id = ""
-                            func_idx += 1
-                        if tool_call.function and tool_call.function.name:
-                            function_name += tool_call.function.name
-                            tool_call_id = tool_call.id
-                        if tool_call.function and tool_call.function.arguments:
-                            # Keep iterating through the response to collect all the argument fragments
-                            arguments += tool_call.function.arguments
+                        # One delta can carry several calls (Ollama sends parallel calls
+                        # complete in a single chunk), and fragments of different calls
+                        # can interleave, so collect each call separately.
+                        merge_tool_call_deltas(tool_calls, chunk.choices[0].delta.tool_calls)
                     elif chunk.choices[0].delta.content:
                         await self._push_llm_text(chunk.choices[0].delta.content)
 
@@ -251,21 +234,13 @@ class SambaNovaLLMService(OpenAILLMService):
         # a registered handler. If so, run the registered callback, save the result to
         # the context, and re-prompt to get a chat answer. If we don't have a registered
         # handler, raise an exception.
-        if function_name and arguments:
-            # added to the list as last function name and arguments not added to the list
-            functions_list.append(function_name)
-            arguments_list.append(arguments)
-            tool_id_list.append(tool_call_id)
-
+        # Calls without arguments are skipped, as this service always has.
+        named_calls = [c for c in tool_calls if c["name"] and c["arguments"]]
+        if named_calls:
             function_calls = []
 
-            for function_name, arguments, tool_id in zip(
-                functions_list, arguments_list, tool_id_list
-            ):
-                # This allows compatibility until SambaNova API introduces indexing in tool calls.
-                if len(arguments) < 1:
-                    continue
-
+            for call in named_calls:
+                function_name, arguments, tool_id = call["name"], call["arguments"], call["id"]
                 try:
                     arguments = json.loads(arguments)
                 except json.JSONDecodeError:
