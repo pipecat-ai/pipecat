@@ -1215,7 +1215,14 @@ class OpenAIResponsesLLMService(
 
         while True:
             if deadline is None:
-                event = await self._ws_recv()
+                try:
+                    event = await self._ws_recv()
+                except WebsocketReconnectedError as exc:
+                    if not has_text:
+                        raise
+                    # The caller may already have heard this turn. Replaying the
+                    # request on the new socket would speak the prefix twice.
+                    raise RuntimeError("Connection lost after partial response text") from exc
             else:
                 try:
                     event = await asyncio.wait_for(
