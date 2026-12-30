@@ -342,6 +342,144 @@ async def test_cartesia_turns_update_with_a_reconnect_carries_language_hints_in_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "settings, expected_turn",
+    [
+        ({"turn_end_timeout_ms": 8000}, {"end_timeout_ms": 8000}),
+        (
+            {
+                "turn_start_threshold": 0.7,
+                "turn_eager_end_threshold": 0.5,
+                "turn_end_threshold": 0.4,
+                "turn_end_timeout_ms": 4500,
+            },
+            {
+                "start_threshold": 0.7,
+                "eager_end_threshold": 0.5,
+                "end_threshold": 0.4,
+                "end_timeout_ms": 4500,
+            },
+        ),
+    ],
+)
+async def test_cartesia_turns_update_turn_detection_sends_config(
+    monkeypatch, settings, expected_turn
+):
+    fake = _fake_cartesia(monkeypatch)
+    service = _service()
+
+    await run_test(service, frames_to_send=[_update(**settings)])
+
+    assert len(fake.connections) == 1
+    assert fake.connections[0].configs == [{"type": "config", "turn": expected_turn}]
+    for field_name, value in settings.items():
+        assert getattr(service.settings, field_name) == value
+
+
+@pytest.mark.asyncio
+async def test_cartesia_turns_update_language_hints_and_turn_detection_sends_one_config(
+    monkeypatch,
+):
+    fake = _fake_cartesia(monkeypatch)
+    service = _service(settings=CartesiaTurnsSTTService.Settings(language_hints=[Language.HI]))
+
+    await run_test(
+        service,
+        frames_to_send=[_update(language_hints=[Language.PT_BR], turn_end_timeout_ms=8000)],
+    )
+
+    assert len(fake.connections) == 1
+    assert fake.connections[0].configs == [
+        {
+            "type": "config",
+            "language_hints": ["pt"],
+            "turn": {"end_timeout_ms": 8000},
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cartesia_turns_reset_turn_detection_to_none_sends_defaults(monkeypatch):
+    fake = _fake_cartesia(monkeypatch)
+    service = _service(
+        settings=CartesiaTurnsSTTService.Settings(
+            turn_start_threshold=0.7,
+            turn_eager_end_threshold=0.5,
+            turn_end_threshold=0.4,
+            turn_end_timeout_ms=4500,
+        )
+    )
+
+    await run_test(
+        service,
+        frames_to_send=[
+            _update(
+                turn_start_threshold=None,
+                turn_eager_end_threshold=None,
+                turn_end_threshold=None,
+                turn_end_timeout_ms=None,
+            )
+        ],
+    )
+
+    assert len(fake.connections) == 1
+    assert fake.connections[0].configs == [
+        {
+            "type": "config",
+            "turn": {
+                "start_threshold": 0.8,
+                "eager_end_threshold": 0.6,
+                "end_threshold": 0.3,
+                "end_timeout_ms": 5600,
+            },
+        }
+    ]
+    assert service.settings.turn_start_threshold is None
+    assert service.settings.turn_eager_end_threshold is None
+    assert service.settings.turn_end_threshold is None
+    assert service.settings.turn_end_timeout_ms is None
+
+
+@pytest.mark.asyncio
+async def test_cartesia_turns_update_keyterm_and_turn_detection_reconnects_with_url_params(
+    monkeypatch,
+):
+    fake = _fake_cartesia(monkeypatch)
+
+    await run_test(
+        _service(),
+        frames_to_send=[_update(keyterm=["Cartesia"], turn_end_timeout_ms=8000)],
+    )
+
+    assert len(fake.connections) == 2
+    assert [websocket.configs for websocket in fake.connections] == [[], []]
+    assert fake.connections[1].query["keyterm"] == ["Cartesia"]
+    assert fake.connections[1].query["turn_end_timeout_ms"] == ["8000"]
+
+
+@pytest.mark.asyncio
+async def test_cartesia_turns_update_turn_detection_without_a_connection_waits_for_the_url(
+    monkeypatch,
+):
+    fake = _fake_cartesia(monkeypatch, failures=2)
+    service = _service(reconnect_backoff_min_wait=0.5, reconnect_backoff_max_wait=0.5)
+
+    _, up = await run_test(
+        service,
+        frames_to_send=[
+            _update(turn_end_timeout_ms=8000),
+            WaitUntilFrame(condition=lambda: fake.connections),
+        ],
+    )
+
+    errors = [frame.error for frame in up if isinstance(frame, ErrorFrame)]
+    assert not any("config" in error.lower() for error in errors)
+    assert len(fake.connections) == 1
+    assert fake.connections[0].query["turn_end_timeout_ms"] == ["8000"]
+    assert fake.connections[0].configs == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "languages, expected",
     [
         (
