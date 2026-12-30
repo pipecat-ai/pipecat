@@ -1208,6 +1208,7 @@ class OpenAIResponsesLLMService(
         function_calls: dict[str, dict[str, str]] = {}
         current_arguments: dict[str, str] = {}
         reasoning_summary_open = False
+        stream_errored = False
         has_text = False
         lane = self._current_response_lane
 
@@ -1342,6 +1343,7 @@ class OpenAIResponsesLLMService(
                     or f"Response {event_type.split('.')[-1]}"
                 )
                 await self.push_error(error_msg=f"LLM response error: {error_msg}")
+                stream_errored = True
                 break
 
             elif event_type == "error":
@@ -1355,7 +1357,14 @@ class OpenAIResponsesLLMService(
                     raise _ConnectionLimitReachedError(message)
                 else:
                     await self.push_error(error_msg=f"WebSocket API error: {message}")
+                    stream_errored = True
                     break
+
+        # `arguments` is only written by the Done events, not by the deltas.
+        if stream_errored:
+            function_calls = {
+                item_id: call for item_id, call in function_calls.items() if call["arguments"]
+            }
 
         # Process any function calls
         if function_calls:
