@@ -27,6 +27,7 @@ from pipecat.frames.frames import ErrorFrame, Frame, TTSAudioRawFrame, TTSStoppe
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import WebsocketTTSService
+from pipecat.services.websocket_service import WebsocketService
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.tracing.service_decorators import traced_tts
@@ -149,8 +150,8 @@ class _ContextState:
     """Bookkeeping for one audio context.
 
     Parameters:
-        audio_ms: Playback length of the context's finished requests, where
-            the next request's audio starts within the context.
+        audio_ms: Playback length of the context's finished and cut off
+            requests, where the next request's audio starts within the context.
         turn_done: Whether the turn has ended, so no more text will be sent.
         awaiting_words: Flush IDs whose WordBoundaries frame is still due,
             each with where its request's audio starts within the context.
@@ -161,6 +162,25 @@ class _ContextState:
     turn_done: bool = False
     awaiting_words: dict[int, float] = field(default_factory=dict)
     grace_task: asyncio.Task | None = None
+
+
+@dataclass
+class _Request:
+    """Text sent to the server whose FlushDone is still due.
+
+    Parameters:
+        context_id: The audio context the text belongs to.
+        text: The text sent so far.
+        audio_ms: Playback length of the audio that has arrived.
+        flushed: For a request of a lost connection, whether its text is complete.
+        cut_off: Whether a connection was lost when it was next to be finished.
+    """
+
+    context_id: str
+    text: str = ""
+    audio_ms: float = 0.0
+    flushed: bool = False
+    cut_off: bool = False
 
 
 class AssemblyAITTSService(WebsocketTTSService):
@@ -256,8 +276,10 @@ class AssemblyAITTSService(WebsocketTTSService):
         self._next_flush_id = 0
         self._cancels_pending = 0
         self._rebase_flush_id = False
-        # Flush ID -> context, for requests whose FlushDone is still due.
-        self._requests: dict[int, str] = {}
+        # Flush ID -> request, for requests whose FlushDone is still due.
+        self._requests: dict[int, _Request] = {}
+        # Requests of a lost connection, to send again on the next one.
+        self._lost_requests: list[_Request] = []
         self._contexts: dict[str, _ContextState] = {}
         # Flush ID -> context, for the WordBoundaries that follows a FlushDone.
         self._word_contexts: dict[int, str] = {}
@@ -339,6 +361,7 @@ class AssemblyAITTSService(WebsocketTTSService):
         """Connect to AssemblyAI and start the receive and keepalive tasks."""
         await super()._connect()
         self._reconnect_delay = 0.0
+        self._lost_requests.clear()
         await self._open_session()
         self._create_keepalive_task(_KEEPALIVE_INTERVAL_S)
 
@@ -375,12 +398,75 @@ class AssemblyAITTSService(WebsocketTTSService):
         await self._open_session()
 
     async def _reconnect_websocket(self, attempt_number: int) -> bool:
-        """Reconnect, first waiting as long as the last Error asked."""
+        """Reconnect, first waiting as long as the last Error asked.
+
+        The server knows nothing of audio contexts, so they stay open and go on
+        in the new session, which is sent the text the lost one didn't finish.
+        """
+        await self._keep_lost_requests()
         if self._reconnect_delay:
             delay, self._reconnect_delay = self._reconnect_delay, 0.0
             logger.debug(f"{self}: waiting {delay} s before reconnecting, as the server asked")
             await asyncio.sleep(delay)
-        return await super()._reconnect_websocket(attempt_number)
+        # WebsocketTTSService would close the audio contexts.
+        reconnected = await WebsocketService._reconnect_websocket(self, attempt_number)
+        await self._resend_lost_requests()
+        return reconnected
+
+    async def _keep_lost_requests(self):
+        """Set aside the unfinished requests of a lost connection.
+
+        The oldest was being spoken. A sentence is spoken again from its start,
+        once only, in case it is what ends the connection. When streaming tokens
+        a request is a whole turn, which isn't repeated once it has begun to play:
+        the turn goes on with the text after it, in a new audio context.
+        """
+        for flush_id, request in self._requests.items():
+            if flush_id < self._next_flush_id or not self._is_streaming_tokens:
+                request.flushed = True
+        unfinished = list(self._requests.values())
+        self._requests.clear()
+        for state in self._contexts.values():
+            state.awaiting_words.clear()
+        # A session that ended before Begin wasn't ended by the text.
+        if unfinished and self._session_id:
+            oldest = unfinished[0]
+            if self._is_streaming_tokens and (oldest.audio_ms or oldest.cut_off):
+                await self._close_connection_contexts()
+                await self._report_lost_text()
+                return
+            if oldest.cut_off:
+                unfinished.pop(0)
+                await self._report_lost_text()
+            oldest.cut_off = True
+            if self.audio_context_available(oldest.context_id):
+                # The words of later audio follow the part that has arrived.
+                self._context_state(oldest.context_id).audio_ms += oldest.audio_ms
+            oldest.audio_ms = 0.0
+        self._lost_requests = unfinished + self._lost_requests
+
+    async def _resend_lost_requests(self):
+        """Send the unfinished requests of a lost connection on the new one."""
+        lost = self._lost_requests
+        self._lost_requests = [r for r in lost if self.audio_context_available(r.context_id)]
+        if len(self._lost_requests) < len(lost):
+            await self._report_lost_text()
+        while self._lost_requests:
+            request = self._lost_requests.pop(0)
+            flush_id = self._next_flush_id
+            self._requests[flush_id] = request
+            await self._send_text(request.text)
+            # An interruption may have cancelled the request while it was sent.
+            if request.flushed and self._requests.get(flush_id) is request:
+                await self._send_flush()
+            await self.start_tts_usage_metrics(request.text)
+        for context_id in list(self._contexts):
+            await self._maybe_close_context(context_id)
+
+    async def _report_lost_text(self):
+        await self.push_error(
+            error_msg="AssemblyAI TTS lost its connection and part of a reply is not spoken"
+        )
 
     async def _connect_websocket(self):
         """Open the WebSocket session."""
@@ -435,6 +521,8 @@ class AssemblyAITTSService(WebsocketTTSService):
 
     async def _close_connection_contexts(self):
         """Forget the bookkeeping of the contexts a replaced connection closes."""
+        self._requests.clear()
+        self._lost_requests.clear()
         for context_id in list(self._contexts):
             await self._forget_context(context_id)
         await super()._close_connection_contexts()
@@ -448,6 +536,12 @@ class AssemblyAITTSService(WebsocketTTSService):
     async def _send(self, message: dict):
         await self._get_websocket().send(json.dumps(message))
 
+    async def _send_text(self, text: str):
+        # Consecutive Generate texts are joined exactly as sent.
+        size = self._max_generate_chars
+        for start in range(0, len(text), size):
+            await self._send({"type": "Generate", "text": text[start : start + size]})
+
     async def _send_keepalive(self):
         """Send KeepAlive so an idle session stays open."""
         await self._send({"type": "KeepAlive"})
@@ -459,6 +553,11 @@ class AssemblyAITTSService(WebsocketTTSService):
     def _context_state(self, context_id: str) -> _ContextState:
         return self._contexts.setdefault(context_id, _ContextState())
 
+    def _audio_due(self, context_id: str) -> bool:
+        """Whether the server still owes audio to a context."""
+        requests = [*self._requests.values(), *self._lost_requests]
+        return any(request.context_id == context_id for request in requests)
+
     async def _maybe_close_context(self, context_id: str):
         """Close a context once its turn has ended and the server owes it nothing.
 
@@ -468,7 +567,7 @@ class AssemblyAITTSService(WebsocketTTSService):
         state = self._contexts.get(context_id)
         if not state or not state.turn_done:
             return
-        if context_id in self._requests.values():
+        if self._audio_due(context_id):
             return
         if state.awaiting_words:
             if not state.grace_task:
@@ -519,7 +618,11 @@ class AssemblyAITTSService(WebsocketTTSService):
         context_id = context_id or self.get_active_audio_context_id()
         if not context_id:
             return
-        if self._requests.get(self._next_flush_id) == context_id:
+        for request in self._lost_requests:
+            if request.context_id == context_id:
+                request.flushed = True
+        open_request = self._requests.get(self._next_flush_id)
+        if open_request and open_request.context_id == context_id:
             try:
                 await self._send_flush()
             except Exception as e:
@@ -537,6 +640,7 @@ class AssemblyAITTSService(WebsocketTTSService):
             context_id: The ID of the audio context that was interrupted.
         """
         await self.stop_all_metrics()
+        self._lost_requests.clear()
         if self._requests:
             # Audio still in transit for these requests is dropped until Cancelled.
             self._requests.clear()
@@ -613,7 +717,9 @@ class AssemblyAITTSService(WebsocketTTSService):
             return False
         if self._rebase_flush_id and self._requests:
             shift = msg["flush_id"] - min(self._requests)
-            self._requests = {flush_id + shift: owner for flush_id, owner in self._requests.items()}
+            self._requests = {
+                flush_id + shift: request for flush_id, request in self._requests.items()
+            }
             self._next_flush_id += shift
             self._rebase_flush_id = False
         return True
@@ -632,22 +738,24 @@ class AssemblyAITTSService(WebsocketTTSService):
         logger.debug(f"{self}: session {self._session_id} started: {configuration}")
 
     async def _handle_audio(self, msg: dict):
-        context_id = self._requests.get(msg["flush_id"])
-        if not context_id or not self.audio_context_available(context_id):
+        request = self._requests.get(msg["flush_id"])
+        if not request or not self.audio_context_available(request.context_id):
             return
         frame = TTSAudioRawFrame(
             audio=base64.b64decode(msg["audio"]),
             sample_rate=self.sample_rate,
             num_channels=1,
-            context_id=context_id,
+            context_id=request.context_id,
         )
-        await self.append_to_audio_context(context_id, frame)
+        request.audio_ms += frame.num_frames * 1000 / self.sample_rate
+        await self.append_to_audio_context(request.context_id, frame)
 
     async def _handle_flush_done(self, msg: dict):
         flush_id = msg["flush_id"]
-        context_id = self._requests.pop(flush_id, None)
-        if not context_id:
+        request = self._requests.pop(flush_id, None)
+        if not request:
             return
+        context_id = request.context_id
         state = self._context_state(context_id)
         duration_ms = msg.get("audio_duration_ms") or 0
         if self._word_boundaries and duration_ms:
@@ -716,6 +824,8 @@ class AssemblyAITTSService(WebsocketTTSService):
             )
         else:
             category = ErrorCategory.UNKNOWN
+            # The server would refuse the text again, so it isn't sent again.
+            await self._close_connection_contexts()
         await self.push_error(error_msg=text, category=category)
 
     # ------------------------------------------------------------------
@@ -741,18 +851,16 @@ class AssemblyAITTSService(WebsocketTTSService):
             if self._connection_open():
                 await self._renew_session_if_expiring()
 
-            owner = self._requests.get(self._next_flush_id)
-            if owner and owner != context_id:
+            open_request = self._requests.get(self._next_flush_id)
+            if open_request and open_request.context_id != context_id:
                 # A separate utterance must not take over unflushed token text.
                 await self._send_flush()
 
             # Recorded before sending, so audio that arrives while the messages
             # are still being sent is attributed to this context.
-            self._requests[self._next_flush_id] = context_id
-            # Consecutive Generate texts are joined exactly as sent.
-            size = self._max_generate_chars
-            for start in range(0, len(text), size):
-                await self._send({"type": "Generate", "text": text[start : start + size]})
+            request = self._requests.setdefault(self._next_flush_id, _Request(context_id))
+            request.text += text
+            await self._send_text(text)
             if not self._is_streaming_tokens:
                 await self._send_flush()
 

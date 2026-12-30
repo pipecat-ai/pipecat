@@ -323,6 +323,8 @@ def _server(
     expires_in: float = 3600,
     split_words=str.split,
     drop_after_flush: int = 0,
+    drop_mid_request: tuple[int, ...] = (),
+    refuse_text: str | None = None,
 ):
     """Build a fake server following the documented Streaming TTS protocol.
 
@@ -336,17 +338,26 @@ def _server(
     Begin's configuration, and ``expires_in`` sets the first session's
     expires_at; later sessions last an hour. ``split_words`` splits a request's
     text into the units WordBoundaries lists. The first ``drop_after_flush``
-    sessions are dropped once they have answered a Flush.
+    sessions are dropped once they have answered a Flush. ``drop_mid_request``
+    gives, for each of the first sessions, the request (from 1) between whose two
+    Audio frames it is dropped, or 0 to refuse it when its first text arrives,
+    without a Begin. A Generate with ``refuse_text`` in it ends the session with
+    an Error.
     """
 
     async def handler(ws):
-        captured["connections"] = captured.get("connections", 0) + 1
+        session = captured["connections"] = captured.get("connections", 0) + 1
+        captured["ws"] = ws
         captured.setdefault("connect_times", []).append(time.monotonic())
         captured["path"] = ws.request.path
         captured["auth"] = ws.request.headers.get("Authorization")
         if error_before_begin:
             await ws.send(json.dumps({"type": "Error", **error_before_begin}))
             await ws.close(error_before_begin["error_code"], "See Error message for details")
+            return
+        if drop_mid_request[session - 1 : session] == (0,):
+            await ws.recv()
+            await ws.close(1013, "try again later")
             return
         await ws.send(
             json.dumps(
@@ -369,6 +380,7 @@ def _server(
             return
 
         flush_id = 0
+        requests = 0
         session_ms = 0
         buffer = ""
         stalled = stall_first_flush
@@ -377,8 +389,14 @@ def _server(
                 msg = json.loads(raw)
                 captured["messages"].append(msg)
                 if msg["type"] == "Generate":
+                    if refuse_text and refuse_text in msg["text"]:
+                        error = _error(3006, "invalid_request", "Text can't be split.")
+                        await ws.send(json.dumps({"type": "Error", **error}))
+                        await ws.close(3006, "See Error message for details")
+                        return
                     buffer += msg["text"]
                 elif msg["type"] == "Flush":
+                    requests += 1
                     audio = base64.b64encode(AUDIO_CHUNK).decode()
                     frame = {"type": "Audio", "audio": audio, "flush_id": flush_id}
                     if stalled:
@@ -390,6 +408,9 @@ def _server(
                         buffer = ""
                         continue
                     await ws.send(json.dumps(frame))
+                    if (requests,) == drop_mid_request[session - 1 : session]:
+                        await ws.close(1011, "dropped")
+                        return
                     await ws.send(json.dumps(frame))
                     duration = 2 * CHUNK_MS
                     await ws.send(
@@ -952,6 +973,169 @@ async def test_session_renewed_mid_turn_keeps_word_times():
         2 * CHUNK_MS + 2 * WORD_MS,
         4 * CHUNK_MS,
     ]
+
+
+_REPLY = ["Hi there!", "Thanks for calling.", "How can I help?"]
+
+
+def _reply_frames() -> list:
+    tokens = [LLMTextFrame(text=token + " ") for token in " ".join(_REPLY).split(" ")]
+    return [LLMFullResponseStartFrame(), *tokens, LLMFullResponseEndFrame()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drops", [(2,), (2, 0)], ids=["reconnects", "refused_once"])
+async def test_unfinished_sentences_are_sent_again_after_a_lost_connection(drops):
+    """The sentence cut off starts over, and the reply goes on in the same context."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, drop_mid_request=drops), "127.0.0.1", 0) as server:
+        down_frames, up_frames = await run_test(
+            _service(server),
+            frames_to_send=[*_reply_frames(), SleepFrame(sleep=0.5), BotStoppedSpeakingFrame()],
+        )
+
+    assert captured["connections"] == len(drops) + 1
+    generates = [m["text"] for m in _sent(captured, "Generate")]
+    assert generates == [_REPLY[0], _REPLY[1], _REPLY[1], _REPLY[2]]
+    assert not any(isinstance(f, ErrorFrame) for f in up_frames)
+    assert sum(isinstance(f, TTSStartedFrame) for f in down_frames) == 1
+    assert sum(isinstance(f, TTSStoppedFrame) for f in down_frames) == 1
+    audio = b"".join(f.audio for f in down_frames if isinstance(f, TTSAudioRawFrame))
+    assert audio == AUDIO_CHUNK * 7
+    word_frames = [f for f in down_frames if isinstance(f, TTSTextFrame)]
+    assert [f.text for f in word_frames] == " ".join(_REPLY).split(" ")
+    # The second sentence's words follow the part of it that was cut off.
+    assert (word_frames[2].pts - word_frames[0].pts) // 1_000_000 == 3 * CHUNK_MS
+
+
+@pytest.mark.asyncio
+async def test_sentence_that_loses_two_connections_is_skipped():
+    """It may be what ends the connection, so only the rest of the reply is spoken."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, drop_mid_request=(2, 1)), "127.0.0.1", 0) as server:
+        down_frames, up_frames = await run_test(
+            _service(server),
+            frames_to_send=[*_reply_frames(), SleepFrame(sleep=0.5), BotStoppedSpeakingFrame()],
+        )
+
+    assert captured["connections"] == 3
+    generates = [m["text"] for m in _sent(captured, "Generate")]
+    assert generates == [_REPLY[0], _REPLY[1], _REPLY[1], _REPLY[2]]
+    audio = b"".join(f.audio for f in down_frames if isinstance(f, TTSAudioRawFrame))
+    assert audio == AUDIO_CHUNK * 6
+    assert sum(isinstance(f, ErrorFrame) for f in up_frames) == 1
+    pts = {f.text: f.pts for f in down_frames if isinstance(f, TTSTextFrame)}
+    # The third sentence's words follow both parts of the second one that were heard.
+    assert (pts["How"] - pts["Hi"]) // 1_000_000 == 4 * CHUNK_MS
+
+
+@pytest.mark.asyncio
+async def test_refused_text_is_not_sent_again():
+    """A text the server refuses would be refused on the next connection too."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, refuse_text="Thanks"), "127.0.0.1", 0) as server:
+        down_frames, up_frames = await run_test(
+            _service(server),
+            frames_to_send=[
+                *_reply_frames(),
+                SleepFrame(sleep=0.5),
+                BotStoppedSpeakingFrame(),
+                TTSSpeakFrame(text="Go ahead."),
+                SleepFrame(sleep=0.3),
+                BotStoppedSpeakingFrame(),
+            ],
+        )
+
+    assert captured["connections"] == 2
+    generates = [m["text"] for m in _sent(captured, "Generate")]
+    assert generates.count("Thanks for calling.") == 1
+    assert any("3006" in f.error for f in up_frames if isinstance(f, ErrorFrame))
+    assert [f.text for f in down_frames if isinstance(f, TTSTextFrame)][-2:] == ["Go", "ahead."]
+
+
+@pytest.mark.asyncio
+async def test_interrupted_reply_is_not_sent_again():
+    """An interruption during the reconnect drops what the lost connection left over."""
+    captured: dict = {"messages": []}
+    reconnecting, answer = asyncio.Event(), asyncio.Event()
+
+    async def process_request(connection, request):
+        if captured.get("connections"):
+            reconnecting.set()
+            await answer.wait()
+
+    server_handler = _server(captured, drop_mid_request=(1,))
+    async with serve(server_handler, "127.0.0.1", 0, process_request=process_request) as server:
+        async with ServiceRun(_service(server)).running() as run:
+            for frame in _reply_frames():
+                await run.worker.queue_frame(frame)
+            await asyncio.wait_for(reconnecting.wait(), 5)
+            await run.worker.queue_frame(InterruptionFrame())
+            await wait_until(lambda: run.downstream.of_type(InterruptionFrame), "the interruption")
+            before = len(_sent(captured, "Generate"))
+            answer.set()
+            await run.worker.queue_frame(TTSSpeakFrame(text="Go ahead."))
+            await wait_until(
+                lambda: [f.text for f in run.downstream.of_type(TTSTextFrame)][-1:] == ["ahead."],
+                "the next reply",
+            )
+
+    assert [m["text"] for m in _sent(captured, "Generate")[before:]] == ["Go ahead."]
+    assert not run.errors
+
+
+@pytest.mark.asyncio
+async def test_streamed_turn_goes_on_after_a_lost_connection():
+    """Text the server holds until the turn's Flush is sent again, joined as streamed."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured), "127.0.0.1", 0) as server:
+        service = _service(server, text_aggregation_mode=TextAggregationMode.TOKEN)
+        async with ServiceRun(service).running() as run:
+            await run.worker.queue_frame(LLMFullResponseStartFrame())
+            await run.worker.queue_frame(LLMTextFrame(text="One "))
+            await wait_until(lambda: _sent(captured, "Generate"), "the first token")
+            await captured["ws"].close(1011, "dropped")
+            await run.worker.queue_frame(LLMTextFrame(text="moment."))
+            await run.worker.queue_frame(LLMFullResponseEndFrame())
+            await wait_until(
+                lambda: len(run.downstream.of_type(TTSTextFrame)) == 2, "the turn's words"
+            )
+
+    assert captured["connections"] == 2
+    generates = [m["text"] for m in _sent(captured, "Generate")]
+    assert "".join(generates) == "One One moment."
+    assert [f.text for f in run.downstream.of_type(TTSTextFrame)] == ["One", "moment."]
+
+
+@pytest.mark.asyncio
+async def test_streamed_turn_cut_off_while_it_plays_goes_on():
+    """What was cut off isn't spoken again, which is reported, and the text after it is spoken."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured), "127.0.0.1", 0) as server:
+        service = _service(server, text_aggregation_mode=TextAggregationMode.TOKEN)
+        async with ServiceRun(service).running() as run:
+            await run.worker.queue_frame(LLMFullResponseStartFrame())
+            for token in ("Hi ", "there! "):
+                await run.worker.queue_frame(LLMTextFrame(text=token))
+            await wait_until(lambda: len(_sent(captured, "Generate")) == 2, "the first tokens")
+            audio = base64.b64encode(AUDIO_CHUNK).decode()
+            await captured["ws"].send(json.dumps({"type": "Audio", "audio": audio, "flush_id": 0}))
+            await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "the first audio")
+            await captured["ws"].close(1011, "dropped")
+            await wait_until(lambda: run.errors, "the error")
+            for token in ("How ", "can ", "I ", "help?"):
+                await run.worker.queue_frame(LLMTextFrame(text=token))
+            await run.worker.queue_frame(LLMFullResponseEndFrame())
+            await wait_until(
+                lambda: [f.text for f in run.downstream.of_type(TTSTextFrame)][-1:] == ["help?"],
+                "the last word",
+            )
+
+    generates = [m["text"] for m in _sent(captured, "Generate")]
+    assert "".join(generates) == "Hi there! How can I help?"
+    assert len(run.errors) == 1
+    words = [f.text for f in run.downstream.of_type(TTSTextFrame)]
+    assert words[-4:] == ["How", "can", "I", "help?"]
 
 
 @pytest.mark.asyncio
