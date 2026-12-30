@@ -2301,7 +2301,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
             await self.push_frame(frame, direction)
-            if self._push_context_on_bot_stopped_speaking and not self._user_speaking:
+            if self._push_context_on_bot_stopped_speaking and not self._is_user_turn_open():
                 logger.debug(f"{self}: Bot stopped speaking — pushing deferred context frame!")
                 await self.push_context_frame(FrameDirection.UPSTREAM)
         elif isinstance(frame, LLMServiceMetadataFrame):
@@ -2494,6 +2494,18 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 "context edits with RealtimeContextSync."
             )
 
+    def _is_user_turn_open(self) -> bool:
+        """Whether the user is speaking or a paired user turn has already opened.
+
+        Checking the paired user aggregator closes the window where the user
+        turn has started (and broadcast ``InterruptionFrame``) before
+        ``UserStartedSpeakingFrame`` reaches this aggregator.
+        """
+        if self._user_speaking:
+            return True
+        user = self._paired_user_aggregator
+        return user is not None and user._user_turn_controller._user_turn
+
     async def _push_context_when_its_turn(self, run_llm: bool | None):
         """Push a context frame for a context edit once the bot and the user are done talking.
 
@@ -2505,7 +2517,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         """
         if run_llm:
             self._context_push_owed = True
-        if self._context_push_owed and not self._user_speaking:
+        if self._context_push_owed and not self._is_user_turn_open():
             await self._maybe_push_context()
         elif self._context_push_owed:
             logger.debug(f"{self}: User is speaking — context frame push owed until the turn ends.")
@@ -2686,7 +2698,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if run_llm:
             self._context_push_owed = True
 
-        if self._context_push_owed and not self._user_speaking:
+        if self._context_push_owed and not self._is_user_turn_open():
             await self._maybe_push_context()
 
         # Call the `on_context_updated` callback once the function call result
@@ -2815,7 +2827,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         group_id = function_call.group_id
         del self._function_calls_in_progress[frame.tool_call_id]
 
-        if not frame.run_llm or self._user_speaking:
+        if not frame.run_llm or self._is_user_turn_open():
             return
 
         # Hold off while siblings from the same LLM response are still running:
@@ -3329,9 +3341,10 @@ class LLMContextAggregatorPair:
         # reference must already exist when it flips on. Realtime mode treats the
         # assistant response start as the user turn's end signal — the assistant
         # half triggers a (possibly deferred) flush of the user half so the user
-        # message lands in context before the assistant turn starts. The user
-        # side has nothing to flush back, and the behavior stays gated on the
-        # resolved realtime flag, so this reference is inert in cascade mode.
+        # message lands in context before the assistant turn starts. In cascade
+        # mode the assistant half also reads whether a user turn is open so it
+        # does not push a context frame upstream while UserStartedSpeakingFrame
+        # is still in flight.
         self._assistant = LLMAssistantAggregator(
             context,
             params=assistant_params,

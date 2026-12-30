@@ -549,6 +549,16 @@ class SonioxOmnioLLMService(LLMService[SonioxOmnioLLMAdapter]):
                 await self._handle_function_call_cancel(frame)
         await super().push_frame(frame, direction)
 
+    def _is_stale_frame(self, frame: Frame, direction: FrameDirection) -> bool:
+        """Keep every context frame, even one an interruption overtook.
+
+        The first context opens the interaction (see :meth:`_handle_context`),
+        so dropping it would leave the interaction unstarted. This service
+        leaves ``kind`` as ``LLMServiceKind.CASCADE`` on purpose (see
+        :meth:`service_metadata_frame`), so it opts out of the base check here.
+        """
+        return False
+
     async def _handle_context(self, context: LLMContext):
         """Open the interaction from the first context; send messages added to later ones.
 
