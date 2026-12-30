@@ -15,8 +15,10 @@ Only local (Kokoro) and HTTP (Cartesia) services fit, since the wrapper
 reads the inner service's ``run_tts`` generator directly.
 """
 
+import contextlib
 import hashlib
 import os
+import tempfile
 import wave
 from collections.abc import AsyncGenerator
 from pathlib import Path
@@ -93,12 +95,24 @@ def _read_wav(path: Path) -> tuple[bytes, int]:
 
 
 def _write_wav(path: Path, pcm: bytes, sample_rate: int) -> None:
-    """Write mono 16-bit PCM to a WAV file."""
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm)
+    """Write mono 16-bit PCM to a WAV file.
+
+    The audio is written under a temporary name and renamed into place, so a
+    reader sees either no entry or a complete one, even if the writer is killed
+    partway through.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f, wave.open(f, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 class CachingTTSService(TTSService):

@@ -301,6 +301,31 @@ class TestCachingTTSCache(unittest.IsolatedAsyncioTestCase):
             await tts.cleanup()
             await tts8.cleanup()
 
+    async def test_interrupted_cache_write_leaves_no_partial_entry(self):
+        import tempfile
+
+        pcm = _tone(CACHE_SAMPLE_RATE, 2400)
+
+        def write_half_then_fail(wf, data):
+            # The header (sized for all of ``data``) and half the audio reach the file.
+            wf.writeframesraw(data[: len(data) // 2])
+            raise OSError("interrupted")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            inner = _CountingTTS(pcm, CACHE_SAMPLE_RATE)
+            tts = await _caching_tts(inner, tmp, 16000)
+
+            with patch.object(wave.Wave_write, "writeframes", write_half_then_fail):
+                with self.assertRaises(OSError):
+                    await _run_tts_audio(tts, "hello")
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+            # The next run synthesizes again and caches the whole utterance.
+            self.assertEqual(await _run_tts_audio(tts, "hello"), (pcm, {CACHE_SAMPLE_RATE}))
+            self.assertEqual(inner.calls, 2)
+            self.assertEqual(_read_cached(tmp), (pcm, CACHE_SAMPLE_RATE))
+            await tts.cleanup()
+
     async def test_audio_at_another_inner_rate_is_cached_at_the_cache_rate(self):
         import tempfile
 
