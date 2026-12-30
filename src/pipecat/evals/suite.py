@@ -93,6 +93,10 @@ half the time looks identical to a reliable one in a single pass. Attempts run
 attempt-major, every entry's first attempt before any entry's second, and carry
 an :attr:`EvalRun.attempt` number that joins their artifact filenames, so no
 attempt overwrites another's logs.
+
+When two runs would write the same file (for example, entry names
+``groq/llama`` and ``groq_llama``), the suite adds a numbered ``__run`` suffix to
+the later run's files. The labels in the results stay as written in the manifest.
 """
 
 import asyncio
@@ -103,6 +107,7 @@ import shlex
 import sys
 import time
 import traceback
+import unicodedata
 from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -838,6 +843,7 @@ class _SuiteRunSetup:
 
     Parameters:
         ports: The port assigned to each run, keyed by the run's ``id()``.
+        prefixes: Each run's artifact prefix, keyed by the run's ``id()``.
         logs_dir: Directory for per-run logs.
         record_dir: Directory for per-run conversation recordings, or ``None``.
         results_path: JSONL file to append one record per finished run to, or ``None``.
@@ -846,6 +852,7 @@ class _SuiteRunSetup:
     """
 
     ports: dict[int, int]
+    prefixes: dict[int, str]
     logs_dir: Path
     record_dir: Path | None
     results_path: Path | None
@@ -858,7 +865,7 @@ class _RunFiles:
     """Where one run's artifacts go, all named by the run's prefix.
 
     Parameters:
-        prefix: ``<bot>__<scenario>``, with the attempt number when the run repeats.
+        prefix: The bot and scenario, with the entry name, attempt and collision suffix as needed.
         log: The bot's output.
         harness_log: The harness worker's output, kept only when it crashed.
         trace: The harness's decision trace, ``<prefix>.eval.log``.
@@ -879,22 +886,50 @@ class _RunFiles:
     body: Path
     record: Path | None
 
-    @classmethod
-    def for_run(cls, run: "EvalRun", logs_dir: Path, record_dir: Path | None) -> "_RunFiles":
-        """The files of ``run`` under ``logs_dir`` and ``record_dir``.
+    @staticmethod
+    def prefixes_for(runs: list[EvalRun]) -> dict[int, str]:
+        """Assign prefixes in manifest order, before any worker writes its config.
 
-        The bot is part of the prefix because one bot can run several scenarios
-        at once, and the run's name joins it when the entry has one of its own,
-        so a bot's files list together and each entry's stay apart; the attempt
-        number joins it when the suite repeats, so no attempt writes over
-        another's artifacts.
+        Flattening paths can give distinct entries the same prefix. Even different
+        prefixes can collide: the bot log for ``greet.eval`` is the trace for ``greet``.
+        Reserve the ordinary names first so a generated suffix cannot take one.
         """
-        prefix = run.bot.replace("/", "_")
-        if run.name is not None:
-            prefix += f"__{run.name.replace('/', '_')}"
-        prefix += f"__{run.stem}"
-        if run.attempts > 1:
-            prefix += f"__{run.attempt:03d}"
+        prefixes: dict[int, str] = {}
+        reserved: set[str] = set()
+        conflicts: list[tuple[EvalRun, str]] = []
+
+        def reserve(run: EvalRun, prefix: str) -> bool:
+            # Only the bot log can alias another role, e.g. a worker log.
+            # Compare case-insensitively so the same suite works on Windows.
+            key = unicodedata.normalize("NFC", prefix).casefold()
+            stems = {key, f"{key}.eval", f"{key}.debug", f"{key}.harness"}
+            if not reserved.isdisjoint(stems):
+                return False
+            reserved.update(stems)
+            prefixes[id(run)] = prefix
+            return True
+
+        for run in runs:
+            prefix = run.bot.replace("/", "_")
+            if run.name is not None:
+                prefix += f"__{run.name.replace('/', '_')}"
+            prefix += f"__{run.stem}"
+            if run.attempts > 1:
+                prefix += f"__{run.attempt:03d}"
+            prefix = prefix.replace("\\", "_")
+            if not reserve(run, prefix):
+                conflicts.append((run, prefix))
+
+        suffix = 2
+        for run, prefix in conflicts:
+            while not reserve(run, f"{prefix}__run{suffix}"):
+                suffix += 1
+            suffix += 1
+        return prefixes
+
+    @classmethod
+    def from_prefix(cls, prefix: str, logs_dir: Path, record_dir: Path | None) -> "_RunFiles":
+        """Build the bot, worker and result paths from their shared prefix."""
         return cls(
             prefix=prefix,
             log=logs_dir / f"{prefix}.log",
@@ -1044,6 +1079,7 @@ class EvalSuite(BaseObject):
         handler = self._add_legacy_update_callback(on_update) if on_update is not None else None
         setup = _SuiteRunSetup(
             ports={id(run): self.manifest.base_port + i for i, run in enumerate(self.runs)},
+            prefixes=_RunFiles.prefixes_for(self.runs),
             logs_dir=logs_dir,
             record_dir=record_dir,
             results_path=results_path,
@@ -1069,7 +1105,7 @@ class EvalSuite(BaseObject):
     async def _run_one(self, run: EvalRun, setup: _SuiteRunSetup) -> None:
         """Spawn one bot, run its scenario against it, and record the outcome on ``run``."""
         port = setup.ports[id(run)]
-        files = _RunFiles.for_run(run, setup.logs_dir, setup.record_dir)
+        files = _RunFiles.from_prefix(setup.prefixes[id(run)], setup.logs_dir, setup.record_dir)
         run.status = "running"
         run.started_at = time.monotonic()
         await self._call_event_handler("on_update", run)
