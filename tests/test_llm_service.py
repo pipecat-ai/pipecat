@@ -782,6 +782,90 @@ class TestFunctionCallTimeout(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(frames[-2].run_llm)
         self.assertIsInstance(frames[-1], BackgroundWorkFinishedFrame)
 
+    async def test_cancelling_the_caller_still_settles_the_tool(self):
+        service, frames = await self._service()
+        notified = []
+
+        @service.event_handler("on_function_calls_cancelled")
+        async def on_cancelled(service, calls):
+            notified.extend(call.tool_call_id for call in calls)
+
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+
+        async def tool(params: FunctionCallParams):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await asyncio.Event().wait()
+
+        service.register_function("tool", tool, cancel_on_interruption=False)
+        await self._run_call(service, "tool")
+        await asyncio.wait_for(started.wait(), timeout=5)
+        caller = asyncio.create_task(service.cancel_function_calls())
+        await asyncio.wait_for(cleaning.wait(), timeout=5)
+        caller.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await caller
+        self.assertEqual(service.running_function_calls(), [])
+        self.assertEqual(sum(isinstance(f, FunctionCallCancelFrame) for f in frames), 1)
+        self.assertEqual(sum(isinstance(f, BackgroundWorkFinishedFrame) for f in frames), 1)
+        await _wait_until(lambda: notified)
+        self.assertEqual(notified, ["call_1"])
+
+    async def test_second_cancellation_does_not_interrupt_tool_cleanup(self):
+        await self._assert_single_cancellation(timed_out=False)
+
+    async def test_cancellation_during_timeout_cleanup_keeps_one_inference(self):
+        await self._assert_single_cancellation(timed_out=True)
+
+    async def _assert_single_cancellation(self, *, timed_out: bool):
+        service, frames = await self._service(
+            function_call_timeout_secs=self.TIMEOUT if timed_out else None
+        )
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+        cleaned = []
+        notified = []
+
+        @service.event_handler("on_function_calls_cancelled")
+        async def on_cancelled(service, calls):
+            notified.extend(call.tool_call_id for call in calls)
+
+        async def tool(params: FunctionCallParams):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                cleaned.append(params.tool_call_id)
+
+        service.register_function("tool", tool, cancel_on_interruption=False)
+        await self._run_call(service, "tool")
+        await asyncio.wait_for(started.wait(), timeout=5)
+        cancel = None
+        if not timed_out:
+            cancel = asyncio.create_task(service.cancel_function_call("call_1"))
+        try:
+            await asyncio.wait_for(cleaning.wait(), timeout=5)
+            duplicate = await service.cancel_function_calls()
+        finally:
+            release.set()
+            if cancel:
+                await cancel
+        await _wait_until(lambda: notified)
+
+        self.assertEqual(duplicate, [])
+        self.assertEqual(cleaned, ["call_1"])
+        self.assertEqual(notified, ["call_1"])
+        cancelled = [f for f in frames if isinstance(f, FunctionCallCancelFrame)]
+        self.assertEqual([(f.tool_call_id, f.run_llm) for f in cancelled], [("call_1", timed_out)])
+        self.assertEqual(sum(isinstance(f, BackgroundWorkFinishedFrame) for f in frames), 1)
+
     async def test_cancel_frame_cancels_the_listed_calls(self):
         """Each listed call is cancelled, sync or async, and ids not running are ignored."""
         service, frames = await self._service()
@@ -1468,6 +1552,69 @@ class TestCancellationToolBehaviour(unittest.IsolatedAsyncioTestCase):
         ):
             await asyncio.sleep(0.01)
         return results[0].result
+
+    async def test_cancel_tool_waits_for_a_timeout_already_stopping_the_call(self):
+        await self._cancel_during_timeout(interrupt_cancel_tool=False)
+
+    async def test_interrupted_cancel_tool_leaves_the_deadline_in_charge(self):
+        await self._cancel_during_timeout(interrupt_cancel_tool=True)
+
+    async def _cancel_during_timeout(self, *, interrupt_cancel_tool: bool):
+        service, frames = await self._service()
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+
+        async def write_report(params: FunctionCallParams):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+
+        service.register_function(
+            "write_report",
+            write_report,
+            cancel_on_interruption=False,
+            cancellable_by_llm=True,
+            timeout_secs=0.05,
+        )
+        await self._start_calls(service, ("write_report", "call-1"))
+        await asyncio.wait_for(cleaning.wait(), timeout=5)
+        try:
+            await self._start_calls(service, (cancel_tool_name("write_report"), "stop"))
+            await _wait_until(
+                lambda: any(
+                    isinstance(f, FunctionCallInProgressFrame) and f.tool_call_id == "stop"
+                    for f in frames
+                )
+            )
+            self.assertFalse(any(isinstance(f, FunctionCallResultFrame) for f in frames))
+            if interrupt_cancel_tool:
+                await service.cancel_function_call("stop")
+        finally:
+            release.set()
+
+        if interrupt_cancel_tool:
+            await _wait_until(
+                lambda: any(isinstance(f, BackgroundWorkFinishedFrame) for f in frames)
+            )
+            cancelled = [f for f in frames if isinstance(f, FunctionCallCancelFrame)]
+            self.assertEqual(
+                [(f.tool_call_id, f.run_llm) for f in cancelled],
+                [("stop", False), ("call-1", True)],
+            )
+            self.assertFalse(any(isinstance(f, FunctionCallResultFrame) for f in frames))
+            return
+
+        await _wait_until(lambda: any(isinstance(f, FunctionCallResultFrame) for f in frames))
+        self.assertEqual(
+            [type(f) for f in frames[-3:]],
+            [FunctionCallCancelFrame, BackgroundWorkFinishedFrame, FunctionCallResultFrame],
+        )
+        cancel, _, result = frames[-3:]
+        self.assertFalse(cancel.run_llm)
+        self.assertIsNone(result.properties.run_llm)
+        self.assertEqual(result.result["cancelled"], "call-1")
 
     async def test_cancelling_falls_back_to_the_only_running_call(self):
         # Omitting tool_call_id with one call running means that call, which is
