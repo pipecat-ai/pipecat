@@ -26,7 +26,7 @@ from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.http import AsyncHTTPClient
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
-from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
+from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 
 @dataclass
@@ -237,11 +237,16 @@ class BaseWhisperSTTService(SegmentedSTTService):
         if settings is not None:
             default_settings.apply_update(settings)
 
+        configured_language = self._frame_language(assert_given(default_settings.language))
+
         super().__init__(
             ttfs_p99_latency=ttfs_p99_latency,
             settings=default_settings,
             **kwargs,
         )
+        # STTService normalizes settings.language to the base code Whisper accepts;
+        # keep the configured Language so emitted frames retain regional variants.
+        self._configured_language: Language | None = configured_language
         self._client = AsyncOpenAI(api_key=api_key, base_url=base_url, http_client=http_client)
         self._include_prob_metrics = include_prob_metrics
         self._push_empty_transcripts = push_empty_transcripts
@@ -265,6 +270,23 @@ class BaseWhisperSTTService(SegmentedSTTService):
         """
         return language_to_whisper_language(language)
 
+    async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
+        """Apply an STT settings delta, keeping the configured language for frames.
+
+        Args:
+            delta: An STT settings delta.
+
+        Returns:
+            Dict mapping changed field names to their previous values.
+        """
+        configured_language: Language | None | NotGiven = (
+            self._frame_language(delta.language) if is_given(delta.language) else NOT_GIVEN
+        )
+        changed = await super()._update_settings(delta)
+        if is_given(configured_language):
+            self._configured_language = configured_language
+        return changed
+
     @traced_stt
     async def _handle_transcription(
         self, transcript: str, is_final: bool, language: Language | None = None
@@ -286,7 +308,7 @@ class BaseWhisperSTTService(SegmentedSTTService):
             await self.start_processing_metrics()
 
             # A settings update can land while the request is in flight.
-            language = assert_given(self._settings.language)
+            frame_language = self._configured_language
             response = await self._transcribe(audio)
 
             await self.stop_processing_metrics()
@@ -297,11 +319,10 @@ class BaseWhisperSTTService(SegmentedSTTService):
                 logger.warning("Received empty transcription from API")
 
             if text or self._push_empty_transcripts:
-                await self._handle_transcription(text, True, language)
+                await self._handle_transcription(text, True, frame_language)
                 logger.debug(f"Transcription: [{text}]")
                 timestamp = time_now_iso8601()
                 runs = self._diarized_runs(text, self._speaker_words(response))
-                frame_language = self._frame_language(language)
                 for speaker, run_text in runs:
                     yield TranscriptionFrame(
                         run_text,
