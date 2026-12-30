@@ -37,13 +37,13 @@ class FakeMCPSession:
     async def initialize(self):
         pass
 
-    async def list_tools(self):
+    async def list_tools(self, params=None):
         tool = SimpleNamespace(
             name="lookup",
             description="Look something up.",
             input_schema={"properties": {}, "required": []},
         )
-        return SimpleNamespace(tools=[tool])
+        return SimpleNamespace(tools=[tool], next_cursor=None)
 
 
 @contextlib.contextmanager
