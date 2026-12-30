@@ -225,7 +225,7 @@ def add_llm_span_attributes(
         stream: Whether streaming is enabled.
         messages: JSON-serialized messages.
         output: Aggregated output text from the LLM.
-        tools: JSON-serialized tools configuration.
+        tools: JSON-serialized tools, in the ``gen_ai.tool.definitions`` format.
         tool_count: Number of tools available.
         tool_choice: Tool selection configuration.
         system_instructions: System instructions.
@@ -249,7 +249,7 @@ def add_llm_span_attributes(
         span.set_attribute("output", output)
 
     if tools:
-        span.set_attribute("tools", tools)
+        span.set_attribute("gen_ai.tool.definitions", tools)
 
     if tool_count is not None:
         span.set_attribute("tool_count", tool_count)

@@ -1118,10 +1118,12 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                                 tools = adapter.from_standard_tools(context.tools)
 
                             # Serialize and count tools if available
-                            # Check if tools is not None and not NOT_GIVEN
-                            if tools is not None and tools is not NOT_GIVEN:
-                                serialized_tools = json.dumps(tools)
-                                tool_count = len(tools) if isinstance(tools, list) else 1
+                            if tools and tools is not NOT_GIVEN:
+                                definitions = _get_tool_definitions(
+                                    tools, _get_provider_name_from_service_name(service_class_name)
+                                )
+                                serialized_tools = json.dumps(definitions)
+                                tool_count = len(definitions)
 
                             # Handle system message for different services
                             # settings.system_instruction takes priority (matches service behavior)
