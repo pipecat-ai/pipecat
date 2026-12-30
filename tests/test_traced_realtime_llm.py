@@ -211,7 +211,7 @@ async def test_normal_reply_starts_at_speech_end_with_attributes(exporter, svc):
     attrs = span.attributes
     assert attrs["gen_ai.provider.name"] == "_stub"
     assert attrs["gen_ai.request.model"] == "rt-model"
-    assert attrs["gen_ai.operation.name"] == "chat"
+    assert attrs["gen_ai.operation.name"] == "realtime_inference"
     assert attrs["gen_ai.output.type"] == "speech"
     assert attrs["input"] == "What time is it?"
     assert attrs["input_modality"] == "AUDIO"

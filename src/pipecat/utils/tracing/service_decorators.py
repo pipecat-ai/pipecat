@@ -1676,7 +1676,7 @@ def traced_realtime_llm(cls: P) -> P:
                 _get_provider_name_from_service_name(service.__class__.__name__),
             )
             span.set_attribute("gen_ai.request.model", _get_model_name(service))
-            span.set_attribute("gen_ai.operation.name", "chat")
+            span.set_attribute("gen_ai.operation.name", "realtime_inference")
         except Exception as e:
             logging.warning(f"Error setting realtime llm_response attributes: {e}")
         # Data that arrived before the start frame belongs to this reply.
