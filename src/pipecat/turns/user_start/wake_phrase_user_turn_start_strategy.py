@@ -24,7 +24,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.turns.types import ProcessFrameResult
 from pipecat.turns.user_start.base_user_turn_start_strategy import BaseUserTurnStartStrategy
-from pipecat.utils.string import compile_phrase_pattern
+from pipecat.utils.string import UNSPACED_SCRIPT_CHAR_RE, compile_phrase_pattern
 
 
 class _WakeState(enum.Enum):
@@ -256,9 +256,6 @@ class WakePhraseUserTurnStartStrategy(BaseUserTurnStartStrategy):
             True if a wake phrase was found, False otherwise.
         """
         self._accumulated_text += " " + self._strip_punctuation(text)
-        # Cap accumulated text to prevent unbounded growth.
-        if len(self._accumulated_text) > 250:
-            self._accumulated_text = self._accumulated_text[-250:]
 
         for phrase, pattern in self._patterns:
             if pattern.search(self._accumulated_text):
@@ -266,7 +263,21 @@ class WakePhraseUserTurnStartStrategy(BaseUserTurnStartStrategy):
                 self._transition_to_awake(phrase)
                 return True
 
+        # Cap the text kept for the next frame to prevent unbounded growth.
+        # Don't keep the end of a cut word: "they" must not become "hey".
+        text = self._accumulated_text
+        cut = len(text) - 250
+        if cut > 0:
+            while cut < len(text) and self._continues_word(text[cut - 1], text[cut]):
+                cut += 1
+            self._accumulated_text = text[cut:]
+
         return False
+
+    @staticmethod
+    def _continues_word(prev: str, char: str) -> bool:
+        """Whether ``char`` continues the word ending in ``prev``."""
+        return not (prev.isspace() or char.isspace() or UNSPACED_SCRIPT_CHAR_RE.match(char))
 
     def _transition_to_awake(self, phrase: str):
         """Transition from IDLE to AWAKE state."""

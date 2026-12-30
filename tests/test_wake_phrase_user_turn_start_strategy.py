@@ -169,6 +169,47 @@ class TestWakePhraseUserTurnStartStrategy(unittest.IsolatedAsyncioTestCase):
 
         await strategy.cleanup()
 
+    async def test_wake_phrase_at_start_of_long_transcription(self):
+        strategy = self._create_strategy()
+        await self._setup_strategy(strategy)
+
+        text = "Hey Pipecat, " + "tell me about the weather this weekend. " * 8
+        self.assertGreater(len(text), 250)
+        await strategy.process_frame(TranscriptionFrame(text=text, user_id="user1", timestamp=""))
+        self.assertEqual(strategy.state.value, "awake")
+
+        await strategy.cleanup()
+
+    async def test_accumulation_across_frames_after_long_transcription(self):
+        strategy = self._create_strategy()
+        await self._setup_strategy(strategy)
+
+        text = "tell me about the weather this weekend " * 8 + "hey"
+        await strategy.process_frame(TranscriptionFrame(text=text, user_id="user1", timestamp=""))
+        self.assertEqual(strategy.state.value, "idle")
+
+        await strategy.process_frame(
+            TranscriptionFrame(text="pipecat", user_id="user1", timestamp="")
+        )
+        self.assertEqual(strategy.state.value, "awake")
+
+        await strategy.cleanup()
+
+    async def test_long_transcription_is_not_cut_inside_a_word(self):
+        strategy = self._create_strategy(phrases=["computer"])
+        await self._setup_strategy(strategy)
+
+        # The text is matched with a leading space, so 250 characters from the
+        # end falls between "super" and "computer".
+        text = "supercomputer " + "x" * 241
+        await strategy.process_frame(TranscriptionFrame(text=text, user_id="user1", timestamp=""))
+        self.assertEqual(strategy.state.value, "idle")
+
+        await strategy.process_frame(TranscriptionFrame(text="ok", user_id="user1", timestamp=""))
+        self.assertEqual(strategy.state.value, "idle")
+
+        await strategy.cleanup()
+
     async def test_multiple_phrases(self):
         strategy = self._create_strategy(phrases=["hey pipecat", "ok computer"])
         await self._setup_strategy(strategy)
