@@ -716,8 +716,9 @@ class AnthropicLLMService(LLMService[AnthropicLLMAdapter]):
             # also get cancelled.
             use_completion_tokens_estimate = True
             raise
-        except TIMEOUT_EXCEPTIONS:
+        except TIMEOUT_EXCEPTIONS as e:
             await self._call_event_handler("on_completion_timeout")
+            await self.push_error(error_msg="LLM completion timeout", exception=e)
         except LLMContextConversionError as e:
             await self.push_error(error_msg=str(e), exception=e)
             # A conversion failure (e.g. an unsupported file MIME type, corrupt
