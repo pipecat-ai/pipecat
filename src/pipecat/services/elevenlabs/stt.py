@@ -38,6 +38,7 @@ from pipecat.services.stt_latency import ELEVENLABS_REALTIME_TTFS_P99, ELEVENLAB
 from pipecat.services.stt_service import SegmentedSTTService, WebsocketSTTService
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.deprecation import deprecated
+from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
 from pipecat.utils.types import NOT_GIVEN, NotGiven, is_given
@@ -508,6 +509,27 @@ def audio_format_from_sample_rate(sample_rate: int) -> str:
     return "pcm_16000"
 
 
+# Why the Realtime API sent each error message. The ones left as UNKNOWN don't say
+# whether a new session would fail the same way. Source:
+# https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/event-reference
+_REALTIME_ERROR_CATEGORIES = {
+    "error": ErrorCategory.SERVER,
+    "auth_error": ErrorCategory.AUTHENTICATION,
+    "quota_exceeded": ErrorCategory.QUOTA,
+    "transcriber_error": ErrorCategory.SERVER,
+    "input_error": ErrorCategory.UNKNOWN,
+    "invalid_request": ErrorCategory.INVALID_REQUEST,
+    "commit_throttled": ErrorCategory.RATE_LIMIT,
+    "unaccepted_terms": ErrorCategory.AUTHORIZATION,
+    "rate_limited": ErrorCategory.RATE_LIMIT,
+    "queue_overflow": ErrorCategory.RATE_LIMIT,
+    "resource_exhausted": ErrorCategory.SERVER,
+    "session_time_limit_exceeded": ErrorCategory.UNKNOWN,
+    "chunk_size_exceeded": ErrorCategory.UNKNOWN,
+    "insufficient_audio_activity": ErrorCategory.UNKNOWN,
+}
+
+
 class ElevenLabsRealtimeSTTService(WebsocketSTTService):
     """Speech-to-text service using ElevenLabs' Realtime WebSocket API.
 
@@ -959,24 +981,14 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         elif message_type == "committed_transcript_with_timestamps":
             await self._on_committed_transcript_with_timestamps(data)
 
-        elif message_type in (
-            "error",
-            "auth_error",
-            "quota_exceeded",
-            "transcriber_error",
-            "input_error",
-            "invalid_request",
-            "commit_throttled",
-            "unaccepted_terms",
-            "rate_limited",
-            "queue_overflow",
-            "resource_exhausted",
-            "session_time_limit_exceeded",
-            "chunk_size_exceeded",
-            "insufficient_audio_activity",
-        ):
+        elif message_type in _REALTIME_ERROR_CATEGORIES:
             error_msg = data.get("error", f"Unknown error - {message_type}")
-            await self.push_error(error_msg=f"Error: {error_msg}")
+            # A permanent category marks the service unusable, which stops the
+            # receive loop from reopening a session that would be refused again.
+            await self.push_error(
+                error_msg=f"Error: {error_msg}",
+                category=_REALTIME_ERROR_CATEGORIES[message_type],
+            )
         else:
             logger.debug(f"Unknown message type: {message_type}")
 
