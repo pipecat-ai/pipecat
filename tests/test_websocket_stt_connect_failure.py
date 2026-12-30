@@ -181,6 +181,7 @@ async def test_teardown_stops_a_reconnect_waiting_on_backoff():
 SERVICES = [
     ("assemblyai.stt", "AssemblyAISTTService", {}),
     ("aws.stt", "AWSTranscribeSTTService", {"region": "us-east-1", "aws_access_key_id": "test-id"}),
+    ("fish.stt", "FishAudioSTTService", {}),
     ("gladia.stt", "GladiaSTTService", {}),
     ("inworld.stt", "InworldSTTService", {}),
     ("meta.stt", "MetaSTTService", {}),
