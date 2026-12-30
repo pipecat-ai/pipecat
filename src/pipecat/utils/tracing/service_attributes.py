@@ -53,14 +53,24 @@ def _get_provider_name_from_service_name(service_name: str) -> str:
         "GoogleVertexLLMService": "gcp.vertex_ai",
         "GeminiLiveLLMService": "gcp.gemini",
         "GeminiLiveVertexLLMService": "gcp.vertex_ai",
+        "GoogleInteractionsLLMService": "gcp.gemini",
+        "GoogleInteractionsVertexLLMService": "gcp.vertex_ai",
         # OpenAI
+        "OpenAILiveLLMService": "openai",
         "OpenAIRealtimeLLMService": "openai",
+        "OpenAIResponsesHttpLLMService": "openai",
+        "OpenAIResponsesLLMService": "openai",
         # Others
         "GrokLLMService": "x_ai",
         "GrokRealtimeLLMService": "x_ai",
         "InworldRealtimeLLMService": "inworld",
-        "MistralLLMService": "mistral_ai",
+        "MetaRealtimeLLMService": "meta",
+        "NvidiaOmniLLMService": "nvidia",
+        "PerplexityAgentHttpLLMService": "perplexity",
+        "RimeRealtimeLLMService": "rime",
+        "SonioxOmnioLLMService": "soniox",
         "UltravoxRealtimeLLMService": "ultravox",
+        "ZoomAIRealtimeLLMService": "zoomai",
     }
 
     if service_name in SPECIAL_CASE_MAPPINGS:
