@@ -292,6 +292,9 @@ class CartesiaSTTService(WebsocketSTTService):
         self._extra_headers = dict(extra_headers) if extra_headers else {}
         self._receive_task = None
 
+        # ``finalize`` commands Cartesia hasn't acknowledged on this connection.
+        self._pending_flushes = 0
+
         # Init-only audio config (not runtime-updatable).
         self._encoding = encoding
 
@@ -342,6 +345,8 @@ class CartesiaSTTService(WebsocketSTTService):
         if isinstance(frame, VADUserStoppedSpeakingFrame):
             # Send finalize command to flush the transcription session
             if self._websocket and self._websocket.state is State.OPEN:
+                self.request_finalize()
+                self._pending_flushes += 1
                 await self._websocket.send("finalize")
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
@@ -453,6 +458,7 @@ class CartesiaSTTService(WebsocketSTTService):
             }
 
             self._websocket = await self._websocket_connect(ws_url, additional_headers=headers)
+            self._pending_flushes = 0
             request_id = None
             if self._websocket and self._websocket.response:
                 request_id = self._websocket.response.headers.get("X-Request-ID")
@@ -498,9 +504,26 @@ class CartesiaSTTService(WebsocketSTTService):
             if data["type"] == "transcript":
                 await self._on_transcript(data)
 
+            elif data["type"] == "flush_done":
+                await self._on_flush_done()
+
             elif data["type"] == "error":
                 error_msg = data.get("message", "Unknown error")
                 await self.push_error(error_msg=error_msg)
+
+    async def _on_flush_done(self):
+        """Confirm the transcript once every ``finalize`` has been acknowledged.
+
+        An acknowledgment doesn't say which ``finalize`` it answers, and one for an
+        earlier pause says nothing about the audio sent since.
+        """
+        if self._pending_flushes == 0:
+            return
+        self._pending_flushes -= 1
+        if self._pending_flushes == 0:
+            self.confirm_finalize()
+            # The transcripts come in messages of their own, before this one.
+            await self._push_transcription_finalized()
 
     @traced_stt
     async def _handle_transcription(
