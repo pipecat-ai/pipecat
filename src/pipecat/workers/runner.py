@@ -285,10 +285,16 @@ class WorkerRunner(BaseObject, BusSubscriber):
 
         # Wait for shutdown. With ``auto_end=True``, ``_run_worker`` sets
         # ``_shutdown_event`` once the last root worker finishes.
+        #
+        # If the task running ``run()`` is cancelled, still cancel the
+        # workers and clean up below, then re-raise so the caller (a
+        # ``TaskGroup``, ``asyncio.timeout()``, a loop shutting down) sees
+        # the cancellation instead of a normal return.
+        cancelled = False
         try:
             await self._shutdown_event.wait()
         except asyncio.CancelledError:
-            pass
+            cancelled = True
 
         try:
             # Cancel any worker still going and wait for it to finish.
@@ -314,6 +320,9 @@ class WorkerRunner(BaseObject, BusSubscriber):
         self._print_dangling_tasks()
 
         logger.debug(f"WorkerRunner '{self}': finished running")
+
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def stop_when_done(self) -> None:
         """Schedule all root pipeline workers to stop when their current processing is complete."""
