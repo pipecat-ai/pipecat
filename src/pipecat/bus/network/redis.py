@@ -7,6 +7,7 @@
 """Redis pub/sub worker bus for distributed workers."""
 
 import asyncio
+from typing import Any
 
 from loguru import logger
 
@@ -98,12 +99,23 @@ class RedisBus(WorkerBus):
     async def _reader_loop(self) -> None:
         """Read messages from Redis pub/sub and deliver to subscribers."""
         assert self._pubsub is not None, "start() must be called before _reader_loop"
-        async for raw_message in self._pubsub.listen():
-            if raw_message["type"] != "message":
-                continue
+        while True:
             try:
-                message = self._serializer.deserialize(raw_message["data"])
-                if message:
-                    self.on_message_received(message)
+                async for raw_message in self._pubsub.listen():
+                    self._deliver(raw_message)
+                return
             except Exception:
-                logger.exception(f"{self}: failed to deserialize message")
+                # Listening again reconnects and subscribes to the channel again.
+                logger.exception(f"{self}: reading from Redis failed; backing off")
+                await asyncio.sleep(1)
+
+    def _deliver(self, raw_message: dict[str, Any]) -> None:
+        """Hand a raw pub/sub message to the subscribers, if it carries a bus message."""
+        if raw_message["type"] != "message":
+            return
+        try:
+            message = self._serializer.deserialize(raw_message["data"])
+            if message:
+                self.on_message_received(message)
+        except Exception:
+            logger.exception(f"{self}: failed to deserialize message")
