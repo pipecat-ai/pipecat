@@ -1603,7 +1603,7 @@ class TestSimulatorDefault(unittest.TestCase):
         # factory is named as such, since the summary cannot know what it builds.
         without = "\n".join(l for l in MINIMAL.splitlines() if not l.startswith("simulator"))
         openai = _load_simulation(_write(without + "\nsimulator: {service: openai}\n"))
-        self.assertIn("persona: openai/gpt-4o", describe_simulation(openai))
+        self.assertIn("persona: openai/gpt-5.4", describe_simulation(openai))
         factory = _load_simulation(_write(without + "\nsimulator: {factory: my_evals.persona}\n"))
         self.assertIn("persona: factory:my_evals.persona", describe_simulation(factory))
         judged = _load_simulation(_write(MINIMAL + "judge: {eval: {factory: my_evals.judge}}\n"))

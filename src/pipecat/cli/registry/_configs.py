@@ -130,7 +130,7 @@ SERVICE_CONFIGS = {
         '        endpoint=os.environ["AZURE_CHATGPT_ENDPOINT"],\n'
         '        api_key=os.getenv("AZURE_CHATGPT_API_KEY"),\n'
         "        settings=AzureLLMService.Settings(\n"
-        '            model=os.getenv("AZURE_CHATGPT_MODEL") or "gpt-4.1",\n'
+        '            model=os.getenv("AZURE_CHATGPT_MODEL") or "gpt-5.4",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "        ),\n"
         "    )\n"
@@ -304,7 +304,7 @@ SERVICE_CONFIGS = {
         "OpenAILLMService(\n"
         '        api_key=os.getenv("OPENAI_API_KEY"),\n'
         "        settings=OpenAILLMService.Settings(\n"
-        '            model=os.getenv("OPENAI_MODEL") or "gpt-4.1",\n'
+        '            model=os.getenv("OPENAI_MODEL") or "gpt-5.4",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "        ),\n"
         "    )\n"
@@ -313,7 +313,7 @@ SERVICE_CONFIGS = {
         "OpenAIResponsesLLMService(\n"
         '        api_key=os.getenv("OPENAI_API_KEY"),\n'
         "        settings=OpenAIResponsesLLMService.Settings(\n"
-        '            model=os.getenv("OPENAI_MODEL") or "gpt-4.1",\n'
+        '            model=os.getenv("OPENAI_MODEL") or "gpt-5.4",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "        ),\n"
         "    )\n"
@@ -322,7 +322,7 @@ SERVICE_CONFIGS = {
         "OpenRouterLLMService(\n"
         '        api_key=os.environ["OPENROUTER_API_KEY"],\n'
         "        settings=OpenRouterLLMService.Settings(\n"
-        '            model=os.getenv("OPENROUTER_MODEL") or "openai/gpt-4.1",\n'
+        '            model=os.getenv("OPENROUTER_MODEL") or "openai/gpt-5.4",\n'
         '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
         "        ),\n"
         "    )\n"
@@ -789,7 +789,7 @@ SERVICE_CONFIGS = {
     "inworld_realtime": (
         "llm = InworldRealtimeLLMService(\n"
         '    api_key=os.environ["INWORLD_API_KEY"],\n'
-        '    llm_model=os.getenv("INWORLD_MODEL") or "openai/gpt-4.1-mini",\n'
+        '    llm_model=os.getenv("INWORLD_MODEL") or "openai/gpt-5.4",\n'
         '    voice=os.getenv("INWORLD_VOICE_ID") or "Clive",\n'
         "    settings=InworldRealtimeLLMService.Settings(\n"
         '        system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
@@ -918,7 +918,7 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
         "AWS_BEDROCK_MODEL": "us.amazon.nova-lite-v1:0",
     },
     "azure_llm": {
-        "AZURE_CHATGPT_MODEL": "gpt-4.1",
+        "AZURE_CHATGPT_MODEL": "gpt-5.4",
     },
     "baseten_llm": {
         "BASETEN_MODEL": "zai-org/GLM-5.3",
@@ -975,13 +975,13 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
         "OLLAMA_MODEL": "llama2",
     },
     "openai_llm": {
-        "OPENAI_MODEL": "gpt-4.1",
+        "OPENAI_MODEL": "gpt-5.4",
     },
     "openai_responses_llm": {
-        "OPENAI_MODEL": "gpt-4.1",
+        "OPENAI_MODEL": "gpt-5.4",
     },
     "openrouter_llm": {
-        "OPENROUTER_MODEL": "openai/gpt-4.1",
+        "OPENROUTER_MODEL": "openai/gpt-5.4",
     },
     "perplexity_llm": {
         "PERPLEXITY_MODEL": "openai/gpt-5.6-luna",
@@ -1137,7 +1137,7 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
         "GOOGLE_VOICE_ID": "Charon",
     },
     "inworld_realtime": {
-        "INWORLD_MODEL": "openai/gpt-4.1-mini",
+        "INWORLD_MODEL": "openai/gpt-5.4",
         "INWORLD_VOICE_ID": "Clive",
     },
     "xai_realtime": {

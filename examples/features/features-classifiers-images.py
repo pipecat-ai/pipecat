@@ -19,7 +19,7 @@ Usage::
     OPENAI_API_KEY=... python features-classifiers-images.py --openai
     GOOGLE_API_KEY=... python features-classifiers-images.py --google
     ZOOM_AI_API_KEY=... python features-classifiers-images.py --zoom
-    OPENAI_API_KEY=... python features-classifiers-images.py --llm gpt-4.1-mini
+    OPENAI_API_KEY=... python features-classifiers-images.py --llm gpt-5.4
 """
 
 import argparse

@@ -43,8 +43,8 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     llm = OpenAIResponsesHttpLLMService(
         api_key=os.environ["OPENAI_API_KEY"],
         settings=OpenAIResponsesHttpLLMService.Settings(
-            # The default model (gpt-4.1) does not reason, so this example selects
-            # a reasoning-capable model. See OpenAI's reasoning guide
+            # Without a reasoning config the default model is sent effort "none", so
+            # this example sets one. See OpenAI's reasoning guide
             # (https://platform.openai.com/docs/guides/reasoning) for which models
             # reason and which effort levels they accept. Set an effort level and
             # summary="auto" to surface a readable summary of the model's thinking
