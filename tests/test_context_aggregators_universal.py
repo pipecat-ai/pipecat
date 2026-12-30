@@ -5076,3 +5076,69 @@ class TestLLMAssistantAggregatorDeferredClose(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self._contents(), ["Hello"])
         self.assertEqual([m.interrupted for m in self.stop_messages], [False])
+
+
+class _InterruptibleBot(FrameProcessor):
+    """Keeps the context each inference saw, and leaves its first reply unfinished."""
+
+    def __init__(self, *, forward_interruptions: bool = True):
+        super().__init__()
+        self.requests: list[list[tuple[str, str]]] = []
+        self._forward_interruptions = forward_interruptions
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMContextFrame):
+            self.requests.append([(m["role"], m["content"]) for m in frame.context.get_messages()])
+            if len(self.requests) == 1:
+                await self.push_frame(LLMFullResponseStartFrame())
+                await self.push_frame(LLMTextFrame("Once upon a time"))
+        elif not isinstance(frame, InterruptionFrame) or self._forward_interruptions:
+            await self.push_frame(frame, direction)
+
+
+class TestLLMContextAggregatorPairInterruption(unittest.IsolatedAsyncioTestCase):
+    """A user turn that ends as soon as it starts, while the bot is replying."""
+
+    async def _interrupt(self, bot: _InterruptibleBot) -> LLMContext:
+        context = LLMContext([{"role": "user", "content": "Tell me a story"}])
+        user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(user_turn_strategies=ExternalUserTurnStrategies()),
+        )
+        replying = asyncio.Event()
+
+        @assistant_aggregator.event_handler("on_assistant_turn_started")
+        async def on_assistant_turn_started(aggregator):
+            replying.set()
+
+        await run_test(
+            Pipeline([user_aggregator, bot, assistant_aggregator]),
+            frames_to_send=[
+                LLMRunFrame(),
+                WaitUntilFrame(replying.is_set),
+                ProposedUserStartedSpeakingFrame(),
+                TranscriptionFrame(text="Stop", user_id="", timestamp="now", finalized=True),
+                ProposedUserStoppedSpeakingFrame(),
+                WaitUntilFrame(lambda: len(bot.requests) == 2),
+            ],
+        )
+        return context
+
+    async def test_the_answer_sees_the_interrupted_reply(self):
+        bot = _InterruptibleBot()
+        context = await self._interrupt(bot)
+
+        expected = [
+            ("user", "Tell me a story"),
+            ("assistant", "Once upon a time"),
+            ("user", "Stop"),
+        ]
+        self.assertEqual(bot.requests[1], expected)
+        self.assertEqual([(m["role"], m["content"]) for m in context.get_messages()], expected)
+
+    async def test_the_turn_is_answered_when_the_reply_is_never_written(self):
+        bot = _InterruptibleBot(forward_interruptions=False)
+        await self._interrupt(bot)
+
+        self.assertEqual(bot.requests[1], [("user", "Tell me a story"), ("user", "Stop")])

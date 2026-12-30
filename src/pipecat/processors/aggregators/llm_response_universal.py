@@ -143,6 +143,10 @@ from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.text.speakers import speaker_index, speaker_tag
 from pipecat.utils.time import time_now_iso8601
 
+# How long a user turn waits for the reply it interrupted to reach the context.
+# It normally takes a few milliseconds; past this, the turn is answered anyway.
+INTERRUPTED_REPLY_TIMEOUT_SECS = 0.5
+
 
 @dataclass
 class LLMUserAggregatorParams:
@@ -935,6 +939,11 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_turn_interrupted_bot = False
         self._consecutive_empty_user_turn_recoveries = 0
 
+        # Pair-internal, set by LLMContextAggregatorPair. An interruption keeps the
+        # event that says the reply it cut off is in the context.
+        self._paired_assistant_aggregator: LLMAssistantAggregator | None = None
+        self._interrupted_reply_written: asyncio.Event | None = None
+
         # Whether the user speaking again voided the answer to words already in
         # the context. Without new words, the turn's next inference recovers it
         # like an empty user turn that interrupted the bot.
@@ -1123,6 +1132,28 @@ class LLMUserAggregator(LLMContextAggregator):
         """Push the current aggregation."""
         return await self._push_aggregation()
 
+    async def broadcast_interruption(self):
+        """Broadcast an interruption, noting the reply it cuts off."""
+        if self._paired_assistant_aggregator:
+            self._interrupted_reply_written = self._paired_assistant_aggregator._reply_written
+        await super().broadcast_interruption()
+
+    async def _wait_for_interrupted_reply(self):
+        """Wait until the reply the user interrupted is in the context.
+
+        The assistant aggregator writes it once the interruption has travelled
+        down the pipeline, which a turn that ends as it starts can outrun.
+        """
+        written, self._interrupted_reply_written = self._interrupted_reply_written, None
+        # When the transcript can arrive after the turn's end, the assistant
+        # aggregator is what triggers this write, so it can't be waited for.
+        if not written or self._llm_kind.user_transcript_can_arrive_after_turn_end:
+            return
+        try:
+            await asyncio.wait_for(written.wait(), timeout=INTERRUPTED_REPLY_TIMEOUT_SECS)
+        except TimeoutError:
+            logger.warning(f"{self}: the interrupted reply was not written to the context in time")
+
     async def _push_aggregation(self, *, run_llm: bool = True) -> str:
         """Write the aggregated user turn to the context.
 
@@ -1139,6 +1170,8 @@ class LLMUserAggregator(LLMContextAggregator):
         Returns:
             The text written, or "" when there was nothing to write.
         """
+        await self._wait_for_interrupted_reply()
+
         if len(self._aggregation) == 0:
             if run_llm and self._user_turn_answer_voided:
                 self._user_turn_answer_voided = False
@@ -1816,6 +1849,8 @@ class LLMUserAggregator(LLMContextAggregator):
             speculation: The speculation to run, from the stop strategy that
                 started it.
         """
+        await self._wait_for_interrupted_reply()
+
         text = concatenate_aggregated_text(
             [
                 *self._aggregation,
@@ -2124,6 +2159,9 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._assistant_turn_start_timestamp = ""
         # Set when an interruption cuts the open turn short, until the turn closes.
         self._assistant_turn_interrupted = False
+        # Set while no turn is open, once its reply is in the context.
+        self._reply_written = asyncio.Event()
+        self._reply_written.set()
 
         self._thought_append_to_context = False
         self._thought_llm: str = ""
@@ -3176,6 +3214,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
     async def _trigger_assistant_turn_started(self):
         self._assistant_turn_start_timestamp = time_now_iso8601()
+        if self._reply_written.is_set():
+            self._reply_written = asyncio.Event()
 
         await self._call_event_handler("on_assistant_turn_started")
 
@@ -3189,6 +3229,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._assistant_turn_interrupted = False
 
         aggregation = await self.push_aggregation()
+        self._reply_written.set()
         if aggregation:
             # Strip turn completion markers from the transcript
             aggregation = self._maybe_strip_turn_completion_markers(aggregation)
@@ -3338,6 +3379,7 @@ class LLMContextAggregatorPair:
             _realtime_service_mode=realtime_service_mode,
             _paired_user_aggregator=self._user,
         )
+        self._user._paired_assistant_aggregator = self._assistant
 
     def user(self) -> LLMUserAggregator:
         """Get the user context aggregator.
