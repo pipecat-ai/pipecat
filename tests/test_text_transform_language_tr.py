@@ -116,7 +116,7 @@ CASES = {
         # Three digits after the decimal separator may be thousands.
         (TR, "Fiyat 1,500 TL", "Fiyat 1,500 TL"),
         (TR, "Fiyat $1,500", "Fiyat $1,500"),
-        (TR, "Fiyat 0,125 TL", "Fiyat sıfır Türk lirası on iki kuruş"),
+        (TR, "Fiyat 0,125 TL", "Fiyat sıfır virgül bir iki beş Türk lirası"),
         (TR, "$1,234 milyon", "bir virgül iki üç dört milyon dolar"),
         (TR, "1 bin TL", "bin Türk lirası"),
         (TR, "10-15 TL", "on ila on beş Türk lirası"),
