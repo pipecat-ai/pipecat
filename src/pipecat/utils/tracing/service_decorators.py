@@ -178,6 +178,79 @@ def _get_system_instruction(service, context) -> str | None:
     return None
 
 
+def _get_realtime_session_tools(service) -> list[Any] | None:
+    """Resolve the tools a realtime session carries, for tracing (internal use only).
+
+    Args:
+        service: The realtime LLM service instance.
+
+    Returns:
+        The tools in the provider's format, or None when there are none.
+    """
+    context = service._context
+    return service.get_llm_adapter()._realtime_session_tools(
+        context.tools if context else None, service._service_tools()
+    )
+
+
+def _get_tool_definitions(tools: list[Any], provider: str) -> list[dict[str, Any]]:
+    """Convert a provider's tools to ``gen_ai.tool.definitions`` (internal use only).
+
+    The OpenTelemetry convention is a flat list in which a function has the type
+    ``function`` and any other tool a type prefixed with the provider. Those
+    other tools are recorded by type and name only, as their configuration can
+    hold credentials (an MCP server's ``authorization``).
+
+    Args:
+        tools: The tools in the provider's format.
+        provider: The ``gen_ai.provider.name`` value.
+
+    Returns:
+        One definition per tool, each with a ``type`` and a ``name``.
+    """
+
+    def function(fields: dict[str, Any], parameters: Any) -> dict[str, Any]:
+        definition = {
+            "type": "function",
+            "name": fields["name"],
+            "description": fields.get("description"),
+            "parameters": parameters,
+        }
+        return {key: value for key, value in definition.items() if value is not None}
+
+    def provider_tool(type: str, name: str) -> dict[str, Any]:
+        return {"type": f"{provider}.{type}", "name": name}
+
+    # Provider-native tools may be, or hold, the provider SDK's Pydantic models.
+    plain_tools = json.loads(
+        json.dumps(tools, default=lambda o: o.model_dump(mode="json", exclude_none=True))
+    )
+
+    definitions: list[dict[str, Any]] = []
+    for tool in plain_tools:
+        if isinstance(tool.get("function"), dict):  # OpenAI Chat Completions
+            fields = tool["function"]
+            definitions.append(function(fields, fields.get("parameters")))
+        elif tool.get("type") == "function":  # OpenAI Responses and Realtime
+            definitions.append(function(tool, tool.get("parameters")))
+        elif "input_schema" in tool:  # Anthropic
+            definitions.append(function(tool, tool["input_schema"]))
+        elif "type" in tool:
+            definitions.append(provider_tool(tool["type"], tool.get("name", tool["type"])))
+        else:  # Gemini and Bedrock key each tool, or group of functions, by its kind
+            for kind, value in tool.items():
+                if kind == "function_declarations":
+                    definitions.extend(
+                        function(f, f.get("parameters") or f.get("parameters_json_schema"))
+                        for f in value
+                    )
+                elif kind == "toolSpec":
+                    definitions.append(function(value, value["inputSchema"].get("json")))
+                else:
+                    definitions.append(provider_tool(kind, kind))
+    return definitions
+
+
 def _add_token_usage_to_span(span, token_usage):
     """Add token usage metrics to a span (internal use only).
 
@@ -665,7 +738,6 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                         service_name=service.__class__.__name__,
                         model=_get_model_name(service),
                         settings=settings,
-                        vad_enabled=getattr(service, "vad_enabled", False),
                     )
                 except Exception as e:
                     logging.warning(f"Error setting STT span baseline attributes: {e}")
@@ -1066,8 +1138,6 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                                         continue
                                     if isinstance(value, (int, float, bool, str)):
                                         params[key] = value
-                                    elif value is None:
-                                        params[key] = "NOT_GIVEN"
 
                             # Add all available attributes to the span
                             attribute_kwargs = {
@@ -1171,112 +1241,40 @@ def traced_gemini_live(operation: str) -> Callable:
                     span_name, context=parent_context
                 ) as current_span:
                     try:
-                        # Base service attributes
-                        model_name = _get_model_name(self)
-                        voice_id = getattr(self, "_voice_id", None)
-                        language_code = getattr(self, "_language_code", None)
-                        settings = getattr(self, "_settings", None)
+                        try:
+                            settings = self._settings
+                            modalities = settings.modalities
 
-                        # Get modalities if available
-                        modalities = None
-                        if settings and hasattr(settings, "modalities"):
-                            modality_obj = settings.modalities
-                            if hasattr(modality_obj, "value"):
-                                modalities = modality_obj.value
-                            else:
-                                modalities = str(modality_obj)
+                            operation_attrs = {}
 
-                        # Operation-specific attribute collection
-                        operation_attrs = {}
+                            if operation == "llm_setup":
+                                tools = _get_realtime_session_tools(self)
+                                if tools:
+                                    definitions = _get_tool_definitions(
+                                        tools,
+                                        _get_provider_name_from_service_name(service_class_name),
+                                    )
+                                    operation_attrs["tools"] = definitions
+                                    operation_attrs["tools_serialized"] = json.dumps(definitions)
 
-                        if operation == "llm_setup":
-                            # Capture detailed tool information
-                            tools = getattr(self, "_tools", None)
-                            if tools:
-                                # Handle different tool formats
-                                tools_list = []
-                                tools_serialized = None
+                                system_instruction = _get_system_instruction(self, self._context)
+                                if system_instruction:
+                                    operation_attrs["gen_ai.system_instructions"] = (
+                                        system_instruction[:500]
+                                    )
 
-                                try:
-                                    if hasattr(tools, "standard_tools"):
-                                        # ToolsSchema object
-                                        tools_list = tools.standard_tools
-                                        # Serialize the tools for detailed inspection
-                                        tools_serialized = json.dumps(
-                                            [
-                                                {
-                                                    "name": tool.name
-                                                    if hasattr(tool, "name")
-                                                    else tool.get("name", "unknown"),
-                                                    "description": tool.description
-                                                    if hasattr(tool, "description")
-                                                    else tool.get("description", ""),
-                                                    "properties": tool.properties
-                                                    if hasattr(tool, "properties")
-                                                    else tool.get("properties", {}),
-                                                    "required": tool.required
-                                                    if hasattr(tool, "required")
-                                                    else tool.get("required", []),
-                                                }
-                                                for tool in tools_list
-                                            ]
-                                        )
-                                    elif isinstance(tools, list):
-                                        # List of tool dictionaries or objects
-                                        tools_list = tools
-                                        tools_serialized = json.dumps(
-                                            [
-                                                {
-                                                    "name": tool.get("name", "unknown")
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "name", "unknown"),
-                                                    "description": tool.get("description", "")
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "description", ""),
-                                                    "properties": tool.get("properties", {})
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "properties", {}),
-                                                    "required": tool.get("required", [])
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "required", []),
-                                                }
-                                                for tool in tools_list
-                                            ]
-                                        )
-
-                                    if tools_list:
-                                        operation_attrs["tools"] = tools_list
-                                        operation_attrs["tools_serialized"] = tools_serialized
-
-                                except Exception as e:
-                                    logging.warning(f"Error serializing tools for tracing: {e}")
-                                    # Fallback to basic tool count
-                                    if tools_list:
-                                        operation_attrs["tools"] = tools_list
-
-                            # Capture the effective system instruction:
-                            # settings.system_instruction takes priority, else
-                            # an initial system message from the context.
-                            system_instruction = _get_system_instruction(
-                                self, getattr(self, "_context", None)
+                            add_gemini_live_span_attributes(
+                                span=current_span,
+                                service_name=service_class_name,
+                                model=_get_model_name(self),
+                                operation_name=operation,
+                                language=self._language_code,
+                                modalities=getattr(modalities, "value", None) or str(modalities),
+                                settings=settings,
+                                **operation_attrs,
                             )
-                            if system_instruction:
-                                operation_attrs["gen_ai.system_instructions"] = system_instruction[
-                                    :500
-                                ]  # Truncate if very long
-
-                        # Add all attributes to the span
-                        add_gemini_live_span_attributes(
-                            span=current_span,
-                            service_name=service_class_name,
-                            model=model_name,
-                            operation_name=operation,
-                            voice_id=voice_id,
-                            language=language_code,
-                            modalities=modalities,
-                            settings=settings,
-                            **operation_attrs,
-                        )
+                        except Exception as e:
+                            logging.warning(f"Error setting Gemini Live span attributes: {e}")
 
                         # Run the original function
                         fn_called = True
@@ -1339,72 +1337,42 @@ def traced_openai_realtime(operation: str) -> Callable:
                         # Base service attributes
                         model_name = _get_model_name(self)
 
-                        # Operation-specific attribute collection
-                        operation_attrs = {}
+                        try:
+                            operation_attrs = {}
 
-                        if operation == "llm_setup":
-                            # Capture session properties and tools
-                            session_properties = getattr(self, "_session_properties", None)
-                            if session_properties:
-                                try:
-                                    # Convert to dict for easier processing
-                                    if hasattr(session_properties, "model_dump"):
-                                        props_dict = session_properties.model_dump()
-                                    elif hasattr(session_properties, "__dict__"):
-                                        props_dict = session_properties.__dict__
-                                    else:
-                                        props_dict = {}
+                            if operation == "llm_setup":
+                                session_properties = self._settings.session_properties
+                                # Tools and instructions have attributes of their own.
+                                operation_attrs["session_properties"] = (
+                                    session_properties.model_dump(
+                                        exclude={"tools", "instructions"}, exclude_none=True
+                                    )
+                                )
 
-                                    operation_attrs["session_properties"] = props_dict
+                                tools = _get_realtime_session_tools(self)
+                                if tools:
+                                    definitions = _get_tool_definitions(
+                                        tools,
+                                        _get_provider_name_from_service_name(service_class_name),
+                                    )
+                                    operation_attrs["tools"] = definitions
+                                    operation_attrs["tools_serialized"] = json.dumps(definitions)
 
-                                    # Extract tools if available
-                                    tools = props_dict.get("tools")
-                                    if tools:
-                                        operation_attrs["tools"] = tools
-                                        try:
-                                            operation_attrs["tools_serialized"] = json.dumps(tools)
-                                        except Exception as e:
-                                            logging.warning(f"Error serializing OpenAI tools: {e}")
+                                system_instruction = _get_system_instruction(self, self._context)
+                                if system_instruction:
+                                    operation_attrs["gen_ai.system_instructions"] = (
+                                        system_instruction[:500]
+                                    )
 
-                                    # Extract instructions
-                                    instructions = props_dict.get("instructions")
-                                    if instructions:
-                                        operation_attrs["instructions"] = instructions[:500]
-
-                                except Exception as e:
-                                    logging.warning(f"Error processing session properties: {e}")
-
-                            # Also check context for tools
-                            if hasattr(self, "_context") and self._context:
-                                try:
-                                    context_tools = getattr(self._context, "tools", None)
-                                    if context_tools and not operation_attrs.get("tools"):
-                                        tools = None
-                                        if hasattr(self, "get_llm_adapter"):
-                                            adapter = self.get_llm_adapter()
-                                            tools = adapter.from_standard_tools(context_tools)
-
-                                        if tools is not None and tools is not NOT_GIVEN:
-                                            operation_attrs["tools"] = tools
-                                            try:
-                                                operation_attrs["tools_serialized"] = json.dumps(
-                                                    tools
-                                                )
-                                            except Exception as e:
-                                                logging.warning(
-                                                    f"Error serializing OpenAI Realtime tools: {e}"
-                                                )
-                                except Exception as e:
-                                    logging.warning(f"Error extracting context tools: {e}")
-
-                        # Add all attributes to the span
-                        add_openai_realtime_span_attributes(
-                            span=current_span,
-                            service_name=service_class_name,
-                            model=model_name,
-                            operation_name=operation,
-                            **operation_attrs,
-                        )
+                            add_openai_realtime_span_attributes(
+                                span=current_span,
+                                service_name=service_class_name,
+                                model=model_name,
+                                operation_name=operation,
+                                **operation_attrs,
+                            )
+                        except Exception as e:
+                            logging.warning(f"Error setting OpenAI Realtime span attributes: {e}")
 
                         # Run the original function
                         fn_called = True
