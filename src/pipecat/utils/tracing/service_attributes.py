@@ -239,7 +239,7 @@ def add_llm_span_attributes(
     span.set_attribute("gen_ai.request.model", model)
     span.set_attribute("gen_ai.operation.name", "chat")
     span.set_attribute("gen_ai.output.type", "text")
-    span.set_attribute("stream", stream)
+    span.set_attribute("gen_ai.request.stream", stream)
 
     # Add optional attributes
     if messages:

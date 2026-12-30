@@ -1063,6 +1063,14 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                                 and hasattr(frame, "text")
                             ):
                                 output_text += frame.text
+                            elif isinstance(frame, MetricsFrame):
+                                # Pushed once the first chunk arrives, so a request
+                                # that got none has no time to first chunk.
+                                for data in frame.data:
+                                    if isinstance(data, TTFBMetricsData):
+                                        current_span.set_attribute(
+                                            "gen_ai.response.time_to_first_chunk", data.value
+                                        )
 
                             # Call original
                             if direction is not None:

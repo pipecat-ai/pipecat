@@ -144,6 +144,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
 
         conv_spans = self._get_spans_by_name("conversation")
         self.assertEqual(len(conv_spans), 1)
+        self.assertEqual(conv_spans[0].attributes["gen_ai.conversation.id"], "test-conv")
         self.assertEqual(conv_spans[0].attributes["conversation.id"], "test-conv")
         self.assertEqual(conv_spans[0].attributes["conversation.type"], "voice")
 
@@ -438,6 +439,7 @@ class TestTurnTraceObserver(unittest.IsolatedAsyncioTestCase):
         for turn_span in turn_spans:
             parent_id = turn_span.parent.span_id
             turn_conv_id = turn_span.attributes["conversation.id"]
+            self.assertEqual(turn_span.attributes["gen_ai.conversation.id"], turn_conv_id)
             parent_conv_id = conv_span_map[parent_id]
             self.assertEqual(
                 turn_conv_id,

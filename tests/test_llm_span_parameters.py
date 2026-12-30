@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for the request, tools and token usage an LLM span records."""
+"""Tests for the request, tools, timing and token usage an LLM span records."""
 
 import json
 
@@ -37,8 +37,16 @@ from tests.frame_processor_helpers import frame_processor_setup
 class TracedLLMService(LLMService):
     """Traces the contexts it runs, as LLM services do."""
 
+    answers = True
+
+    def can_generate_metrics(self) -> bool:
+        return True
+
     @traced_llm
     async def run_context(self, context: LLMContext):
+        await self.start_ttfb_metrics()
+        if self.answers:
+            await self.stop_ttfb_metrics()
         await self.start_llm_usage_metrics(
             LLMTokenUsage(
                 prompt_tokens=100,
@@ -55,6 +63,7 @@ async def _traced_attributes(
     *,
     context: LLMContext | None = None,
     adapter_class=OpenAILLMAdapter,
+    answers: bool = True,
 ):
     """The attributes on the span of a service that runs a context."""
     exporter = InMemorySpanExporter()
@@ -66,9 +75,11 @@ async def _traced_attributes(
 
     service_class = type("TracedLLMService", (TracedLLMService,), {"adapter_class": adapter_class})
     service = service_class(settings=settings or LLMSettings())
+    service.answers = answers
     await service.setup(
         frame_processor_setup(
             TaskManager(),
+            enable_metrics=True,
             enable_tracing=True,
             tracing_context=TracingContext(),
         )
@@ -99,6 +110,21 @@ async def test_records_token_usage():
     assert attributes["gen_ai.usage.output_tokens"] == 20
     assert attributes["gen_ai.usage.cache_read.input_tokens"] == 30
     assert attributes["gen_ai.usage.cache_write.input_tokens"] == 40
+
+
+@pytest.mark.asyncio
+async def test_records_time_to_first_chunk():
+    attributes = await _traced_attributes()
+
+    assert attributes["gen_ai.request.stream"] is True
+    assert attributes["gen_ai.response.time_to_first_chunk"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_no_time_to_first_chunk_without_a_chunk():
+    attributes = await _traced_attributes(answers=False)
+
+    assert "gen_ai.response.time_to_first_chunk" not in attributes
 
 
 @pytest.mark.asyncio
