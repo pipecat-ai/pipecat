@@ -900,6 +900,10 @@ class LLMUserAggregator(LLMContextAggregator):
 
         self._user_is_muted = False
         self._user_turn_start_timestamp = ""
+        # Whether the last turn ended on a speculative response, so no inference
+        # of its own followed. If that response is withdrawn after all, the
+        # turn's answer has to run again.
+        self._turn_answered_by_speculation = False
         # One-shot guard: whether the first metadata frame of an LLM service
         # that hears the user's audio has been handled this session — see
         # _handle_llm_service_metadata.
@@ -1104,6 +1108,9 @@ class LLMUserAggregator(LLMContextAggregator):
         elif isinstance(frame, ProposedUserStoppedSpeakingFrame):
             if not self._user_turn_controller.resolves_proposed_turn_stop_frames:
                 await self.push_frame(frame, direction)
+        elif isinstance(frame, UserTurnResponseCancelFrame):
+            await self.push_frame(frame, direction)
+            await self._maybe_answer_withdrawn_speculation()
         else:
             await self.push_frame(frame, direction)
 
@@ -1733,6 +1740,7 @@ class LLMUserAggregator(LLMContextAggregator):
         self._user_turn_start_timestamp = time_now_iso8601()
         self._full_user_turn_aggregation = None
         self._user_turn_answer_voided = False
+        self._turn_answered_by_speculation = False
 
         # Unless the bot is waiting for the user, it's thinking, speaking or
         # running a function call, and the interruption below cancels that.
@@ -1873,6 +1881,25 @@ class LLMUserAggregator(LLMContextAggregator):
         # context write is all that's left, and running inference again would
         # answer the same turn twice.
         await self._maybe_emit_user_turn_stopped(strategy, run_llm=not params.confirms_speculation)
+        self._turn_answered_by_speculation = params.confirms_speculation
+
+    async def _maybe_answer_withdrawn_speculation(self):
+        """Answer a turn again when the speculation that answered it is withdrawn.
+
+        A turn that confirms a speculation doesn't run inference of its own. The
+        LLM can still withdraw that response if it reaches a tool call before
+        the turn end reaches it. The turn is over by then, so the turn
+        controller has no turn left to answer, and without another inference
+        the bot stays silent. The turn's message is already in the context.
+        """
+        if not self._turn_answered_by_speculation:
+            return
+
+        self._turn_answered_by_speculation = False
+        logger.debug(
+            f"{self}: speculative response withdrawn after the turn ended, running it again"
+        )
+        await self._run_llm()
 
     async def _on_reset_aggregation(
         self, controller: UserTurnController, strategy: BaseUserTurnStartStrategy
