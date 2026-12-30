@@ -6,6 +6,7 @@
 
 """LLM switcher for switching between different LLMs at runtime, with different switching strategies."""
 
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any, cast
 
@@ -36,7 +37,7 @@ from pipecat.pipeline.service_switcher_request_tracker import (
     _ServiceSwitcherRequestTracker,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import LLMService
 from pipecat.utils.deprecation import deprecated
 
@@ -62,7 +63,7 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
 
     def __init__(
         self,
-        llms: list[LLMService],
+        llms: Sequence[LLMService[Any]],
         strategy_type: type[StrategyType] = ServiceSwitcherStrategyManual,
         *,
         retry_on_failover: bool = False,
@@ -85,7 +86,7 @@ class LLMSwitcher(ServiceSwitcher[StrategyType]):
                 it doesn't run inference again, so a failure during a
                 speculative inference leaves that turn unanswered.
         """
-        super().__init__(cast(list[FrameProcessor], llms), strategy_type)
+        super().__init__(list(llms), strategy_type)
         self._retry_on_failover = retry_on_failover
         self._requests = _ServiceSwitcherRequestTracker(self.strategy)
 
