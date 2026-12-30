@@ -28,6 +28,7 @@ from pipecat.frames.frames import (
     LLMTextFrame,
     LLMUpdateSettingsFrame,
     StartFrame,
+    StopFrame,
     SystemFrame,
     TextFrame,
     UserTurnInferenceCompletedFrame,
@@ -86,14 +87,17 @@ class _Recorder(BaseLLMExtension):
         order: int = 0,
         instruction: str | None = None,
         filter: Callable[[Frame], list[Frame]] | None = None,
+        process_filter: Callable[[Frame], list[Frame]] | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
         self.order = order
         self._instruction = instruction
         self._filter = filter
+        self._process_filter = process_filter
         self.processed: list[tuple[Frame, FrameDirection]] = []
         self.filtered: list[Frame] = []
+        self.incoming_filtered: list[Frame] = []
         self.set_up = False
         self.cleaned_up = False
 
@@ -108,6 +112,10 @@ class _Recorder(BaseLLMExtension):
     @property
     def system_instruction(self) -> str | None:
         return self._instruction
+
+    async def filter_process_frame(self, frame: Frame, direction: FrameDirection) -> list[Frame]:
+        self.incoming_filtered.append(frame)
+        return self._process_filter(frame) if self._process_filter else [frame]
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         self.processed.append((frame, direction))
@@ -847,6 +855,124 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
         built_for_another = another.get_extension(_Recorder)
         self.assertIsNotNone(built_for_one)
         self.assertIsNot(built_for_one, built_for_another)
+
+    async def test_extensions_filter_incoming_frames_from_outside_in(self):
+        outer = _Beta(order=1, process_filter=_append("-outer"))
+        inner = _Alpha(order=0, process_filter=_append("-inner"))
+        service = _MockLLMService(extensions=[outer, inner])
+
+        received_down, _ = await run_test(service, frames_to_send=[LLMTextFrame("x")])
+
+        self.assertEqual(_texts(outer.incoming_filtered), ["x"])
+        self.assertEqual(_texts(inner.incoming_filtered), ["x-outer"])
+        self.assertEqual(_texts(received_down), ["x-outer-inner"])
+        # Observe hooks see what survived the filters.
+        self.assertEqual(_texts([frame for frame, _ in outer.processed]), ["x-outer-inner"])
+        self.assertEqual(_texts([frame for frame, _ in inner.processed]), ["x-outer-inner"])
+
+    async def test_incoming_filters_can_split_a_frame(self):
+        def split(frame: Frame) -> list[Frame]:
+            if isinstance(frame, LLMTextFrame):
+                return [LLMTextFrame("one"), LLMTextFrame("two")]
+            return [frame]
+
+        extension = _Recorder(process_filter=split)
+        service = _MockLLMService(extensions=[extension])
+
+        received_down, _ = await run_test(service, frames_to_send=[LLMTextFrame("x")])
+
+        self.assertEqual(_texts(received_down), ["one", "two"])
+        self.assertEqual(_texts([frame for frame, _ in extension.processed]), ["one", "two"])
+
+    async def test_an_extension_can_drop_an_incoming_frame(self):
+        def drop_text(frame: Frame) -> list[Frame]:
+            if isinstance(frame, LLMTextFrame) and frame.text == "drop":
+                return []
+            return [frame]
+
+        extension = _Recorder(process_filter=drop_text)
+        service = _MockLLMService(extensions=[extension])
+
+        received_down, _ = await run_test(
+            service, frames_to_send=[LLMTextFrame("drop"), LLMTextFrame("keep")]
+        )
+
+        self.assertEqual(_texts(received_down), ["keep"])
+        self.assertEqual(_texts([frame for frame, _ in extension.processed]), ["keep"])
+
+    async def test_an_extension_can_drop_an_inference_request(self):
+        def drop_context(frame: Frame) -> list[Frame]:
+            return [] if isinstance(frame, LLMContextFrame) else [frame]
+
+        extension = _Recorder(process_filter=drop_context)
+        service = _SlowInferenceService(extensions=[extension])
+
+        received_down, _ = await run_test(service, frames_to_send=[LLMContextFrame(LLMContext())])
+
+        self.assertFalse(
+            any(isinstance(frame, LLMFullResponseStartFrame) for frame in received_down)
+        )
+        self.assertEqual(
+            [frame for frame, _ in extension.processed if isinstance(frame, LLMContextFrame)], []
+        )
+
+    async def test_incoming_filters_do_not_see_system_frames(self):
+        extension = _Recorder(process_filter=lambda frame: [frame])
+        service = _MockLLMService(extensions=[extension])
+
+        await run_test(
+            service,
+            frames_to_send=[LLMTextFrame("x")],
+            ignore_start=False,
+        )
+
+        self.assertFalse(
+            any(isinstance(frame, SystemFrame) for frame in extension.incoming_filtered)
+        )
+        self.assertTrue(any(isinstance(frame, StartFrame) for frame, _ in extension.processed))
+        self.assertTrue(any(isinstance(frame, EndFrame) for frame, _ in extension.processed))
+
+    async def test_incoming_filters_do_not_see_terminal_frames(self):
+        extension = _Recorder(process_filter=lambda _frame: [])
+        service = _MockLLMService(extensions=[extension])
+
+        received_down, _ = await run_test(
+            service,
+            frames_to_send=[LLMTextFrame("drop")],
+            ignore_start=False,
+        )
+
+        self.assertEqual(_texts(received_down), [])
+        self.assertFalse(any(isinstance(frame, EndFrame) for frame in extension.incoming_filtered))
+        self.assertTrue(any(isinstance(frame, EndFrame) for frame, _ in extension.processed))
+
+        stop = StopFrame()
+        self.assertEqual(
+            await service._filter_incoming_frames(stop, FrameDirection.DOWNSTREAM), [stop]
+        )
+        self.assertFalse(any(isinstance(frame, StopFrame) for frame in extension.incoming_filtered))
+
+    async def test_replaced_context_frame_can_be_cancelled_in_progress(self):
+        replacement = LLMContextFrame(LLMContext())
+
+        def replace_context(frame: Frame) -> list[Frame]:
+            return [replacement] if isinstance(frame, LLMContextFrame) else [frame]
+
+        replacer = _Recorder(process_filter=replace_context)
+        service = _SlowInferenceService(extensions=[replacer, _Canceller()])
+
+        received_down, _ = await run_test(
+            service,
+            frames_to_send=[
+                LLMContextFrame(LLMContext()),
+                SleepFrame(sleep=0.1),
+                _CancelInferenceFrame(context_frame=replacement),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+
+        self.assertEqual(_texts(received_down), [])
+        self.assertIn(replacement, [frame for frame, _ in replacer.processed])
 
 
 if __name__ == "__main__":
