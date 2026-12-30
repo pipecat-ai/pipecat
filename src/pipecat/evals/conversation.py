@@ -17,7 +17,9 @@ A conversation file is a JSON list of messages, in the order they happened:
   a function the bot called, placed before the bot turn it was made in.
 
 The file holds what each side said and the calls the bot made, which is what
-the judge reads. It has no system prompt, no tool results, and no timing. The
+the judge reads. It has no system prompt, no tool results, and no timing. A
+file with any other message, such as a transcript in an LLM provider's format,
+is refused rather than judged without it (:func:`check_conversation`). The
 harness saves one for every simulation run, and
 :class:`~pipecat.evals.conversation_observer.EvalConversationObserver` records
 one from a bot's own pipeline. Example::
@@ -30,6 +32,46 @@ one from a bot's own pipeline. Example::
       {"role": "assistant", "content": "Let me check. Friday at seven works."}
     ]
 """
+
+from typing import Any
+
+
+def check_conversation(messages: list[dict]) -> None:
+    """Check that messages are a conversation as a conversation file holds it.
+
+    The judge reads nothing else, so a message of another shape, such as one
+    saved in an LLM provider's format, would be missing from what it judges.
+
+    Args:
+        messages: The conversation's messages.
+
+    Raises:
+        ValueError: If a message is not one a conversation file holds. The
+            error names the message by its index, from 0.
+    """
+    if not isinstance(messages, list):
+        raise ValueError("a conversation is a list of messages")
+    for index, message in enumerate(messages):
+        problem = _message_problem(message)
+        if problem:
+            raise ValueError(f"conversation message #{index} {problem}")
+
+
+def _message_problem(message: Any) -> str | None:
+    """What keeps a message from being one a conversation file holds, if anything."""
+    if not isinstance(message, dict):
+        return "is not a mapping"
+    role = message.get("role")
+    if role == "tool_call":
+        missing = [key for key in ("name", "arguments", "cancelled") if key not in message]
+        return f"is a tool_call without {', '.join(map(repr, missing))}" if missing else None
+    if role not in ("user", "assistant"):
+        return f"has the role {role!r}; a message is a 'user', an 'assistant' or a 'tool_call' one"
+    if not isinstance(message.get("content"), str):
+        return "has no text 'content'"
+    if message.get("tool_calls"):
+        return "holds 'tool_calls'; each call is a 'tool_call' message of its own"
+    return None
 
 
 class EvalConversation:
