@@ -282,6 +282,33 @@ class TestExpandPhoneNumbers(unittest.IsolatedAsyncioTestCase):
         result = await expand_phone_numbers(text, "*")
         self.assertEqual(alnum_only(result), alnum_only(text))
 
+    async def test_indian_number_with_country_code(self):
+        for number in (
+            "+91 98765 43210",
+            "+91-98765-43210",
+            "+91 987 654 3210",
+            "+919876543210",
+        ):
+            self.assertEqual(
+                await expand_phone_numbers(f"Call {number} now", "*"),
+                "Call 9 1 9 8 7 6 5 4 3 2 1 0 now",
+                number,
+            )
+        self.assertEqual(
+            await expand_phone_numbers("Call +91-80-2345-6789.", "*"),
+            "Call 9 1 8 0 2 3 4 5 6 7 8 9.",
+        )
+
+    async def test_indian_number_leaves_the_next_number_alone(self):
+        self.assertEqual(
+            await expand_phone_numbers("Call +91 98765 43210 24 hours a day", "*"),
+            "Call 9 1 9 8 7 6 5 4 3 2 1 0 24 hours a day",
+        )
+
+    async def test_no_match_without_ten_digits_after_indian_country_code(self):
+        for text in ("+91 98765 4321", "+9198765432101", "+91 percent", "98765 43210"):
+            self.assertEqual(await expand_phone_numbers(text, "*"), text, text)
+
     async def test_no_change_to_non_phone(self):
         text = "Hello world"
         result = await expand_phone_numbers(text, "*")

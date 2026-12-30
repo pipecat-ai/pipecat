@@ -10,6 +10,11 @@ import re
 
 from pipecat.frames.frames import TextType
 
+# Indian numbers with a country code. Grouping varies (+91 98765 43210,
+# +91-80-2345-6789), so this counts ten digits. Without the +91, "98765 43210"
+# could be two separate numbers.
+_INDIAN_PHONE_RE = re.compile(r"(?<!\w)\+91(?:[\s.\-]?\d){10}(?!\d)")
+
 # Matches common phone formats: (123) 456-7890, 123-456-7890, 123.456.7890,
 # +1 800 555 1234, etc.
 _PHONE_RE = re.compile(
@@ -48,4 +53,6 @@ async def expand_phone_numbers(text: str, text_type: str | TextType) -> str:
         result = await expand_phone_numbers("Call 123-456-7890 now", "*")
         # "Call 1 2 3 4 5 6 7 8 9 0 now"
     """
+    # Runs first because _PHONE_RE matches "+91 987 654 3210" without its "+91".
+    text = _INDIAN_PHONE_RE.sub(_space_digits, text)
     return _PHONE_RE.sub(_space_digits, text)
