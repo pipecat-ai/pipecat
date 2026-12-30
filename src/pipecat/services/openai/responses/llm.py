@@ -1243,6 +1243,8 @@ class OpenAIResponsesLLMService(
 
             if event_type == "response.created":
                 response_id = event.get("response", {}).get("id")
+                if response_id:
+                    self._record_provider_request_id(None, response_id=response_id)
                 logger.debug(f"{self}: Response started: {response_id}")
                 continue
 
@@ -1490,6 +1492,10 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
         await self.start_ttfb_metrics()
 
         stream: AsyncStream[ResponseStreamEvent] = await self._create_stream(params)
+        if request_id := self._extract_request_id_from_headers(
+            getattr(getattr(stream, "response", None), "headers", None)
+        ):
+            self._record_provider_request_id(request_id)
 
         # Track function calls across stream events
         function_calls: dict[str, dict[str, str]] = {}  # item_id -> {name, call_id, arguments}
@@ -1521,6 +1527,10 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
 
         async with _closing(stream) as event_iter:
             async for event in event_iter:
+                if resp_obj := getattr(event, "response", None):
+                    if resp_id := getattr(resp_obj, "id", None):
+                        self._record_provider_request_id(None, response_id=resp_id)
+
                 if isinstance(event, ResponseTextDeltaEvent):
                     await self.stop_ttfb_metrics()
                     has_text = has_text or bool(event.delta.strip())

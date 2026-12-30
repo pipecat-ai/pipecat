@@ -456,6 +456,7 @@ class SmallestSTTService(WebsocketSTTService):
             logger.error(f"{self} error closing websocket: {e}")
         finally:
             self._websocket = None
+            self._set_provider_session_id(None)
             await self._call_event_handler("on_disconnected")
 
     def _get_websocket(self):
@@ -492,6 +493,9 @@ class SmallestSTTService(WebsocketSTTService):
         is_last = data.get("is_last", False)
         text = data.get("transcript", "").strip()
 
+        if session_id := data.get("session_id"):
+            self._set_provider_session_id(session_id)
+
         if is_last:
             logger.debug(f"{self} received is_last; server will close session")
 
@@ -499,6 +503,8 @@ class SmallestSTTService(WebsocketSTTService):
             return
 
         if is_final:
+            if request_id := data.get("request_id"):
+                self._record_provider_request_id(request_id)
             logger.debug(f"Smallest final transcript: [{text}]")
             await self._handle_transcription(text, True, data.get("language"))
             words = None

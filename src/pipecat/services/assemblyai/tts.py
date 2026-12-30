@@ -428,6 +428,7 @@ class AssemblyAITTSService(WebsocketTTSService):
         self._requests.clear()
         self._word_contexts.clear()
         self._session_id = None
+        self._set_provider_session_id(None)
         self._renew_at = None
         self._max_generate_chars = _MAX_GENERATE_CHARS
         self._word_boundaries = False
@@ -622,6 +623,7 @@ class AssemblyAITTSService(WebsocketTTSService):
         configuration = msg.get("configuration") or {}
         limits = configuration.get("limits") or {}
         self._session_id = msg.get("id")
+        self._set_provider_session_id(self._session_id)
         expires_at = msg.get("expires_at")
         if expires_at:
             margin = min(_SESSION_RENEWAL_MARGIN_S, (expires_at - time.time()) / 2)

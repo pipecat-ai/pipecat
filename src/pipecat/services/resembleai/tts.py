@@ -312,6 +312,9 @@ class ResembleAITTSService(WebsocketTTSService):
             if not self.audio_context_available(context_id):
                 continue
 
+            if request_id is not None:
+                self._record_provider_request_id(str(request_id), context_id=context_id)
+
             if msg_type == "audio":
                 # Decode base64 audio content
                 audio_content = msg.get("audio_content", "")

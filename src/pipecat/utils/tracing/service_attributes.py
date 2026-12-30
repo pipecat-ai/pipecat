@@ -11,6 +11,7 @@ attributes to OpenTelemetry spans, following standard semantic conventions
 where applicable and Pipecat-specific conventions for additional context.
 """
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
 # Import for type checking only
@@ -74,6 +75,40 @@ def _get_provider_name_from_service_name(service_name: str) -> str:
     return provider
 
 
+def add_provider_id_attributes(
+    span: "Span",
+    *,
+    provider_request_ids: Sequence[str] | None = None,
+    provider_session_id: str | None = None,
+    provider_response_id: str | None = None,
+) -> None:
+    """Add provider request, response, and session IDs to a span.
+
+    Args:
+        span: The span to add attributes to.
+        provider_request_ids: One or more provider request IDs associated with the span.
+        provider_session_id: Provider connection or session ID.
+        provider_response_id: Provider response or completion ID (for LLMs).
+    """
+    if provider_session_id:
+        span.set_attribute("provider.session_id", provider_session_id)
+
+    if provider_response_id:
+        span.set_attribute("gen_ai.response.id", provider_response_id)
+
+    unique_request_ids = (
+        list(dict.fromkeys(rid for rid in provider_request_ids if rid))
+        if provider_request_ids
+        else []
+    )
+    if unique_request_ids:
+        span.set_attribute("provider.request_id", unique_request_ids[0])
+        if len(unique_request_ids) > 1:
+            span.set_attribute("provider.request_ids", ",".join(unique_request_ids))
+    elif provider_response_id:
+        span.set_attribute("provider.request_id", provider_response_id)
+
+
 def add_tts_span_attributes(
     span: "Span",
     service_name: str,
@@ -84,6 +119,8 @@ def add_tts_span_attributes(
     character_count: int | None = None,
     operation_name: str = "tts",
     ttfb: float | None = None,
+    provider_request_id: str | None = None,
+    provider_session_id: str | None = None,
     **kwargs,
 ) -> None:
     """Add TTS-specific attributes to a span.
@@ -98,6 +135,8 @@ def add_tts_span_attributes(
         character_count: Number of characters in the text.
         operation_name: Name of the operation (default: "tts").
         ttfb: Time to first byte in seconds.
+        provider_request_id: Optional provider request ID for the synthesis call.
+        provider_session_id: Optional provider connection or session ID.
         **kwargs: Additional attributes to add.
     """
     # Add standard attributes
@@ -116,6 +155,12 @@ def add_tts_span_attributes(
 
     if ttfb is not None:
         span.set_attribute("metrics.ttfb", ttfb)
+
+    add_provider_id_attributes(
+        span,
+        provider_request_ids=[provider_request_id] if provider_request_id else None,
+        provider_session_id=provider_session_id,
+    )
 
     # Use given_fields() defensively in case a service doesn't initialize all settings.
     if settings:
@@ -141,6 +186,8 @@ def add_stt_span_attributes(
     settings: Optional["ServiceSettings"] = None,
     vad_enabled: bool = False,
     ttfb: float | None = None,
+    provider_request_id: str | None = None,
+    provider_session_id: str | None = None,
     **kwargs,
 ) -> None:
     """Add STT-specific attributes to a span.
@@ -157,6 +204,8 @@ def add_stt_span_attributes(
         settings: Service configuration settings.
         vad_enabled: Whether voice activity detection is enabled.
         ttfb: Time to first byte in seconds.
+        provider_request_id: Optional provider request ID for the transcription call.
+        provider_session_id: Optional provider connection or session ID.
         **kwargs: Additional attributes to add.
     """
     # Add standard attributes
@@ -180,6 +229,12 @@ def add_stt_span_attributes(
 
     if ttfb is not None:
         span.set_attribute("metrics.ttfb", ttfb)
+
+    add_provider_id_attributes(
+        span,
+        provider_request_ids=[provider_request_id] if provider_request_id else None,
+        provider_session_id=provider_session_id,
+    )
 
     # Use given_fields() defensively in case a service doesn't initialize all settings.
     if settings:
@@ -207,6 +262,9 @@ def add_llm_span_attributes(
     parameters: dict[str, Any] | None = None,
     extra_parameters: dict[str, Any] | None = None,
     ttfb: float | None = None,
+    provider_request_id: str | None = None,
+    provider_session_id: str | None = None,
+    provider_response_id: str | None = None,
     **kwargs,
 ) -> None:
     """Add LLM-specific attributes to a span.
@@ -225,6 +283,9 @@ def add_llm_span_attributes(
         parameters: Service parameters.
         extra_parameters: Additional parameters.
         ttfb: Time to first byte in seconds.
+        provider_request_id: Optional provider request ID from response headers/metadata.
+        provider_session_id: Optional provider connection or session ID.
+        provider_response_id: Optional provider response or completion ID.
         **kwargs: Additional attributes to add.
     """
     # Add standard attributes
@@ -255,6 +316,13 @@ def add_llm_span_attributes(
 
     if ttfb is not None:
         span.set_attribute("metrics.ttfb", ttfb)
+
+    add_provider_id_attributes(
+        span,
+        provider_request_ids=[provider_request_id] if provider_request_id else None,
+        provider_session_id=provider_session_id,
+        provider_response_id=provider_response_id,
+    )
 
     # Add parameters if provided
     if parameters:

@@ -1045,6 +1045,8 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
     async def _handle_evt_session_created(self, evt):
         # session.created is received right after connecting. Send a message
         # to configure the session properties.
+        if session_id := getattr(getattr(evt, "session", None), "id", None):
+            self._set_provider_session_id(session_id)
         await self._send_session_update()
 
     async def _handle_evt_session_updated(self, evt):
@@ -1163,10 +1165,14 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         """Note the response, which takes in everything delivered before it."""
         self._response_active = True
         self._context_sync.response_started()
+        if response_id := getattr(getattr(evt, "response", None), "id", None):
+            self._record_provider_request_id(None, response_id=response_id)
 
     async def _handle_evt_response_done(self, evt):
         # todo: figure out whether there's anything we need to do for "cancelled" events
         # usage metrics
+        if response_id := getattr(getattr(evt, "response", None), "id", None):
+            self._record_provider_request_id(None, response_id=response_id)
         usage = evt.response.usage
         if usage is not None:
             input_details = usage.input_token_details

@@ -906,6 +906,8 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         established and ready to receive audio data for transcription processing.
         """
         request_id = data.get("request_id")
+        if request_id:
+            self._set_provider_session_id(request_id)
         # A bare model name is served by whichever version Deepgram points it
         # at; Flux may name that version in the optional `model_info`.
         try:

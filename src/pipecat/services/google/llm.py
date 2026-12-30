@@ -675,12 +675,18 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
 
         grounding_metadata = None
         accumulated_text = ""
+        recorded_response_id = False
 
         try:
             await self.start_ttfb_metrics()
 
             function_calls = []
             async for chunk in self._stream_response(context):
+                if not recorded_response_id and (
+                    response_id := getattr(chunk, "response_id", None)
+                ):
+                    self._record_provider_request_id(None, response_id=response_id)
+                    recorded_response_id = True
                 # Gemini may send usage_metadata in multiple chunks with varying behavior:
                 # - Sometimes a single chunk, sometimes multiple chunks
                 # - Token counts may be cumulative (growing) or may change between chunks

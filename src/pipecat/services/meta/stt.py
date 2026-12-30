@@ -397,6 +397,7 @@ class MetaSTTService(WebsocketSTTService):
                 return
 
             self._session_id = ack["sessionId"]
+            self._set_provider_session_id(self._session_id)
             self._session_ready.set()
             await self._call_event_handler("on_connected")
             logger.debug(f"{self} connected to Meta STT WebSocket (session {self._session_id})")
@@ -417,6 +418,7 @@ class MetaSTTService(WebsocketSTTService):
             self._websocket = None
             self._session_ready.clear()
             self._session_id = None
+            self._set_provider_session_id(None)
             self._turn_id = None
             self._speaking_turn_id = None
             self._turn_speakers.clear()
