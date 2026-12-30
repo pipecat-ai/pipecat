@@ -78,6 +78,7 @@ class Currency(Enum):
     YEN = "yen"
     RUPEE = "rupee"
     LIRA = "lira"
+    REAL = "real"
 
 
 class Unit(Enum):

@@ -170,6 +170,7 @@ class Spanish(SpokenLanguage):
     currency_codes = {
         "US$": Currency.DOLLAR,
         "MX$": Currency.PESO,
+        "R$": Currency.REAL,
         "USD": Currency.DOLLAR,
         "MXN": Currency.PESO,
     }
@@ -184,6 +185,9 @@ class Spanish(SpokenLanguage):
         ),
         Currency.YEN: CurrencyName(_masculine("yen", "yenes")),
         Currency.RUPEE: CurrencyName(_feminine("rupia", "rupias"), _masculine("paisa", "paisas")),
+        Currency.REAL: CurrencyName(
+            _masculine("real", "reales"), _masculine("centavo", "centavos")
+        ),
     }
     scale_words = {
         "mil": "mil",
