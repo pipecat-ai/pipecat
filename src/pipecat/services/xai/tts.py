@@ -418,6 +418,8 @@ class XAITTSService(WebsocketTTSService):
             push_start_frame=True,
             push_stop_frames=True,
             push_text_frames=not with_timestamps,
+            # xAI takes one utterance at a time and doesn't say which one audio is for.
+            pause_frame_processing=True,
             append_trailing_space=True,
             sample_rate=sample_rate,
             settings=default_settings,

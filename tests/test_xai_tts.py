@@ -220,6 +220,67 @@ async def test_xai_websocket_interruption_sends_text_clear():
 
 
 @pytest.mark.asyncio
+async def test_xai_websocket_speaks_back_to_back_utterances():
+    """The next utterance waits for audio.done, and each one keeps its own audio."""
+    audio = {"First one. ": b"\x01\x00" * 1024, "Second one. ": b"\x02\x00" * 1024}
+    events = []
+
+    async def handler(ws):
+        text = ""
+        utterances = asyncio.Queue()
+
+        async def synthesize():
+            while True:
+                delta = base64.b64encode(audio[await utterances.get()]).decode("ascii")
+                await ws.send(json.dumps({"type": "audio.delta", "delta": delta}))
+                events.append("audio.done")
+                await ws.send(json.dumps({"type": "audio.done", "trace_id": "t"}))
+
+        synthesis = asyncio.create_task(synthesize())
+        try:
+            async for raw in ws:
+                msg = json.loads(raw)
+                events.append(msg["type"])
+                if msg["type"] == "text.delta":
+                    text += msg["delta"]
+                elif msg["type"] == "text.done":
+                    utterances.put_nowait(text)
+                    text = ""
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            synthesis.cancel()
+
+    async with serve(handler, "127.0.0.1", 0) as server:
+        host, port = next(iter(server.sockets)).getsockname()[:2]
+        tts_service = XAITTSService(
+            api_key="test-key", base_url=f"ws://{host}:{port}/v1/tts", sample_rate=24000
+        )
+
+        down_frames, up_frames = await run_test(
+            tts_service,
+            frames_to_send=[
+                TTSSpeakFrame(text="First one."),
+                TTSSpeakFrame(text="Second one."),
+            ],
+        )
+
+    assert events == ["text.delta", "text.done", "audio.done"] * 2
+
+    contexts = [frame.context_id for frame in down_frames if isinstance(frame, TTSStartedFrame)]
+    spoken = [
+        b"".join(
+            frame.audio
+            for frame in down_frames
+            if isinstance(frame, TTSAudioRawFrame) and frame.context_id == context_id
+        )
+        for context_id in contexts
+    ]
+    assert spoken == list(audio.values())
+    assert not any(isinstance(frame, ErrorFrame) for frame in up_frames)
+
+
+@pytest.mark.asyncio
 async def test_xai_websocket_settings_in_url():
     """Tunable settings appear as query params; booleans are lowercased for the URL."""
     captured: dict = {"request_path": None}
