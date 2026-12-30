@@ -20,7 +20,6 @@ from pydantic import BaseModel
 from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
-    TTSAudioRawFrame,
 )
 from pipecat.services.aws.utils import resolve_credentials
 from pipecat.services.settings import TTSSettings
@@ -383,23 +382,24 @@ class AWSPollyTTSService(TTSService):
                 **self._aws_params,  # pyright: ignore[reportArgumentType]
             ) as polly:
                 response = await polly.synthesize_speech(**filtered_params)  # pyright: ignore[reportGeneralTypeIssues]
-                if "AudioStream" in response:
-                    # Get the streaming body and read it
-                    stream = response["AudioStream"]
-                    audio_data = await stream.read()
-                else:
+                if "AudioStream" not in response:
                     logger.error(f"{self} No audio stream in response")
                     return
 
                 await self.start_tts_usage_metrics(text)
 
-                CHUNK_SIZE = self.chunk_size
-
-                for i in range(0, len(audio_data), CHUNK_SIZE):
-                    chunk = audio_data[i : i + CHUNK_SIZE]
-                    if len(chunk) > 0:
+                # Polly streams PCM as it synthesizes, well before the sentence
+                # is finished, so play each chunk as it arrives instead of
+                # waiting for the whole body. Reading the body first held back
+                # the first frame, and with it TTFB, until the last byte.
+                stream = response["AudioStream"]
+                async with stream:
+                    async for frame in self._stream_audio_frames_from_iterator(
+                        stream.iter_chunks(self.chunk_size),
+                        in_sample_rate=sample_rate,
+                        context_id=context_id,
+                    ):
                         await self.stop_ttfb_metrics()
-                        frame = TTSAudioRawFrame(chunk, sample_rate, 1, context_id=context_id)
                         yield frame
 
         except (BotoCoreError, ClientError) as error:
