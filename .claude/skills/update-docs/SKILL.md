@@ -272,7 +272,7 @@ If a new page is wanted, follow the profile's **New pages** section, which
 provides the page template, the destination path, and every registration step
 this repo requires (navigation, and any index or support-matrix page). Do all of
 them: a page that exists but isn't registered is invisible. Follow STYLE.md for
-the page's structure, and CLAUDE.md in the docs repo for frontmatter.
+the page's structure, and AGENTS.md in the docs repo for frontmatter.
 
 #### Frontmatter conventions
 
