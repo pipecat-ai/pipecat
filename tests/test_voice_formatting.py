@@ -634,6 +634,39 @@ class TestExpandUnits(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("2 L / min", "*"), "2 liters per minute")
         self.assertEqual(await expand_units("100 MB / s", "*"), "100 megabytes per second")
 
+    async def test_bit_rates(self):
+        # A lowercase "b" is bits. Network speeds are written in them, and read as
+        # bytes they would be eight times too high.
+        for written, spoken in {
+            "67Mb/s": "67 megabits per second",
+            "1 Gb/s": "1 gigabit per second",
+            "2.5 Gb / sec": "2.5 gigabits per second",
+            "128 kb/s": "128 kilobits per second",
+            "100 Mbps": "100 megabits per second",
+            "1 Gbps": "1 gigabit per second",
+            "56kbps": "56 kilobits per second",
+            "1.6 Tbps": "1.6 terabits per second",
+            "100 mbps": "100 megabits per second",
+            "100 MBPS": "100 megabits per second",
+        }.items():
+            with self.subTest(written):
+                self.assertEqual(await expand_units(written, "*"), spoken)
+        self.assertEqual(
+            await VoiceFormatter()("Get 100 Mbps for $20", "*"),
+            "Get 100 megabits per second for twenty dollars",
+        )
+
+    async def test_byte_rates_and_sizes_are_not_bits(self):
+        for written, spoken in {
+            "100 MB/s": "100 megabytes per second",
+            "100 mb/s": "100 megabytes per second",
+            "a 50 Mb file": "a 50 megabytes file",
+            # "MBps" is bytes, and is left as written.
+            "100 MBps": "100 MBps",
+        }.items():
+            with self.subTest(written):
+                self.assertEqual(await expand_units(written, "*"), spoken)
+
     async def test_pounds_written_as_lbs(self):
         self.assertEqual(await expand_units("It weighs 10 lbs", "*"), "It weighs 10 pounds")
         self.assertEqual(await expand_units("a 25lbs bag", "*"), "a 25 pounds bag")
