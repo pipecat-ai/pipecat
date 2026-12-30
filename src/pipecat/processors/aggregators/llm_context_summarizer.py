@@ -7,6 +7,7 @@
 """This module defines a summarizer for managing LLM context summarization."""
 
 import asyncio
+import copy
 import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -128,6 +129,7 @@ class LLMContextSummarizer(BaseObject):
 
         self._summarization_in_progress = False
         self._pending_summary_request_id: str | None = None
+        self._dedicated_summary_task: asyncio.Task | None = None
 
         # The summary message injected by the last applied summary, tracked by
         # identity so the message-count trigger can exclude it only while it is
@@ -193,6 +195,9 @@ class LLMContextSummarizer(BaseObject):
     async def cleanup(self):
         """Cleanup the summarizer."""
         await super().cleanup()
+        if self._dedicated_summary_task:
+            await self.cancel_task(self._dedicated_summary_task)
+            self._dedicated_summary_task = None
         await self._clear_summarization_state()
 
     async def process_frame(self, frame: Frame):
@@ -236,7 +241,14 @@ class LLMContextSummarizer(BaseObject):
         await self._request_summarization(config_override=frame.config)
 
     async def _handle_interruption(self):
-        """Handle interruption by canceling summarization in progress."""
+        """Handle interruption by allowing a new summarization request.
+
+        A summary from a dedicated LLM is generated in this summarizer's own
+        task, which an interruption does not cancel, so it stays in progress
+        until it completes or times out.
+        """
+        if self._dedicated_summary_task:
+            return
         # Reset summarization state to allow new requests. This is necessary because
         # the request frame (LLMContextSummaryRequestFrame) may have been cancelled
         # during interruption. We preserve _pending_summary_request_id to handle the
@@ -347,7 +359,7 @@ class LLMContextSummarizer(BaseObject):
 
         if summary_config.llm:
             # Use dedicated LLM directly — no need to involve the pipeline
-            self.task_manager.create_task(
+            self._dedicated_summary_task = self.task_manager.create_task(
                 self._generate_summary_with_dedicated_llm(summary_config.llm, request_frame),
                 f"{self}-dedicated-llm-summary",
             )
@@ -370,10 +382,21 @@ class LLMContextSummarizer(BaseObject):
         timeout = frame.summarization_timeout or DEFAULT_SUMMARIZATION_TIMEOUT
 
         try:
+            # Summarize a copy, so the result can be compared with the context.
+            messages = copy.deepcopy(self._context.messages)
+            frame.context = LLMContext(messages=messages)
             summary, last_index = await asyncio.wait_for(
                 llm._generate_summary(frame),
                 timeout=timeout,
             )
+            # The summary only replaces the messages it was generated from. The
+            # leading system message is not one of them.
+            start = min(
+                self._leading_system_message_count(messages),
+                self._leading_system_message_count(self._context.messages),
+            )
+            if self._context.messages[start : last_index + 1] != messages[start : last_index + 1]:
+                last_index = -1
             result_frame = LLMContextSummaryResultFrame(
                 request_id=frame.request_id,
                 summary=summary,
@@ -398,6 +421,7 @@ class LLMContextSummarizer(BaseObject):
                 error=error,
             )
 
+        self._dedicated_summary_task = None
         await self._handle_summary_result(result_frame)
 
     async def _handle_summary_result(self, frame: LLMContextSummaryResultFrame):
