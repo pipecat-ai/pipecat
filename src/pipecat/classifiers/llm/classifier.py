@@ -34,6 +34,7 @@ from pipecat.classifiers.base_classifier import (
 )
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMContextMessage
 from pipecat.services.llm_service import LLMService
+from pipecat.utils.string import json_text
 
 DEFAULT_INSTRUCTIONS = (
     "You are a classifier. Each message describes some input and asks one or "
@@ -292,7 +293,7 @@ class LLMClassifier(BaseClassifier):
 
     def _text(self, value: Any) -> str:
         """Text for the LLM: a string as is, structured data as JSON."""
-        return value if isinstance(value, str) else json.dumps(value, indent=2)
+        return value if isinstance(value, str) else json_text(value, indent=2)
 
     def _number(self, answer: dict[str, Any], key: str) -> float:
         """The number the LLM wrote under ``key``, or a ClassifierError if it did not."""

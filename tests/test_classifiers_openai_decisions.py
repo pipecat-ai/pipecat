@@ -446,6 +446,39 @@ class TestOpenAIDecisionsClassifier:
         await classifier.client.close()
 
     @pytest.mark.asyncio
+    async def test_non_ascii_text_in_structured_data_is_sent_as_written(self):
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            seen["input"] = body["input"]
+            seen["instructions"] = body["questions"][0]["instructions"]
+            return _reply(_predicate(0.5))
+
+        classifier = OpenAIDecisionsClassifier(client=_client(handler))
+        question = YesNoQuestion(instructions={"question": "क्या बुकिंग हो गई?"})
+        await classifier.yes_no({"user": "六点的餐桌"}, {"answer": question})
+
+        assert "六点的餐桌" in seen["input"]
+        assert "क्या बुकिंग हो गई?" in seen["instructions"]
+        await classifier.client.close()
+
+    @pytest.mark.asyncio
+    async def test_half_an_emoji_in_a_structured_state_is_still_sent(self):
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["input"] = json.loads(request.content)["input"]
+            return _reply(_predicate(0.5))
+
+        classifier = OpenAIDecisionsClassifier(client=_client(handler))
+        question = YesNoQuestion(instructions="a greeting?")
+        await classifier.yes_no({"user": "好的 \ud83d"}, {"answer": question})
+
+        assert json.loads(seen["input"]) == {"user": "好的 \ufffd"}
+        await classifier.client.close()
+
+    @pytest.mark.asyncio
     async def test_choice(self):
         seen = {}
 

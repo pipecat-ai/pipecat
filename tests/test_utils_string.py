@@ -7,6 +7,7 @@
 import unittest
 
 from pipecat.utils.string import (
+    json_text,
     longest_trailing_partial_match,
     match_endofsentence,
     parse_start_end_tags,
@@ -411,6 +412,16 @@ class TestLongestTrailingPartialMatch(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_char_candidate_has_no_proper_prefix(self):
         assert longest_trailing_partial_match("Hello <", ["<"]) == 0
+
+
+class TestJsonText(unittest.TestCase):
+    def test_non_ascii_text_is_written_as_is(self):
+        assert json_text({"user": "六点 😀"}) == '{"user": "六点 😀"}'
+        assert json_text(["छह बजे"], indent=2) == '[\n  "छह बजे"\n]'
+
+    def test_an_emoji_cut_in_half_is_joined_or_replaced(self):
+        assert json_text(["\ud83d" + "\ude00"]) == '["😀"]'
+        assert json_text(["ok \ud83d", "\ude00 ok"]) == '["ok \ufffd", "\ufffd ok"]'
 
 
 if __name__ == "__main__":

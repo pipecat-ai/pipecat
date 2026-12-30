@@ -11,7 +11,6 @@ each reply into a result, through a
 :class:`~pipecat.classifiers.hume.audio_decisions.client.HumeAudioDecisionsClient`.
 """
 
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -39,6 +38,7 @@ from pipecat.classifiers.hume.audio_decisions.client import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
+from pipecat.utils.string import json_text
 
 #: The longest context Hume reads, in characters.
 HUME_MAX_CONTEXT = 1000
@@ -177,12 +177,12 @@ class HumeAudioClassifier(BaseClassifier):
         """The state as Hume's context: its text, or its JSON, and its last characters only."""
         if not state:
             return None
-        text = state if isinstance(state, str) else json.dumps(state)
+        text = state if isinstance(state, str) else json_text(state)
         return text[-HUME_MAX_CONTEXT:]
 
     def _text(self, value: str | dict[str, Any] | list[Any]) -> str:
         """Text, or structured data as its JSON, for a field Hume reads as text."""
-        return value if isinstance(value, str) else json.dumps(value)
+        return value if isinstance(value, str) else json_text(value)
 
     def _to_hume(self, question: ClassifierQuestion) -> dict[str, Any]:
         """A question in Hume's own format."""

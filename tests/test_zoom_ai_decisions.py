@@ -67,6 +67,14 @@ def test_structured_instructions_are_sent_as_json():
     assert '"question": "Is it late?"' in wire["instructions"]
 
 
+def test_non_ascii_text_in_options_and_levels_is_sent_as_written():
+    choice = ChoiceQuestion(instructions="Which?", options={"book": {"when": "订六点的餐桌"}})
+    score = ScoreQuestion(instructions="How urgent?", levels=["Low", {"level": "बहुत ज़रूरी"}])
+    choice_wire, score_wire = questions_to_wire({"which": choice, "urgency": score})
+    assert "订六点的餐桌" in choice_wire["choices"][0]["description"]
+    assert "बहुत ज़रूरी" in score_wire["levels"][1]["label"]
+
+
 def test_a_predicate_answer_is_a_yes_no_result():
     answer = {"type": "predicate", "name": "agreed", "probability": 0.8}
     assert result_from_wire("agreed", YesNoQuestion(instructions="?"), answer) == YesNoResult(

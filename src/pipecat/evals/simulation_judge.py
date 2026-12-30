@@ -14,12 +14,12 @@ simulation produced, such as a production call. Measured metrics are not its
 part: they come from a live run, not from what was said.
 """
 
-import json
 from dataclasses import dataclass
 
 from pipecat.evals.judge import EvalJudge, JudgeVerdict
 from pipecat.evals.results import EvalSimulationMetricScore, EvalSimulationTurnVerdict, EvalTrace
 from pipecat.evals.simulation import EvalRubric, EvalSimulationMetric, EvalSimulationScenario
+from pipecat.utils.string import json_text
 
 
 @dataclass
@@ -86,7 +86,7 @@ class EvalSimulationJudge:
     def call_lines(message: dict) -> list[str]:
         """A ``tool_call`` message as the judge reads it: the call, and a line more when it was cancelled."""
         name, arguments = message["name"], message["arguments"]
-        lines = [f"{name}({json.dumps(arguments) if arguments else ''})"]
+        lines = [f"{name}({json_text(arguments) if arguments else ''})"]
         if message["cancelled"]:
             lines.append(f"{name} was cancelled")
         return lines

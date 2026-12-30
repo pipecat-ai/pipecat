@@ -9,6 +9,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from loguru import logger
+
 from pipecat.classifiers.base_classifier import (
     BaseClassifier,
     ChoiceResult,
@@ -213,6 +215,17 @@ class TestJudgeEvaluate(unittest.IsolatedAsyncioTestCase):
         question = classifier.asked[0]["questions"]["verdict"]
         self.assertEqual(set(question.options), set(REPLY_OPTIONS))
         self.assertIn("describes the weather", question.instructions)
+
+    async def test_the_debug_log_shows_non_ascii_text_as_written(self):
+        judge, _ = _judge([{"verdict": _choice("yes")}])
+        judge.add_assistant_message("已预订。")
+        lines: list[str] = []
+        sink = logger.add(lines.append, level="DEBUG", format="{message}")
+        try:
+            await judge.evaluate("confirms the booking")
+        finally:
+            logger.remove(sink)
+        self.assertTrue(any("Judge asking" in line and "已预订。" in line for line in lines))
 
     async def test_without_continue_a_reply_is_judged_yes_or_no(self):
         judge, classifier = _judge([{"verdict": _choice("no")}], allow_continue=False)

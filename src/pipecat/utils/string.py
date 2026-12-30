@@ -7,16 +7,19 @@
 """Text processing utilities for sentence boundary detection and tag parsing.
 
 This module provides utilities for natural language text processing including
-sentence boundary detection, email and number pattern handling, and XML-style
-tag parsing for structured text content.
+sentence boundary detection, email and number pattern handling, XML-style tag
+parsing for structured text content, and writing structured data as JSON text
+for a model.
 
 Sentence boundaries use sentencex's embedded language rules without external data.
 """
 
+import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
+from typing import Any
 
 # The native extension does not publish Python type stubs.
 from sentencex import segment  # pyright: ignore[reportAttributeAccessIssue]
@@ -428,3 +431,19 @@ def compile_phrase_pattern(phrase: str) -> re.Pattern:
     start = "" if words and UNSPACED_SCRIPT_CHAR_RE.match(words[0][0]) else r"\b"
     end = "" if words and UNSPACED_SCRIPT_CHAR_RE.match(words[-1][-1]) else r"\b"
     return re.compile(start + body + end, re.IGNORECASE)
+
+
+def json_text(value: Any, *, indent: int | None = None) -> str:
+    """Structured data as JSON for a model to read, with non-ASCII text as written.
+
+    Args:
+        value: The data, of the types :func:`json.dumps` takes.
+        indent: Spaces to indent each level by, or ``None`` for a single line.
+
+    Returns:
+        The JSON, which always encodes as UTF-8.
+    """
+    text = json.dumps(value, indent=indent, ensure_ascii=False)
+    # An emoji cut in half is a lone surrogate, which UTF-8 can't encode. Going
+    # through UTF-16 joins two halves that meet and replaces one left alone.
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")

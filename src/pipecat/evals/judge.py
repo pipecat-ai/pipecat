@@ -182,6 +182,7 @@ from pipecat.services.llm_service import LLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.security.redaction import redact_secrets
+from pipecat.utils.string import json_text
 
 _R = TypeVar("_R")
 
@@ -749,7 +750,7 @@ class EvalJudge:
         if self._setup_task is None:
             self._setup_task = asyncio.get_running_loop().create_task(self._setup())
         await asyncio.shield(self._setup_task)
-        logger.debug(f"Judge asking over state:\n{json.dumps(state)}")
+        logger.debug(f"Judge asking over state:\n{json_text(state)}")
         for attempt in (1, 2):
             try:
                 answers = await ask()
