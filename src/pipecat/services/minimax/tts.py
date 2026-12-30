@@ -462,7 +462,13 @@ class MiniMaxHttpTTSService(TTSService):
 
                 CHUNK_SIZE = self.chunk_size
 
-                async for chunk in response.content.iter_chunked(CHUNK_SIZE):
+                async def iter_chunks():
+                    async for chunk in response.content.iter_chunked(CHUNK_SIZE):
+                        yield chunk
+                    # The final SSE event has no following ``data:`` marker to delimit it.
+                    yield b"data:"
+
+                async for chunk in iter_chunks():
                     if not chunk:
                         continue
 
