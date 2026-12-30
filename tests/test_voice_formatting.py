@@ -282,6 +282,192 @@ class TestExpandPhoneNumbers(unittest.IsolatedAsyncioTestCase):
         result = await expand_phone_numbers(text, "*")
         self.assertEqual(alnum_only(result), alnum_only(text))
 
+    async def test_international_numbers_by_country_code(self):
+        # The longest number for each calling code with its own limit.
+        numbers = (
+            "+1 201-555-0123",
+            "+7 301 123-45-67",
+            "+20 10 01234567",
+            "+27 10 123 4567",
+            "+30 21 2345 6789",
+            "+31 10 123 456701",
+            "+32 450 00 12 34",
+            "+33 1 23 45 67 89",
+            "+34 810 12 34 56",
+            "+36 20 123 4567",
+            "+39 02 1234 567801",
+            "+40 21 123 4567",
+            "+41 21 234 56 78",
+            "+44 121 234 5678",
+            "+45 32 12 34 56",
+            "+46 70 123 45 67",
+            "+47 21 23 45 67",
+            "+48 12 345 67 89",
+            "+51 912 345 678",
+            "+52 200 123 4567",
+            "+53 7 123456701",
+            "+54 9 11 2345-6789",
+            "+55 11 96123-4567",
+            "+56 600 123 456",
+            "+57 601 2345678",
+            "+58 212-1234567",
+            "+60 3-2385 67890",
+            "+61 2 1234 5678",
+            "+62 21 8350123012",
+            "+63 905 123 4567",
+            "+64 21 123 45670",
+            "+65 6123 4567",
+            "+66 81 234 5678",
+            "+81 90-1234-5678",
+            "+82 10-2000-0000",
+            "+84 210 1234 567",
+            "+86 131 2345 6789",
+            "+90 212 345 67 89",
+            "+91 74104 10123",
+            "+92 21 23456789",
+            "+93 23 456 7890",
+            "+94 112 345 678",
+            "+95 9 212 345601",
+            "+98 21 2345 6789",
+            "+212 5 20 12 34 56",
+            "+213 551 23 45 67",
+            "+216 30 010 123",
+            "+218 21-2345678",
+            "+233 30 234 5678",
+            "+234 2033 12 3456",
+            "+240 333 091 234",
+            "+250 250 123 456",
+            "+251 11 111 2345",
+            "+252 7 11234560",
+            "+254 20 2012345",
+            "+255 22 234 5678",
+            "+256 31 2345678",
+            "+257 22 20 12 34",
+            "+261 20 21 234 56",
+            "+351 21 234 5678",
+            "+352 628 123 45601",
+            "+353 85 012 34560",
+            "+354 410 123401",
+            "+355 67 212 3456",
+            "+356 2100 1234",
+            "+358 13 12345670",
+            "+359 43 012 3450",
+            "+370 312 34567",
+            "+371 63 123 456",
+            "+372 5123 4567",
+            "+374 10 123456",
+            "+375 152 45-09-11",
+            "+380 3112 34567",
+            "+385 92 123 4567",
+            "+386 1 234 56 78",
+            "+387 30 212-3450",
+            "+389 2 201 2345",
+            "+420 212 345 678",
+            "+421 2 212 345 67",
+            "+502 2245 6789",
+            "+503 2123 4567",
+            "+504 2212-3456",
+            "+505 2123 4567",
+            "+506 2212 3456",
+            "+507 6123-4567",
+            "+509 22 45 3300",
+            "+591 2 2123456",
+            "+593 99 123 4567",
+            "+595 21 234 5678",
+            "+598 2123 1234",
+            "+852 2123 4567",
+            "+855 23 756 7890",
+            "+856 20 23 123 456",
+            "+880 1812-345678",
+            "+886 2 2123 4567",
+            "+961 71 123 456",
+            "+962 7 9012 3456",
+            "+963 11 234 5678",
+            "+964 791 234 5678",
+            "+965 2234 5678",
+            "+966 11 234 5678",
+            "+967 712 345 678",
+            "+968 23 123456",
+            "+971 50 123 4567",
+            "+973 1700 1234",
+            "+974 4412 3456",
+            "+976 5312 345601",
+            "+977 984-1234567",
+            "+994 12 312 34 56",
+            "+995 32 212 34 56",
+            "+996 312 123 456",
+            "+998 66 905 01 23",
+        )
+        for number in numbers:
+            with self.subTest(number=number):
+                spaced = " ".join(c for c in number if c.isdigit())
+                self.assertEqual(
+                    await expand_phone_numbers(f"Call {number} now.", "*"),
+                    f"Call {spaced} now.",
+                )
+                # A digit that follows is over the limit, so it stays apart.
+                self.assertEqual(
+                    await expand_phone_numbers(f"Call {number} 5 times", "*"),
+                    f"Call {spaced} 5 times",
+                )
+
+    async def test_international_number_groupings(self):
+        for number in (
+            "+919876543210",
+            "+91 98765 43210",
+            "+91-98765-43210",
+            "+91.987.654.3210",
+            "+91 987 654 3210",
+        ):
+            self.assertEqual(
+                await expand_phone_numbers(f"Call {number} 24 hours a day", "*"),
+                "Call 9 1 9 8 7 6 5 4 3 2 1 0 24 hours a day",
+                number,
+            )
+
+    async def test_international_service_number_longer_than_country_limit(self):
+        cases = {
+            "+61 1300 123 456": "6 1 1 3 0 0 1 2 3 4 5 6",
+            "+61 1800 123 456": "6 1 1 8 0 0 1 2 3 4 5 6",
+            "+61 1900 123 456": "6 1 1 9 0 0 1 2 3 4 5 6",
+            "+65 1800 123 4567": "6 5 1 8 0 0 1 2 3 4 5 6 7",
+            "+65 1900 123 4567": "6 5 1 9 0 0 1 2 3 4 5 6 7",
+            "+91 1800 123 4567": "9 1 1 8 0 0 1 2 3 4 5 6 7",
+            "+91 1860 345 1234": "9 1 1 8 6 0 3 4 5 1 2 3 4",
+        }
+        for number, expected in cases.items():
+            self.assertEqual(await expand_phone_numbers(number, "*"), expected, number)
+
+    async def test_international_number_ends_at_punctuation(self):
+        for after in (", 24", ". 24", "  24", " (24"):
+            self.assertEqual(
+                await expand_phone_numbers(f"+44 7911 1234{after}", "*"),
+                f"4 4 7 9 1 1 1 2 3 4{after}",
+                after,
+            )
+
+    async def test_international_number_with_unlisted_country_code(self):
+        cases = {
+            "+43 664 123456": "4 3 6 6 4 1 2 3 4 5 6",
+            "+49 30 1234567": "4 9 3 0 1 2 3 4 5 6 7",
+        }
+        for number, expected in cases.items():
+            self.assertEqual(await expand_phone_numbers(number, "*"), expected, number)
+
+    async def test_no_match_for_plus_numbers_that_are_not_phone_numbers(self):
+        for text in (
+            "up +25 points",
+            "+3.14159265",
+            "+1234567.50",
+            "+1234567",
+            "+1,500,000 users",
+            "+9198765432101",
+            "+1234567890123456",
+            "2+12345678",
+            "98765 43210",
+        ):
+            self.assertEqual(await expand_phone_numbers(text, "*"), text, text)
+
     async def test_no_change_to_non_phone(self):
         text = "Hello world"
         result = await expand_phone_numbers(text, "*")
