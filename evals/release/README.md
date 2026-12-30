@@ -369,7 +369,9 @@ every reply, so `latency` is the slowest reply and `words` the longest.
 `measure: function_calls` takes a `calls:` list instead: the calls the bot
 should make, by name and optionally `args`, and fails on a missing or an extra
 call. `calls: []` means the bot must call nothing, which is how you check a
-caller who should be turned down.
+caller who should be turned down. A listed call may be made more than once;
+`times: 1` on an entry says it must be made exactly once, for a call such as a
+booking or a refund that must not be repeated.
 
 `results.jsonl` carries each metric's score and every turn's verdict. The suite
 prints a pass rate per simulation and exits non-zero when a run failed.

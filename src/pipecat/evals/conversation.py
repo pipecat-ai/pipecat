@@ -43,6 +43,8 @@ class EvalConversation:
     def __init__(self):
         """Initialize an empty conversation."""
         self._messages: list[dict] = []
+        # The calls among the messages, each with its id, which a conversation file doesn't hold.
+        self._calls: list[tuple[str | None, dict]] = []
         self._bot_said: list[str] = []
 
     @property
@@ -67,19 +69,28 @@ class EvalConversation:
         if text.strip():
             self._bot_said.append(text.strip())
 
-    def add_tool_call(self, name: str, arguments: dict) -> None:
-        """Add a function the bot called."""
-        self._messages.append(
-            {"role": "tool_call", "name": name, "arguments": dict(arguments), "cancelled": False}
-        )
+    def add_tool_call(self, name: str, arguments: dict, tool_call_id: str | None = None) -> None:
+        """Add a function the bot called, with the call's id when it is known."""
+        message = {
+            "role": "tool_call",
+            "name": name,
+            "arguments": dict(arguments),
+            "cancelled": False,
+        }
+        self._messages.append(message)
+        self._calls.append((tool_call_id, message))
 
-    def cancel_tool_call(self, name: str) -> None:
-        """Mark the bot's latest call to ``name`` that is not cancelled yet as cancelled."""
-        for message in reversed(self._messages):
+    def cancel_tool_call(self, name: str, tool_call_id: str | None = None) -> None:
+        """Mark the bot's call to ``name`` with this id as cancelled.
+
+        When the id, or the call's own, is not known, it is the latest call to
+        ``name`` that is not cancelled yet.
+        """
+        for call_id, message in reversed(self._calls):
             if (
-                message["role"] == "tool_call"
-                and message["name"] == name
+                message["name"] == name
                 and not message["cancelled"]
+                and (not tool_call_id or not call_id or call_id == tool_call_id)
             ):
                 message["cancelled"] = True
                 break

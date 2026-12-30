@@ -489,19 +489,21 @@ class EvalFunctionCall:
             bare ``function_call`` expectation that just asserts a call happened).
         args: Optional subset check on the call's arguments (every listed
             key/value must be present; extra arguments are ignored).
+        times: For a simulation's ``function_calls`` metric, how many of the
+            bot's calls must match, exactly. ``None`` takes one or more.
     """
 
     name: str | None = None
     args: dict | None = None
+    times: int | None = None
 
     @property
     def signature(self) -> str:
-        """A short label for the call: ``name(arg=value, ...)``."""
-        name = self.name or "any function"
-        if not self.args:
-            return name
-        args = ", ".join(f"{k}={v!r}" for k, v in self.args.items())
-        return f"{name}({args})"
+        """A short label for the call: ``name(arg=value, ...)``, and ``x2`` after it for a count."""
+        label = self.name or "any function"
+        if self.args:
+            label += f"({', '.join(f'{k}={v!r}' for k, v in self.args.items())})"
+        return label if self.times is None else f"{label} x{self.times}"
 
 
 @dataclass
@@ -1278,6 +1280,11 @@ def _parse_function_calls(
         if isinstance(c, str):
             out.append(EvalFunctionCall(name=c))
         elif isinstance(c, dict):
+            if "times" in c:
+                raise ValueError(
+                    f"{where}: 'times:' belongs to a simulation's 'function_calls' metric; "
+                    "a scripted expectation is met as soon as its calls arrive"
+                )
             out.append(EvalFunctionCall(name=c.get("name"), args=c.get("args")))
         else:
             raise ValueError(f"{where}: each 'calls:' entry must be a name or a mapping")

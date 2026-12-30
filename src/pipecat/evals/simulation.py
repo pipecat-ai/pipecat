@@ -95,8 +95,18 @@ Fields:
     bot should make, each a name or a ``name`` with ``args`` (a subset of the
     call's arguments), in any order. Every listed call must have happened and
     any call not listed fails it, so ``calls: []`` says the bot must call
-    nothing, the check for a caller who should be turned down. A call the bot
-    cancelled did not happen.
+    nothing, the check for a caller who should be turned down. A listed call
+    may be made more than once, as a lookup is; ``times`` says exactly how many
+    calls must match the entry, for one that must not be repeated, such as a
+    refund or a booking. A call the bot cancelled did not happen::
+
+        metrics:
+          - measure: function_calls
+            calls:
+              - look_up_order
+              - name: issue_refund
+                args: { order: A1 }
+                times: 1
 
 ``client_functions``
     the functions the harness runs for the bot, as its client would, each
@@ -167,8 +177,9 @@ class EvalSimulationMetric:
         min_value: The measured value's lower bound, inclusive, or ``None``.
         max_value: The measured value's upper bound, inclusive, or ``None``.
         calls: For ``function_calls``, the calls the bot should make: each a
-            name, or a name with ``args`` as a subset of the call's arguments;
-            an empty list means none. ``None`` for every other metric.
+            name, or a name with ``args`` as a subset of the call's arguments
+            and ``times`` as the number of calls that must match; an empty list
+            means none. ``None`` for every other metric.
     """
 
     name: str
@@ -476,7 +487,15 @@ def _parse_calls_measure(item: dict, name: str, path: Path) -> EvalSimulationMet
                 raise ValueError(
                     f"{path}: metric {name!r} 'calls:' entry #{idx} 'args:' must be a mapping"
                 )
-            calls.append(EvalFunctionCall(name=entry["name"], args=args))
+            times = entry.get("times")
+            if times is not None and (
+                not isinstance(times, int) or isinstance(times, bool) or times < 1
+            ):
+                raise ValueError(
+                    f"{path}: metric {name!r} 'calls:' entry #{idx} 'times:' must be a "
+                    "positive integer"
+                )
+            calls.append(EvalFunctionCall(name=entry["name"], args=args, times=times))
             continue
         raise ValueError(
             f"{path}: metric {name!r} 'calls:' entry #{idx} must be a name or a mapping with 'name:'"
