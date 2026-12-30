@@ -9,7 +9,7 @@
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from loguru import logger
 from openai import NOT_GIVEN as OPENAI_NOT_GIVEN
@@ -19,6 +19,7 @@ from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.openai.base_llm import OpenAILLMSettings
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.sarvam._sdk import sdk_headers
+from pipecat.services.settings import LLMSettings
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 _SESSION_AFFINITY_HEADER = "x-session-affinity"
@@ -125,6 +126,11 @@ class SarvamLLMService(OpenAILLMService):
 
     _DEFAULT_BASE_URL = "https://api.sarvam.ai"
 
+    @classmethod
+    def _resolve_base_url(cls, model: str) -> str:
+        api_version = "v1" if model in cls._V1_MODELS else "v2"
+        return f"{cls._DEFAULT_BASE_URL}/{api_version}"
+
     def __init__(
         self,
         *,
@@ -168,9 +174,9 @@ class SarvamLLMService(OpenAILLMService):
             raise ValueError("Sarvam LLM requires a non-empty model string.")
         self._validate_model(model)
 
+        self._has_custom_base_url = base_url is not None
         if base_url is None:
-            api_version = "v1" if model in self._V1_MODELS else "v2"
-            base_url = f"{self._DEFAULT_BASE_URL}/{api_version}"
+            base_url = self._resolve_base_url(model)
 
         super().__init__(
             api_key=api_key,
@@ -181,6 +187,33 @@ class SarvamLLMService(OpenAILLMService):
         )
         # The /v2 defaults don't apply on /v1, which accepts only low/medium/high.
         self._uses_v1_api = base_url.rstrip("/").endswith("/v1")
+
+    async def _update_settings(self, delta: LLMSettings) -> dict[str, Any]:
+        """Apply a settings delta, validating the model and syncing the API version.
+
+        Args:
+            delta: An LLM settings delta.
+
+        Returns:
+            Dict mapping changed field names to their previous values.
+
+        Raises:
+            ValueError: If the delta names a missing or unsupported model.
+        """
+        # Validate before applying so a rejected delta leaves settings and client untouched.
+        if is_given(delta.model):
+            if not isinstance(delta.model, str):
+                raise ValueError("Sarvam LLM requires a non-empty model string.")
+            self._validate_model(delta.model)
+
+        previous_model = self._settings.model
+        try:
+            return await super()._update_settings(delta)
+        finally:
+            if not self._has_custom_base_url and self._settings.model != previous_model:
+                new_base_url = self._resolve_base_url(cast(str, self._settings.model))
+                self._client.base_url = new_base_url
+                self._uses_v1_api = new_base_url.rstrip("/").endswith("/v1")
 
     def create_client(
         self,
