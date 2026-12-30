@@ -6,7 +6,12 @@
 
 import unittest
 
-from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
+from pipecat.transcriptions.language import Language
+from pipecat.utils.string import match_endofsentence, resolve_sentence_tokenizer_language
+from pipecat.utils.text.simple_text_aggregator import (
+    _ORDINAL_DATE_LANGUAGES,
+    SimpleTextAggregator,
+)
 
 
 class TestSimpleTextAggregator(unittest.IsolatedAsyncioTestCase):
@@ -107,6 +112,42 @@ class TestSimpleTextAggregator(unittest.IsolatedAsyncioTestCase):
         # Can use flush() to get the pending sentence at end of stream
         result = await self.aggregator.flush()
         assert result.text == "Hello Mr. Smith."
+
+    async def test_ordinal_dates(self):
+        """German ordinal dates stay in one sentence while text streams in."""
+        cases = [
+            # "am 3. O" alone reads as a sentence end.
+            (
+                "Ihr Termin ist am 3. Oktober. Passt das?",
+                ["Ihr Termin ist am 3. Oktober.", "Passt das?"],
+                "de",
+            ),
+            # A number that ends a sentence still splits.
+            ("Der Betrag ist 42. Stimmt das?", ["Der Betrag ist 42.", "Stimmt das?"], "de"),
+            ("The total is 42. Do you agree?", ["The total is 42.", "Do you agree?"], "en"),
+        ]
+        for text, expected, language in cases:
+            for chunk_size in (1, 3, len(text)):
+                with self.subTest(text=text, chunk_size=chunk_size):
+                    aggregator = SimpleTextAggregator(language=language)
+                    results = []
+                    for i in range(0, len(text), chunk_size):
+                        chunk = text[i : i + chunk_size]
+                        results += [a.text async for a in aggregator.aggregate(chunk)]
+                    results.append((await aggregator.flush()).text)
+                    assert results == expected
+
+    def test_ordinal_date_languages_match_tokenizer(self):
+        """The deferred languages are those whose tokenizer needs the month name."""
+        text, prefix = "Wir sehen uns am 3. Oktober wieder.", "Wir sehen uns am 3. O"
+        languages = {resolve_sentence_tokenizer_language(language) for language in Language}
+        needs_month = {
+            language
+            for language in languages
+            if match_endofsentence(text, language=language) == len(text)
+            and match_endofsentence(prefix, language=language)
+        }
+        assert needs_month == _ORDINAL_DATE_LANGUAGES
 
     async def test_lookahead_actual_sentence_end(self):
         """Test that a real sentence end is detected after lookahead."""

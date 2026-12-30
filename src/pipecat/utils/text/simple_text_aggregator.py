@@ -21,6 +21,11 @@ from pipecat.utils.string import (
 )
 from pipecat.utils.text.base_text_aggregator import Aggregation, BaseTextAggregator, TextType
 
+# Languages that write a date as "3. Oktober". sentencex's German rules keep it
+# together only once the whole month name is there, so a period after a number
+# waits for that word.
+_ORDINAL_DATE_LANGUAGES = {"de", "lb"}
+
 
 class _LookaheadState(Enum):
     """Track lookahead across chunks for early emission and a word-end retry.
@@ -180,6 +185,9 @@ class SimpleTextAggregator(BaseTextAggregator):
             'I. "D'    -> IN_WORD (no check)
             'I. "Did ' -> IDLE (retry at the word-ending space)
 
+        For languages that write dates as ``3. Oktober``, a period after a digit
+        (``'am 3. O'``) skips the first check and waits for the word to end.
+
         The caller performs the tokenizer check when this method returns True.
 
         Args:
@@ -206,6 +214,10 @@ class SimpleTextAggregator(BaseTextAggregator):
                 self._lookahead_state = (
                     _LookaheadState.IN_WORD if char.isalnum() else _LookaheadState.AWAITING_WORD
                 )
+                if self.language in _ORDINAL_DATE_LANGUAGES:
+                    before = self._text[:-1].rstrip()
+                    if before.endswith(".") and before[-2:-1].isdigit():
+                        return False
                 # Ordinary boundaries such as "Hello. N" can emit immediately.
                 return True
 
