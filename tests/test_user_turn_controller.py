@@ -1063,6 +1063,138 @@ class TestUserTurnController(unittest.IsolatedAsyncioTestCase):
 
         await strategy.cleanup()
 
+    async def test_late_final_from_before_pause_does_not_end_resumed_turn(self):
+        """A pre-pause final arriving after VAD start must not end the turn.
+
+        The user pauses mid-turn and resumes speaking. A finalized transcript
+        of the words before the pause arrives while VAD reports the resumed
+        speech in progress. That final cannot cover the resumed speech, so
+        the turn must not end at the next VAD stop; it ends when the resumed
+        speech's own final arrives.
+        """
+        analyzer = MagicMock()
+        verdicts = iter([EndOfTurnState.INCOMPLETE, EndOfTurnState.COMPLETE])
+
+        async def analyze():
+            return (next(verdicts), None)
+
+        analyzer.analyze_end_of_turn = analyze
+        analyzer.cleanup = AsyncMock()
+        strategy = TurnAnalyzerUserTurnStopStrategy(turn_analyzer=analyzer)
+        released = asyncio.Event()
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            released.set()
+
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        # A long p99 keeps the safety-net timer out of the way: only a
+        # finalized transcript can release the turn in this test.
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=5.0))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.05))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.05))
+        await strategy.process_frame(
+            TranscriptionFrame(
+                user_id="", text="The internet speed is fine.", timestamp="now", finalized=True
+            )
+        )
+        await asyncio.sleep(0.1)
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+        await asyncio.sleep(0.1)
+        self.assertFalse(released.is_set())
+
+        await strategy.process_frame(
+            TranscriptionFrame(
+                user_id="", text="It gets slow in the evenings.", timestamp="now", finalized=True
+            )
+        )
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
+    async def test_demoted_final_gets_one_extra_stt_window(self):
+        """A demoted final's safety-net deadline is extended by one STT window.
+
+        The resumed speech's own final can legitimately arrive later than
+        the p99 measured from the end of speech. With only the stale final
+        in hand, the turn must not release at the normal deadline; it
+        releases one p99 window later if no newer transcript arrives.
+        """
+        analyzer = MagicMock()
+        verdicts = iter([EndOfTurnState.INCOMPLETE, EndOfTurnState.COMPLETE])
+
+        async def analyze():
+            return (next(verdicts), None)
+
+        analyzer.analyze_end_of_turn = analyze
+        analyzer.cleanup = AsyncMock()
+        strategy = TurnAnalyzerUserTurnStopStrategy(turn_analyzer=analyzer)
+        released = asyncio.Event()
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            released.set()
+
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=0.4))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.05))
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.05))
+        await strategy.process_frame(
+            TranscriptionFrame(
+                user_id="", text="The internet speed is fine.", timestamp="now", finalized=True
+            )
+        )
+        await asyncio.sleep(0.1)
+        # Normal deadline: ~0.35s after this stop (0.4 p99 - 0.05 stop_secs).
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+
+        # Past the normal deadline, the turn is still held.
+        await asyncio.sleep(0.55)
+        self.assertFalse(released.is_set())
+
+        # It releases when the extended deadline (one more p99) expires.
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
+    async def test_fresh_final_during_inference_not_cleared_by_stale_final(self):
+        """A fresh final arriving during analysis survives the stale demotion.
+
+        A stale final arrived while VAD reported speech; the resumed
+        speech's own final then arrives while analyze_end_of_turn() is
+        still running. The demotion of the stale final must not clear the
+        fresh one: the turn releases right after the verdict, not when
+        the safety-net timer (plus its extra window) expires.
+        """
+        inference_secs = 0.3
+        strategy, released = self._make_turn_analyzer_strategy(inference_secs=inference_secs)
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="stt", ttfs_p99_latency=5.0))
+        await strategy.process_frame(VADUserStartedSpeakingFrame(start_secs=0.05))
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="stale", timestamp="now", finalized=True)
+        )
+        await asyncio.sleep(0.1)
+
+        vad_task = asyncio.create_task(
+            strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+        )
+        await asyncio.sleep(inference_secs / 3)  # land mid-inference
+        await strategy.process_frame(
+            TranscriptionFrame(user_id="", text="fresh", timestamp="now", finalized=True)
+        )
+        await vad_task
+
+        await asyncio.wait_for(released.wait(), timeout=1.0)
+
+        await strategy.cleanup()
+
     async def test_stt_timeout_anchored_to_speech_end(self):
         """The STT safety-net timeout doesn't grow with analyzer inference time.
 

@@ -612,6 +612,85 @@ class TestSpeechTimeoutUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
         self.assertTrue(should_start)
 
+    async def test_late_final_from_before_pause_does_not_short_circuit_stt_wait(self):
+        """A pre-pause final arriving after VAD start must not skip the STT wait.
+
+        The user pauses and resumes speaking; the final of the pre-pause
+        words arrives while VAD reports the resumed speech in progress. It
+        cannot cover the resumed speech, so at the next VAD stop the STT
+        safety net runs its full course instead of being short-circuited.
+        The turn ends when the resumed speech's own final arrives.
+        """
+        strategy = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=AGGREGATION_TIMEOUT)
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="test", ttfs_p99_latency=0.5))
+
+        should_start = None
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal should_start
+            should_start = True
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(
+            TranscriptionFrame(text="Hello!", user_id="cat", timestamp="", finalized=True)
+        )
+        await asyncio.sleep(0.1)
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+
+        # user_speech_timeout elapses, but the STT wait has not: the stale
+        # final must not have short-circuited it.
+        await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
+        self.assertIsNone(should_start)
+
+        # The resumed speech's own final releases the turn.
+        await strategy.process_frame(
+            TranscriptionFrame(text="Again!", user_id="cat", timestamp="", finalized=True)
+        )
+        self.assertTrue(should_start)
+
+    async def test_demoted_final_gets_one_extra_stt_window(self):
+        """A demoted final extends the STT wait by one extra window.
+
+        The resumed speech's own final can legitimately arrive later than
+        the p99 measured from the end of speech. With only the stale final
+        in hand, the turn must not release when the normal STT wait
+        expires; it releases one p99 window later if no newer transcript
+        arrives.
+        """
+        strategy = SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=AGGREGATION_TIMEOUT)
+        await strategy.setup(frame_processor_setup(self.task_manager))
+        await strategy.process_frame(STTMetadataFrame(service_name="test", ttfs_p99_latency=0.8))
+
+        should_start = None
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal should_start
+            should_start = True
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(
+            TranscriptionFrame(text="Hello!", user_id="cat", timestamp="", finalized=True)
+        )
+        await asyncio.sleep(0.1)
+        await strategy.process_frame(VADUserStoppedSpeakingFrame(stop_secs=0.05))
+
+        # Past the normal STT wait (0.8 - 0.05) and the user speech timeout:
+        # the demoted case holds for one more STT window (0.8).
+        await asyncio.sleep(0.9)
+        self.assertIsNone(should_start)
+
+        await asyncio.sleep(0.8)
+        self.assertTrue(should_start)
+
     async def test_non_finalized_waits_full_stt_timeout(self):
         """Non-finalized transcript does not short-circuit stt_timeout.
 
