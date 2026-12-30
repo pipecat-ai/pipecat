@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Tests for runtime settings updates applied by GoogleSTTService."""
+"""Tests for the settings GoogleSTTService applies at construction and at runtime."""
 
 import asyncio
 
@@ -88,5 +88,41 @@ async def test_base_settings_delta_changes_the_model(client):
 @pytest.mark.asyncio
 async def test_none_language_leaves_the_languages_unchanged(client):
     await update(GoogleSTTService(sample_rate=16000), STTSettings(language=None))
+
+    assert client.codes == [["en-US"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings_class", [GoogleSTTService.Settings, STTSettings])
+@pytest.mark.parametrize("language", [Language.FR, "fr-FR"])
+async def test_construction_language_sets_the_languages(client, settings_class, language):
+    settings = settings_class(language=language)
+    service = GoogleSTTService(sample_rate=16000, settings=settings)
+
+    await run_test(service, frames_to_send=[audio(), SleepFrame(sleep=0.05)])
+
+    assert client.codes == [["fr-FR"]]
+    assert service.settings.language == "fr-FR"
+    # An app may construct several services from one settings object.
+    assert settings == settings_class(language=language)
+
+
+@pytest.mark.asyncio
+async def test_construction_languages_win_over_language(client):
+    settings = GoogleSTTService.Settings(language=Language.DE, languages=[Language.FR])
+    service = GoogleSTTService(sample_rate=16000, settings=settings)
+
+    await run_test(service, frames_to_send=[audio(), SleepFrame(sleep=0.05)])
+
+    assert client.codes == [["fr-FR"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", [None, "multi"])
+async def test_construction_without_a_known_language_keeps_en_us(client, language):
+    settings = GoogleSTTService.Settings(language=language)
+    service = GoogleSTTService(sample_rate=16000, settings=settings)
+
+    await run_test(service, frames_to_send=[audio(), SleepFrame(sleep=0.05)])
 
     assert client.codes == [["en-US"]]
