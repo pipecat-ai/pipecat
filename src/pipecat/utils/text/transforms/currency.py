@@ -145,13 +145,14 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     # read as cents. The whole amount accepts the language's grouping ("$1,000,000",
     # and in English also lakh/crore grouping, "₹1,00,000"), and may be left out
     # before a fraction ("$.99"); the lookbehind after the fraction keeps a bare
-    # symbol from matching.
+    # symbol from matching. A "/-" after the amount ("Rs. 500/-") marks its end on
+    # Indian bills and isn't said.
     scale = rf"\s+({scale_word}(?:\s+{scale_word})*)\b"
     abbreviation = rf"|({abbreviations})\b"
     amount = re.compile(
         rf"({start})\s*({whole}|(?={d}\d))(?!\d)"
         rf"(?:{point}(\d+))?(?<=\d)(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
-        rf"(?:{scale}{abbreviation})?(?!\w)",
+        rf"(?:{scale}{abbreviation})?(?!\w)(?:/-(?![\w-]))?",
         re.IGNORECASE,
     )
 
@@ -302,7 +303,7 @@ def _repeat_symbol(match: re.Match, spoken: SpokenLanguage) -> str:
         high = ungroup(second, spoken.group).replace(spoken.decimal, ".")
         if float(high) <= low:
             return match.group(0)
-        first += second_scale
+        first = first.removesuffix("/-") + second_scale
     elif not second_scale:
         return match.group(0)
     word = spoken.range_word(word_after(match.string, match.end()))
