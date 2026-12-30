@@ -41,9 +41,15 @@ judge:
 scenarios:
   - name: starter_audio
     turns:
+{% if bot_speaks_first %}
       # The bot speaks first on connect. A turn with no `user:` just waits for and
       # asserts on events — here, the greeting — so we don't barge into it.
       - expect:
+{% else %}
+      # This bot doesn't greet the eval harness, so the user speaks first.
+      - user: "Hello?"
+        expect:
+{% endif %}
           - event: response
             eval: "the bot opens the conversation (a greeting, an introduction, or an offer to help)"
 
