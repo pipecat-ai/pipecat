@@ -14,7 +14,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from openai import APITimeoutError, BadRequestError
+from openai import (
+    APIStatusError,
+    APITimeoutError,
+    BadRequestError,
+    RateLimitError,
+    UnprocessableEntityError,
+)
 from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseErrorEvent,
@@ -734,6 +740,86 @@ class TestHttpErrorClassification:
 
         assert categories == [category]
         assert service.is_usable is usable
+
+
+# ---------------------------------------------------------------------------
+# Invalid file cleanup
+# ---------------------------------------------------------------------------
+
+
+def _status_error(status_code: int):
+    classes = {400: BadRequestError, 422: UnprocessableEntityError, 429: RateLimitError}
+    response = http.Response(
+        status_code, request=http.Request("POST", "https://api.openai.com/v1/responses")
+    )
+    cls = classes.get(status_code, APIStatusError)
+    return cls("simulated api error", response=response, body=None)
+
+
+async def _context_with_pending_file(type="bytes", file="data:application/pdf;base64,ZmFrZSBwZGY="):
+    context = LLMContext(messages=[{"role": "user", "content": "hi"}])
+    await context.add_file_frame_message(type=type, format="application/pdf", file=file)
+    return context
+
+
+class TestHttpInvalidFileCleanup:
+    @pytest.mark.asyncio
+    async def test_unresolvable_file_is_removed(self):
+        with fake_responses_client([_text_delta_event("ok")]) as client:
+            service = _service()
+        context = await _context_with_pending_file(
+            type="url", file="pipecat:0123456789abcdef0123456789abcdef"
+        )
+
+        down, up = await run_test(
+            service, frames_to_send=[LLMContextFrame(context), LLMContextFrame(context)]
+        )
+
+        assert len(errors(up)) == 1
+        [request] = client.requests
+        assert request["input"] == [{"role": "user", "content": "hi"}]
+        assert texts(down) == ["ok"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "rejection, category",
+        [
+            pytest.param(_status_error(400), ErrorCategory.APPLICATION, id="400"),
+            pytest.param(_status_error(413), ErrorCategory.APPLICATION, id="413"),
+            pytest.param(_status_error(422), ErrorCategory.APPLICATION, id="422"),
+            pytest.param(
+                _bad_request_with_code("content_filter"),
+                ErrorCategory.CONTENT_FILTERED,
+                id="content_filter",
+            ),
+        ],
+    )
+    async def test_rejected_file_is_removed(self, rejection, category):
+        with fake_responses_client(rejection):
+            service = _service()
+        context = await _context_with_pending_file()
+
+        categories = []
+
+        @service.event_handler("on_error")
+        async def on_error(processor, error):
+            categories.append(error.category)
+
+        await run_test(service, frames_to_send=[LLMContextFrame(context)])
+
+        assert categories == [category]
+        assert service.is_usable
+        assert context.get_messages() == [{"role": "user", "content": "hi"}]
+
+    @pytest.mark.asyncio
+    async def test_rate_limit_keeps_file(self):
+        with fake_responses_client(_status_error(429)):
+            service = _service()
+        context = await _context_with_pending_file()
+
+        await run_test(service, frames_to_send=[LLMContextFrame(context)])
+
+        assert len(context.get_messages()) == 2
 
 
 # ---------------------------------------------------------------------------
