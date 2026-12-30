@@ -1184,14 +1184,16 @@ class SegmentedSTTService(STTService):
         self._content = None
         self._wave = None
         self._speech_buffer = SpeechSegmentBuffer()
+        # Audio can arrive from another participant while run_stt uses _user_id.
+        self._buffered_user_id = ""
         self._segment_resampler = create_file_resampler()
         # Numbers the user's speech segments, so a transcript can tell whether
         # its segment is still the latest.
         self._segment_count = 0
         self._transcribing_segment = 0
-        # Segments awaiting transcription, with their numbers, drained in order
-        # by _segment_task; None tells the task to finish.
-        self._segment_queue: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
+        # Each entry holds the audio, segment number and participant ID.
+        # None tells the task to finish.
+        self._segment_queue: asyncio.Queue[tuple[bytes, int, str] | None] = asyncio.Queue()
         self._segment_task: asyncio.Task | None = None
         # Set while a segment's transcript has more frames to come, so the one
         # being pushed is not finalized.
@@ -1306,6 +1308,7 @@ class SegmentedSTTService(STTService):
 
     async def _handle_user_stopped_speaking(self, frame: VADUserStoppedSpeakingFrame):
         segment = self._speech_buffer.stop()
+        user_id = self._buffered_user_id
 
         # No audio was kept, e.g. the whole turn was spoken while muted. The
         # trailing silence alone is nothing to transcribe, and with no segment
@@ -1337,7 +1340,7 @@ class SegmentedSTTService(STTService):
             # WAV container would make them misread the 44-byte header as audio.
             audio = pcm
 
-        await self._segment_queue.put((audio, self._segment_count))
+        await self._segment_queue.put((audio, self._segment_count, user_id))
 
     async def _segment_task_handler(self):
         """Transcribe queued segments one at a time, in order, until told to finish."""
@@ -1346,7 +1349,7 @@ class SegmentedSTTService(STTService):
             segment = await self._segment_queue.get()
             running = segment is not None
             if segment:
-                audio, self._transcribing_segment = segment
+                audio, self._transcribing_segment, self._user_id = segment
                 try:
                     await self._push_segment_frames(audio)
                 except Exception as e:
@@ -1408,10 +1411,10 @@ class SegmentedSTTService(STTService):
 
         # UserAudioRawFrame contains a user_id (e.g. Daily, Livekit)
         if isinstance(frame, UserAudioRawFrame):
-            self._user_id = frame.user_id
+            self._buffered_user_id = frame.user_id
         # InputAudioRawFrame does not have a user_id (e.g. SmallWebRTCTransport, websockets)
         else:
-            self._user_id = ""
+            self._buffered_user_id = ""
 
         self._speech_buffer.append(frame.audio)
 

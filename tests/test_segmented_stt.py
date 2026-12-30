@@ -17,6 +17,7 @@ from pipecat.frames.frames import (
     MetricsFrame,
     STTMuteFrame,
     TranscriptionFrame,
+    UserAudioRawFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -24,8 +25,9 @@ from pipecat.metrics.metrics import STTUsageMetricsData
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker, WorkerParams
 from pipecat.processors.frame_processor import FrameProcessor, FrameProcessorSetup
+from pipecat.services.settings import STTSettings
 from pipecat.services.stt_service import SegmentedSTTService
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 SAMPLE_RATE = 16000
@@ -150,6 +152,46 @@ async def test_segments_are_transcribed_in_order_and_flushed_on_stop():
 
     transcripts = [f.text for f in received_down if isinstance(f, TranscriptionFrame)]
     assert transcripts == ["segment 1", "segment 2", "segment 3"]
+
+
+@pytest.mark.asyncio
+async def test_in_flight_and_queued_segments_keep_their_user_ids():
+    started = asyncio.Event()
+    all_queued = asyncio.Event()
+
+    class DelayedSTT(SegmentedSTTService):
+        async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame, None]:
+            started.set()
+            await asyncio.wait_for(all_queued.wait(), timeout=5)
+            yield TranscriptionFrame(text="hello", user_id=self._user_id, timestamp="")
+
+    def user_segment(user_id: str) -> list[Frame]:
+        return [
+            VADUserStartedSpeakingFrame(),
+            UserAudioRawFrame(audio=PCM, sample_rate=SAMPLE_RATE, num_channels=1, user_id=user_id),
+            VADUserStoppedSpeakingFrame(),
+        ]
+
+    service = DelayedSTT(settings=STTSettings(model=None, language=None))
+    anonymous_segment = _segment_frames()
+
+    @service.event_handler("on_after_process_frame")
+    async def release_transcription(processor, frame):
+        if frame is anonymous_segment[-1]:
+            all_queued.set()
+
+    received_down, _ = await run_test(
+        service,
+        frames_to_send=[
+            *user_segment("alice"),
+            WaitUntilFrame(condition=started.is_set),
+            *user_segment("bob"),
+            *anonymous_segment,
+        ],
+    )
+
+    user_ids = [f.user_id for f in received_down if isinstance(f, TranscriptionFrame)]
+    assert user_ids == ["alice", "bob", ""]
 
 
 @pytest.mark.asyncio
