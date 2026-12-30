@@ -4,6 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import array
 import asyncio
 import struct
 import unittest
@@ -12,14 +13,17 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from pipecat.audio.utils import create_stream_resampler
+from pipecat.clocks.base_clock import BaseClock
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     AudioBufferStartRecordingFrame,
     AudioBufferStopRecordingFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    CancelFrame,
     EndFrame,
     InputAudioRawFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     StartFrame,
     UserMuteStartedFrame,
@@ -34,8 +38,28 @@ from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 
+class _FakeClock(BaseClock):
+    """A pipeline clock that moves only when a test moves it."""
+
+    def __init__(self):
+        self.ns = 0
+
+    def get_time(self) -> int:
+        return self.ns
+
+    def start(self):
+        pass
+
+    def advance(self, ms: float):
+        self.ns += int(ms * 1_000_000)
+
+
 async def _make_processor(
-    *, buffer_size: int = 0, start: bool = True, auto_start: bool = False
+    *,
+    buffer_size: int = 0,
+    start: bool = True,
+    auto_start: bool = False,
+    clock: BaseClock | None = None,
 ) -> AudioBufferProcessor:
     """Create a processor ready to record.
 
@@ -44,7 +68,8 @@ async def _make_processor(
     __started flag set) without needing a full pipeline.
 
     When ``start`` is True the processor starts recording before returning; pass
-    ``start=False`` to leave recording off (e.g. to test frame-driven start).
+    ``start=False`` to leave recording off (e.g. to test frame-driven start). The
+    processor runs on ``clock``, by default a clock that doesn't move.
     """
     processor = AudioBufferProcessor(
         sample_rate=16000,
@@ -56,7 +81,7 @@ async def _make_processor(
     task_manager = TaskManager()
     await processor.setup(
         FrameProcessorSetup(
-            clock=SystemClock(),
+            clock=clock or _FakeClock(),
             task_manager=task_manager,
             pipeline_worker=SimpleNamespace(app_resources=None),  # type: ignore[arg-type]
         )
@@ -97,55 +122,11 @@ async def _send_user_audio(processor: AudioBufferProcessor):
 
 class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.processor = await _make_processor(buffer_size=4)
+        self.processor = await _make_processor()
 
     async def asyncTearDown(self):
         await self.processor.stop_recording()
         await self.processor.cleanup()
-
-    async def test_flush_user_audio_pads_bot_track(self):
-        user_audio = struct.pack("<hh", 1000, -1000)
-        audio_event = asyncio.Event()
-        track_event = asyncio.Event()
-        captured = {}
-
-        async def on_audio_data(_, audio: bytes, sample_rate: int, num_channels: int):
-            captured["merged"] = (audio, sample_rate, num_channels)
-            audio_event.set()
-
-        async def on_track_audio_data(
-            _, user: bytes, bot: bytes, sample_rate: int, num_channels: int
-        ):
-            captured["tracks"] = (user, bot, sample_rate, num_channels)
-            track_event.set()
-
-        self.processor.add_event_handler("on_audio_data", on_audio_data)
-        self.processor.add_event_handler("on_track_audio_data", on_track_audio_data)
-
-        # The second frame pads the other track up to where it starts, which
-        # fills the buffer. The frame itself is kept for the next one.
-        for _ in range(2):
-            frame = InputAudioRawFrame(audio=user_audio, sample_rate=16000, num_channels=1)
-            await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
-
-        await asyncio.wait_for(audio_event.wait(), timeout=1)
-        await asyncio.wait_for(track_event.wait(), timeout=1)
-
-        merged_audio, merged_sr, merged_channels = captured["merged"]
-        user_track, bot_track, track_sr, track_channels = captured["tracks"]
-
-        self.assertEqual(merged_sr, 16000)
-        self.assertEqual(merged_channels, 2)
-        self.assertEqual(track_sr, 16000)
-        self.assertEqual(track_channels, 2)
-        self.assertEqual(user_track, user_audio)
-        self.assertEqual(bot_track, b"\x00" * len(user_audio))
-        self.assertEqual(len(merged_audio), len(user_audio) * 2)
-        self.assertEqual(merged_audio[0:2], user_audio[0:2])
-        self.assertEqual(merged_audio[2:4], b"\x00\x00")
-        self.assertEqual(merged_audio[4:6], user_audio[2:4])
-        self.assertEqual(merged_audio[6:8], b"\x00\x00")
-        self.assertTrue(self.processor.has_audio())
 
     async def test_stereo_user_audio_is_downmixed_before_recording(self):
         """Stereo input is recorded as one mono sample per source frame."""
@@ -168,50 +149,6 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(captured["user"], struct.pack("<hh", 2000, 0))
 
-    async def test_flush_bot_audio_pads_user_track(self):
-        bot_audio = struct.pack("<hh", -800, 400)
-        audio_event = asyncio.Event()
-        track_event = asyncio.Event()
-        captured = {}
-
-        async def on_audio_data(_, audio: bytes, sample_rate: int, num_channels: int):
-            captured["merged"] = (audio, sample_rate, num_channels)
-            audio_event.set()
-
-        async def on_track_audio_data(
-            _, user: bytes, bot: bytes, sample_rate: int, num_channels: int
-        ):
-            captured["tracks"] = (user, bot, sample_rate, num_channels)
-            track_event.set()
-
-        self.processor.add_event_handler("on_audio_data", on_audio_data)
-        self.processor.add_event_handler("on_track_audio_data", on_track_audio_data)
-
-        # The second frame pads the other track up to where it starts, which
-        # fills the buffer. The frame itself is kept for the next one.
-        for _ in range(2):
-            frame = OutputAudioRawFrame(audio=bot_audio, sample_rate=16000, num_channels=1)
-            await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
-
-        await asyncio.wait_for(audio_event.wait(), timeout=1)
-        await asyncio.wait_for(track_event.wait(), timeout=1)
-
-        merged_audio, merged_sr, merged_channels = captured["merged"]
-        user_track, bot_track, track_sr, track_channels = captured["tracks"]
-
-        self.assertEqual(merged_sr, 16000)
-        self.assertEqual(merged_channels, 2)
-        self.assertEqual(track_sr, 16000)
-        self.assertEqual(track_channels, 2)
-        self.assertEqual(user_track, b"\x00" * len(bot_audio))
-        self.assertEqual(bot_track, bot_audio)
-        self.assertEqual(len(merged_audio), len(bot_audio) * 2)
-        self.assertEqual(merged_audio[0:2], b"\x00\x00")
-        self.assertEqual(merged_audio[2:4], bot_audio[0:2])
-        self.assertEqual(merged_audio[4:6], b"\x00\x00")
-        self.assertEqual(merged_audio[6:8], bot_audio[2:4])
-        self.assertTrue(self.processor.has_audio())
-
     async def test_stereo_bot_audio_is_downmixed_before_recording(self):
         """Stereo bot audio occupies one sample per frame on the right track."""
         recorded = asyncio.get_running_loop().create_future()
@@ -232,680 +169,554 @@ class TestAudioBufferProcessor(unittest.IsolatedAsyncioTestCase):
         )
 
 
-class TestSilenceInjectionGuards(unittest.IsolatedAsyncioTestCase):
-    """Tests that silence is not injected mid-utterance (fix for crackling artifacts).
+# 20 ms at 16 kHz, 16-bit.
+_FRAME_BYTES = 640
 
-    Each test verifies the audio alignment in the flushed tracks to confirm that
-    silence is only added by _align_track_buffers at flush time (end of the buffer),
-    never injected mid-stream while the affected track is actively producing audio.
+
+def _pcm(value: int, ms: int = 20, sample_rate: int = 16000) -> bytes:
+    return struct.pack("<h", value) * (sample_rate * ms // 1000)
+
+
+class _TimelineTestCase(unittest.IsolatedAsyncioTestCase):
+    """Drives a processor on a fake clock, with 20 ms frames each holding one value.
+
+    Recording starts at clock time 0, so a sample's position in a track is
+    its time on the clock.
     """
 
-    async def test_no_silence_injected_into_bot_buffer_while_bot_speaking(self):
-        """Bot audio must appear at the start of the bot track, not after mid-stream silence.
-
-        Timeline:
-          1. User sends 4 bytes  (bot not speaking → normal sync, no-op since bot is at 0)
-          2. Bot starts speaking
-          3. User sends 4 more bytes  (bot speaking → sync skipped; bot stays at 0)
-          4. Bot sends 4 bytes of known audio
-
-        Expected final bot track (8 bytes total after _align_track_buffers at flush):
-          [bot_audio][silence_padding]  ← audio first, silence only at the end
-
-        With the bug the bot track would be:
-          [silence_injected_mid_stream][bot_audio]  ← silence inserted before the audio
-        """
-        p = await _make_processor()
-
-        bot_audio = b"\xaa\xbb\xcc\xdd"
-
-        await p.process_frame(
-            InputAudioRawFrame(audio=b"\x01\x02\x03\x04", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-        await p.process_frame(BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-        await p.process_frame(
-            InputAudioRawFrame(audio=b"\x05\x06\x07\x08", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-        await p.process_frame(
-            OutputAudioRawFrame(audio=bot_audio, sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-
-        _, bot_track = await _capture_track_audio(p)
-        await p.cleanup()
-
-        # Audio must appear at the beginning of the bot track (not after injected silence).
-        self.assertEqual(bot_track[:4], bot_audio)
-        self.assertEqual(bot_track[4:], b"\x00" * 4)
-
-    async def test_no_silence_injected_into_user_buffer_while_user_speaking(self):
-        """User audio must appear at the start of the user track, not after mid-stream silence.
-
-        Timeline:
-          1. Bot sends 4 bytes  (user not speaking → normal sync, no-op since user is at 0)
-          2. User starts speaking
-          3. Bot sends 4 more bytes  (user speaking → sync skipped; user stays at 0)
-          4. User sends 4 bytes of known audio
-
-        Expected final user track (8 bytes total after _align_track_buffers at flush):
-          [user_audio][silence_padding]  ← audio first, silence only at the end
-
-        With the bug the user track would be:
-          [silence_injected_mid_stream][user_audio]
-        """
-        p = await _make_processor()
-
-        user_audio = b"\xaa\xbb\xcc\xdd"
-
-        await p.process_frame(
-            OutputAudioRawFrame(audio=b"\x01\x02\x03\x04", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-        await p.process_frame(UserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-        await p.process_frame(
-            OutputAudioRawFrame(audio=b"\x05\x06\x07\x08", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-        await p.process_frame(
-            InputAudioRawFrame(audio=user_audio, sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-
-        user_track, _ = await _capture_track_audio(p)
-        await p.cleanup()
-
-        self.assertEqual(user_track[:4], user_audio)
-        self.assertEqual(user_track[4:], b"\x00" * 4)
-
-    async def test_silence_resumes_into_bot_buffer_after_bot_stops_speaking(self):
-        """After bot stops speaking, the bot buffer is synced again on user audio arrival.
-
-        Timeline:
-          1. User sends 4 bytes  (user=4, bot=0)
-          2. Bot starts speaking
-          3. User sends 4 more bytes  (sync skipped; user=8, bot=0)
-          4. Bot stops speaking
-          5. User sends 4 more bytes  (sync resumes; bot gets 8 bytes silence, user=12)
-
-        Expected final bot track (12 bytes): 8 bytes silence then no more audio (bot never
-        sent audio, _align_track_buffers pads bot to 12).
-        The key assertion: bot has 8 bytes of silence at positions 0-7, confirming that
-        the sync at step 5 did inject 8 bytes (positions 0-7 of the bot buffer).
-        """
-        p = await _make_processor()
-
-        await p.process_frame(
-            InputAudioRawFrame(audio=b"\x01\x02\x03\x04", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-        await p.process_frame(BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-        await p.process_frame(
-            InputAudioRawFrame(audio=b"\x05\x06\x07\x08", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-        await p.process_frame(BotStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-        await p.process_frame(
-            InputAudioRawFrame(audio=b"\x09\x0a\x0b\x0c", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-
-        _, bot_track = await _capture_track_audio(p)
-        await p.cleanup()
-
-        # The sync at step 5 targets len(user)=8, so bot must have 8 bytes of silence
-        # written before user's third chunk was added.
-        self.assertEqual(bot_track[:8], b"\x00" * 8)
-
-    async def test_silence_resumes_into_user_buffer_after_user_stops_speaking(self):
-        """After user stops speaking, the user buffer is synced again on bot audio arrival.
-
-        Timeline:
-          1. Bot sends 4 bytes  (user=0, bot=4)
-          2. User starts speaking
-          3. Bot sends 4 more bytes  (sync skipped; user=0, bot=8)
-          4. User stops speaking
-          5. Bot sends 4 more bytes  (sync resumes; user gets 8 bytes silence, bot=12)
-
-        Expected: user track has 8 bytes of silence at positions 0-7.
-        """
-        p = await _make_processor()
-
-        await p.process_frame(
-            OutputAudioRawFrame(audio=b"\x01\x02\x03\x04", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-        await p.process_frame(UserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-        await p.process_frame(
-            OutputAudioRawFrame(audio=b"\x05\x06\x07\x08", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-        await p.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-        await p.process_frame(
-            OutputAudioRawFrame(audio=b"\x09\x0a\x0b\x0c", sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-
-        user_track, _ = await _capture_track_audio(p)
-        await p.cleanup()
-
-        self.assertEqual(user_track[:8], b"\x00" * 8)
-
-
-class _GapTestCase(unittest.IsolatedAsyncioTestCase):
-    """Shared helpers for the silence gap tests, which run on a mocked clock."""
-
-    # 16-bit mono at 16 kHz → 2 bytes per sample
-    _BYTES_PER_SECOND = 16000 * 2
-
-    USER_AUDIO = b"\x01\x02\x03\x04"
-    BOT_AUDIO = b"\xaa\xbb\xcc\xdd"
-
-    def _silence_for_gap(self, elapsed: float, frame_bytes: int) -> int:
-        """Expected silence bytes for a given elapsed time and incoming frame size."""
-        frame_duration = frame_bytes / self._BYTES_PER_SECOND
-        gap = elapsed - frame_duration
-        if gap <= 0.2:
-            return 0
-        n = int(gap * self._BYTES_PER_SECOND)
-        return n - (n % 2)  # 16-bit alignment
-
-    async def _send_user_frame(self, processor: AudioBufferProcessor, audio: bytes = USER_AUDIO):
-        await processor.process_frame(
-            InputAudioRawFrame(audio=audio, sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-
-    async def _send_bot_frame(self, processor: AudioBufferProcessor, audio: bytes = BOT_AUDIO):
-        await processor.process_frame(
-            OutputAudioRawFrame(audio=audio, sample_rate=16000, num_channels=1),
-            FrameDirection.DOWNSTREAM,
-        )
-
-    async def _send_at(self, mock_time, at: float, send, *args):
-        mock_time.monotonic.return_value = at
-        await send(*args)
-
-
-class TestMuteGapSilenceInsertion(_GapTestCase):
-    """Tests for the silence gap fill on the user track.
-
-    When the microphone is muted, no InputAudioRawFrame arrives. Without gap
-    detection the next utterance is appended directly after the previous one,
-    making two utterances spoken seconds apart sound concatenated.
-
-    These tests verify that silence proportional to the wall-clock gap is
-    inserted into the user track so the recorded timeline stays accurate.
-    """
-
-    async def test_no_silence_when_no_prior_timestamp(self):
-        """The first user frame of a recording must not trigger silence insertion."""
-        p = await _make_processor()
-
-        await self._send_user_frame(p)
-
-        user_track, _ = await _capture_track_audio(p)
-        self.assertEqual(user_track, self.USER_AUDIO)
-        await p.cleanup()
-
-    async def test_no_silence_for_gap_below_threshold(self):
-        """A 100 ms gap (below the 200 ms threshold) must not insert any silence."""
-        p = await _make_processor()
-        audio = self.USER_AUDIO
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_user_frame, p)
-            await self._send_at(mock_time, 0.1, self._send_user_frame, p)  # 100 ms later
-            user_track, _ = await _capture_track_audio(p)
-
-        self.assertEqual(user_track, audio + audio)
-        await p.cleanup()
-
-    async def test_silence_proportional_to_mute_gap(self):
-        """A 1-second mute gap must insert ~1 second of silence before the new audio."""
-        p = await _make_processor()
-        audio = self.USER_AUDIO
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_user_frame, p)
-            await self._send_at(mock_time, 1.0, self._send_user_frame, p)  # 1-second gap
-            user_track, _ = await _capture_track_audio(p)
-
-        expected_silence = self._silence_for_gap(1.0, len(audio))
-
-        self.assertEqual(user_track, audio + b"\x00" * expected_silence + audio)
-        await p.cleanup()
-
-    async def test_two_utterances_separated_by_mute_have_silence_gap(self):
-        """Two utterances with a muted-mic gap between them must not be concatenated.
-
-        This is the original bug report: without the fix the second utterance is
-        appended directly after the first with no silence, making them sound like
-        one continuous utterance.
-        """
-        p = await _make_processor()
-        utterance = b"\x11\x22\x33\x44"
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            # Utterance 1 at t=0.
-            await self._send_at(mock_time, 0.0, self._send_user_frame, p, utterance)
-            # One second later the user unmutes and speaks utterance 2.
-            await self._send_at(mock_time, 1.0, self._send_user_frame, p, utterance)
-            user_track, _ = await _capture_track_audio(p)
-
-        # Must be longer than both utterances back-to-back (the bug).
-        self.assertGreater(len(user_track), len(utterance) * 2)
-        # Utterance 1 at the start.
-        self.assertEqual(user_track[: len(utterance)], utterance)
-        # Utterance 2 at the end.
-        self.assertEqual(user_track[-len(utterance) :], utterance)
-        # Everything in between must be silence.
-        silence_region = user_track[len(utterance) : -len(utterance)]
-        self.assertTrue(all(b == 0 for b in silence_region))
-        await p.cleanup()
-
-    async def test_bot_audio_during_mute_advances_timestamp_preventing_double_counting(self):
-        """Bot audio that syncs the user track must advance the user track's timestamp.
-
-        Timeline (all times mocked):
-          t=0.0  user speaks
-          t=1.0  bot speaks; the user track is synced to the bot's position
-          t=2.0  user unmutes and speaks
-
-        The gap fill must measure from t=1.0 (last sync by bot audio), not from
-        t=0.0 (last real user audio). Without this guard the silence would be
-        doubled (~2 s instead of ~1 s).
-        """
-        p = await _make_processor()
-        audio = self.USER_AUDIO
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_user_frame, p)
-            await self._send_at(mock_time, 1.0, self._send_bot_frame, p)
-            await self._send_at(mock_time, 2.0, self._send_user_frame, p)
-            user_track, bot_track = await _capture_track_audio(p)
-
-        # The user track was synced to where the bot audio starts, and the gap
-        # fill is what lies between there and the new user audio at the end.
-        gap_fill = len(user_track) - len(audio) - bot_track.index(self.BOT_AUDIO)
-
-        expected_silence_1s = self._silence_for_gap(2.0 - 1.0, len(audio))
-        expected_silence_2s = self._silence_for_gap(2.0 - 0.0, len(audio))
-
-        # Gap should be ~1 s worth of silence, not ~2 s.
-        self.assertAlmostEqual(gap_fill, expected_silence_1s, delta=4)
-        self.assertNotAlmostEqual(gap_fill, expected_silence_2s, delta=4)
-        await p.cleanup()
-
-    async def test_bot_buffer_synced_to_user_position_after_gap_fill(self):
-        """After gap silence is inserted in the user track, the bot track is synced.
-
-        The sync targets the user track length *after* the silence is inserted
-        but *before* the new user audio is appended, so both tracks share the
-        same temporal reference point: bot audio arriving right then lines up
-        with the new user audio.
-        """
-        p = await _make_processor()
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_user_frame, p)
-            await self._send_at(mock_time, 1.0, self._send_user_frame, p)
-            await self._send_at(mock_time, 1.0, self._send_bot_frame, p)
-            user_track, bot_track = await _capture_track_audio(p)
-
-        expected_silence = self._silence_for_gap(1.0, len(self.USER_AUDIO))
-        new_audio_position = len(self.USER_AUDIO) + expected_silence
-
-        self.assertEqual(user_track.rindex(self.USER_AUDIO), new_audio_position)
-        self.assertEqual(bot_track.index(self.BOT_AUDIO), new_audio_position)
-        await p.cleanup()
-
-    async def test_gap_after_buffer_flush_is_measured_from_last_audio(self):
-        """The audio left over from a flush is followed by the gap after it."""
-        audio = self.USER_AUDIO
-        # Large enough that only the 5 s gap reaches it.
-        p = await _make_processor(buffer_size=100_000)
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_user_frame, p)
-            # The 5 s gap fills the buffer, which is flushed up to this frame.
-            await self._send_at(mock_time, 5.0, self._send_user_frame, p)
-            await self._send_at(mock_time, 6.0, self._send_user_frame, p)
-            user_track, _ = await _capture_track_audio(p)
-
-        expected_silence = self._silence_for_gap(1.0, len(audio))
-
-        self.assertEqual(user_track, audio + b"\x00" * expected_silence + audio)
-        await p.cleanup()
-
-
-class TestBotSilenceGapInsertion(_GapTestCase):
-    """Tests for the silence gap fill on the bot track.
-
-    Mirror of TestMuteGapSilenceInsertion for the bot-audio path. When the
-    bot is briefly idle between utterances (e.g. progressive hold messages
-    spoken while a slow function call runs), no OutputAudioRawFrame arrives.
-    Without gap detection on the bot side the next utterance is appended
-    directly after the previous one, making two utterances spoken seconds
-    apart sound concatenated in the recording.
-
-    These tests verify that silence proportional to the wall-clock gap is
-    inserted into the bot track so the recorded timeline stays accurate.
-    """
-
-    async def test_no_silence_when_no_prior_timestamp(self):
-        """The first bot frame of a recording must not trigger silence insertion."""
-        p = await _make_processor()
-
-        await self._send_bot_frame(p)
-
-        _, bot_track = await _capture_track_audio(p)
-        self.assertEqual(bot_track, self.BOT_AUDIO)
-        await p.cleanup()
-
-    async def test_no_silence_for_gap_below_threshold(self):
-        """A 100 ms gap (below the 200 ms threshold) must not insert any silence."""
-        p = await _make_processor()
-        audio = self.BOT_AUDIO
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_bot_frame, p)
-            await self._send_at(mock_time, 0.1, self._send_bot_frame, p)  # 100 ms later
-            _, bot_track = await _capture_track_audio(p)
-
-        self.assertEqual(bot_track, audio + audio)
-        await p.cleanup()
-
-    async def test_silence_proportional_to_idle_gap(self):
-        """A 1-second idle gap must insert ~1 second of silence before the new audio."""
-        p = await _make_processor()
-        audio = self.BOT_AUDIO
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_bot_frame, p)
-            await self._send_at(mock_time, 1.0, self._send_bot_frame, p)  # 1-second gap
-            _, bot_track = await _capture_track_audio(p)
-
-        expected_silence = self._silence_for_gap(1.0, len(audio))
-
-        self.assertEqual(bot_track, audio + b"\x00" * expected_silence + audio)
-        await p.cleanup()
-
-    async def test_two_utterances_separated_by_pause_have_silence_gap(self):
-        """Two bot utterances spoken seconds apart must not be concatenated.
-
-        This is the bug report for the progressive hold messages: without
-        the fix the second hold line is appended directly after the first
-        with no silence, making them sound like one continuous utterance
-        in the recording.
-        """
-        p = await _make_processor()
-        utterance = b"\x11\x22\x33\x44"
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            # Utterance 1 at t=0.
-            await self._send_at(mock_time, 0.0, self._send_bot_frame, p, utterance)
-            # One second later the bot speaks utterance 2.
-            await self._send_at(mock_time, 1.0, self._send_bot_frame, p, utterance)
-            _, bot_track = await _capture_track_audio(p)
-
-        # Must be longer than both utterances back-to-back (the bug).
-        self.assertGreater(len(bot_track), len(utterance) * 2)
-        # Utterance 1 at the start.
-        self.assertEqual(bot_track[: len(utterance)], utterance)
-        # Utterance 2 at the end.
-        self.assertEqual(bot_track[-len(utterance) :], utterance)
-        # Everything in between must be silence.
-        silence_region = bot_track[len(utterance) : -len(utterance)]
-        self.assertTrue(all(b == 0 for b in silence_region))
-        await p.cleanup()
-
-    async def test_user_audio_during_pause_advances_timestamp_preventing_double_counting(self):
-        """User audio that syncs the bot track must advance the bot track's timestamp.
-
-        Timeline (all times mocked):
-          t=0.0  bot speaks
-          t=1.0  user speaks; the bot track is synced to the user's position
-          t=2.0  bot resumes speaking
-
-        The gap fill must measure from t=1.0 (last sync by user audio), not from
-        t=0.0 (last real bot audio). Without this guard the silence would be
-        doubled (~2 s instead of ~1 s).
-        """
-        p = await _make_processor()
-        audio = self.BOT_AUDIO
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_bot_frame, p)
-            await self._send_at(mock_time, 1.0, self._send_user_frame, p)
-            await self._send_at(mock_time, 2.0, self._send_bot_frame, p)
-            user_track, bot_track = await _capture_track_audio(p)
-
-        # The bot track was synced to where the user audio starts, and the gap
-        # fill is what lies between there and the new bot audio at the end.
-        gap_fill = len(bot_track) - len(audio) - user_track.index(self.USER_AUDIO)
-
-        expected_silence_1s = self._silence_for_gap(2.0 - 1.0, len(audio))
-        expected_silence_2s = self._silence_for_gap(2.0 - 0.0, len(audio))
-
-        # Gap fill should reflect a 1 s gap (since user frame advanced the
-        # bot timestamp), not a 2 s gap (which would happen without the
-        # advance, double-counting the silence the user-sync already added).
-        self.assertAlmostEqual(gap_fill, expected_silence_1s, delta=4)
-        self.assertNotAlmostEqual(gap_fill, expected_silence_2s, delta=4)
-        await p.cleanup()
-
-    async def test_user_buffer_synced_to_bot_position_after_gap_fill(self):
-        """After gap silence is inserted in the bot track, the user track is synced.
-
-        The sync targets the bot track length *after* the silence is inserted
-        but *before* the new bot audio is appended, so both tracks share the
-        same temporal reference point: user audio arriving right then lines up
-        with the new bot audio.
-        """
-        p = await _make_processor()
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_bot_frame, p)
-            await self._send_at(mock_time, 1.0, self._send_bot_frame, p)
-            await self._send_at(mock_time, 1.0, self._send_user_frame, p)
-            user_track, bot_track = await _capture_track_audio(p)
-
-        expected_silence = self._silence_for_gap(1.0, len(self.BOT_AUDIO))
-        new_audio_position = len(self.BOT_AUDIO) + expected_silence
-
-        self.assertEqual(bot_track.rindex(self.BOT_AUDIO), new_audio_position)
-        self.assertEqual(user_track.index(self.USER_AUDIO), new_audio_position)
-        await p.cleanup()
-
-    async def test_bot_gap_after_buffer_flush_is_measured_from_last_audio(self):
-        """The bot audio left over from a flush is followed by the gap after it."""
-        audio = self.BOT_AUDIO
-        # Large enough that only the 5 s gap reaches it.
-        p = await _make_processor(buffer_size=100_000)
-
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            await self._send_at(mock_time, 0.0, self._send_bot_frame, p)
-            # The 5 s gap fills the buffer, which is flushed up to this frame.
-            await self._send_at(mock_time, 5.0, self._send_bot_frame, p)
-            await self._send_at(mock_time, 6.0, self._send_bot_frame, p)
-            _, bot_track = await _capture_track_audio(p)
-
-        expected_silence = self._silence_for_gap(1.0, len(audio))
-
-        self.assertEqual(bot_track, audio + b"\x00" * expected_silence + audio)
-        await p.cleanup()
-
-
-class TestBufferSize(_GapTestCase):
-    """Tests that a recording emitted every ``buffer_size`` bytes has no added silence."""
-
-    async def _record(
-        self, buffer_size: int, user_chunks: int, bot_chunks: int, bot_stops_at: int | None = None
-    ):
-        """Record a mic sending 20 ms frames and a bot sending 40 ms frames.
-
-        ``bot_stops_at`` is the user chunk at which the bot is reported to have
-        stopped speaking.
-        """
-        p = await _make_processor(buffer_size=buffer_size)
-        emitted: list[tuple[bytes, bytes]] = []
+    buffer_size = 0
+
+    async def asyncSetUp(self):
+        self.clock = _FakeClock()
+        self.processor = await _make_processor(buffer_size=self.buffer_size, clock=self.clock)
+        self.chunks: list[tuple[bytes, bytes]] = []
 
         async def on_track_audio_data(_, user, bot, sample_rate, num_channels):
-            emitted.append((user, bot))
+            self.chunks.append((user, bot))
 
-        p.add_event_handler("on_track_audio_data", on_track_audio_data)
+        self.processor.add_event_handler("on_track_audio_data", on_track_audio_data)
 
-        with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-            mock_time.monotonic.return_value = 0.0
-            await p.process_frame(BotStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-            for i in range(max(user_chunks, 2 * bot_chunks)):
-                at = i * 0.02
-                if i == bot_stops_at:
-                    await p.process_frame(BotStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-                if i % 2 == 0 and i // 2 < bot_chunks:
-                    await self._send_at(mock_time, at, self._send_bot_frame, p, self._audio(i, 40))
-                if i < user_chunks:
-                    await self._send_at(mock_time, at, self._send_user_frame, p, self._audio(i, 20))
-            await p.stop_recording()
-        await p.cleanup()
-        return emitted
+    async def asyncTearDown(self):
+        await self.processor.cleanup()
 
-    def _audio(self, index: int, ms: int) -> bytes:
-        """Audio without any zero sample, different for every 20 ms of the recording."""
-        return b"".join(struct.pack("<h", index + n + 1) * 320 for n in range(ms // 20))
+    async def send(self, frame):
+        await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
 
-    async def test_audio_is_the_same_as_without_a_buffer_size(self):
-        whole = await self._record(0, user_chunks=100, bot_chunks=50)
-        self.assertEqual(len(whole), 1)
-        self.assertNotIn(b"\x00\x00" * 320, whole[0][0] + whole[0][1])
+    async def user(self, value: int, sample_rate: int = 16000):
+        """Send a user frame, which arrives as the user finishes saying it."""
+        await self.send(
+            InputAudioRawFrame(
+                audio=_pcm(value, sample_rate=sample_rate), sample_rate=sample_rate, num_channels=1
+            )
+        )
 
-        # 100 ms and 330 ms aren't a whole number of the bot's frames.
-        for ms in (100, 330, 500):
-            with self.subTest(ms=ms):
-                emitted = await self._record(ms * 32, user_chunks=100, bot_chunks=50)
+    async def bot(self, value: int, sample_rate: int = 16000):
+        await self.send(
+            OutputAudioRawFrame(
+                audio=_pcm(value, sample_rate=sample_rate), sample_rate=sample_rate, num_channels=1
+            )
+        )
 
-                self.assertGreater(len(emitted), 3)
-                self.assertEqual(b"".join(user for user, _ in emitted), whole[0][0])
-                self.assertEqual(b"".join(bot for _, bot in emitted), whole[0][1])
-                for user, bot in emitted[:-1]:
-                    self.assertGreaterEqual(len(user), ms * 32)
-                    self.assertEqual(len(user), len(bot))
+    async def user_frames(self, values, *, every_ms: float = 20):
+        """Send user frames as they're said, one every ``every_ms``."""
+        for value in values:
+            self.clock.advance(every_ms)
+            await self.user(value)
 
-    async def test_a_quiet_speaker_does_not_hold_back_the_other(self):
-        """The track of a speaker who stopped is filled with silence."""
-        emitted = await self._record(500 * 32, user_chunks=100, bot_chunks=10, bot_stops_at=20)
+    async def bot_frames_after_playing(self, values):
+        """Send bot frames the way a transport that pushes audio after playing it does."""
+        for value in values:
+            self.clock.advance(20)
+            await self.bot(value)
 
-        self.assertEqual(len(emitted), 4)
-        for user, bot in emitted[:-1]:
-            self.assertLessEqual(len(user), 520 * 32)
-            self.assertEqual(len(user), len(bot))
-        bot = b"".join(bot for _, bot in emitted)
-        spoken = b"".join(self._audio(i, 40) for i in range(0, 20, 2))
-        self.assertEqual(bot, spoken + bytes(len(bot) - len(spoken)))
+    async def stop(self, frame=None) -> tuple[bytes, bytes]:
+        """Stop recording and return both whole tracks."""
+        if frame is None:
+            await self.processor.stop_recording()
+        else:
+            await self.send(frame)
+        # Event handlers run in tasks.
+        await asyncio.sleep(0.01)
+        user = b"".join(user for user, _ in self.chunks)
+        bot = b"".join(bot for _, bot in self.chunks)
+        return user, bot
 
-    async def test_audio_is_kept_while_a_stalled_speaker_has_not_stopped(self):
-        """Audio waits for a speaker whose audio ended before they're reported to stop."""
-        args = {"user_chunks": 100, "bot_chunks": 10, "bot_stops_at": 60}
-        whole = await self._record(0, **args)
-        emitted = await self._record(500 * 32, **args)
+    def ms_of(self, track: bytes, value: int) -> float:
+        """Return where a frame's value first appears in a track, in ms."""
+        samples = array.array("h", track)
+        for index in range(len(samples)):
+            if samples[index] == value:
+                return index / 16
+        self.fail(f"value {value} is not in the track")
 
-        # Nothing is emitted until the bot is reported to stop, 1.2 s in.
-        self.assertGreaterEqual(len(emitted[0][0]), 1200 * 32)
-        self.assertEqual(b"".join(user for user, _ in emitted), whole[0][0])
-        self.assertEqual(b"".join(bot for _, bot in emitted), whole[0][1])
+    def ms_with(self, track: bytes, value: int) -> float:
+        """Return how many ms of a track hold a value."""
+        return array.array("h", track).count(value) / 16
 
-    async def test_a_mute_that_starts_at_a_full_buffer_is_recorded(self):
-        """The silence of a mute isn't lost when the buffer fills up as it starts."""
 
-        async def record(buffer_size: int) -> bytes:
-            p = await _make_processor(buffer_size=buffer_size)
-            emitted: list[bytes] = []
+class TestUserAudioPlacement(_TimelineTestCase):
+    """User audio goes where it was said, whenever its frames arrive."""
 
-            async def on_track_audio_data(_, user, bot, sample_rate, num_channels):
-                emitted.append(user)
+    async def test_user_frames_are_placed_when_they_were_said(self):
+        await self.user_frames(range(1, 11))
+        user, _ = await self.stop()
 
-            p.add_event_handler("on_track_audio_data", on_track_audio_data)
-            with patch("pipecat.processors.audio.audio_buffer_processor.time") as mock_time:
-                # One second of audio, a two second mute, then another second.
-                for i in [*range(50), *range(150, 200)]:
-                    await self._send_at(
-                        mock_time, i * 0.02, self._send_user_frame, p, self._audio(i, 20)
+        for k in range(1, 11):
+            self.assertEqual(self.ms_of(user, k), (k - 1) * 20)
+        self.assertEqual(len(user), 10 * _FRAME_BYTES)
+
+    async def test_late_frames_keep_their_place(self):
+        """Frames delayed by the network a little are still placed back to back."""
+        for k in range(1, 21):
+            self.clock.ns = int((k * 20 + (15 if k % 3 == 0 else 0)) * 1_000_000)
+            await self.user(k)
+        user, _ = await self.stop()
+
+        for k in range(1, 21):
+            self.assertEqual(self.ms_of(user, k), (k - 1) * 20)
+
+    async def test_frames_held_and_then_delivered_together_keep_their_place(self):
+        """A short network stall delivers frames in a burst; they go where they were said."""
+        await self.user_frames(range(1, 11))
+        self.clock.advance(400)
+        for k in range(11, 31):
+            await self.user(k)
+        await self.user_frames(range(31, 41))
+        user, _ = await self.stop()
+
+        for k in (11, 20, 30, 31, 40):
+            self.assertEqual(self.ms_of(user, k), (k - 1) * 20)
+
+    async def test_frames_held_for_long_and_then_delivered_together_keep_their_place(self):
+        """After a long stall the frames start a new segment, which moves back into place."""
+        await self.user_frames(range(1, 11))
+        self.clock.advance(800)
+        for k in range(11, 51):
+            await self.user(k)
+        await self.user_frames(range(51, 61))
+        user, _ = await self.stop()
+
+        for k in (11, 30, 50, 51, 60):
+            self.assertEqual(self.ms_of(user, k), (k - 1) * 20)
+
+    async def test_user_audio_after_frames_stop_starts_at_the_clock(self):
+        """No frames for a while (a mute without frames) leaves silence, not a jump."""
+        await self.user_frames(range(1, 11))
+        self.clock.advance(2000)
+        await self.user_frames(range(11, 21))
+        user, _ = await self.stop()
+
+        self.assertEqual(self.ms_of(user, 10), 180)
+        self.assertEqual(self.ms_of(user, 11), 2200)
+        self.assertEqual(user[200 * 32 : 2200 * 32], bytes(2000 * 32))
+
+    async def test_user_audio_that_starts_late_lines_up_with_the_bot(self):
+        await self.bot_frames_after_playing(range(-1, -51, -1))
+        self.clock.advance(1000)
+        await self.user_frames(range(1, 11))
+        user, bot = await self.stop()
+
+        # Bot frames go where they're pushed: a transport that pushes them
+        # after playing them puts them 20 ms late.
+        self.assertEqual(self.ms_of(bot, -1), 20)
+        self.assertEqual(self.ms_of(user, 1), 2000)
+        self.assertEqual(len(user), len(bot))
+
+    async def test_user_audio_said_just_before_recording_started_is_kept(self):
+        processor = await _make_processor(start=False, clock=self.clock)
+        self.clock.advance(10)
+        await processor.start_recording()
+        self.clock.advance(10)
+        await processor.process_frame(
+            InputAudioRawFrame(audio=_pcm(7), sample_rate=16000, num_channels=1),
+            FrameDirection.DOWNSTREAM,
+        )
+        user, _ = await _capture_track_audio(processor)
+        await processor.cleanup()
+
+        self.assertEqual(user, _pcm(7))
+
+    async def test_segments_delivered_together_at_the_start_dont_overlap(self):
+        """Two bursts at the start, split by a mute, each move back without overlapping."""
+        for _ in range(10):
+            await self.user(1)
+        await self.send(UserMuteStartedFrame())
+        await self.send(UserMuteStoppedFrame())
+        for _ in range(10):
+            await self.user(2)
+        user, _ = await self.stop()
+
+        self.assertEqual(self.ms_with(user, 1), 200)
+        self.assertEqual(self.ms_with(user, 2), 200)
+
+
+class TestBotAudioPlacement(_TimelineTestCase):
+    """Bot audio goes where it plays, however early the transport pushes it."""
+
+    async def test_a_reply_pushed_at_once_is_placed_as_it_plays(self):
+        """A transport without pacing pushes a whole reply at once; it plays after that."""
+        self.clock.advance(500)
+        for k in range(1, 51):
+            await self.bot(-k)
+        await self.user_frames(range(1, 76))
+        _, bot = await self.stop(EndFrame())
+
+        for k in (1, 25, 50):
+            self.assertEqual(self.ms_of(bot, -k), 500 + (k - 1) * 20)
+
+    async def test_frames_pushed_ahead_are_placed_as_they_play(self):
+        """A transport that keeps 80 ms queued pushes a reply's first frames together."""
+        for k in range(1, 5):
+            await self.bot(-k)
+        for k in range(5, 51):
+            self.clock.advance(20)
+            await self.bot(-k)
+        _, bot = await self.stop(EndFrame())
+
+        for k in (1, 4, 5, 50):
+            self.assertEqual(self.ms_of(bot, -k), (k - 1) * 20)
+
+    async def test_a_pause_between_replies_is_kept(self):
+        for k in range(1, 6):
+            await self.bot(-k)
+        self.clock.advance(1000)
+        for k in range(6, 11):
+            await self.bot(-k)
+        self.clock.advance(1000)
+        _, bot = await self.stop()
+
+        self.assertEqual(self.ms_of(bot, -6), 1000)
+        self.assertEqual(bot[100 * 32 : 1000 * 32], bytes(900 * 32))
+
+    async def test_a_continuous_bot_stream_stays_with_the_user(self):
+        """An output mixer sends bot audio all the time; it doesn't drift from the user."""
+        for k in range(1, 501):
+            self.clock.advance(20)
+            await self.bot(-k)
+            await self.user(k)
+        user, bot = await self.stop(EndFrame())
+
+        # Pushed after playing, the bot audio is 20 ms behind all the way through.
+        self.assertEqual(self.ms_of(user, 500), 9980)
+        self.assertEqual(self.ms_of(bot, -500), 10000)
+
+    async def test_bot_audio_queued_before_recording_starts_is_accounted_for(self):
+        processor = await _make_processor(start=False, clock=self.clock)
+        for k in range(1, 51):
+            await processor.process_frame(
+                OutputAudioRawFrame(audio=_pcm(-k), sample_rate=16000, num_channels=1),
+                FrameDirection.DOWNSTREAM,
+            )
+        self.clock.advance(200)
+        await processor.start_recording()
+        await processor.process_frame(
+            OutputAudioRawFrame(audio=_pcm(-51), sample_rate=16000, num_channels=1),
+            FrameDirection.DOWNSTREAM,
+        )
+        captured = asyncio.get_running_loop().create_future()
+
+        async def on_track_audio_data(_, user, bot, sample_rate, num_channels):
+            captured.set_result(bot)
+
+        processor.add_event_handler("on_track_audio_data", on_track_audio_data)
+        await processor.process_frame(EndFrame(), FrameDirection.DOWNSTREAM)
+        bot = await asyncio.wait_for(captured, timeout=1)
+        await processor.cleanup()
+
+        # The 1 s queued before the start plays first, so the new frame plays at
+        # 1.0 s on the clock: 0.8 s into the recording.
+        self.assertEqual(self.ms_of(bot, -51), 800)
+
+    async def _push_frames_ahead_with_a_late_wake(self, late_ms: float):
+        """Push frames the way a websocket transport does, and wake late once.
+
+        The transport sends each frame to the client and pushes it on one frame
+        later, so the client holds one frame more than the recorder has seen.
+        """
+        for k in range(1, 6):
+            await self.bot(-k)
+            self.clock.advance(20)
+        self.clock.advance(late_ms)
+        for k in range(6, 9):
+            await self.bot(-k)
+            self.clock.advance(20)
+
+    async def test_a_frame_pushed_late_continues_the_reply(self):
+        """The client still holds a frame, so a late push doesn't leave a gap."""
+        await self._push_frames_ahead_with_a_late_wake(late_ms=35)
+        _, bot = await self.stop(EndFrame())
+
+        for k in range(1, 9):
+            self.assertEqual(self.ms_of(bot, -k), (k - 1) * 20)
+            self.assertEqual(self.ms_with(bot, -k), 20)
+
+    async def test_a_frame_pushed_much_later_starts_at_the_clock(self):
+        """Later than one frame plus the margin, the client ran out: the gap is real."""
+        await self._push_frames_ahead_with_a_late_wake(late_ms=60)
+        _, bot = await self.stop(EndFrame())
+
+        self.assertEqual(self.ms_of(bot, -5), 80)
+        self.assertEqual(self.ms_of(bot, -6), 160)
+
+
+class TestUnplayedBotAudio(_TimelineTestCase):
+    """Bot audio cut off before it played is left out of the recording."""
+
+    async def _push_reply(self):
+        """Push a 1 s reply at once, then let 300 ms of it play."""
+        for k in range(1, 51):
+            await self.bot(-k)
+        await self.user_frames(range(1, 16))
+
+    async def test_an_interruption_leaves_out_what_didnt_play(self):
+        await self._push_reply()
+        await self.send(InterruptionFrame())
+        await self.user_frames(range(16, 51))
+        _, bot = await self.stop()
+
+        self.assertEqual(self.ms_with(bot, -15), 20)
+        self.assertEqual(self.ms_with(bot, -16), 0)
+        self.assertEqual(bot[300 * 32 :], bytes(len(bot) - 300 * 32))
+
+    async def test_a_cancel_leaves_out_what_didnt_play(self):
+        await self._push_reply()
+        user, bot = await self.stop(CancelFrame())
+
+        self.assertEqual(len(bot), 300 * 32)
+        self.assertEqual(len(user), len(bot))
+
+    async def test_stop_recording_leaves_out_what_didnt_play(self):
+        await self._push_reply()
+        _, bot = await self.stop()
+
+        self.assertEqual(len(bot), 300 * 32)
+
+    async def test_an_end_frame_keeps_what_is_still_to_play(self):
+        await self._push_reply()
+        _, bot = await self.stop(EndFrame())
+
+        self.assertEqual(self.ms_of(bot, -50), 980)
+        self.assertEqual(len(bot), 1000 * 32)
+
+    async def test_a_stop_recording_frame_keeps_what_is_still_to_play(self):
+        await self._push_reply()
+        _, bot = await self.stop(AudioBufferStopRecordingFrame())
+
+        self.assertEqual(len(bot), 1000 * 32)
+
+    async def test_an_interruption_keeps_the_frame_a_paced_transport_just_played(self):
+        """A transport that pushes audio after playing it has played its last frame."""
+        await self.bot_frames_after_playing(range(-1, -11, -1))
+        await self.send(InterruptionFrame())
+        await self.user_frames(range(1, 21))
+        _, bot = await self.stop()
+
+        self.assertEqual(self.ms_with(bot, -10), 20)
+
+    async def test_an_interruption_keeps_every_resampled_sample_a_paced_transport_played(self):
+        """The resampler's tail of audio that played stays, whatever the frame length."""
+        # 880 samples at 22.05 kHz don't resample to a whole number of samples,
+        # so a frame's resampled length varies by one from frame to frame.
+        frame_audio = struct.pack("<880h", *([1000] * 880))
+        for frames in range(1, 8):
+            with self.subTest(frames=frames):
+                await self.asyncTearDown()
+                await self.asyncSetUp()
+                resampler = create_stream_resampler()
+                expected = b""
+                self.clock.advance(40)
+                for _ in range(frames):
+                    await self.send(
+                        OutputAudioRawFrame(audio=frame_audio, sample_rate=22050, num_channels=1)
                     )
-                    if i == 49:
-                        mock_time.monotonic.return_value = 2.9
-                        await p.process_frame(UserStoppedSpeakingFrame(), FrameDirection.DOWNSTREAM)
-                await p.stop_recording()
-            await p.cleanup()
-            return b"".join(emitted)
+                    expected += await resampler.resample(frame_audio, 22050, 16000)
+                    self.clock.advance(880 / 22.05)
+                expected += await resampler.flush()
+                await self.send(InterruptionFrame())
+                _, bot = await self.stop()
 
-        recorded = await record(1000 * 32)
-
-        self.assertEqual(recorded, await record(0))
-        self.assertAlmostEqual(len(recorded), 4000 * 32, delta=20 * 32)
+                # The first frame was pushed after playing it, at 40 ms.
+                self.assertEqual(bot[40 * 32 :].rstrip(b"\x00"), expected.rstrip(b"\x00"))
 
 
-class TestResamplingAcrossPauses(unittest.IsolatedAsyncioTestCase):
-    """Audio resumed after a pause doesn't start with audio from before it.
+class TestSavesDuringTheCall(_TimelineTestCase):
+    """Audio handed over during the call is the same as one recording at the end."""
+
+    async def _talk(self):
+        """User audio throughout, with a stalled burst, and two bot replies."""
+        await self.user_frames(range(1, 51))
+        for k in range(1, 26):
+            await self.bot(-k)
+        await self.user_frames(range(51, 101))
+        self.clock.advance(400)
+        for k in range(101, 121):
+            await self.user(k)
+        for k in range(26, 51):
+            await self.bot(-k)
+        await self.user_frames(range(121, 201))
+        return await self.stop(EndFrame())
+
+    async def _restart(self, buffer_size: int):
+        await self.asyncTearDown()
+        self.buffer_size = buffer_size
+        await self.asyncSetUp()
+
+    async def test_pieces_are_the_same_as_one_recording(self):
+        whole_user, whole_bot = await self._talk()
+
+        for ms in (100, 330, 1000):
+            with self.subTest(ms=ms):
+                await self._restart(ms * 32)
+                user, bot = await self._talk()
+
+                self.assertGreater(len(self.chunks), 2)
+                self.assertEqual(user, whole_user)
+                self.assertEqual(bot, whole_bot)
+                for chunk_user, chunk_bot in self.chunks:
+                    self.assertEqual(len(chunk_user), len(chunk_bot))
+
+    async def test_a_piece_ends_a_second_before_it_is_handed_over(self):
+        await self._restart(100 * 32)
+        await self.user_frames(range(1, 101))
+        await asyncio.sleep(0.01)
+
+        handed_over = sum(len(user) for user, _ in self.chunks)
+        self.assertGreater(handed_over, 0)
+        self.assertLessEqual(handed_over, 1000 * 32)
+        await self.stop()
+
+    async def test_a_tiny_buffer_size_still_hands_over_everything(self):
+        await self._restart(1)
+        await self.user_frames(range(1, 61))
+        user, bot = await self.stop(EndFrame())
+
+        self.assertEqual(len(user), 60 * _FRAME_BYTES)
+        self.assertEqual(len(bot), len(user))
+        for k in (1, 30, 60):
+            self.assertEqual(self.ms_of(user, k), (k - 1) * 20)
+
+
+class TestRecordingAgain(_TimelineTestCase):
+    """A recording started again after a stop holds only its own audio."""
+
+    async def test_a_second_recording_starts_fresh(self):
+        await self.user_frames(range(1, 11))
+        await self.bot_frames_after_playing(range(-1, -11, -1))
+        await self.stop()
+        self.chunks.clear()
+        self.clock.advance(1000)
+
+        await self.processor.start_recording()
+        await self.user_frames(range(11, 21))
+        user, bot = await self.stop()
+
+        self.assertEqual(self.ms_of(user, 11), 0)
+        self.assertEqual(len(user), 10 * _FRAME_BYTES)
+        self.assertEqual(bot, bytes(len(user)))
+
+
+class TestSampleRates(unittest.IsolatedAsyncioTestCase):
+    """Audio already at the recording's rate is recorded unchanged."""
+
+    async def test_8khz_audio_is_recorded_unchanged(self):
+        clock = _FakeClock()
+        processor = AudioBufferProcessor(sample_rate=8000, num_channels=2)
+        await processor.setup(
+            FrameProcessorSetup(
+                clock=clock,
+                task_manager=TaskManager(),
+                pipeline_worker=SimpleNamespace(app_resources=None),  # type: ignore[arg-type]
+            )
+        )
+        await processor.process_frame(
+            StartFrame(audio_out_sample_rate=8000), FrameDirection.DOWNSTREAM
+        )
+        await processor.start_recording()
+
+        # 20 ms frames of varying samples, so any filtering would change them.
+        user_audio = b""
+        bot_audio = b""
+        for k in range(10):
+            clock.advance(20)
+            user = struct.pack("<160h", *[(k * 160 + i) % 2000 - 1000 for i in range(160)])
+            bot = struct.pack("<160h", *[1000 - (k * 160 + i) % 2000 for i in range(160)])
+            await processor.process_frame(
+                InputAudioRawFrame(audio=user, sample_rate=8000, num_channels=1),
+                FrameDirection.DOWNSTREAM,
+            )
+            await processor.process_frame(
+                OutputAudioRawFrame(audio=bot, sample_rate=8000, num_channels=1),
+                FrameDirection.DOWNSTREAM,
+            )
+            user_audio += user
+            bot_audio += bot
+        user_track, bot_track = await _capture_track_audio(processor)
+        await processor.cleanup()
+
+        # Pushed after playing, the bot audio starts one frame (320 bytes) after
+        # the user's, and the user track is padded to the same length.
+        self.assertEqual(user_track, user_audio + bytes(320))
+        self.assertEqual(bot_track, bytes(320) + bot_audio)
+
+
+class TestResamplingAcrossPauses(_TimelineTestCase):
+    """Each run of resampled audio keeps all of it, and doesn't leak into the next.
 
     The 24 kHz audio is resampled to the processor's 16 kHz, and the
     resampler's filter holds the last few milliseconds it was given.
     """
 
-    async def asyncSetUp(self):
-        self.processor = await _make_processor()
-
-    async def asyncTearDown(self):
-        await self.processor.cleanup()
-
-    async def _send(self, frame):
-        await self.processor.process_frame(frame, FrameDirection.DOWNSTREAM)
-
-    async def _send_user_audio(self, sample: int, ms: int):
-        for _ in range(ms // 20):
-            audio = struct.pack("<480h", *([sample] * 480))
-            await self._send(InputAudioRawFrame(audio=audio, sample_rate=24000, num_channels=1))
-
-    async def _send_bot_reply(self, sample: int, ms: int):
-        await self._send(BotStartedSpeakingFrame())
-        for _ in range(ms // 20):
-            audio = struct.pack("<480h", *([sample] * 480))
-            await self._send(OutputAudioRawFrame(audio=audio, sample_rate=24000, num_channels=1))
-        await self._send(BotStoppedSpeakingFrame())
-
     async def test_stereo_bot_audio_is_downmixed_before_resampling(self):
         stereo_audio = struct.pack("<960h", *([1000, 3000] * 480))
-        await self._send(OutputAudioRawFrame(audio=stereo_audio, sample_rate=24000, num_channels=2))
-        _, bot = await _capture_track_audio(self.processor)
+        await self.send(OutputAudioRawFrame(audio=stereo_audio, sample_rate=24000, num_channels=2))
+        _, bot = await self.stop(EndFrame())
 
         # The 480 stereo frames average to 480 mono samples at 24 kHz.
+        resampler = create_stream_resampler()
         mono_audio = struct.pack("<480h", *([2000] * 480))
-        expected = await create_stream_resampler().resample(mono_audio, 24000, 16000)
-        self.assertEqual(len(bot), 640)
-        self.assertEqual(bot, expected)
+        expected = await resampler.resample(mono_audio, 24000, 16000) + await resampler.flush()
+        self.assertEqual(bot[: len(expected)], expected)
 
-    async def test_bot_reply_doesnt_start_with_the_end_of_the_previous_one(self):
-        await self._send_bot_reply(1000, ms=100)
-        await self._send_user_audio(0, ms=200)
-        await self._send_bot_reply(0, ms=100)
+    async def test_a_reply_keeps_every_resampled_sample(self):
+        for _ in range(5):
+            self.clock.advance(20)
+            await self.bot(1000, sample_rate=24000)
+        await self.user_frames(range(1, 11))
+        _, bot = await self.stop()
 
-        _, bot = await _capture_track_audio(self.processor)
+        resampler = create_stream_resampler()
+        reply = _pcm(1000, ms=100, sample_rate=24000)
+        expected = await resampler.resample(reply, 24000, 16000) + await resampler.flush()
+        # A paced transport pushed the first frame after playing it, at 20 ms.
+        self.assertEqual(bot[20 * 32 : 20 * 32 + len(expected)], expected)
 
-        # 100 ms at 16 kHz, 16-bit.
-        self.assertEqual(bot[3200:], bytes(len(bot) - 3200))
+    async def test_a_reply_doesnt_start_with_the_end_of_the_previous_one(self):
+        for _ in range(5):
+            self.clock.advance(20)
+            await self.bot(1000, sample_rate=24000)
+        await self.user_frames(range(1, 11))
+        for _ in range(5):
+            self.clock.advance(20)
+            await self.bot(0, sample_rate=24000)
+        _, bot = await self.stop()
+
+        # The second reply was pushed from 320 ms on.
+        self.assertEqual(bot[320 * 32 :], bytes(len(bot) - 320 * 32))
 
     async def test_unmuted_user_audio_doesnt_start_with_audio_from_before_the_mute(self):
-        await self._send_user_audio(1000, ms=100)
-        await self._send(UserMuteStartedFrame())
-        await self._send_bot_reply(0, ms=200)
-        await self._send(UserMuteStoppedFrame())
-        await self._send_user_audio(0, ms=100)
+        for _ in range(5):
+            self.clock.advance(20)
+            await self.user(1000, sample_rate=24000)
+        await self.send(UserMuteStartedFrame())
+        self.clock.advance(1000)
+        await self.send(UserMuteStoppedFrame())
+        for _ in range(5):
+            self.clock.advance(20)
+            await self.user(0, sample_rate=24000)
+        user, _ = await self.stop()
 
-        user, _ = await _capture_track_audio(self.processor)
-
-        # 100 ms at 16 kHz, 16-bit.
-        self.assertEqual(user[3200:], bytes(len(user) - 3200))
+        # User audio resumed at 1.1 s.
+        self.assertEqual(user[1100 * 32 :], bytes(len(user) - 1100 * 32))
 
 
 class TestRecordingControlFrames(unittest.IsolatedAsyncioTestCase):
@@ -1348,6 +1159,29 @@ class TestTurnAudio(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(events, [("user", 1, TURN_CHUNK), ("bot", 1, TURN_CHUNK)])
+
+    async def test_resampled_bot_audio_keeps_every_sample_across_a_pause(self):
+        """A pause inside a run of bot speech doesn't drop the resampler's tail."""
+        chunk = b"\x11\x00" * 2400  # 0.1 s at 24 kHz
+        events = await self._turn_events(
+            [
+                *_user_run(),
+                BotStartedSpeakingFrame(),
+                SleepFrame(sleep=0.05),
+                OutputAudioRawFrame(audio=chunk, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.4),
+                OutputAudioRawFrame(audio=chunk, sample_rate=24000, num_channels=1),
+                SleepFrame(sleep=0.2),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(sleep=0.2),
+            ]
+        )
+
+        expected = b""
+        for _ in range(2):
+            resampler = create_stream_resampler()
+            expected += await resampler.resample(chunk, 24000, 16000) + await resampler.flush()
+        self.assertEqual(events[1], ("bot", 1, expected))
 
 
 if __name__ == "__main__":

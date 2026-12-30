@@ -11,7 +11,6 @@ of audio from both user input and bot output sources, with support for various a
 configurations and event-driven processing.
 """
 
-import time
 from dataclasses import dataclass
 
 from loguru import logger
@@ -32,9 +31,10 @@ from pipecat.frames.frames import (
     EndFrame,
     Frame,
     InputAudioRawFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     StartFrame,
-    UserMuteStoppedFrame,
+    UserMuteStartedFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
@@ -44,6 +44,59 @@ from pipecat.utils.errors import ErrorCategory
 
 # How often audio is handed to storage when no buffer_size is given.
 _STORAGE_BUFFER_SECS = 30
+
+# A mid-call save hands over audio only up to this long before now, so frames
+# that arrive late can still go in their place.
+# Example: a processor before the recorder is busy for 800 ms, so the user's
+# frames reach the recorder together at 5000 ms. They belong at 4200-5000 ms.
+# That audio is still in the buffer, because the last save ended at 4000 ms.
+_SAVE_DELAY_SECS = 1.0
+
+# User audio that falls this far behind the clock starts a new segment at the
+# clock: the frames stopped, they did not only arrive late.
+# Example: the user mutes for 3 s and no frames arrive. The next frame is 3 s
+# behind, so it starts a new segment at the clock, and the 3 s stay as silence.
+# A frame that is 100 ms late because of network jitter stays in the segment.
+# The value is larger than the jitter that transports deliver and smaller
+# than a mute.
+_USER_GAP_SECS = 0.5
+
+# User audio ahead of the clock was said earlier and arrived late, so its
+# segment moves back to older time. It moves only for this long after the
+# segment starts. After that it stays in place.
+# Example: a processor before the recorder is busy for 800 ms, so the user's
+# frames arrive together. The first frame goes at the clock and the rest go
+# after it, 780 ms ahead of the clock. The segment is new, so it moves back
+# 780 ms, into the time when the user said that audio. In a segment that is
+# 1 minute old, audio ahead of the clock means that the user's clock runs
+# fast. Moving that segment would move audio that is already in place.
+_USER_MOVE_WINDOW_SECS = 1.0
+
+# Ignore a user segment running ahead of the clock by less than this.
+# Example: a frame arrives 1 ms early because of jitter. Moving the segment
+# 1 ms back would move audio only because of jitter.
+_USER_MOVE_MIN_SECS = 0.002
+
+# A bot frame that arrives within one frame length plus this after the
+# scheduled bot audio ends continues it. A later frame starts a new segment at
+# the clock.
+# Example: a websocket transport sends each 40 ms frame to the client, waits
+# 40 ms, and then pushes the frame on, so the client holds one frame more than
+# the recorder has seen. When the event loop wakes the transport 35 ms late,
+# the client still plays without a gap, and the late frame continues the
+# reply. The first frame of the next reply arrives 2 s after the last reply
+# ended, so it goes at the clock.
+_BOT_JOIN_SECS = 0.03
+
+# A bot frame placed no more than this after its arrival time wasn't queued
+# ahead in the transport. A transport that pushes audio after playing it has played it, so
+# an interruption doesn't remove it.
+# Example: a transport plays a 20 ms frame and then pushes it at 1000 ms. The
+# frame goes at 1000-1020 ms. An interruption at 1005 ms removes the bot audio
+# after the clock, but this frame stays, because the caller heard it. A
+# transport that pushes frames ahead places the frame at 1040 ms or later, so
+# the interruption removes it. The value is less than one frame.
+_BOT_ON_ARRIVAL_SECS = 0.01
 
 # Events superseded by on_user_turn_audio and on_bot_turn_audio.
 _DEPRECATED_TURN_AUDIO_EVENTS = {
@@ -122,9 +175,105 @@ class AudioBufferProcessor(FrameProcessor):
     - Mono output (num_channels=1): User and bot audio are mixed
     - Stereo output (num_channels=2): User audio on left, bot audio on right
     - Automatic resampling of incoming audio to match desired sample_rate
-    - Silence insertion for non-continuous audio streams
-    - Buffer synchronization between user and bot audio
+    - Audio is placed on the pipeline clock, where it was heard, with silence
+      wherever a speaker had nothing to say
+
+    Where audio goes: user audio is placed back to back, sample after sample,
+    so frames that arrive a little early or late keep their place. When user
+    audio falls well behind the clock (frames stopped, for example during a
+    mute) it starts again at the clock. Bot audio is placed when the caller
+    hears it: a transport can push frames before playing them, so each bot
+    frame goes at the end of the bot audio already scheduled, or at the clock
+    if that has run out. Bot audio that never played, because an interruption,
+    a ``CancelFrame`` or :meth:`stop_recording` cut it off, is left out.
+
+    The processor must come after ``transport.output()``, where bot audio
+    leaves the pipeline.
     """
+
+    # How the recorder places audio
+    #
+    # Why frame arrival time is not the right place:
+    # - Bot frames can reach the recorder before they play. Some transports
+    #   push frames ahead of playback, so a reply arrives faster than the
+    #   caller hears it.
+    # - User frames reach the recorder after they pass every processor before
+    #   it (VAD, STT, aggregators, the LLM). A busy processor holds them, and
+    #   they then arrive late and together.
+    # - Frames arrive with small, uneven delays (jitter).
+    # - Bot audio that an interruption cut off never played.
+    # So the recorder places audio on the pipeline clock, where it was heard.
+    #
+    # Timeline:
+    # - The pipeline clock is the timeline.
+    # - A position is a sample index on the timeline, at the recording's rate.
+    # - Each track is a buffer. The buffer holds the audio from _track_start on.
+    #
+    # Segments:
+    # - A segment is a run of one speaker's frames that are written back to
+    #   back, each frame directly after the frame before it.
+    # - A segment starts at the clock. It ends when the speaker's frames stop.
+    #   The next frame then starts a new segment at the clock.
+    # - In a normal call, the transport sends user frames all the time, also
+    #   during silence. So the user audio is one segment for the whole call.
+    #   Each bot reply is one segment, with silence between replies.
+    # - Back to back placement keeps frames in place when they arrive a
+    #   little early or late (jitter).
+    # - When a segment ends, the audio that the resampler still holds is
+    #   written at its end. Without this, each segment loses its last few
+    #   milliseconds.
+    #
+    # User audio:
+    # 1. The first frame of a segment goes at the clock time minus the frame's
+    #    length. Example: a 20 ms frame that arrives at 5000 ms goes at
+    #    4980-5000 ms, because the user said it during the 20 ms before it
+    #    arrived. It does not go over the previous segment.
+    # 2. Each next frame goes directly after the frame before it.
+    # 3. When the segment falls more than _USER_GAP_SECS behind the clock, it
+    #    ends. The next frame starts a new segment.
+    #    Edge case: the user's frames stop, for example when the input
+    #    stalls, and the time without frames must stay in the recording.
+    # 4. A UserMuteStartedFrame also ends the segment.
+    #    Edge case: a mute with no frames. The audio after the mute goes at the
+    #    clock, not directly after the audio before the mute.
+    # 5. User audio cannot be ahead of the clock: nobody hears speech before
+    #    it is said. So if the user segment runs ahead, its frames were said
+    #    earlier and arrived late, and the segment moves back to older time.
+    #    It moves only while it is new (_USER_MOVE_WINDOW_SECS), and not over
+    #    the previous segment or over audio already handed over. Bot audio
+    #    ahead of the clock is normal (frames queued to play later), so it
+    #    never moves.
+    #    Edge case: something before the recorder holds the user's frames, for
+    #    example a busy processor, and they then arrive together. The first
+    #    frame goes at the clock and the rest go after it, ahead of the clock.
+    #    Moving the segment back puts the frames in the time when the user
+    #    said them. The same rule moves the recording start earlier for audio
+    #    said just before recording started.
+    #
+    # Bot audio:
+    # 1. _bot_playout_end is the end of the bot audio scheduled so far.
+    # 2. A bot frame goes at _bot_playout_end. If _bot_playout_end is more than one frame
+    #    length plus _BOT_JOIN_SECS before the clock, the segment ends and the
+    #    frame goes at the clock.
+    #    Edge case: a transport that pushes frames before it plays them. The
+    #    frames of a reply arrive faster than they play, and each one goes
+    #    where the caller hears it, not where it arrived. Examples: the
+    #    websocket transports send each frame to the client one chunk before
+    #    they push it on. With audio_out_skip_pacing (Amazon Connect sets it)
+    #    a whole reply can arrive seconds before it plays.
+    # 3. An InterruptionFrame, a CancelFrame or stop_recording() removes the
+    #    bot audio after the clock.
+    #    Edge case: the transport drops that audio before it plays it, so the
+    #    caller never heard it.
+    #
+    # Saves:
+    # 1. During the call, each save hands over buffer_size bytes per track.
+    # 2. Each save ends _SAVE_DELAY_SECS before the clock.
+    #    Edge case: user frames that a busy processor held can still go in
+    #    their place before that audio is handed over.
+    # 3. Both tracks are cut at the same position. Silence fills a track where
+    #    no audio was placed, so the two tracks of each save line up.
+    # 4. When recording stops, the rest of the audio is handed over.
 
     def __init__(
         self,
@@ -142,9 +291,11 @@ class AudioBufferProcessor(FrameProcessor):
         Args:
             sample_rate: Desired output sample rate. If None, uses source rate.
             num_channels: Number of channels (1 for mono, 2 for stereo). Defaults to 1.
-            buffer_size: Size in bytes both tracks must reach before triggering
-                events. 0 for no buffering, or 30 seconds of audio when
-                ``storage`` is set.
+            buffer_size: Bytes of audio per track to collect before triggering
+                events during the call. Each of these chunks ends a second
+                before the time it is handed over, so audio that arrives late
+                can still be placed. 0 for no buffering, or 30 seconds of audio
+                when ``storage`` is set.
             enable_turn_audio: Whether turn audio event handlers should be triggered.
             auto_start_recording: Whether to start recording automatically when
                 the pipeline starts, without requiring a call to
@@ -165,8 +316,55 @@ class AudioBufferProcessor(FrameProcessor):
             storage.add_event_handler("on_recording_stored", self._on_recording_stored)
             storage.add_event_handler("on_recording_error", self._on_recording_error)
 
+        # Positions below are sample indexes on the pipeline clock, at the
+        # recording's rate: position p is p / sample_rate seconds after the
+        # clock started.
+        #
+        # Both tracks hold the audio not yet handed over, at 16-bit mono.
         self._user_audio_buffer = bytearray()
         self._bot_audio_buffer = bytearray()
+        # Position of the first byte of _user_audio_buffer and
+        # _bot_audio_buffer; both start here. Audio placed before it has been
+        # handed over already, so it is cut off.
+        self._track_start = 0
+
+        # A user segment is a run of user frames written back to back.
+        # Position where the next user frame goes: the end of the segment.
+        self._user_segment_end: int | None = None
+        # Position where the segment in progress starts.
+        self._user_segment_start = 0
+        # Clock position when the segment in progress started, to tell how
+        # long it may still move back.
+        self._user_segment_started_at = 0
+        # End of the segment before this one. The segment in progress never
+        # moves back over it.
+        self._user_previous_end: int | None = None
+        # Whether a segment is in progress, so the next frame continues it and
+        # its resampler tail is written when it ends.
+        self._user_segment_open = False
+        # Whether any audio has been handed over. After that, the recording
+        # can't start earlier.
+        self._saved = False
+
+        # Position where the last bot frame ends: the clock time when the bot
+        # audio queued so far finishes playing. For a paced transport it is
+        # about now. For a transport that pushes frames ahead, it is in the
+        # future. Between replies it stays at the end of the last reply and
+        # falls into the past. The next bot frame goes here, or at the clock if
+        # this has passed. It is tracked while not recording too, so frames
+        # that come after audio already queued when recording starts go after
+        # that audio.
+        self._bot_playout_end: int | None = None
+        # Whether a bot segment is in progress in the bot track, so its
+        # resampler tail is written when it ends.
+        self._bot_segment_open = False
+        # Length of the last bot frame, which sets how late the next frame can
+        # arrive and still continue the segment.
+        self._bot_last_frame_samples = 0
+        # Whether the last bot frame was placed at the time it arrived or
+        # earlier. A transport that pushes audio after playing it has played
+        # such a frame, so it stays when unplayed audio is dropped.
+        self._bot_last_frame_on_arrival = False
 
         self._user_speaking = False
         self._bot_speaking = False
@@ -183,8 +381,6 @@ class AudioBufferProcessor(FrameProcessor):
 
         self._input_resampler = create_stream_resampler()
         self._output_resampler = create_stream_resampler()
-        self._last_user_buffer_update_time: float | None = None
-        self._last_bot_buffer_update_time: float | None = None
 
         self._register_event_handler("on_audio_data")
         self._register_event_handler("on_track_audio_data")
@@ -285,6 +481,12 @@ class AudioBufferProcessor(FrameProcessor):
             return
         self._recording = True
         self._reset_recording()
+        self._track_start = self._now_sample()
+        self._user_segment_end = None
+        self._user_previous_end = None
+        self._user_segment_open = False
+        self._saved = False
+        self._bot_segment_open = False
         await self._input_resampler.reset()
         await self._output_resampler.reset()
         if self._storage:
@@ -298,13 +500,27 @@ class AudioBufferProcessor(FrameProcessor):
         then triggers the ``on_recording_stopped`` event. Does nothing when
         recording is not active.
 
-        Stops at once, so bot audio still queued in the pipeline isn't recorded.
-        To stop after queued audio has played, push an
-        ``AudioBufferStopRecordingFrame`` instead.
+        Stops at once, so bot audio still queued in the pipeline or in the
+        transport isn't recorded. To stop after queued audio has played, push
+        an ``AudioBufferStopRecordingFrame`` instead.
+        """
+        await self._stop_recording(keep_queued_bot_audio=False)
+
+    async def _stop_recording(self, *, keep_queued_bot_audio: bool):
+        """Emit the rest of the recording and stop.
+
+        Args:
+            keep_queued_bot_audio: Whether to record bot audio that is scheduled
+                but hasn't played yet.
         """
         if not self._recording:
             return
-        await self._call_on_audio_data_handler()
+        if not keep_queued_bot_audio:
+            await self._drop_unplayed_bot_audio()
+        await self._end_user_segment()
+        await self._end_bot_segment()
+        end = max(self._track_start, self._user_segment_end or 0, self._bot_playout_end or 0)
+        await self._emit_audio(end)
         self._reset_recording(clear_turn_audio=False)
         self._recording = False
         if self._storage:
@@ -339,155 +555,253 @@ class AudioBufferProcessor(FrameProcessor):
         if isinstance(frame, AudioBufferStartRecordingFrame):
             await self.start_recording()
         elif isinstance(frame, AudioBufferStopRecordingFrame):
-            await self.stop_recording()
+            await self._stop_recording(keep_queued_bot_audio=True)
+
+        if isinstance(frame, (InterruptionFrame, CancelFrame)):
+            await self._drop_unplayed_bot_audio()
 
         if self._recording:
             await self._process_recording(frame)
+        elif isinstance(frame, OutputAudioRawFrame):
+            await self._schedule_bot_frame(frame)
 
         if isinstance(frame, (CancelFrame, EndFrame)):
-            await self.stop_recording()
+            # A CancelFrame has already dropped the bot audio that hasn't played.
+            await self._stop_recording(keep_queued_bot_audio=True)
 
         await self.push_frame(frame, direction)
 
     async def _process_recording(self, frame: Frame):
         """Process audio frames for recording."""
-        # Track speaking state here (not just in _process_turn_recording) so the
-        # silence-injection guards below work regardless of enable_turn_audio.
         if isinstance(frame, UserStartedSpeakingFrame):
             self._user_speaking = True
         elif isinstance(frame, UserStoppedSpeakingFrame):
             self._user_speaking = False
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
-            # No bot audio arrives between replies, so each reply starts the
-            # resampler clean instead of with the end of the previous one.
-            await self._output_resampler.reset()
         elif isinstance(frame, BotStoppedSpeakingFrame):
+            # The run of bot speech has all arrived. End its segment while the
+            # bot still counts as speaking, so the resampler's tail goes into
+            # this run's turn audio too.
+            await self._end_bot_segment()
             self._bot_speaking = False
-        elif isinstance(frame, UserMuteStoppedFrame):
-            # Likewise for user audio, which doesn't arrive while the user is muted.
-            await self._input_resampler.reset()
+        elif isinstance(frame, UserMuteStartedFrame):
+            # User audio stops for the mute; it comes back as a new segment.
+            await self._end_user_segment()
 
         resampled = None
         if isinstance(frame, InputAudioRawFrame):
-            resampled = await self._resample_input_audio(frame)
-            # Ignoring in case we don't have audio
-            if len(resampled) > 0:
-                now = time.monotonic()
-                # Insert silence for any wall-clock gap since the user buffer was
-                # last written (covers muted microphone and other silent periods).
-                self._fill_buffer_silence_gap(
-                    self._user_audio_buffer, self._last_user_buffer_update_time, now, len(resampled)
-                )
-                self._last_user_buffer_update_time = now
-                # Sync bot buffer to current user position before adding user audio.
-                # We sync BEFORE extending to align both buffers at the same starting timestamp.
-                # For example, user buffer is at 100 bytes, and you receive 20 bytes of new audio
-                #  - Bot buffer sees User is at 100. Bot pads itself to 100.
-                #  - User buffer adds 20. User is now at 120.
-                #  - Outcome: At index 100-120, we have User Audio and (potentially) Bot Audio or silence. They are aligned
-                # This gives the opportunity to the bot to send audio.
-                #
-                # If we synced AFTER, we'd pad the bot buffer with silence for the same
-                # window we just gave to the user, effectively "overwriting" that time slot
-                # with silence and causing the bot's audio to flicker or cut out.
-                #
-                # Skip silence injection if the bot is actively speaking to avoid
-                # inserting silence in the middle of a bot utterance (causes crackling).
-                if not self._bot_speaking:
-                    self._sync_buffer_to_position(
-                        self._bot_audio_buffer, len(self._user_audio_buffer)
-                    )
-                    # Advance the bot timestamp so that when bot audio resumes we
-                    # only fill the gap *after* this user frame, not all the way
-                    # back to the last bot frame (which would double-count
-                    # silence already injected by the sync above).
-                    self._last_bot_buffer_update_time = time.monotonic()
-                # Add user audio.
-                self._user_audio_buffer.extend(resampled)
+            resampled = await self._record_user_frame(frame)
         elif isinstance(frame, OutputAudioRawFrame):
-            resampled = await self._resample_output_audio(frame)
-            # Ignoring in case we don't have audio
-            if len(resampled) > 0:
-                now = time.monotonic()
-                # Insert silence for any wall-clock gap since the bot buffer was
-                # last written (covers idle periods between bot utterances, e.g.
-                # while a slow function call runs).
-                self._fill_buffer_silence_gap(
-                    self._bot_audio_buffer, self._last_bot_buffer_update_time, now, len(resampled)
-                )
-                self._last_bot_buffer_update_time = now
-                # Sync user buffer to current bot position before adding bot audio.
-                # Skip silence injection if the user is actively speaking to avoid
-                # inserting silence in the middle of a user utterance (causes crackling).
-                if not self._user_speaking:
-                    self._sync_buffer_to_position(
-                        self._user_audio_buffer, len(self._bot_audio_buffer)
-                    )
-                    # Advance the timestamp so that when user audio resumes we
-                    # only fill the gap *after* the last bot frame, not all the
-                    # way back to the last user frame (which would double-count
-                    # silence already injected by the sync above).
-                    self._last_user_buffer_update_time = time.monotonic()
-                # Add bot audio.
-                self._bot_audio_buffer.extend(resampled)
+            resampled = await self._record_bot_frame(frame)
 
+        await self._end_finished_segments()
         if self._buffer_size > 0:
-            await self._emit_full_buffers()
+            await self._maybe_emit_audio()
 
         # Process turn recording with preprocessed data.
         if self._enable_turn_audio:
             await self._process_turn_recording(frame, resampled)
 
-    def _sync_buffer_to_position(self, buffer: bytearray, target_position: int):
-        """Pad buffer with silence if it's behind the target position.
+    def _now_sample(self) -> int:
+        """Return the pipeline clock's time as a sample index at the recording's rate."""
+        if not self._sample_rate:
+            return 0  # Not set up yet, so no clock.
+        return self.get_clock().get_time() * self._sample_rate // 1_000_000_000
 
-        This ensures both buffers stay synchronized by padding the lagging
-        buffer before new audio is added to the other buffer.
+    def _samples(self, secs: float) -> int:
+        return int(secs * self._sample_rate)
 
-        Args:
-            buffer: The buffer to potentially pad.
-            target_position: The position (in bytes) the buffer should reach.
+    def _frame_samples(self, frame: InputAudioRawFrame | OutputAudioRawFrame) -> int:
+        """Return a frame's length in samples at the recording's rate."""
+        samples = len(frame.audio) // (2 * frame.num_channels)
+        return samples * self._sample_rate // frame.sample_rate
+
+    def _write_track(self, track: bytearray, position: int, audio: bytes):
+        """Write audio at a timeline position.
+
+        Audio that falls before the track starts is cut. When the audio goes
+        past the end of the track, silence fills the time between, so the gap
+        between two segments is silent.
         """
-        current_len = len(buffer)
-        if current_len < target_position:
-            silence_needed = target_position - current_len
-            buffer.extend(b"\x00" * silence_needed)
-
-    def _fill_buffer_silence_gap(
-        self,
-        buffer: bytearray,
-        last_update_time: float | None,
-        now: float,
-        frame_bytes: int,
-    ):
-        """Insert silence into a buffer when a wall-clock gap is detected.
-
-        Called before adding new audio to a buffer. Compares the elapsed
-        wall-clock time since the buffer was last written against the duration
-        of the incoming frame. Any excess time (e.g., a muted mic or an idle
-        period between bot utterances) is filled with silence so the recorded
-        utterances remain temporally separated.
-
-        Args:
-            buffer: The audio buffer to pad (user or bot).
-            last_update_time: Monotonic time of the last write to this buffer,
-                or None if the buffer has never been written.
-            now: Current monotonic time.
-            frame_bytes: Byte length of the incoming (resampled) audio frame.
-        """
-        if last_update_time is None or self._sample_rate == 0:
+        # Guard: callers keep positions at or after _track_start. An earlier
+        # position would give a negative offset, and the audio would be
+        # written near the end of the track instead.
+        if position < self._track_start:
+            audio = audio[(self._track_start - position) * 2 :]
+            position = self._track_start
+        if not audio:
             return
+        start = (position - self._track_start) * 2
+        end = start + len(audio)
+        if len(track) < end:
+            # Audio past the end of the track: silence fills the time between
+            # the track's end and this audio, such as the gap between segments.
+            track.extend(b"\x00" * (end - len(track)))
+        track[start:end] = audio
 
-        elapsed = now - last_update_time
-        frame_duration = frame_bytes / (self._sample_rate * 2)
-        gap = elapsed - frame_duration
+    def _clear_track(self, track: bytearray, start: int, end: int):
+        """Silence a track between two timeline positions."""
+        start = (max(start, self._track_start) - self._track_start) * 2
+        end = min((end - self._track_start) * 2, len(track))
+        if end > start:
+            track[start:end] = b"\x00" * (end - start)
 
-        if gap > 0.2:  # 200 ms threshold — safely above normal jitter
-            silence_bytes = int(gap * self._sample_rate * 2)
-            silence_bytes -= silence_bytes % 2  # keep 16-bit alignment
-            if silence_bytes > 0:
-                buffer.extend(b"\x00" * silence_bytes)
+    async def _record_user_frame(self, frame: InputAudioRawFrame) -> bytes:
+        """Place a user frame directly after the previous one, or at the clock after a gap."""
+        now = self._now_sample()
+        samples = self._frame_samples(frame)
+        if (
+            self._user_segment_open
+            and self._user_segment_end is not None
+            and now - (self._user_segment_end + samples) > self._samples(_USER_GAP_SECS)
+        ):
+            await self._end_user_segment()
+        if not self._user_segment_open:
+            # The frame just arrived, so it ends about now.
+            self._user_previous_end = self._user_segment_end
+            start = now - samples
+            if self._user_previous_end is not None:
+                start = max(start, self._user_previous_end)
+            self._user_segment_start = self._user_segment_end = start
+            self._user_segment_started_at = now
+            self._user_segment_open = True
+            self._extend_track_start(start)
+
+        # An open segment always has an end.
+        assert self._user_segment_end is not None
+        resampled = await self._resample_input_audio(frame)
+        self._write_track(self._user_audio_buffer, self._user_segment_end, resampled)
+        self._user_segment_end += len(resampled) // 2
+
+        # User audio can't be ahead of the clock: the frames that started this
+        # segment came in late, for example held by the network and then
+        # delivered together. Move the segment back into the time it skipped,
+        # but not over the previous segment or audio already handed over, and
+        # only while the segment is new: later it would move audio already in
+        # place.
+        ahead = self._user_segment_end - now
+        is_new = now - self._user_segment_started_at <= self._samples(_USER_MOVE_WINDOW_SECS)
+        if is_new and ahead > self._samples(_USER_MOVE_MIN_SECS):
+            if self._user_previous_end is None:
+                self._extend_track_start(self._user_segment_start - ahead)
+            limit = self._track_start
+            if self._user_previous_end is not None:
+                limit = max(limit, self._user_previous_end)
+            shift = min(ahead, self._user_segment_start - limit)
+            if shift > 0:
+                self._move_user_segment(shift)
+        return resampled
+
+    def _extend_track_start(self, position: int):
+        """Start the recording earlier, to hold user audio said just before it started.
+
+        The first user frames arrive after recording starts but were said
+        before, so the recording starts where they do rather than cutting them.
+        Once audio has been handed over, the start stays where it is.
+        """
+        if self._saved or position >= self._track_start:
+            return
+        padding = b"\x00" * ((self._track_start - position) * 2)
+        self._user_audio_buffer[:0] = padding
+        self._bot_audio_buffer[:0] = padding
+        self._track_start = position
+
+    def _move_user_segment(self, shift: int):
+        """Move the user segment in progress back by some samples."""
+        assert self._user_segment_end is not None
+        start = max(self._user_segment_start, self._track_start)
+        offset = (start - self._track_start) * 2
+        end = (self._user_segment_end - self._track_start) * 2
+        audio = bytes(self._user_audio_buffer[offset:end])
+        self._clear_track(self._user_audio_buffer, start, self._user_segment_end)
+        self._user_segment_start -= shift
+        self._user_segment_end -= shift
+        self._write_track(self._user_audio_buffer, start - shift, audio)
+
+    async def _end_user_segment(self):
+        """End the user segment, keeping the audio the resampler still holds."""
+        if self._user_segment_open and self._user_segment_end is not None:
+            tail = await self._input_resampler.flush()
+            self._write_track(self._user_audio_buffer, self._user_segment_end, tail)
+            self._user_segment_end += len(tail) // 2
+            if self._enable_turn_audio:
+                self._add_user_turn_audio(tail)
+        self._user_segment_open = False
+
+    async def _bot_frame_position(self, frame: OutputAudioRawFrame) -> int:
+        """Return where a bot frame plays: after the bot audio scheduled, or now."""
+        now = self._now_sample()
+        if self._bot_playout_end is None or self._bot_playout_end < now - self._bot_join_samples():
+            await self._end_bot_segment()
+            self._bot_playout_end = max(now, self._bot_playout_end or 0)
+        self._bot_last_frame_on_arrival = self._bot_playout_end - now <= self._samples(
+            _BOT_ON_ARRIVAL_SECS
+        )
+        self._bot_last_frame_samples = self._frame_samples(frame)
+        return self._bot_playout_end
+
+    def _bot_join_samples(self) -> int:
+        """Return how late a bot frame can arrive and still continue the segment."""
+        return self._bot_last_frame_samples + self._samples(_BOT_JOIN_SECS)
+
+    async def _schedule_bot_frame(self, frame: OutputAudioRawFrame):
+        """Keep track of bot audio while not recording."""
+        position = await self._bot_frame_position(frame)
+        self._bot_playout_end = position + self._frame_samples(frame)
+
+    async def _record_bot_frame(self, frame: OutputAudioRawFrame) -> bytes:
+        """Place a bot frame where it plays."""
+        position = await self._bot_frame_position(frame)
+        resampled = await self._resample_output_audio(frame)
+        self._write_track(self._bot_audio_buffer, position, resampled)
+        self._bot_playout_end = position + len(resampled) // 2
+        self._bot_segment_open = True
+        return resampled
+
+    async def _end_bot_segment(self):
+        """End the bot segment, keeping the audio the resampler still holds."""
+        if self._bot_segment_open and self._bot_playout_end is not None:
+            tail = await self._output_resampler.flush()
+            self._write_track(self._bot_audio_buffer, self._bot_playout_end, tail)
+            self._bot_playout_end += len(tail) // 2
+            if self._enable_turn_audio:
+                self._add_bot_turn_audio(tail)
+        self._bot_segment_open = False
+
+    async def _end_finished_segments(self):
+        """End segments whose audio has stopped, so their resampler tails are kept."""
+        now = self._now_sample()
+        if (
+            self._bot_segment_open
+            and self._bot_playout_end is not None
+            and self._bot_playout_end < now - self._bot_join_samples()
+        ):
+            await self._end_bot_segment()
+        if (
+            self._user_segment_open
+            and self._user_segment_end is not None
+            and now - self._user_segment_end > self._samples(_USER_GAP_SECS)
+        ):
+            await self._end_user_segment()
+
+    async def _drop_unplayed_bot_audio(self):
+        """Leave out bot audio scheduled after now: it never played."""
+        if self._bot_playout_end is None:
+            return
+        now = self._now_sample()
+        if self._bot_last_frame_on_arrival:
+            # The transport pushes audio after playing it, so all the bot audio
+            # placed so far has played.
+            now = max(now, self._bot_playout_end)
+        if self._bot_playout_end > now:
+            if self._recording:
+                self._clear_track(self._bot_audio_buffer, now, self._bot_playout_end)
+            self._bot_playout_end = now
+            await self._output_resampler.reset()
+            self._bot_segment_open = False
+        elif self._recording:
+            await self._end_bot_segment()
 
     async def _process_turn_recording(self, frame: Frame, resampled_audio: bytes | None = None):
         """Process frames for turn-based audio recording."""
@@ -505,18 +819,27 @@ class AudioBufferProcessor(FrameProcessor):
             self._end_bot_run()
 
         if isinstance(frame, InputAudioRawFrame) and resampled_audio:
-            self._user_turn_audio_buffer.extend(resampled_audio)
-            # In the case of the user, we need to keep a short buffer of audio
-            # since VAD notification of when the user starts speaking comes
-            # later.
-            if (
-                not self._user_speaking
-                and len(self._user_turn_audio_buffer) > self._audio_buffer_size_1s
-            ):
-                discarded = len(self._user_turn_audio_buffer) - self._audio_buffer_size_1s
-                self._user_turn_audio_buffer = self._user_turn_audio_buffer[discarded:]
-        elif self._bot_speaking and isinstance(frame, OutputAudioRawFrame) and resampled_audio:
-            self._bot_turn_audio_buffer.extend(resampled_audio)
+            self._add_user_turn_audio(resampled_audio)
+        elif isinstance(frame, OutputAudioRawFrame) and resampled_audio:
+            self._add_bot_turn_audio(resampled_audio)
+
+    def _add_user_turn_audio(self, audio: bytes):
+        """Add user audio to the run of speech in progress."""
+        self._user_turn_audio_buffer.extend(audio)
+        # In the case of the user, we need to keep a short buffer of audio
+        # since VAD notification of when the user starts speaking comes
+        # later.
+        if (
+            not self._user_speaking
+            and len(self._user_turn_audio_buffer) > self._audio_buffer_size_1s
+        ):
+            discarded = len(self._user_turn_audio_buffer) - self._audio_buffer_size_1s
+            self._user_turn_audio_buffer = self._user_turn_audio_buffer[discarded:]
+
+    def _add_bot_turn_audio(self, audio: bytes):
+        """Add bot audio to the run of speech in progress, while the bot speaks."""
+        if self._bot_speaking:
+            self._bot_turn_audio_buffer.extend(audio)
 
     def _attach_turn_tracker(self):
         """Emit turn audio when the pipeline's turn tracker ends a turn."""
@@ -581,26 +904,31 @@ class AudioBufferProcessor(FrameProcessor):
                 ),
             )
 
-    async def _emit_full_buffers(self):
-        """Emit the buffered audio once both tracks have reached the buffer size.
+    async def _maybe_emit_audio(self):
+        """Emit audio older than the save delay, ``buffer_size`` bytes at a time."""
+        end = self._now_sample() - self._samples(_SAVE_DELAY_SECS)
+        # At least one sample, so a buffer_size below two bytes still moves on.
+        chunk = max(1, self._buffer_size // 2)
+        while end - self._track_start >= chunk:
+            await self._emit_audio(self._track_start + chunk)
+            self._saved = True
 
-        The tracks fill up in turns, so one is usually a frame or so behind the
-        other. Padding it here would put silence in the middle of its audio, so
-        both are cut where the shorter one ends, and what the longer one has
-        beyond that is kept for next time. A speaker who is quiet doesn't hold
-        the audio back, since their track is kept in sync with silence.
+    async def _emit_audio(self, end: int):
+        """Emit both tracks up to a timeline position and drop them from the buffers.
+
+        Both tracks are cut at the same position, padded with silence where a
+        speaker had nothing to say, so the chunks line up.
         """
-        end = min(len(self._user_audio_buffer), len(self._bot_audio_buffer))
-        if end < self._buffer_size:
-            return
-
-        user_rest = self._user_audio_buffer[end:]
-        bot_rest = self._bot_audio_buffer[end:]
-        del self._user_audio_buffer[end:]
-        del self._bot_audio_buffer[end:]
+        size = max(0, end - self._track_start) * 2
+        user_rest = self._user_audio_buffer[size:]
+        bot_rest = self._bot_audio_buffer[size:]
+        for track in (self._user_audio_buffer, self._bot_audio_buffer):
+            del track[size:]
+            track.extend(b"\x00" * (size - len(track)))
         await self._call_on_audio_data_handler()
         self._user_audio_buffer = user_rest
         self._bot_audio_buffer = bot_rest
+        self._track_start = max(self._track_start, end)
 
     async def _call_on_audio_data_handler(self):
         """Call the audio data event handlers with buffered audio."""
@@ -609,9 +937,6 @@ class AudioBufferProcessor(FrameProcessor):
 
         if len(self._user_audio_buffer) == 0 and len(self._bot_audio_buffer) == 0:
             return
-
-        # Final alignment before we send the audio
-        self._align_track_buffers()
 
         # Call original handler with merged audio
         merged_audio = self.merge_audio_buffers()
@@ -647,8 +972,6 @@ class AudioBufferProcessor(FrameProcessor):
     def _reset_recording(self, clear_turn_audio: bool = True):
         """Reset recording state and buffers."""
         self._reset_all_audio_buffers(clear_turn_audio=clear_turn_audio)
-        self._last_user_buffer_update_time = None
-        self._last_bot_buffer_update_time = None
 
     def _reset_all_audio_buffers(self, clear_turn_audio: bool = True):
         """Reset all audio buffers to empty state."""
@@ -657,12 +980,9 @@ class AudioBufferProcessor(FrameProcessor):
             self._reset_turn_audio_buffers()
 
     def _reset_primary_audio_buffers(self):
-        """Clear user and bot buffers while preserving turn buffers and timestamps."""
+        """Clear user and bot buffers while preserving turn buffers."""
         self._user_audio_buffer = bytearray()
         self._bot_audio_buffer = bytearray()
-        now = time.monotonic()
-        self._last_user_buffer_update_time = now
-        self._last_bot_buffer_update_time = now
 
     def _reset_turn_audio_buffers(self):
         """Clear user and bot turn buffers while preserving primary buffers and timestamps."""
@@ -670,19 +990,6 @@ class AudioBufferProcessor(FrameProcessor):
         self._bot_turn_audio_buffer = bytearray()
         self._user_turn_audio = bytearray()
         self._bot_turn_audio = bytearray()
-
-    def _align_track_buffers(self):
-        """Pad the shorter track with silence so both tracks stay in sync."""
-        user_len = len(self._user_audio_buffer)
-        bot_len = len(self._bot_audio_buffer)
-        if user_len == bot_len:
-            return
-
-        target_len = max(user_len, bot_len)
-        if user_len < target_len:
-            self._sync_buffer_to_position(self._user_audio_buffer, target_len)
-        if bot_len < target_len:
-            self._sync_buffer_to_position(self._bot_audio_buffer, target_len)
 
     async def _resample_input_audio(self, frame: InputAudioRawFrame) -> bytes:
         """Mix the frame down to mono and resample it to the target sample rate."""
