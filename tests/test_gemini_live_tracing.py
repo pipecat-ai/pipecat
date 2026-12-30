@@ -10,6 +10,7 @@
 calls are traced by ``traced_realtime_llm`` (see ``test_traced_realtime_llm``).
 """
 
+import json
 import unittest
 
 try:
@@ -22,35 +23,25 @@ try:
 except ImportError:
     HAS_OPENTELEMETRY = False
 
-from pipecat.adapters.schemas.function_schema import FunctionSchema
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
-from pipecat.utils.tracing.service_decorators import traced_gemini_live
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import AdapterType, ToolsSchema
+from pipecat.frames.frames import LLMContextFrame
+from pipecat.processors.aggregators.llm_context import NOT_GIVEN, LLMContext
+from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
+from tests.gemini_live_helpers import FakeLiveAPI, LivePipeline, connection_dropped
 
 
-class _StubSettings:
-    def __init__(self, system_instruction):
-        self.system_instruction = system_instruction
+def _function(name: str) -> FunctionSchema:
+    return FunctionSchema(
+        name=name,
+        description=f"{name} lookup",
+        properties={"city": {"type": "string"}},
+        required=["city"],
+    )
 
-    def given_fields(self):
-        return {}
 
-
-class _StubGeminiLiveService:
-    """Minimal stand-in exposing only what ``traced_gemini_live`` reads."""
-
-    def __init__(self, tools=None, system_instruction=None, tracing_enabled=True):
-        # The decorator reads these, as it does on a service.
-        self._tracing_enabled = tracing_enabled
-        self._tracing_context = None
-        self._settings = None
-        self.settings = _StubSettings(system_instruction)
-        self._model_name = "gemini-live-test"
-        self._tools = tools
-        self._context = None
-
-    @traced_gemini_live(operation="llm_setup")
-    async def handle_session_ready(self):
-        return None
+# A model that takes a context's tools by opening a new session.
+_RECONNECTING_MODEL = "gemini-2.5-flash-native-audio"
 
 
 @unittest.skipUnless(HAS_OPENTELEMETRY, "opentelemetry not installed")
@@ -70,35 +61,62 @@ class TestGeminiLiveSetupTracing(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self._exporter.clear()
 
-    def _setup_span(self):
-        spans = [s for s in self._exporter.get_finished_spans() if s.name == "llm_setup"]
-        self.assertEqual(len(spans), 1)
-        return spans[0]
+    def _setup_spans(self):
+        return [s for s in self._exporter.get_finished_spans() if s.name == "llm_setup"]
 
     async def test_records_tools_and_system_instruction(self):
-        tools = ToolsSchema(
-            standard_tools=[
-                FunctionSchema(
-                    name="get_weather",
-                    description="Weather lookup",
-                    properties={"city": {"type": "string"}},
-                    required=["city"],
-                )
-            ]
+        live = FakeLiveAPI()
+        service = live.service(
+            settings=GeminiLiveLLMService.Settings(
+                model="gemini-live-test", system_instruction="Be brief."
+            ),
+            tools=ToolsSchema(
+                standard_tools=[_function("get_weather"), _function("get_time")],
+                custom_tools={AdapterType.GEMINI: [{"google_search": {}}]},
+            ),
         )
-        service = _StubGeminiLiveService(tools=tools, system_instruction="Be brief.")
 
-        await service.handle_session_ready()
+        async with LivePipeline(service, enable_tracing=True).running():
+            await live.connected()
 
-        attrs = self._setup_span().attributes
+        (span,) = self._setup_spans()
+        attrs = span.attributes
         self.assertEqual(attrs["gen_ai.operation.name"], "llm_setup")
         self.assertEqual(attrs["gen_ai.request.model"], "gemini-live-test")
-        self.assertEqual(attrs["tools.names"], "get_weather")
+        self.assertEqual(attrs["tools.count"], 2)
+        self.assertEqual(attrs["tools.names"], "get_weather,get_time")
+        functions = live.configs[0].tools[0]["function_declarations"]
+        self.assertEqual(json.loads(attrs["tools.definitions"]), functions)
         self.assertEqual(attrs["gen_ai.system_instructions"], "Be brief.")
 
-    async def test_tracing_disabled_records_nothing(self):
-        service = _StubGeminiLiveService(tracing_enabled=False)
+    async def test_records_the_tools_of_each_connect(self):
+        live = FakeLiveAPI()
+        service = live.service(settings=GeminiLiveLLMService.Settings(model=_RECONNECTING_MODEL))
+        pipeline = LivePipeline(service, enable_tracing=True)
+        context = LLMContext(
+            messages=[{"role": "user", "content": "Hello"}],
+            tools=ToolsSchema(standard_tools=[_function("get_weather")]),
+        )
 
-        await service.handle_session_ready()
+        async with pipeline.running():
+            await live.connected()
+            await pipeline.send(LLMContextFrame(context=context))
+            await live.connected(attempts=2)
+            context.set_tools(NOT_GIVEN)
+            await pipeline.send(LLMContextFrame(context=context))
+            live.session.deliver(connection_dropped())
+            await live.connected(attempts=3)
+
+        before_context, with_tools, after_tools = self._setup_spans()
+        self.assertNotIn("tools.count", before_context.attributes)
+        self.assertEqual(with_tools.attributes["tools.names"], "get_weather")
+        self.assertNotIn("tools.count", after_tools.attributes)
+
+    async def test_tracing_disabled_records_nothing(self):
+        live = FakeLiveAPI()
+        service = live.service()
+
+        async with LivePipeline(service).running():
+            await live.connected()
 
         self.assertEqual(self._exporter.get_finished_spans(), ())
