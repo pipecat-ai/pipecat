@@ -1293,6 +1293,10 @@ class OpenAIResponsesLLMService(
                 item = event.get("item", {})
                 if item.get("type") == "function_call":
                     item_id = item.get("id", "")
+                    # A done event can close a truncated call after arguments.done.
+                    if item.get("status") == "incomplete":
+                        function_calls.pop(item_id, None)
+                        continue
                     if item_id in function_calls:
                         function_calls[item_id]["name"] = item.get("name", "")
                         function_calls[item_id]["call_id"] = item.get("call_id", "")
@@ -1563,6 +1567,10 @@ class OpenAIResponsesHttpLLMService(_BaseOpenAIResponsesLLMService):
                     item = event.item
                     if isinstance(item, ResponseFunctionToolCall):
                         item_id = item.id or ""
+                        # A done event can close a truncated call after arguments.done.
+                        if item.status == "incomplete":
+                            function_calls.pop(item_id, None)
+                            continue
                         if item_id in function_calls:
                             function_calls[item_id]["name"] = item.name
                             function_calls[item_id]["call_id"] = item.call_id
