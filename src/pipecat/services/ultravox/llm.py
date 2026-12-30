@@ -344,7 +344,8 @@ class UltravoxRealtimeLLMService(LLMService):
                 case OneShotInputParams():
                     join_url = await self._start_one_shot_call(self._params)
 
-            logger.info(f"Joining Ultravox Realtime call via URL: {join_url}")
+            # The join URL opens the call without an API key, so it is not logged.
+            logger.info("Joining Ultravox Realtime call")
             self._socket = await websocket_client.connect(join_url)
             self._context_sync.conversation_set_up()
             self._receive_task = self.create_task(self._receive_messages())

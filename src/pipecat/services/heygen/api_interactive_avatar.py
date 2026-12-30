@@ -17,6 +17,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from pipecat.services.heygen.base_api import BaseAvatarApi, StandardSessionResponse
+from pipecat.utils.security.redaction import redact_secrets
 
 
 class AvatarQuality(StrEnum):
@@ -225,7 +226,7 @@ class HeyGenApi(BaseAvatarApi):
             "activity_idle_timeout": request_data.activity_idle_timeout,
         }
         session_info = await self._request("/streaming.new", params)
-        logger.debug(f"HeyGen session info: {session_info}")
+        logger.debug(f"HeyGen session info: {redact_secrets(str(session_info))}")
 
         heygen_session = HeyGenSession.model_validate(session_info)
 

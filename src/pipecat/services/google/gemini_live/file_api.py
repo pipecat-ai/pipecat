@@ -18,6 +18,8 @@ import aiofiles
 import aiohttp
 from loguru import logger
 
+from pipecat.utils.security.redaction import redact_secrets
+
 
 class GeminiFileAPI:
     """Client for the Gemini File API.
@@ -92,10 +94,10 @@ class GeminiFileAPI:
                 # Get the upload URL from the response header
                 upload_url = response.headers.get("X-Goog-Upload-URL")
                 if not upload_url:
-                    logger.error(f"Response headers: {dict(response.headers)}")
+                    logger.error(f"Response headers: {list(response.headers)}")
                     raise Exception("No upload URL in response headers")
 
-                logger.debug(f"Got upload URL: {upload_url}")
+                logger.debug(f"Got upload URL: {redact_secrets(upload_url)}")
 
             # Step 2: Upload the actual file data
             upload_headers = {
@@ -104,7 +106,7 @@ class GeminiFileAPI:
                 "X-Goog-Upload-Command": "upload, finalize",
             }
 
-            logger.debug(f"Step 2: Uploading file data to {upload_url}")
+            logger.debug(f"Step 2: Uploading file data to {redact_secrets(upload_url)}")
             async with session.post(upload_url, headers=upload_headers, data=file_data) as response:
                 if response.status != 200:
                     error_text = await response.text()
