@@ -872,6 +872,20 @@ class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):
 
 
 class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
+    async def test_unicode_hyphens(self):
+        cases = {
+            "Call 800-555-1234": "Call 8 0 0 5 5 5 1 2 3 4",
+            "Due 2026-12-30": "Due December 30th, twenty twenty-six",
+            "It costs $10-20": "It costs ten dollars to twenty dollars",
+            "Add 5-10 kg": "Add 5 to 10 kilograms",
+            "A well-known town": "A well-known town",
+        }
+        for text, expected in cases.items():
+            for hyphen in ("-", "\u2010", "\u2011"):
+                with self.subTest(text=text, hyphen=ascii(hyphen)):
+                    result = await VoiceFormatter()(text.replace("-", hyphen), "*")
+                    self.assertEqual(result, expected)
+
     async def test_default_strips_markdown(self):
         formatter = VoiceFormatter()
         result = await formatter("**Hello** world", "*")
