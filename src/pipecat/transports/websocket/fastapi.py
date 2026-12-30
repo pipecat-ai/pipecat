@@ -76,6 +76,8 @@ class FastAPIWebsocketParams(TransportParams):
             torn down on the provider's side) from stalling pipeline shutdown on
             the ASGI server's close-handshake timeout. Increase it for
             high-latency peers that need longer to complete a graceful close.
+        serializer_shutdown_timeout: Maximum time, in seconds, for terminal frame
+            serialization once the WebSocket is closing or disconnected.
     """
 
     add_wav_header: bool = False
@@ -84,6 +86,7 @@ class FastAPIWebsocketParams(TransportParams):
     fixed_audio_packet_size: int | None = None
     allowed_origins: list[str] = Field(default_factory=default_allowed_origins)
     ws_close_timeout: float = _WS_CLOSE_TIMEOUT_DEFAULT
+    serializer_shutdown_timeout: float = Field(default=5.0, gt=0)
 
 
 class FastAPIWebsocketCallbacks(BaseModel):
@@ -582,7 +585,9 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
             Whether the transport took the frame. A serializer that emits no
             payload has still taken it; see :meth:`FrameSerializer.serialize`.
         """
-        if self._client.is_closing or not self._client.is_connected:
+        # Serializers may hang up a phone call when they receive a terminal frame.
+        closing = self._client.is_closing or not self._client.is_connected
+        if closing and not isinstance(frame, (EndFrame, CancelFrame)):
             return False
 
         if not self._params.serializer:
@@ -590,7 +595,12 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
 
         success = True
         try:
-            for payload in await self._params.serializer.serialize(frame):
+            timeout = self._params.serializer_shutdown_timeout if closing else None
+            async with asyncio.timeout(timeout):
+                payloads = await self._params.serializer.serialize(frame)
+            if self._client.is_closing or not self._client.is_connected:
+                return False
+            for payload in payloads:
                 await self._send_payload(payload)
         except Exception as e:
             logger.error(f"{self} exception sending data: {e.__class__.__name__} ({e})")

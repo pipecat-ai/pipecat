@@ -13,14 +13,22 @@ from unittest.mock import AsyncMock
 
 import pytest
 from loguru import logger
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from pipecat.frames.frames import Frame, InputAudioRawFrame, OutputAudioRawFrame, TextFrame
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    Frame,
+    InputAudioRawFrame,
+    OutputAudioRawFrame,
+    TextFrame,
+)
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketCallbacks,
     FastAPIWebsocketClient,
+    FastAPIWebsocketOutputTransport,
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
@@ -410,3 +418,74 @@ async def test_a_frame_is_not_written_when_serializing_fails():
     assert not written
     assert clock.sleeps == []
     assert websocket.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frame_type", [EndFrame, CancelFrame])
+@pytest.mark.parametrize("closing, disconnected", [(False, True), (True, True), (True, False)])
+async def test_terminal_frames_reach_serializer_without_sending_after_disconnect(
+    frame_type, closing, disconnected
+):
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(return_value=["shutdown"])
+    websocket = FakeWebSocket()
+    params = FastAPIWebsocketParams(audio_out_enabled=True, serializer=serializer)
+    transport = FastAPIWebsocketTransport(websocket, params)  # pyright: ignore[reportArgumentType]
+    client = await _make_client(websocket, holders=0)
+    output = FastAPIWebsocketOutputTransport(transport, client, params)
+    await output.setup(frame_processor_setup(TaskManager(), audio_out_sample_rate=SAMPLE_RATE))
+    if closing:
+        await client.disconnect()
+        assert client.is_closing
+    if disconnected:
+        websocket.client_state = WebSocketState.DISCONNECTED
+    frame = frame_type()
+
+    assert not await output.write_frame(frame)
+    serializer.serialize.assert_awaited_once_with(frame)
+    assert websocket.send_attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_disconnected_terminal_frame_does_not_wait_indefinitely_for_serializer():
+    cancelled = asyncio.Event()
+
+    async def hang_up(frame):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(side_effect=hang_up)
+    output, websocket = await _make_output(serializer, serializer_shutdown_timeout=0.01)
+    websocket.client_state = WebSocketState.DISCONNECTED
+    frame = EndFrame()
+
+    assert not await asyncio.wait_for(output.write_frame(frame), timeout=1)
+    serializer.serialize.assert_awaited_once_with(frame)
+    assert cancelled.is_set()
+    assert websocket.send_attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_disconnected_nonterminal_frames_do_not_reach_serializer():
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock()
+    output, websocket = await _make_output(serializer)
+    websocket.client_state = WebSocketState.DISCONNECTED
+
+    assert not await output.write_frame(TextFrame("hello"))
+    serializer.serialize.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connected_terminal_frame_is_serialized_and_sent_once():
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(return_value=["shutdown"])
+    output, websocket = await _make_output(serializer)
+    frame = EndFrame()
+
+    assert await output.write_frame(frame)
+    serializer.serialize.assert_awaited_once_with(frame)
+    assert websocket.sent == ["shutdown"]
