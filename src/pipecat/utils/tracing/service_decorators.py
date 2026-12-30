@@ -1244,112 +1244,40 @@ def traced_gemini_live(operation: str) -> Callable:
                     span_name, context=parent_context
                 ) as current_span:
                     try:
-                        # Base service attributes
-                        model_name = _get_model_name(self)
-                        voice_id = getattr(self, "_voice_id", None)
-                        language_code = getattr(self, "_language_code", None)
-                        settings = getattr(self, "_settings", None)
+                        try:
+                            settings = self._settings
+                            modalities = settings.modalities
 
-                        # Get modalities if available
-                        modalities = None
-                        if settings and hasattr(settings, "modalities"):
-                            modality_obj = settings.modalities
-                            if hasattr(modality_obj, "value"):
-                                modalities = modality_obj.value
-                            else:
-                                modalities = str(modality_obj)
+                            operation_attrs = {}
 
-                        # Operation-specific attribute collection
-                        operation_attrs = {}
+                            if operation == "llm_setup":
+                                tools = _get_realtime_session_tools(self)
+                                if tools:
+                                    definitions = _get_tool_definitions(
+                                        tools,
+                                        _get_provider_name_from_service_name(service_class_name),
+                                    )
+                                    operation_attrs["tools"] = definitions
+                                    operation_attrs["tools_serialized"] = json.dumps(definitions)
 
-                        if operation == "llm_setup":
-                            # Capture detailed tool information
-                            tools = getattr(self, "_tools", None)
-                            if tools:
-                                # Handle different tool formats
-                                tools_list = []
-                                tools_serialized = None
+                                system_instruction = _get_system_instruction(self, self._context)
+                                if system_instruction:
+                                    operation_attrs["gen_ai.system_instructions"] = (
+                                        system_instruction[:500]
+                                    )
 
-                                try:
-                                    if hasattr(tools, "standard_tools"):
-                                        # ToolsSchema object
-                                        tools_list = tools.standard_tools
-                                        # Serialize the tools for detailed inspection
-                                        tools_serialized = json.dumps(
-                                            [
-                                                {
-                                                    "name": tool.name
-                                                    if hasattr(tool, "name")
-                                                    else tool.get("name", "unknown"),
-                                                    "description": tool.description
-                                                    if hasattr(tool, "description")
-                                                    else tool.get("description", ""),
-                                                    "properties": tool.properties
-                                                    if hasattr(tool, "properties")
-                                                    else tool.get("properties", {}),
-                                                    "required": tool.required
-                                                    if hasattr(tool, "required")
-                                                    else tool.get("required", []),
-                                                }
-                                                for tool in tools_list
-                                            ]
-                                        )
-                                    elif isinstance(tools, list):
-                                        # List of tool dictionaries or objects
-                                        tools_list = tools
-                                        tools_serialized = json.dumps(
-                                            [
-                                                {
-                                                    "name": tool.get("name", "unknown")
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "name", "unknown"),
-                                                    "description": tool.get("description", "")
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "description", ""),
-                                                    "properties": tool.get("properties", {})
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "properties", {}),
-                                                    "required": tool.get("required", [])
-                                                    if isinstance(tool, dict)
-                                                    else getattr(tool, "required", []),
-                                                }
-                                                for tool in tools_list
-                                            ]
-                                        )
-
-                                    if tools_list:
-                                        operation_attrs["tools"] = tools_list
-                                        operation_attrs["tools_serialized"] = tools_serialized
-
-                                except Exception as e:
-                                    logging.warning(f"Error serializing tools for tracing: {e}")
-                                    # Fallback to basic tool count
-                                    if tools_list:
-                                        operation_attrs["tools"] = tools_list
-
-                            # Capture the effective system instruction:
-                            # settings.system_instruction takes priority, else
-                            # an initial system message from the context.
-                            system_instruction = _get_system_instruction(
-                                self, getattr(self, "_context", None)
+                            add_gemini_live_span_attributes(
+                                span=current_span,
+                                service_name=service_class_name,
+                                model=_get_model_name(self),
+                                operation_name=operation,
+                                language=self._language_code,
+                                modalities=getattr(modalities, "value", None) or str(modalities),
+                                settings=settings,
+                                **operation_attrs,
                             )
-                            if system_instruction:
-                                operation_attrs["gen_ai.system_instructions"] = system_instruction[
-                                    :500
-                                ]  # Truncate if very long
-
-                        # Add all attributes to the span
-                        add_gemini_live_span_attributes(
-                            span=current_span,
-                            service_name=service_class_name,
-                            model=model_name,
-                            operation_name=operation,
-                            voice_id=voice_id,
-                            language=language_code,
-                            modalities=modalities,
-                            settings=settings,
-                            **operation_attrs,
-                        )
+                        except Exception as e:
+                            logging.warning(f"Error setting Gemini Live span attributes: {e}")
 
                         # Run the original function
                         fn_called = True

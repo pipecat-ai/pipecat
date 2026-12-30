@@ -315,7 +315,7 @@ def add_gemini_live_span_attributes(
         modalities: Supported modalities (e.g., "AUDIO", "TEXT").
         settings: Service configuration settings.
         tools: Available tools/functions list.
-        tools_serialized: JSON-serialized tools for detailed inspection.
+        tools_serialized: JSON-serialized tools, in the ``gen_ai.tool.definitions`` format.
         transcript: Transcription text.
         is_input: Whether transcript is input (True) or output (False).
         text_output: Text output from model.
@@ -367,7 +367,7 @@ def add_gemini_live_span_attributes(
             span.set_attribute("tools.names", ",".join(tool_names))
 
     if tools_serialized:
-        span.set_attribute("tools.definitions", tools_serialized)
+        span.set_attribute("gen_ai.tool.definitions", tools_serialized)
 
     # Use given_fields() defensively in case a service doesn't initialize all settings.
     if settings:
