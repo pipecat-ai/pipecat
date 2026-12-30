@@ -28,6 +28,7 @@ Test groups:
 
 import unittest
 
+from pipecat.expressive.formatter import EXPRESSION_TAG_PATTERN
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     AggregatedTextProgressFrame,
@@ -615,20 +616,21 @@ class TestForceComplete(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tts_frames[0].raw_text, "1111</card>")
 
     async def test_discards_corrupt_raw_remaining(self):
-        """raw_remaining is discarded when it does not contain remaining_text."""
+        """raw_remaining is discarded when it holds neither the client nor the TTS remainder."""
         seq = _seq()
         # "abc" normalized ≠ "xyz" normalized — any remaining won't be in raw_remaining
         await seq.register_spoken(
             _spoken_frame("abc", raw_text="xyz"),
             "ctx1",
-            "abc",
+            "a b c",
             append_to_context=True,
         )
         result = seq.force_complete("ctx1", last_word_pts=0)
         tts_frames = [f for f in result if isinstance(f, TTSTextFrame)]
         self.assertEqual(len(tts_frames), 1)
-        self.assertEqual(tts_frames[0].text, "abc")
+        self.assertEqual(tts_frames[0].text, "a b c")
         self.assertIsNone(tts_frames[0].raw_text)  # discarded due to corruption
+        self.assertTrue(tts_frames[0].append_to_context)
 
     async def test_slot_without_tracker_just_marks_complete_and_flushes(self):
         seq = _seq()
@@ -690,6 +692,100 @@ class TestForceComplete(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({f.text for f in first if isinstance(f, TTSTextFrame)}, {"hello"})
 
         self.assertEqual(seq.force_complete("ctx1", last_word_pts=10), [])
+
+
+class TestEarlyCompletionRecordsTheLLMText(unittest.IsolatedAsyncioTestCase):
+    """A sentence ended before all its words were reported records the rest once."""
+
+    BREAKS = 'A<break time="300ms"/>B<break time="300ms"/>C.'
+
+    async def _run(self, sentences, words, end_context=True, llm_markup=None) -> list[str]:
+        """Speak *words* over *sentences*, ``(client, llm, tts)`` texts each, and
+        return what the context aggregator stores, one entry per word frame."""
+        seq = _seq()
+        seq.llm_markup = llm_markup
+        for client, llm, tts in sentences:
+            await seq.register_spoken(_spoken_frame(client, raw_text=llm), "ctx1", tts, True)
+        frames = []
+        for word in words:
+            frames += seq.process_word(word, pts=10, context_id="ctx1")
+        if end_context:
+            frames += seq.force_complete("ctx1", last_word_pts=20)
+        return [
+            f.raw_text or f.text
+            for f in frames
+            if isinstance(f, TTSTextFrame) and f.append_to_context
+        ]
+
+    async def test_a_rewritten_sentence_cut_short(self):
+        for words in (["A"], ["A", "X"]):
+            with self.subTest(words=words):
+                recorded = await self._run([("A-B-C.", "A-B-C.", self.BREAKS)], words)
+                self.assertEqual(recorded, ["A-B-C."])
+
+    async def test_a_sentence_cut_inside_rewritten_words(self):
+        sentence = ("It is $5, thanks.", "It is $5, thanks.", "It is five dollars, thanks.")
+        recorded = await self._run([sentence], ["It", "is", "five"])
+        self.assertEqual(recorded, ["It", "is", "$5, thanks."])
+
+    async def test_a_mark_the_last_word_took_is_recorded_once(self):
+        recorded = await self._run([("A-B-C.", "A-B-C.", "A-B-C.")], ["A"])
+        self.assertEqual(recorded, ["A-", "B-C."])
+
+    async def test_llm_delimiters_the_client_text_lacks(self):
+        sentence = (
+            "Call4111when it is ready.",
+            "Call <card>4111</card> when it is ready.",
+            "Call<spell>4111</spell>when it is ready.",
+        )
+        for words in ([], ["Call"]):
+            with self.subTest(words=words):
+                recorded = await self._run([sentence], words)
+                self.assertEqual(recorded, ["Call <card>4111</card> when it is ready."])
+
+    async def test_the_next_sentences_word_ends_a_rewritten_one(self):
+        llm = "Your balance is $5, due on 3/15."
+        sentences = [
+            (llm, llm, "Your balance is five dollars, due on 3/15."),
+            (" Thanks.", " Thanks.", " Thanks."),
+        ]
+        words = ["Your", "balance", "is", "five", "Thanks."]
+        recorded = await self._run(sentences, words, end_context=False)
+        self.assertEqual(recorded, ["Your", "balance", "is", "$5, due on 3/15.", "Thanks."])
+
+    async def test_nothing_left_to_record(self):
+        """The words a transform added after the LLM's text stay out of the context."""
+        done = ("Done.", "Done.", "Done. Over to you.")
+        with self.subTest("context ends"):
+            self.assertEqual(await self._run([done], ["Done"]), ["Done."])
+        with self.subTest("next sentence's word"):
+            thanks = (" Thanks.", " Thanks.", " Thanks.")
+            recorded = await self._run([done, thanks], ["Done", "Thanks."], end_context=False)
+            self.assertEqual(recorded, ["Done.", "Thanks."])
+
+    async def test_llm_text_holding_what_is_left_to_speak_is_kept(self):
+        """A sentence cut short records what it records when every word is reported."""
+        sentence = (
+            " Code A-B-C.",
+            "[[pause 300]] Code A-B-C.",
+            '<break time="300ms"/> Code ' + self.BREAKS,
+        )
+        markup = EXPRESSION_TAG_PATTERN
+        every_word = await self._run([sentence], ["Code", "A", "B", "C."], llm_markup=markup)
+        for words in (["Code", "A"], ["Code", "A", "B"]):
+            with self.subTest(words=words):
+                recorded = await self._run([sentence], words, llm_markup=markup)
+                self.assertEqual(recorded, every_word)
+
+    async def test_llm_tags_left_to_record(self):
+        """Tags only the LLM's text carries are not compared, and are recorded."""
+        sentence = (
+            "Wait A-B-C.",
+            "Wait [[pause 300]] A-B-C.",
+            'Wait <break time="300ms"/> ' + self.BREAKS,
+        )
+        recorded = await self._run([sentence], [], llm_markup=EXPRESSION_TAG_PATTERN)
+        self.assertEqual(recorded, ["Wait [[pause 300]] A-B-C."])
 
 
 # ---------------------------------------------------------------------------

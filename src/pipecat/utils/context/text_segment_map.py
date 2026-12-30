@@ -958,7 +958,7 @@ class TextSegmentMap:
     def llm_spoken_pos(self) -> int:
         """How far into the LLM's text the provider has actually reported speaking.
 
-        What a caller showing progress, or ending a frame early, should read:
+        What a caller showing progress should read:
         text past this point has had no word event, so it still belongs to what
         is left to say even when :attr:`llm_pos` has already credited it to a
         word.
