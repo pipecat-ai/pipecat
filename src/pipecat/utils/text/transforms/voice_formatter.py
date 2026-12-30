@@ -159,7 +159,7 @@ class VoiceFormatter:
         if expand_units:
             from pipecat.utils.text.transforms.units import expand_units as _expand_units
 
-            self._transforms.append(_expand_units)
+            self._transforms.append(_expand_units())
 
         # expand_abbreviations runs after currency and units, which read codes such
         # as "US$" themselves, and before normalize_acronyms, which would letter-space

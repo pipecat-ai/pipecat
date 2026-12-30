@@ -71,7 +71,7 @@ WORD_TRANSFORMS = [
     (expand_currency, "It costs $42.50"),
     (expand_numbers(digit_cutoff=None), "I have 42 apples"),
     (expand_percentages(), "50% off"),
-    (expand_units, "Run 5km"),
+    (expand_units(), "Run 5km"),
     (email_to_speech, "Write to ana@empresa.es"),
     (normalize_dates, "On 2023-05-10"),
 ]
@@ -379,11 +379,11 @@ async def test_a_duration_takes_every_abbreviation_for_its_parts(language_class)
             (Unit.SECOND, ("s", "sec", "secs")),
         )
     )
-    expected = await expand_units("2hr 30min 10sec", "*", language)
+    expected = await expand_units()("2hr 30min 10sec", "*", language)
 
     for h, m, s in itertools.product(hours, minutes, seconds):
         written = f"2{h} 30{m} 10{s}"
-        assert await expand_units(written, "*", language) == expected, written
+        assert await expand_units()(written, "*", language) == expected, written
 
 
 # Text made of the pieces the transforms read, joined at random.
@@ -534,14 +534,14 @@ async def test_a_registered_language_is_written_by_the_transforms(italian):
 
 @pytest.mark.asyncio
 async def test_a_registered_language_names_a_noun_by_its_plural_category(italian):
-    assert await expand_units("1 km, 3 km, 7 km", "*", Language.IT) == (
+    assert await expand_units()("1 km, 3 km, 7 km", "*", Language.IT) == (
         "1 chilometro, 3 chilometri pochi, 7 chilometri"
     )
 
 
 @pytest.mark.asyncio
 async def test_a_unit_a_language_doesnt_name_is_left_unchanged(italian):
-    assert await expand_units("5 kg, 25°C", "*", Language.IT) == "5 kg, 25°C"
+    assert await expand_units()("5 kg, 25°C", "*", Language.IT) == "5 kg, 25°C"
 
 
 @pytest.mark.asyncio
@@ -685,21 +685,21 @@ def marked():
         (expand_percentages(), "%5-%10.", "<percent> <5> <to> <10>."),
         (expand_currency, "2.50-3.50 EUR", "2.50 <to> <3> <euros> <50> <cs>"),
         (expand_percentages(), "5 - 10 % between", "<percent> <5> <with> <10> between"),
-        (expand_units, "10-15 km between", "10 <with> <15> <kms> between"),
+        (expand_units(), "10-15 km between", "10 <with> <15> <kms> between"),
         (normalize_times, "13:00-17:00 between", "<13h00> <with> <17h00> between"),
         (normalize_times, "13.00 - 17.30'lla", "<13h00> <to> <17h30>[lla:]"),
         (normalize_times, "25:00-17:00", "25:00-<17h00>"),
         (normalize_times, "Oli 14.30 ja klo 14.30", "Oli 14.30 ja klo <14h30>"),
         (expand_numbers(digit_cutoff=None), "versio 2,5 ja 3", "versio 2,5 ja <3>"),
-        (expand_units, "10-15 km x ja 5 km", "10-15 km x ja <5> <kms>"),
-        (expand_units, "5 km’ssa ja 2,5 km", "<5> <kms>[ssa:<km>] ja <2,5> <kms>"),
-        (expand_units, "5 mn, 5 km/mn", "<5> <mins>, <5> <kms> <per> <min>"),
-        (expand_units, "5V, 5 V ja 5 kWh", "<5> <vs>, <5> <vs> ja <5> <kwhs>"),
-        (expand_units, "5 v, 5 m ja 5m", "5 v, 5 m ja <5> <ms>"),
+        (expand_units(), "10-15 km x ja 5 km", "10-15 km x ja <5> <kms>"),
+        (expand_units(), "5 km’ssa ja 2,5 km", "<5> <kms>[ssa:<km>] ja <2,5> <kms>"),
+        (expand_units(), "5 mn, 5 km/mn", "<5> <mins>, <5> <kms> <per> <min>"),
+        (expand_units(), "5V, 5 V ja 5 kWh", "<5> <vs>, <5> <vs> ja <5> <kwhs>"),
+        (expand_units(), "5 v, 5 m ja 5m", "5 v, 5 m ja <5> <ms>"),
         # A duration is read only by a language that names hours, minutes and seconds.
-        (expand_units, "1h 30m", "1h <30> <ms>"),
+        (expand_units(), "1h 30m", "1h <30> <ms>"),
         (
-            expand_units,
+            expand_units(),
             "5-10 V, -5 V ja 5 Volvoa",
             "5 <to> <10> <vs>, <minus> <5> <vs> ja 5 Volvoa",
         ),
@@ -748,7 +748,7 @@ async def test_a_duration_takes_a_languages_own_abbreviations():
     register_language(_Abbreviating)
     try:
         for written in ("1std 30m", "30m 10sek"):
-            said = await expand_units(written, "*", Language.ES)
+            said = await expand_units()(written, "*", Language.ES)
             assert "minutos" in said and "metros" not in said, said
     finally:
         register_language(Spanish)

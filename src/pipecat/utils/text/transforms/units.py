@@ -7,11 +7,14 @@
 """Expand unit abbreviations into their spoken form for TTS."""
 
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import cache
+from typing import overload
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
+from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.text.transforms._amount import (
     SPACES,
     alternation,
@@ -30,6 +33,7 @@ from pipecat.utils.text.transforms.languages import (
     write_in_language,
 )
 from pipecat.utils.text.transforms.languages.base import RATE_UNITS
+from pipecat.utils.text.transforms.text_transform import TextTransform
 
 # The unit each abbreviation is written for, lowercase.
 _ABBREVIATIONS = {
@@ -338,10 +342,22 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
     return say_matches(patterns.ambiguous_unit, _replace, text, spoken, TransformCategory.UNITS)
 
 
-async def expand_units(
+@overload
+def expand_units() -> TextTransform: ...
+
+
+@overload
+def expand_units(
     text: str, text_type: str | TextType, language: Language | str | None = None
-) -> str:
-    """Expand unit abbreviations to their full spoken form.
+) -> Awaitable[str]: ...
+
+
+def expand_units(
+    text: str | None = None,
+    text_type: str | TextType | None = None,
+    language: Language | str | None = None,
+) -> TextTransform | Awaitable[str]:
+    """Return a transform that expands unit abbreviations to their spoken form.
 
     A quantity of exactly one takes the singular form of the unit. The number is
     kept as written unless the language spells it: Spanish spells a whole number in
@@ -349,33 +365,66 @@ async def expand_units(
 
     ``m`` is minutes in a duration (``"1h 30m"``, ``"5m 30s"``) and meters anywhere else.
 
+    The transform writes English, Spanish, Turkish and any language registered with
+    :func:`~pipecat.utils.text.transforms.languages.register_language`, each read
+    with its own decimal separator; text in any other language is left unchanged.
+    Text whose language is unknown is read as English.
+
     Args:
-        text: Input text possibly containing unit expressions.
-        text_type: Text type of the text frame (unused).
-        language: Language of the text. English, Spanish, Turkish and any language
-            registered with
-            :func:`~pipecat.utils.text.transforms.languages.register_language` are
-            supported, each read with its own decimal separator; text in any other
-            language is left unchanged. ``None`` (unknown) is read as English.
+        text: Text to transform directly, when ``expand_units`` itself is used
+            as the transform.
+
+            .. deprecated:: 1.20.0
+                Use ``expand_units()`` instead, which returns the transform.
+                Will be removed in 2.0.0.
+
+        text_type: Text type of the text frame, with *text*.
+
+            .. deprecated:: 1.20.0
+                Use ``expand_units()`` instead, which returns the transform.
+                Will be removed in 2.0.0.
+
+        language: Language of the text, with *text*.
+
+            .. deprecated:: 1.20.0
+                Use ``expand_units()`` instead, which returns the transform.
+                Will be removed in 2.0.0.
 
     Returns:
-        Text with unit abbreviations replaced by spoken equivalents.
+        An async transform callable compatible with ``text_transforms``.
 
     Example::
 
-        result = await expand_units("Run 5km at 100kph", "*")
+        transform = expand_units()
+        result = await transform("Run 5km at 100kph", "*")
         # "Run 5 kilometers at 100 kilometers per hour"
 
-        result = await expand_units("Only 1km left", "*")
+        result = await transform("Only 1km left", "*")
         # "Only 1 kilometer left"
 
-        result = await expand_units("It takes 1h 30m", "*")
+        result = await transform("It takes 1h 30m", "*")
         # "It takes 1 hour 30 minutes"
 
-        result = await expand_units("Faltan 2,5 km", "*", Language.ES)
+        result = await transform("Faltan 2,5 km", "*", Language.ES)
         # "Faltan 2,5 kilómetros"
 
-        result = await expand_units("Corre 200 mi", "*", Language.ES)
+        result = await transform("Corre 200 mi", "*", Language.ES)
         # "Corre doscientas millas"
     """
-    return await write_in_language(TransformCategory.UNITS, text, language, _write_units)
+    if text is not None:
+        warn_deprecated(
+            "`expand_units(text, text_type)` is deprecated since 1.20.0 and will be "
+            "removed in 2.0.0. Use `expand_units()` instead.",
+            stacklevel=2,
+        )
+        return _unit_transform()(text, text_type or "", language)
+    return _unit_transform()
+
+
+def _unit_transform() -> Callable[[str, str | TextType, Language | str | None], Awaitable[str]]:
+    async def _transform(
+        text: str, text_type: str | TextType, language: Language | str | None = None
+    ) -> str:
+        return await write_in_language(TransformCategory.UNITS, text, language, _write_units)
+
+    return _transform

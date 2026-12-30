@@ -38,7 +38,7 @@ TRANSFORMS = {
     "expand_percentages": expand_percentages(),
     "expand_percentages(read_trailing_zeros=True)": expand_percentages(read_trailing_zeros=True),
     "expand_currency": expand_currency,
-    "expand_units": expand_units,
+    "expand_units": expand_units(),
     "email_to_speech": email_to_speech,
     "normalize_dates": normalize_dates,
     "normalize_times": normalize_times,
