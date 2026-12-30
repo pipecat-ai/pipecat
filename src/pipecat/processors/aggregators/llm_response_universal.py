@@ -2124,6 +2124,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._assistant_turn_start_timestamp = ""
         # Set when an interruption cuts the open turn short, until the turn closes.
         self._assistant_turn_interrupted = False
+        # Text parts already committed to context during this turn. Context-only
+        # flushes reset ``_aggregation``, so the turn-stopped transcript needs
+        # this separate record.
+        self._full_turn_aggregation: list[TextPartForConcatenation] = []
 
         self._thought_append_to_context = False
         self._thought_llm: str = ""
@@ -2395,6 +2399,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         if not self._aggregation:
             return ""
 
+        self._full_turn_aggregation.extend(self._aggregation)
         aggregation = self.aggregation_string()
         provider_item_ids = self._aggregation_provider_item_ids
         await self.reset()
@@ -2576,6 +2581,13 @@ class LLMAssistantAggregator(LLMContextAggregator):
         logger.debug(
             f"{self} FunctionCallInProgressFrame: [{frame.function_name}:{frame.tool_call_id}]"
         )
+
+        # Commit any text spoken before the call first, so it precedes the
+        # tool call (and its result) in the context instead of landing after
+        # them when the response ends. Context-only, like the mid-turn image
+        # and file flushes: the turn stays open and its frames fire at the
+        # turn's real end.
+        await self._add_aggregation_to_context()
 
         # Update context with the in-progress function call
         self._context.add_message(
@@ -3175,6 +3187,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
         self._context_updated_tasks.discard(task)
 
     async def _trigger_assistant_turn_started(self):
+        if not self._assistant_turn_start_timestamp:
+            self._full_turn_aggregation = []
         self._assistant_turn_start_timestamp = time_now_iso8601()
 
         await self._call_event_handler("on_assistant_turn_started")
@@ -3188,7 +3202,8 @@ class LLMAssistantAggregator(LLMContextAggregator):
         interrupted = interrupted or self._assistant_turn_interrupted
         self._assistant_turn_interrupted = False
 
-        aggregation = await self.push_aggregation()
+        await self.push_aggregation()
+        aggregation = concatenate_aggregated_text(self._full_turn_aggregation)
         if aggregation:
             # Strip turn completion markers from the transcript
             aggregation = self._maybe_strip_turn_completion_markers(aggregation)
@@ -3210,6 +3225,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 timestamp=self._assistant_turn_start_timestamp,
             )
 
+        self._full_turn_aggregation = []
         self._assistant_turn_start_timestamp = ""
 
     def _maybe_strip_turn_completion_markers(self, text: str) -> str:

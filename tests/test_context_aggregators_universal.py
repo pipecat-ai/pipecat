@@ -2047,6 +2047,94 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
         )
         assert json.loads(context.messages[-1]["content"]) == {"conditions": "Sunny"}
 
+    async def test_text_before_function_call_is_written_before_the_call(self):
+        """Text spoken before a tool call stays ahead of the call and its result.
+
+        The call message and its placeholder are written as soon as the call
+        starts; text is held until the response ends. Without committing the
+        held text first, the reply ends up after the tool result, as if the
+        model wrote it after seeing the result.
+        """
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        stop_messages = []
+
+        @aggregator.event_handler("on_assistant_turn_stopped")
+        async def on_assistant_turn_stopped(aggregator, message: AssistantTurnStoppedMessage):
+            stop_messages.append(message)
+
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("One moment."),
+                SleepFrame(),
+                FunctionCallInProgressFrame(
+                    function_name="look_up",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=True,
+                ),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="look_up",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"free": "Tuesday"},
+                ),
+                SleepFrame(),
+                LLMFullResponseEndFrame(),
+            ],
+        )
+
+        messages = context.get_messages()
+        self.assertEqual([m["role"] for m in messages], ["assistant", "assistant", "tool"])
+        self.assertEqual(messages[0]["content"], "One moment.")
+        self.assertEqual(messages[1]["tool_calls"][0]["id"], "1")
+        self.assertEqual(json.loads(messages[2]["content"]), {"free": "Tuesday"})
+        self.assertEqual(len(stop_messages), 1)
+        self.assertEqual(stop_messages[0].content, "One moment.")
+
+    async def test_text_before_function_call_keeps_full_turn_transcript(self):
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        stop_messages = []
+
+        @aggregator.event_handler("on_assistant_turn_stopped")
+        async def on_assistant_turn_stopped(aggregator, message: AssistantTurnStoppedMessage):
+            stop_messages.append(message)
+
+        down_frames, _ = await run_test(
+            aggregator,
+            frames_to_send=[
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("One moment. "),
+                SleepFrame(),
+                FunctionCallInProgressFrame(
+                    function_name="look_up",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=True,
+                ),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="look_up",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"free": "Tuesday"},
+                ),
+                SleepFrame(),
+                LLMTextFrame("Here is the result."),
+                LLMFullResponseEndFrame(),
+            ],
+        )
+
+        self.assertEqual(len(stop_messages), 1)
+        self.assertEqual(stop_messages[0].content, "One moment. Here is the result.")
+        turn_frames = [f for f in down_frames if isinstance(f, LLMContextAssistantTurnFrame)]
+        self.assertEqual(len(turn_frames), 1)
+        self.assertEqual(turn_frames[0].text, "One moment. Here is the result.")
+
     async def test_function_call_result_for_another_function_is_ignored(self):
         context = LLMContext()
         aggregator = LLMAssistantAggregator(context)
