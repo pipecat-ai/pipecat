@@ -26,10 +26,10 @@ from typing import (
     get_args,
     get_origin,
     get_type_hints,
-    is_typeddict,
 )
 
 import docstring_parser
+from typing_extensions import is_typeddict
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 
