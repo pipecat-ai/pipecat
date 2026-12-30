@@ -391,6 +391,24 @@ def add_gemini_live_span_attributes(
             span.set_attribute(key, value)
 
 
+def _add_nested_attributes(span: "Span", prefix: str, values: dict[str, Any]) -> None:
+    """Add a nested dict to a span, one dotted attribute per value.
+
+    Args:
+        span: The span to add attributes to.
+        prefix: Name the attributes start with.
+        values: The values to add. Ones a span can't hold are left out.
+    """
+    for key, value in values.items():
+        name = f"{prefix}.{key}"
+        if isinstance(value, dict):
+            _add_nested_attributes(span, name, value)
+        elif isinstance(value, (str, int, float, bool)):
+            span.set_attribute(name, value)
+        elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+            span.set_attribute(name, value)
+
+
 def add_openai_realtime_span_attributes(
     span: "Span",
     service_name: str,
@@ -411,11 +429,12 @@ def add_openai_realtime_span_attributes(
         service_name: Name of the service.
         model: Model name/identifier.
         operation_name: Name of the operation (setup, transcription, response, etc.).
-        session_properties: Session configuration properties.
+        session_properties: Session configuration properties. Nested values are
+            recorded under dotted names, e.g. ``session.audio.output.voice``.
         transcript: Transcription text.
         is_input: Whether transcript is input (True) or output (False).
         tools: Available tools/functions list.
-        tools_serialized: JSON-serialized tools for detailed inspection.
+        tools_serialized: JSON-serialized tools, in the ``gen_ai.tool.definitions`` format.
         audio_data_size: Size of audio data in bytes.
         **kwargs: Additional attributes to add.
     """
@@ -452,21 +471,10 @@ def add_openai_realtime_span_attributes(
             span.set_attribute("tools.names", ",".join(tool_names))
 
     if tools_serialized:
-        span.set_attribute("tools.definitions", tools_serialized)
+        span.set_attribute("gen_ai.tool.definitions", tools_serialized)
 
-    # Add session properties if provided
     if session_properties:
-        for key, value in session_properties.items():
-            if isinstance(value, (str, int, float, bool)):
-                span.set_attribute(f"session.{key}", value)
-            elif key == "turn_detection" and value is not None:
-                if isinstance(value, bool):
-                    span.set_attribute("session.turn_detection.enabled", value)
-                elif isinstance(value, dict):
-                    span.set_attribute("session.turn_detection.enabled", True)
-                    for td_key, td_value in value.items():
-                        if isinstance(td_value, (str, int, float, bool)):
-                            span.set_attribute(f"session.turn_detection.{td_key}", td_value)
+        _add_nested_attributes(span, "session", session_properties)
 
     # Add any additional keyword arguments as attributes
     for key, value in kwargs.items():

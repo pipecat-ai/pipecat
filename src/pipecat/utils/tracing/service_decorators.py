@@ -178,6 +178,79 @@ def _get_system_instruction(service, context) -> str | None:
     return None
 
 
+def _get_realtime_session_tools(service) -> list[Any] | None:
+    """Resolve the tools a realtime session carries, for tracing (internal use only).
+
+    Args:
+        service: The realtime LLM service instance.
+
+    Returns:
+        The tools in the provider's format, or None when there are none.
+    """
+    context = service._context
+    return service.get_llm_adapter()._realtime_session_tools(
+        context.tools if context else None, service._service_tools()
+    )
+
+
+def _get_tool_definitions(tools: list[Any], provider: str) -> list[dict[str, Any]]:
+    """Convert a provider's tools to ``gen_ai.tool.definitions`` (internal use only).
+
+    The OpenTelemetry convention is a flat list in which a function has the type
+    ``function`` and any other tool a type prefixed with the provider. Those
+    other tools are recorded by type and name only, as their configuration can
+    hold credentials (an MCP server's ``authorization``).
+
+    Args:
+        tools: The tools in the provider's format.
+        provider: The ``gen_ai.provider.name`` value.
+
+    Returns:
+        One definition per tool, each with a ``type`` and a ``name``.
+    """
+
+    def function(fields: dict[str, Any], parameters: Any) -> dict[str, Any]:
+        definition = {
+            "type": "function",
+            "name": fields["name"],
+            "description": fields.get("description"),
+            "parameters": parameters,
+        }
+        return {key: value for key, value in definition.items() if value is not None}
+
+    def provider_tool(type: str, name: str) -> dict[str, Any]:
+        return {"type": f"{provider}.{type}", "name": name}
+
+    # Provider-native tools may be, or hold, the provider SDK's Pydantic models.
+    plain_tools = json.loads(
+        json.dumps(tools, default=lambda o: o.model_dump(mode="json", exclude_none=True))
+    )
+
+    definitions: list[dict[str, Any]] = []
+    for tool in plain_tools:
+        if isinstance(tool.get("function"), dict):  # OpenAI Chat Completions
+            fields = tool["function"]
+            definitions.append(function(fields, fields.get("parameters")))
+        elif tool.get("type") == "function":  # OpenAI Responses and Realtime
+            definitions.append(function(tool, tool.get("parameters")))
+        elif "input_schema" in tool:  # Anthropic
+            definitions.append(function(tool, tool["input_schema"]))
+        elif "type" in tool:
+            definitions.append(provider_tool(tool["type"], tool.get("name", tool["type"])))
+        else:  # Gemini and Bedrock key each tool, or group of functions, by its kind
+            for kind, value in tool.items():
+                if kind == "function_declarations":
+                    definitions.extend(
+                        function(f, f.get("parameters") or f.get("parameters_json_schema"))
+                        for f in value
+                    )
+                elif kind == "toolSpec":
+                    definitions.append(function(value, value["inputSchema"].get("json")))
+                else:
+                    definitions.append(provider_tool(kind, kind))
+    return definitions
+
+
 def _add_token_usage_to_span(span, token_usage):
     """Add token usage metrics to a span (internal use only).
 
@@ -1339,72 +1412,42 @@ def traced_openai_realtime(operation: str) -> Callable:
                         # Base service attributes
                         model_name = _get_model_name(self)
 
-                        # Operation-specific attribute collection
-                        operation_attrs = {}
+                        try:
+                            operation_attrs = {}
 
-                        if operation == "llm_setup":
-                            # Capture session properties and tools
-                            session_properties = getattr(self, "_session_properties", None)
-                            if session_properties:
-                                try:
-                                    # Convert to dict for easier processing
-                                    if hasattr(session_properties, "model_dump"):
-                                        props_dict = session_properties.model_dump()
-                                    elif hasattr(session_properties, "__dict__"):
-                                        props_dict = session_properties.__dict__
-                                    else:
-                                        props_dict = {}
+                            if operation == "llm_setup":
+                                session_properties = self._settings.session_properties
+                                # Tools and instructions have attributes of their own.
+                                operation_attrs["session_properties"] = (
+                                    session_properties.model_dump(
+                                        exclude={"tools", "instructions"}, exclude_none=True
+                                    )
+                                )
 
-                                    operation_attrs["session_properties"] = props_dict
+                                tools = _get_realtime_session_tools(self)
+                                if tools:
+                                    definitions = _get_tool_definitions(
+                                        tools,
+                                        _get_provider_name_from_service_name(service_class_name),
+                                    )
+                                    operation_attrs["tools"] = definitions
+                                    operation_attrs["tools_serialized"] = json.dumps(definitions)
 
-                                    # Extract tools if available
-                                    tools = props_dict.get("tools")
-                                    if tools:
-                                        operation_attrs["tools"] = tools
-                                        try:
-                                            operation_attrs["tools_serialized"] = json.dumps(tools)
-                                        except Exception as e:
-                                            logging.warning(f"Error serializing OpenAI tools: {e}")
+                                system_instruction = _get_system_instruction(self, self._context)
+                                if system_instruction:
+                                    operation_attrs["gen_ai.system_instructions"] = (
+                                        system_instruction[:500]
+                                    )
 
-                                    # Extract instructions
-                                    instructions = props_dict.get("instructions")
-                                    if instructions:
-                                        operation_attrs["instructions"] = instructions[:500]
-
-                                except Exception as e:
-                                    logging.warning(f"Error processing session properties: {e}")
-
-                            # Also check context for tools
-                            if hasattr(self, "_context") and self._context:
-                                try:
-                                    context_tools = getattr(self._context, "tools", None)
-                                    if context_tools and not operation_attrs.get("tools"):
-                                        tools = None
-                                        if hasattr(self, "get_llm_adapter"):
-                                            adapter = self.get_llm_adapter()
-                                            tools = adapter.from_standard_tools(context_tools)
-
-                                        if tools is not None and tools is not NOT_GIVEN:
-                                            operation_attrs["tools"] = tools
-                                            try:
-                                                operation_attrs["tools_serialized"] = json.dumps(
-                                                    tools
-                                                )
-                                            except Exception as e:
-                                                logging.warning(
-                                                    f"Error serializing OpenAI Realtime tools: {e}"
-                                                )
-                                except Exception as e:
-                                    logging.warning(f"Error extracting context tools: {e}")
-
-                        # Add all attributes to the span
-                        add_openai_realtime_span_attributes(
-                            span=current_span,
-                            service_name=service_class_name,
-                            model=model_name,
-                            operation_name=operation,
-                            **operation_attrs,
-                        )
+                            add_openai_realtime_span_attributes(
+                                span=current_span,
+                                service_name=service_class_name,
+                                model=model_name,
+                                operation_name=operation,
+                                **operation_attrs,
+                            )
+                        except Exception as e:
+                            logging.warning(f"Error setting OpenAI Realtime span attributes: {e}")
 
                         # Run the original function
                         fn_called = True
