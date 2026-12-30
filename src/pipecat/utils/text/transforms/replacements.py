@@ -23,8 +23,9 @@ def replace_text(
     Rules are applied in the order provided. Whether the resulting transform is
     alphanumeric-preserving depends on the replacements supplied.
 
-    Patterns are compiled at construction time so invalid regex patterns raise
-    :exc:`re.error` immediately rather than during live TTS processing.
+    Patterns and replacement templates are validated at construction time.
+    Invalid patterns and numeric group references raise :exc:`re.error`.
+    Unknown named groups in a replacement raise :exc:`IndexError`.
 
     Args:
         replacements: Ordered list of ``(regex_pattern, replacement_string)`` pairs.
@@ -41,7 +42,12 @@ def replace_text(
         ])
         tts = CartesiaTTSService(text_transforms=[("*", transform)])
     """
-    compiled = [(re.compile(pattern), replacement) for pattern, replacement in replacements]
+    compiled = []
+    for pattern, replacement in replacements:
+        regex = re.compile(pattern)
+        # sub validates group references even when the input has no matches.
+        regex.sub(replacement, "")
+        compiled.append((regex, replacement))
 
     async def _transform(text: str, text_type: str | TextType) -> str:
         for pattern, replacement in compiled:
