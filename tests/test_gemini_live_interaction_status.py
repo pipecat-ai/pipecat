@@ -516,6 +516,8 @@ async def _connect_tool_service(model: str, connects: int = 1) -> FakeLiveAPI:
         ("models/gemini-2.0-flash-live-001", None),
         # The 3.8 Live family defaults to NON_BLOCKING, so blocking is declared.
         ("models/gemini-3.8-live", "BLOCKING"),
+        # Gemini Live 1 has no Gemini version in its id but defaults the same way.
+        ("models/gemini-live-1", "BLOCKING"),
         # Live thinking models accept only NON_BLOCKING.
         ("models/gemini-3.8-live-extended-thinking", None),
     ],

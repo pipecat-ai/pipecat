@@ -607,10 +607,12 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         """Whether the model runs function calls NON_BLOCKING unless declared otherwise.
 
         The 3.8 Live family flipped the default: function calls execute
-        NON_BLOCKING unless the declaration explicitly asks for BLOCKING.
+        NON_BLOCKING unless the declaration explicitly asks for BLOCKING. Later
+        models keep it, so a model id without a Gemini version, such as Gemini
+        Live 1's, is taken to be current.
         """
         version = self._gemini_version
-        return version is not None and version >= (3, 8)
+        return version is None or version >= (3, 8)
 
     @property
     def _supports_blocking_tools(self) -> bool:
