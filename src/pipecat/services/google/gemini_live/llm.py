@@ -855,6 +855,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         self._user_is_speaking = False
         self._bot_is_responding = False
+        self._settings_reconnect_pending = False
         self._user_audio_preroll_buffer = bytearray()
         self._user_audio_preroll_buffer_sample_rate: int | None = None
         # When set, pins the pre-roll duration; otherwise pre-roll is auto-sized
@@ -955,12 +956,14 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         if not changed:
             return changed
 
-        # TODO: someday we could reconnect here to apply updated settings.
-        # Code might look something like the below:
-        # await self._disconnect()
-        # await self._connect()
-
-        self._warn_unhandled_updated_settings(changed)
+        # All Gemini Live settings are sent in the connection config, so a
+        # changed setting only takes effect on a new connection. If a response
+        # is in progress, wait until it finishes instead of cutting it off.
+        if self._session is not None:
+            if self._bot_is_responding:
+                self._settings_reconnect_pending = True
+            else:
+                await self._reconnect()
 
         return changed
 
@@ -1385,6 +1388,20 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
 
         if not self._bot_is_responding and self._end_frame_pending_bot_turn_finished:
             await self._release_deferred_end_frame()
+
+        if not responding:
+            await self._apply_pending_settings_reconnect()
+
+    async def _apply_pending_settings_reconnect(self):
+        """Reconnect for a settings change deferred until the bot finished replying."""
+        if not self._settings_reconnect_pending or self._disconnecting:
+            return
+        if self._session is None:
+            self._settings_reconnect_pending = False
+            return
+
+        self._settings_reconnect_pending = False
+        await self._reconnect()
 
     async def _release_deferred_end_frame(self):
         """Release a deferred EndFrame and cancel the deferral timeout."""
@@ -1872,6 +1889,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
                 self._session = None
             self._context_sync.session_ended()
             self._tool_call_id_to_name = {}
+            self._settings_reconnect_pending = False
             self._async_tool_warning_logged = False
             self._ready_for_realtime_input = False
             self._disconnecting = False

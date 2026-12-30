@@ -90,7 +90,7 @@ async def test_first_context_keeps_session_when_instruction_unchanged():
 
 @pytest.mark.asyncio
 async def test_reconnect_sends_current_instruction():
-    """A reconnect after a runtime system_instruction update sends the new value."""
+    """A runtime system_instruction update reconnects with the new value."""
     live = FakeLiveAPI()
     pipeline = LivePipeline(_service(live, "first"))
     async with pipeline.running():
@@ -98,7 +98,8 @@ async def test_reconnect_sends_current_instruction():
         await pipeline.send(
             LLMUpdateSettingsFrame(delta=GeminiLiveLLMService.Settings(system_instruction="second"))
         )
-        live.session.deliver(connection_dropped())
         await live.connected(attempts=2)
+        live.session.deliver(connection_dropped())
+        await live.connected(attempts=3)
 
-    assert _system_instructions(live) == ["first", "second"]
+    assert _system_instructions(live) == ["first", "second", "second"]
