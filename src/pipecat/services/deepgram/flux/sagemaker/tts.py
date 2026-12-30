@@ -184,6 +184,7 @@ class DeepgramFluxSageMakerTTSService(DeepgramFluxTTSBase):
 
     async def _disconnect(self):
         """Disconnect from the SageMaker endpoint."""
+        self._speaking_contexts.clear()
         if not self._client:
             return
 
