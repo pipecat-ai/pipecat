@@ -214,6 +214,8 @@ class GroqTTSService(TTSService):
                 input=text,
             )
 
+            await self.start_tts_usage_metrics(text)
+
             async for data in response.iter_bytes():
                 if measuring_ttfb:
                     await self.stop_ttfb_metrics()
