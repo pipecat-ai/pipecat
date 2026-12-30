@@ -4,6 +4,8 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import random
+import re
 import unittest
 
 from pipecat.utils.text.alnum_utils import (
@@ -152,6 +154,105 @@ class TestSplitMarkupRuns(unittest.TestCase):
             "plain",
         ]:
             self.assertEqual("".join(split_markup_runs(text)), text)
+
+
+def _full_scan_runs(text: str) -> list[str]:
+    """split_markup_runs() written the slow way: every token is compared against
+    every tag span.
+
+    The definition the function implements, spelled out so the run list can be
+    checked without assuming the span cursor is right.
+    """
+    spans: list[tuple[int, int]] = []
+    i = 0
+    while i < len(text):
+        if text[i] == "<":
+            end = markup_end(text, i)
+            if end is not None:
+                spans.append((i, end))
+                i = end
+                continue
+        i += 1
+
+    runs: list[str] = []
+    run_is_tagged: bool | None = None
+    pos = 0
+    for token in re.split(r"(\s+)", text):
+        if not token:
+            continue
+        start, end = pos, pos + len(token)
+        pos = end
+        is_tagged = any(tag_start < end and start < tag_end for tag_start, tag_end in spans)
+        if is_tagged == run_is_tagged:
+            runs[-1] += token
+        else:
+            runs.append(token)
+            run_is_tagged = is_tagged
+    return runs
+
+
+class TestSplitMarkupRunsBoundaries(unittest.TestCase):
+    """The run boundaries decide which spoken words carry which markup, so a
+    boundary that moves changes the mapping without changing the reconstruction.
+    These compare the whole run list against a full scan of the tag spans, which
+    is the definition split_markup_runs() implements."""
+
+    def test_a_word_touching_a_tag_is_tagged(self):
+        self.assertEqual(split_markup_runs("<b>x</b>y z"), ["<b>x</b>y", " z"])
+        self.assertEqual(split_markup_runs("x <b>y</b>z"), ["x ", "<b>y</b>z"])
+
+    def test_whitespace_between_two_tags_is_its_own_run(self):
+        self.assertEqual(split_markup_runs("<b>a b</b>"), ["<b>a", " ", "b</b>"])
+
+    def test_edge_cases_match_the_full_scan(self):
+        for text in [
+            "",
+            "plain",
+            "<b>x</b>",
+            "<b><i>x</i></b>",
+            "<b>x</b>y z",
+            "<b>a</b>b c",
+            "x <b>y</b>z",
+            "word <b>tag</b> word",
+            "<b>a b</b>",
+            "a <b>c</b> d <i>e</i> f",
+            'say <phoneme alphabet="ipa">Siobhan</phoneme> now',
+            "<500.0>",
+            "Is 3 < 5 and 7 > 2?",
+            "Is 3<5 and 7>2?",
+            "keep <phoneme attr",
+            "\u00e9 <b>\u65e5</b>\u00a0",
+            "line\nbreak <b>tag</b>\nmore",
+            LLM_MARKUP_MASK * 2 + "<b>x</b>",
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(split_markup_runs(text), _full_scan_runs(text))
+
+    def test_generated_text_matches_the_full_scan(self):
+        rng = random.Random(0)
+        fragments = [
+            "word",
+            "<b>",
+            "</b>",
+            "<break/>",
+            "<500.0>",
+            "<[happy]>",
+            "<!-- c -->",
+            "<",
+            ">",
+            "<b",
+            "<3",
+            " ",
+            "  ",
+            "\t",
+            "\n",
+            ".",
+            "a b",
+            "\u65e5",
+        ]
+        for _ in range(2000):
+            text = "".join(rng.choice(fragments) for _ in range(rng.randint(0, 12)))
+            self.assertEqual(split_markup_runs(text), _full_scan_runs(text), text)
 
 
 class TestHasAlnum(unittest.TestCase):

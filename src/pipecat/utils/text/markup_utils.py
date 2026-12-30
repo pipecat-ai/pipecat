@@ -170,7 +170,9 @@ def split_markup_runs(text: str) -> list[str]:
         split_markup_runs("I love to count <spell>1234</spell>.")
         # -> ["I love to count ", "<spell>1234</spell>."]
 
-    Text with no markup yields a single run, unchanged.
+    Text with no markup yields a single run, unchanged. Both the tokens and the
+    tag spans come in text order and a tag span never overlaps another, so the
+    spans are walked once rather than rescanned for every token.
 
     Used by :class:`~pipecat.utils.context.text_segment_map.TextSegmentMap` when
     it builds its segments, to give a tag one of its own.
@@ -182,13 +184,20 @@ def split_markup_runs(text: str) -> list[str]:
     runs: list[str] = []
     run_is_tagged: bool | None = None
     pos = 0
+    span_index = 0
 
     for token in re.split(r"(\s+)", text):
         if not token:
             continue
         start, end = pos, pos + len(token)
         pos = end
-        is_tagged = any(tag_start < end and start < tag_end for tag_start, tag_end in tag_spans)
+        # A span that ends at or before this token starts can't overlap it, and
+        # the next token starts even later, so drop it for good. What's left is
+        # the first span that could still overlap: the token is tagged if that
+        # one starts before the token ends.
+        while span_index < len(tag_spans) and tag_spans[span_index][1] <= start:
+            span_index += 1
+        is_tagged = span_index < len(tag_spans) and tag_spans[span_index][0] < end
         if is_tagged == run_is_tagged:
             runs[-1] += token
         else:
