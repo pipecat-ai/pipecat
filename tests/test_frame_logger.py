@@ -41,3 +41,19 @@ class TestFrameLogger(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Frame: TextFrame", logged)
         self.assertIn("Frame: InputAudioRawFrame", logged)
+
+    async def test_text_that_looks_like_markup_is_logged_and_passed_on(self):
+        for color in (None, "red"):
+            with self.subTest(color=color):
+                sink = io.StringIO()
+                handler_id = logger.add(sink, level="DEBUG", format="{message}")
+                try:
+                    await run_test(
+                        FrameLogger(color=color),
+                        frames_to_send=[TextFrame(text="a </think> <spell>b {c}")],
+                        expected_down_frames=[TextFrame],
+                    )
+                finally:
+                    logger.remove(handler_id)
+
+                self.assertIn("a </think> <spell>b {c}", sink.getvalue())

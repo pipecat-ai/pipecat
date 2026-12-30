@@ -17,8 +17,6 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
-logger = logger.opt(ansi=True)
-
 
 class FrameLogger(FrameProcessor):
     """A frame processor that logs frame information for debugging purposes.
@@ -64,8 +62,11 @@ class FrameLogger(FrameProcessor):
         if not (self._ignored_frame_types and isinstance(frame, self._ignored_frame_types)):
             dir = "<" if direction is FrameDirection.UPSTREAM else ">"
             msg = f"{dir} {self._prefix}: {frame}"
+            # The message is passed as an argument, since loguru would parse any
+            # "<tag>" in the frame's text as color markup.
             if self._color:
-                msg = f"<{self._color}>{msg}</>"
-            logger.debug(msg)
+                logger.opt(colors=True).debug(f"<{self._color}>{{}}</>", msg)
+            else:
+                logger.debug("{}", msg)
 
         await self.push_frame(frame, direction)
