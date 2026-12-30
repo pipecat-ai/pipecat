@@ -39,6 +39,7 @@ class GeminiLLMInvocationParams(TypedDict):
     system_instruction: str | None
     messages: list[Content]
     tools: list[Any] | NotGiven
+    tool_config: dict[str, Any] | None
 
 
 def gemini_function_declarations(
@@ -256,7 +257,21 @@ class GeminiLLMAdapter(BaseLLMAdapter[GeminiLLMInvocationParams]):
             "messages": converted.messages,
             # NOTE: LLMContext's tools are guaranteed to be a ToolsSchema (or NOT_GIVEN)
             "tools": cast("list[Any] | NotGiven", self.from_standard_tools(context.tools)),
+            "tool_config": self._from_standard_tool_choice(context.tool_choice),
         }
+
+    @staticmethod
+    def _from_standard_tool_choice(tool_choice: Any | NotGiven) -> dict[str, Any] | None:
+        modes = {"auto": "AUTO", "none": "NONE", "required": "ANY"}
+        if isinstance(tool_choice, str) and tool_choice in modes:
+            return {"function_calling_config": {"mode": modes[tool_choice]}}
+        if isinstance(tool_choice, dict) and isinstance(tool_choice.get("function"), dict):
+            name = tool_choice["function"].get("name")
+            if name:
+                return {
+                    "function_calling_config": {"mode": "ANY", "allowed_function_names": [name]}
+                }
+        return None
 
     def to_provider_tools_format(self, tools_schema: ToolsSchema) -> list[dict[str, Any]]:
         """Convert tool schemas to Gemini's function-calling format.

@@ -401,7 +401,10 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
 
         # Build generation config using the same method as streaming
         generation_params = self._build_generation_params(
-            system_instruction=system, tools=tools if tools else None
+            system_instruction=system,
+            tools=tools if tools else None,
+            # No fallback to the constructor's tool_config: its tools aren't sent here.
+            tool_config=params.get("tool_config"),
         )
 
         # Override max_output_tokens if provided
@@ -599,7 +602,9 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
         elif self._tools:
             tools = self._tools
         tool_config = None
-        if self._tool_config:
+        if params.get("tool_config"):
+            tool_config = params["tool_config"]
+        elif self._tool_config:
             tool_config = self._tool_config
 
         # Build generation parameters
