@@ -507,6 +507,11 @@ class SonioxSTTService(WebsocketSTTService):
         """
         return True
 
+    @property
+    def _needs_every_frame(self) -> bool:
+        # Soniox places agent text by its position in the audio.
+        return self._agent_text_input_enabled() or super()._needs_every_frame
+
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Request external turn strategies in Soniox's turn-detection mode.
 

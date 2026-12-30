@@ -677,6 +677,11 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         """
         return True
 
+    @property
+    def _needs_silence(self) -> bool:
+        # Server commit modes commit a transcript on the silence they hear.
+        return self._commit_strategy != CommitStrategy.MANUAL
+
     def language_to_service_language(self, language: Language) -> str | None:
         """Convert a Language enum to ElevenLabs service-specific language code.
 
