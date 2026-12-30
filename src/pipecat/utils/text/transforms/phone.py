@@ -15,17 +15,34 @@ from pipecat.frames.frames import TextType
 _PHONE_RE = re.compile(
     r"(?<!\d)"  # not preceded by a digit (no partial match inside a longer number)
     r"(?<!\d\.)"  # not the fraction of a decimal ("3.1415926535")
-    r"(?<![$€£¥₹])"  # not a currency amount ("$2500000000")
     r"(\+?1[\s.\-]?)?"  # optional country code
-    r"(\(?\d{3}\)?[\s.\-]?)"  # area code
+    r"((?:\(\d{3}\)|\d{3})[\s.\-]?)"  # area code (parentheses must be paired)
     r"(\d{3}[\s.\-]?)"  # exchange
     r"(\d{4})"  # subscriber
     r"(?!\d)"  # not followed by a digit
 )
 
+# Currency symbol or code ahead of an amount ("$2500000000", "$ 2500000000",
+# "Rs 2500000000", "Rs.2500000000", "$123456.7890", "$.1234567890").
+_CURRENCY_PREFIX_RE = re.compile(r"(?:[$€£¥₹]|(?<!\w)Rs\.?)\s*\Z")
+
+
+def _is_currency_amount(text: str, prefix: str) -> bool:
+    if text.replace(".", "", 1).isdigit() and _CURRENCY_PREFIX_RE.search(prefix):
+        return True
+    return (
+        text.isdigit()
+        and prefix.endswith(".")
+        and not prefix.endswith("..")
+        and bool(_CURRENCY_PREFIX_RE.search(prefix[:-1]))
+    )
+
 
 def _space_digits(match: re.Match) -> str:
-    digits = re.sub(r"\D", "", match.group(0))
+    text = match.group(0)
+    if _is_currency_amount(text, match.string[: match.start()]):
+        return text
+    digits = re.sub(r"\D", "", text)
     return " ".join(digits)
 
 
