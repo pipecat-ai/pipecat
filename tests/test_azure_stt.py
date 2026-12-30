@@ -6,20 +6,29 @@
 
 """Tests for the Azure STT service init parameters and recognized handler."""
 
+import asyncio
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
-from azure.cognitiveservices.speech import ProfanityOption, ResultReason
+from azure.cognitiveservices.speech import (
+    CancellationErrorCode,
+    CancellationReason,
+    ProfanityOption,
+    ResultReason,
+)
 
 from pipecat.frames.frames import (
+    ErrorFrame,
     InputAudioRawFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.services.azure.stt import AzureSTTService
-from pipecat.tests.utils import WaitUntilFrame, run_test
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test
+from pipecat.utils.errors import ErrorCategory
 
 
 class TestAzureSTTProfanitySetting(unittest.TestCase):
@@ -277,6 +286,208 @@ class TestAzureSTTFinalizedFlag(unittest.IsolatedAsyncioTestCase):
         transcripts = [f for f in received_down if isinstance(f, TranscriptionFrame)]
         self.assertEqual([f.text for f in transcripts], ["hello world"])
         self.assertTrue(transcripts[0].finalized)
+
+
+class FakeAzure:
+    """Stands in for the Azure SDK's recognizers and audio streams.
+
+    Each recognizer transcribes the audio written to its stream as its own
+    number. One whose number is in ``failures`` has its session canceled with
+    that error on the first audio, and transcribes nothing more.
+    """
+
+    def __init__(self, failures: dict[int, CancellationErrorCode]):
+        self.failures = failures
+        self.recognizers: list[FakeSpeechRecognizer] = []
+        self.streams: list[FakeAzureStream] = []
+
+    def make_stream(self, stream_format):
+        self.streams.append(FakeAzureStream(self, len(self.streams) + 1))
+        return self.streams[-1]
+
+    def make_recognizer(self, speech_config, audio_config):
+        self.recognizers.append(FakeSpeechRecognizer(speech_config, audio_config))
+        return self.recognizers[-1]
+
+    def cancel(self, number: int, code: CancellationErrorCode):
+        """Cancel a recognizer's session, from another thread as the SDK does."""
+        details = SimpleNamespace(
+            reason=CancellationReason.Error, code=code, error_details="session over"
+        )
+        event = SimpleNamespace(result=SimpleNamespace(cancellation_details=details))
+        thread = threading.Thread(target=self.recognizers[number - 1].canceled.fire, args=(event,))
+        thread.start()
+        thread.join()
+
+    async def run(self, frames_to_send, on_error=None, backoff=0.05, linger=0.0):
+        """Run the service, then wait ``linger`` seconds for anything it left behind."""
+        service = AzureSTTService(api_key="fake", region="eastus")
+        if on_error:
+            service.add_event_handler("on_error", on_error)
+        with (
+            patch("pipecat.services.azure.stt.PushAudioInputStream", self.make_stream),
+            patch("pipecat.services.azure.stt.AudioConfig"),
+            patch("pipecat.services.azure.stt.SpeechRecognizer", self.make_recognizer),
+            patch("pipecat.services.azure.stt.exponential_backoff_time", lambda *a, **kw: backoff),
+        ):
+            down, up = await run_test(service, frames_to_send=frames_to_send)
+            await asyncio.sleep(linger)
+        return (
+            [f.text for f in down if isinstance(f, TranscriptionFrame)],
+            [f for f in up if isinstance(f, ErrorFrame)],
+        )
+
+
+class FakeAzureStream:
+    """A ``PushAudioInputStream`` read by the recognizer of the same number."""
+
+    def __init__(self, azure: FakeAzure, number: int):
+        self.azure = azure
+        self.number = number
+        self.chunks = 0
+
+    def write(self, audio):
+        self.chunks += 1
+        code = self.azure.failures.get(self.number)
+        if code is not None:
+            if self.chunks == 1:
+                self.azure.cancel(self.number, code)
+            return
+        result = SimpleNamespace(
+            reason=ResultReason.RecognizedSpeech, text=str(self.number), language=None
+        )
+        self.azure.recognizers[self.number - 1].recognized.fire(SimpleNamespace(result=result))
+
+    def close(self):
+        pass
+
+
+def audio():
+    return InputAudioRawFrame(audio=b"\x00\x00" * 160, sample_rate=16000, num_channels=1)
+
+
+class TestAzureSTTReconnect(unittest.IsolatedAsyncioTestCase):
+    """A recognition session that Azure cancels with an error is over for good,
+    so the service opens another unless the error would only happen again."""
+
+    async def test_canceled_session_is_replaced_and_later_audio_transcribed(self):
+        azure = FakeAzure({1: CancellationErrorCode.ServiceUnavailable})
+
+        transcripts, errors = await azure.run(
+            [
+                audio(),
+                SleepFrame(sleep=0.02),
+                # Sent while the service waits to reconnect.
+                audio(),
+                WaitUntilFrame(
+                    condition=lambda: len(azure.streams) == 2 and azure.streams[1].chunks
+                ),
+                audio(),
+            ]
+        )
+
+        self.assertEqual(transcripts, ["2", "2"])
+        self.assertEqual([e.category for e in errors], [ErrorCategory.SERVER])
+
+    async def test_rejected_credentials_are_not_retried(self):
+        azure = FakeAzure({1: CancellationErrorCode.AuthenticationFailure})
+
+        _, errors = await azure.run([audio(), SleepFrame(sleep=0.2), audio()])
+
+        self.assertEqual(len(azure.recognizers), 1)
+        self.assertEqual(azure.streams[0].chunks, 1)
+        self.assertEqual([e.category for e in errors], [ErrorCategory.AUTHENTICATION])
+
+    async def test_reconnecting_stops_after_repeated_failures(self):
+        azure = FakeAzure(dict.fromkeys(range(1, 100), CancellationErrorCode.ConnectionFailure))
+        frames = [frame for _ in range(20) for frame in (audio(), SleepFrame(sleep=0.07))]
+
+        _, errors = await azure.run(frames)
+
+        self.assertEqual(len(azure.recognizers), 6)
+        self.assertEqual(len(errors), 6)
+        self.assertIn("gave up", errors[-1].error)
+
+    async def test_canceled_event_of_a_replaced_session_is_ignored(self):
+        azure = FakeAzure({})
+
+        def cancel_first_once_replaced():
+            if len(azure.recognizers) < 2:
+                return False
+            azure.cancel(1, CancellationErrorCode.ConnectionFailure)
+            return True
+
+        await azure.run(
+            [
+                STTUpdateSettingsFrame(delta=AzureSTTService.Settings(model="other")),
+                WaitUntilFrame(condition=cancel_first_once_replaced),
+                SleepFrame(sleep=0.2),
+            ]
+        )
+
+        self.assertEqual(len(azure.recognizers), 2)
+
+    async def test_no_session_opens_after_shutdown_when_an_error_handler_is_slow(self):
+        azure = FakeAzure({1: CancellationErrorCode.ServiceUnavailable})
+        handled = asyncio.Event()
+
+        async def on_error(service, error):
+            await asyncio.sleep(0.5)
+            handled.set()
+
+        await azure.run(
+            [audio(), SleepFrame(sleep=0.05)], on_error=on_error, backoff=0.2, linger=1.0
+        )
+
+        self.assertTrue(handled.is_set())
+        self.assertEqual(len(azure.recognizers), 1)
+
+    async def test_audio_is_kept_when_a_session_opened_during_the_backoff_fails(self):
+        azure = FakeAzure({1: CancellationErrorCode.ServiceUnavailable})
+
+        def cancel_second_once_opened():
+            if len(azure.recognizers) < 2:
+                return False
+            azure.cancel(2, CancellationErrorCode.ServiceUnavailable)
+            return True
+
+        transcripts, _ = await azure.run(
+            [
+                audio(),
+                SleepFrame(sleep=0.05),
+                # Sent while the service waits to reconnect.
+                audio(),
+                STTUpdateSettingsFrame(delta=AzureSTTService.Settings(model="other")),
+                WaitUntilFrame(condition=cancel_second_once_opened),
+                SleepFrame(sleep=1.0),
+                audio(),
+            ],
+            backoff=0.4,
+        )
+
+        self.assertEqual(transcripts, ["3", "3"])
+
+    async def test_waiting_reconnect_does_not_retry_rejected_credentials(self):
+        azure = FakeAzure({1: CancellationErrorCode.ServiceUnavailable})
+
+        def reject_second_once_opened():
+            if len(azure.recognizers) < 2:
+                return False
+            azure.cancel(2, CancellationErrorCode.AuthenticationFailure)
+            return True
+
+        await azure.run(
+            [
+                audio(),
+                SleepFrame(sleep=0.05),
+                STTUpdateSettingsFrame(delta=AzureSTTService.Settings(model="other")),
+                WaitUntilFrame(condition=reject_second_once_opened),
+                SleepFrame(sleep=1.0),
+            ],
+            backoff=0.4,
+        )
+
+        self.assertEqual(len(azure.recognizers), 2)
 
 
 if __name__ == "__main__":
