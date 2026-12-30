@@ -33,6 +33,7 @@ from pipecat.utils.text.transforms.languages.base import (
     TransformCategory,
     Unit,
 )
+from pipecat.utils.text.transforms.languages.de import German
 from pipecat.utils.text.transforms.languages.en import English
 from pipecat.utils.text.transforms.languages.es import Spanish
 from pipecat.utils.text.transforms.languages.registry import (
@@ -44,6 +45,7 @@ from pipecat.utils.text.transforms.languages.registry import (
 )
 from pipecat.utils.text.transforms.languages.tr import Turkish
 
+register_language(German)
 register_language(English)
 register_language(Spanish)
 register_language(Turkish)
@@ -56,6 +58,7 @@ __all__ = [
     "EmailWords",
     "English",
     "Gender",
+    "German",
     "Noun",
     "PluralCategory",
     "Spanish",
