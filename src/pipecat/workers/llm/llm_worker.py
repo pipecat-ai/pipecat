@@ -122,7 +122,8 @@ class LLMWorker(PipelineWorker):
         self._deferred_frames: deque[tuple[Frame, FrameDirection]] = deque()
         # A handover or ending a tool asked for, held until its call is done.
         self._pending_handover: Callable[[], Awaitable[None]] | None = None
-        self._closing: bool = False
+        # Endings under way, counted so that cancelling one leaves another alone.
+        self._closing: int = 0
 
         self._llm = llm
         self._register_tools(llm)
@@ -229,7 +230,6 @@ class LLMWorker(PipelineWorker):
                     Call ``params.result_callback(result)`` before :meth:`end`
                     instead. Will be removed in 2.0.0.
         """
-        self._closing = True
         if messages is not None or result_callback is not None:
             warn_deprecated(
                 "`LLMWorker.end(messages=..., result_callback=...)` is deprecated since 1.8.0 "
@@ -238,7 +238,21 @@ class LLMWorker(PipelineWorker):
                 stacklevel=2,
             )
             await self._finish_function_call(result_callback, messages=messages)
-        await self._after_tool_calls(lambda: super(LLMWorker, self).end(reason=reason))
+
+        async def end_session() -> None:
+            # A call still running by now may never finish, so nothing is held
+            # back once the session is ending.
+            self._closing += 1
+            try:
+                while self._deferred_frames:
+                    await self.queue_frame(*self._deferred_frames.popleft())
+                await super(LLMWorker, self).end(reason=reason)
+            except BaseException:
+                # This ending did not go through.
+                self._closing -= 1
+                raise
+
+        await self._after_tool_calls(end_session)
 
     async def activate_worker(
         self,
@@ -346,9 +360,10 @@ class LLMWorker(PipelineWorker):
                 _IN_TOOL_CALL.reset(token)
                 self._tool_call_inflight = max(0, self._tool_call_inflight - 1)
                 if self._tool_call_inflight == 0:
-                    if not self._closing:
-                        await self._flush_deferred_frames()
+                    # Taken before the flush, so a call cancelled during it
+                    # leaves no handover behind for a later call to run.
                     handover, self._pending_handover = self._pending_handover, None
+                    await self._flush_deferred_frames()
                     if handover:
                         await handover()
 
