@@ -245,6 +245,7 @@ class WebsocketClientInputTransport(BaseInputTransport):
         self._transport = transport
         self._session = session
         self._params = params
+        self._started_event = asyncio.Event()
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the input transport with the frame processor setup.
@@ -276,6 +277,7 @@ class WebsocketClientInputTransport(BaseInputTransport):
         await super().start(frame)
 
         await self.set_transport_ready(frame)
+        self._started_event.set()
 
     async def stop(self, frame: EndFrame):
         """Stop the input transport and disconnect from WebSocket.
@@ -306,6 +308,8 @@ class WebsocketClientInputTransport(BaseInputTransport):
             return
         for frame in await self._params.serializer.deserialize(message):
             if isinstance(frame, InputAudioRawFrame) and self._params.audio_in_enabled:
+                # Audio can arrive before start() has created the audio queue.
+                await self._started_event.wait()
                 await self.push_audio_frame(frame)
             elif isinstance(frame, InputTransportMessageFrame):
                 await self._push_transport_message(frame)

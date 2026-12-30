@@ -15,8 +15,10 @@ import pytest
 import websockets
 
 import pipecat.transports.websocket.client as websocket_client
-from pipecat.frames.frames import Frame, OutputAudioRawFrame, TextFrame
+from pipecat.frames.frames import Frame, InputAudioRawFrame, OutputAudioRawFrame, TextFrame
 from pipecat.serializers.base_serializer import FrameSerializer
+from pipecat.serializers.protobuf import ProtobufFrameSerializer
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transports.websocket.client import (
     WebsocketClientCallbacks,
     WebsocketClientParams,
@@ -187,3 +189,38 @@ async def test_every_payload_of_a_list_is_sent_in_order():
         await output.cleanup()
 
     assert received == ["first", b"second"]
+
+
+@pytest.mark.asyncio
+async def test_messages_sent_before_the_input_starts_reach_the_pipeline():
+    serializer = ProtobufFrameSerializer()
+    frames = [
+        OutputAudioRawFrame(audio=bytes([i]) * 320, sample_rate=16000, num_channels=1)
+        for i in range(10)
+    ]
+    messages = [
+        m for f in [*frames, TextFrame("after the audio")] for m in await serializer.serialize(f)
+    ]
+
+    async def handler(connection):
+        for message in messages:
+            await connection.send(message)
+        await connection.wait_closed()
+
+    async with websockets.serve(handler, "localhost", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        transport = WebsocketClientTransport(
+            uri=f"ws://localhost:{port}", params=WebsocketClientParams(audio_in_enabled=True)
+        )
+        disconnected = []
+
+        @transport.event_handler("on_disconnected")
+        async def on_disconnected(transport, websocket):
+            disconnected.append(websocket)
+
+        down, _ = await run_test(transport.input(), frames_to_send=[SleepFrame(sleep=0.3)])
+
+    audio = [f.audio for f in down if isinstance(f, InputAudioRawFrame)]
+    assert audio == [bytes([i]) * 320 for i in range(10)]
+    assert [f.text for f in down if isinstance(f, TextFrame)] == ["after the audio"]
+    assert not disconnected
