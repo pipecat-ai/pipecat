@@ -21,6 +21,7 @@ from pipecat.utils.text.transforms._amount import (
     say_minus,
     ungroup,
     word_after,
+    word_character_class,
 )
 from pipecat.utils.text.transforms._matches import (
     is_sure_at,
@@ -119,6 +120,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
     scale_word = rf"(?:{alternation(spoken.scale_words)})"
     abbreviations = alternation(spoken.scale_abbreviations)
+    word_character = word_character_class()
     # The whole part, grouped as the language groups numbers, or with spaces where
     # it groups amounts that way ("1 234,50 €").
     whole = spoken.grouped_digits
@@ -146,7 +148,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     # and in English also lakh/crore grouping, "₹1,00,000"), and may be left out
     # before a fraction ("$.99"); the lookbehind after the fraction keeps a bare
     # symbol from matching.
-    scale = rf"\s+({scale_word}(?:\s+{scale_word})*)\b"
+    scale = rf"\s+({scale_word}(?:\s+{scale_word})*)(?!{word_character})"
     abbreviation = rf"|({abbreviations})\b"
     amount = re.compile(
         rf"({start})\s*({whole}|(?={d}\d))(?!\d)"
@@ -171,7 +173,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     # a word or a longer dashed number ("$10-20%", "$50-3-day pass"). The scale is
     # possessive, so a word joined to it ("$3-4 million-a-year") rejects the range
     # instead of leaving the scale out.
-    second_scale = rf"\s+{scale_word}(?:\s+{scale_word})*\b|(?:{abbreviations})\b"
+    second_scale = rf"\s+{scale_word}(?:\s+{scale_word})*(?!{word_character})|(?:{abbreviations})\b"
     shared_symbol_range = re.compile(
         rf"({amount.pattern})[-–](\d[\d{g}]*(?:{d}\d+)?)"
         rf"({second_scale})?+"
