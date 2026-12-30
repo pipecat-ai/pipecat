@@ -23,7 +23,9 @@ fetch itself, without :meth:`FileStorage.load` being involved at all).
 """
 
 import asyncio
+import os
 import re
+import time
 import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -108,14 +110,22 @@ class LocalFileStorage(FileStorage):
         """
         self._folder = Path(folder)
         self._max_files = max_files
+        self._save_lock = asyncio.Lock()
 
     async def save(self, filename: str, contents: bytes) -> str:
         """Write `contents` to a new randomly-named file and return its ``pipecat:`` URL."""
         self._folder.mkdir(parents=True, exist_ok=True)
         suffix = uuid.uuid4().hex
-        async with aiofiles.open(self._folder / suffix, "wb") as f:
-            await f.write(contents)
-        await asyncio.to_thread(self._trim)
+        path = self._folder / suffix
+        # One save at a time, so that a trim never sees a file whose mtime is not set yet.
+        async with self._save_lock:
+            async with aiofiles.open(path, "wb") as f:
+                await f.write(contents)
+            # File systems can give files written in quick succession the same mtime,
+            # so set a precise one for trimming to tell which is oldest.
+            now = time.time_ns()
+            os.utime(path, ns=(now, now))
+            await asyncio.to_thread(self._trim)
         return f"{self._URL_PREFIX}{suffix}"
 
     async def load(self, file_url: str) -> bytes:
