@@ -16,7 +16,13 @@ from typing import Any
 
 import aiohttp
 from loguru import logger
-from PIL import Image
+
+from pipecat.utils.image import PILLOW_MISSING_MESSAGE
+
+try:
+    from PIL import Image
+except ModuleNotFoundError as e:
+    raise ImportError(PILLOW_MISSING_MESSAGE) from e
 
 
 class LemonSliceApi:

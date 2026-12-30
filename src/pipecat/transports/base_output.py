@@ -19,7 +19,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from loguru import logger
-from PIL import Image
 
 from pipecat.audio.dtmf.utils import load_dtmf_audio
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
@@ -61,6 +60,7 @@ from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.frame_queue import FramePriorityQueue, FrameQueue
+from pipecat.utils.image import import_pil_image
 from pipecat.utils.time import nanoseconds_to_seconds
 
 BOT_VAD_STOP_SECS = 0.35
@@ -672,6 +672,8 @@ class BaseOutputTransport(FrameProcessor):
 
             # These are the images that we should send at our desired framerate.
             self._video_images = None
+            # Whether an image dropped for lack of Pillow has been reported.
+            self._missing_pillow_reported = False
 
             # Indicates if the bot is currently speaking.
             self._bot_speaking = False
@@ -1371,6 +1373,9 @@ class BaseOutputTransport(FrameProcessor):
         async def _draw_image(self, frame: OutputImageRawFrame):
             """Draw/render an image frame with resizing if needed.
 
+            Resizing needs Pillow. Without it, an image that needs resizing is
+            dropped, and the first one dropped is reported as an error.
+
             Args:
                 frame: The image frame to draw.
             """
@@ -1387,6 +1392,7 @@ class BaseOutputTransport(FrameProcessor):
                 # which is kind of what happens in P2P connections.
                 # We need to add support for that inside the DailyTransport
                 if frame.size != desired_size:
+                    Image = import_pil_image()
                     image = Image.frombytes(frame.format, frame.size, frame.image)
                     resized_image = image.resize(desired_size)
                     # logger.warning(f"{frame} does not have the expected size {desired_size}, resizing")
@@ -1396,9 +1402,21 @@ class BaseOutputTransport(FrameProcessor):
 
                 return frame
 
-            frame = await self._transport.get_event_loop().run_in_executor(
-                self._executor, resize_frame, frame
-            )
+            try:
+                frame = await self._transport.get_event_loop().run_in_executor(
+                    self._executor, resize_frame, frame
+                )
+            except ImportError as e:
+                if not self._missing_pillow_reported:
+                    self._missing_pillow_reported = True
+                    # The transport can still send images that need no resizing,
+                    # so the error has no category that would mark it unusable.
+                    await self._transport.push_error(
+                        f"Dropping images that need resizing: {e}",
+                        exception=e,
+                        category=ErrorCategory.UNKNOWN,
+                    )
+                return
             await self._write_frame(frame)
 
         #

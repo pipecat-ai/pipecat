@@ -19,7 +19,6 @@ from typing import Literal, cast
 import aiohttp
 from loguru import logger
 from openai import AsyncOpenAI
-from PIL import Image
 
 from pipecat.frames.frames import (
     ErrorFrame,
@@ -28,7 +27,13 @@ from pipecat.frames.frames import (
 )
 from pipecat.services.image_service import ImageGenService
 from pipecat.services.settings import ImageGenSettings
+from pipecat.utils.image import PILLOW_MISSING_MESSAGE
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
+
+try:
+    from PIL import Image
+except ModuleNotFoundError as e:
+    raise ImportError(PILLOW_MISSING_MESSAGE) from e
 
 # Hint set for the `size` argument to `images.generate`. The values mirror the
 # Literal that `openai.resources.images.Images.generate` accepts on its `size`
@@ -42,6 +47,7 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 # pass it and we forward it through (with a cast at the API boundary). Invalid
 # values surface as an OpenAI API error at runtime. Keep in sync on a
 # best-effort basis when bumping the openai dep.
+
 OpenAIImageSize = Literal[
     "auto",
     "1024x1024",

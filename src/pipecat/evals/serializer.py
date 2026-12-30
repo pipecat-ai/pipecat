@@ -22,7 +22,6 @@ import json
 from typing import Any
 
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
@@ -44,6 +43,7 @@ from pipecat.processors.frameworks.rtvi.observer import RTVIFunctionCallReportLe
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.rtvi_client import RTVIClientSerializer
 from pipecat.utils.deprecation import deprecated
+from pipecat.utils.image import import_pil_image
 
 # A ``client-message`` with this ``t`` is the first message the harness sends on
 # every connection, carrying the connection's flags (``EvalConnectionFlags``).
@@ -187,6 +187,7 @@ class EvalSerializer(FrameSerializer):
         if self._user_image is None:
             return None
         data, _fmt = self._user_image
+        Image = import_pil_image()
         decoded = await asyncio.to_thread(lambda: Image.open(io.BytesIO(data)).convert("RGB"))
         return UserImageRawFrame(
             image=decoded.tobytes(),

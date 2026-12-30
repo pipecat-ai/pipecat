@@ -20,7 +20,6 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Optional, Union, cast
 
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel, Field
 
 from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
@@ -55,6 +54,7 @@ from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.image import import_pil_image
 from pipecat.utils.tracing.service_decorators import traced_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
@@ -743,6 +743,7 @@ class GoogleLLMService(LLMService[GeminiLLMAdapter]):
                                 )
                             elif part.inline_data and part.inline_data.data:
                                 # Here we assume that inline_data is an image.
+                                Image = import_pil_image()
                                 image = Image.open(io.BytesIO(part.inline_data.data))
                                 await self.push_frame(
                                     AssistantImageRawFrame(

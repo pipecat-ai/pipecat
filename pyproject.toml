@@ -34,7 +34,6 @@ dependencies = [
     "Markdown>=3.7,<4",
     "sentencex==1.0.39",
     "numpy>=1.26.4,<3",
-    "Pillow>=11.1.0,<14",
     "protobuf>=5.29.6,<7",
     "pydantic>=2.10.6,<3",
     # pydantic <2.13 has no cp314 wheels; pin a floor so 3.14 resolves
@@ -86,9 +85,9 @@ daily = [ "daily-python>=0.40.0,<1" ]
 deepgram = []
 deepseek = []
 elevenlabs = []
-evals = [ "pipecat-ai[cli]", "pipecat-ai[kokoro]", "pipecat-ai[moonshine]" ]
+evals = [ "pipecat-ai[cli]", "pipecat-ai[image]", "pipecat-ai[kokoro]", "pipecat-ai[moonshine]" ]
 expressivity = [ "huggingface_hub>=0.30,<2", "tokenizers>=0.23,<1" ]
-fal = []
+fal = [ "pipecat-ai[image]" ]
 fireworks = []
 fish = [ "ormsgpack>=1.7.0,<2" ]
 funasr = [ "funasr[knf]>=1.4.5", "torch>=2.5.0,<3" ]
@@ -105,6 +104,8 @@ groq = [ "groq>=0.23.0,<2" ]
 gstreamer = [ "pygobject>=3.52.0,<4" ]
 heygen = [ "livekit>=1.0.13,<2" ]
 hume = [ "httpx[http2]>=0.27,<1" ]
+# Pillow, for the services and transports that handle images
+image = [ "Pillow>=11.1.0,<14" ]
 inception = []
 inworld = []
 jev = [ "pipecat-ai[typesafe]" ]
@@ -112,7 +113,7 @@ keenable = [ "pipecat-ai[mcp]" ]
 koala = [ "pvkoala~=2.0.3" ]
 kokoro = [ "kokoro-onnx>=0.5.0,<1", "requests>=2.32.5,<3" ]
 langchain = [ "langchain>=1.2.13,<2", "langchain-community>=0.4.1,<1", "langchain-openai>=1.1.12,<2" ]
-lemonslice = [ "pipecat-ai[daily]" ]
+lemonslice = [ "pipecat-ai[daily]", "pipecat-ai[image]" ]
 livekit = [ "livekit>=1.0.13,<2", "livekit-api>=1.0.5,<2", "tenacity>=8.2.3,<10.0.0", "pyjwt>=2.12.0,<3" ]
 local = [ "pyaudio~=0.2.14" ]
 local-smart-turn = [ "coremltools>=8.0", "transformers>=5.10.0,<6", "torch>=2.5.0,<3" ]
@@ -123,7 +124,7 @@ minimax = []
 mistral = ["mistralai>=2.0.0,<4"]
 mlx-whisper = [ "mlx-whisper~=0.4.2" ]
 modal = []
-moondream = [ "accelerate>=1.10.0,<2", "einops>=0.8.0,<1", "pyvips[binary]>=3.0.0,<4", "timm>=1.0.13,<2", "transformers>=5.10.0,<6" ]
+moondream = [ "pipecat-ai[image]", "accelerate>=1.10.0,<2", "einops>=0.8.0,<1", "pyvips[binary]>=3.0.0,<4", "timm>=1.0.13,<2", "transformers>=5.10.0,<6" ]
 moonshine = [ "moonshine-voice>=0.1.5" ]
 moq = [ "moq-rs~=0.5.1", "cryptography>=45.0.0" ]
 nebius = []

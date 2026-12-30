@@ -11,7 +11,7 @@ import hashlib
 import io
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 from loguru import logger
@@ -1718,3 +1718,51 @@ class TestBaseOutputTransportLiveVideo(unittest.IsolatedAsyncioTestCase):
         # One image per frame: the late image doesn't let the rest out at once.
         elapsed = write_times[-1] - write_times[0]
         self.assertGreaterEqual(elapsed, (num_images - 2) / framerate)
+
+    async def test_live_video_goes_on_after_images_that_need_pillow_to_resize(self):
+        await self._check_video_goes_on_without_pillow(is_live=True)
+
+    async def test_still_images_go_on_after_images_that_need_pillow_to_resize(self):
+        await self._check_video_goes_on_without_pillow(is_live=False)
+
+    async def _check_video_goes_on_without_pillow(self, is_live: bool):
+        transport = BaseOutputTransport(
+            TransportParams(
+                video_out_enabled=True,
+                video_out_is_live=is_live,
+                video_out_width=2,
+                video_out_height=2,
+                video_out_framerate=50,
+            )
+        )
+        transport.push_frame = AsyncMock()
+        transport.push_error = AsyncMock()
+        written = asyncio.Event()
+        sizes = []
+
+        async def write(frame: Frame) -> bool:
+            if isinstance(frame, OutputImageRawFrame):
+                sizes.append(frame.size)
+                written.set()
+            return True
+
+        transport.write_frame = AsyncMock(side_effect=write)
+        # A None entry makes the import fail as if Pillow were not installed.
+        with patch.dict("sys.modules", {"PIL": None}):
+            await _start_transport(transport)
+            try:
+                for _ in range(3):
+                    image = OutputImageRawFrame(image=b"\x00" * 48, size=(4, 4), format="RGB")
+                    await transport.process_frame(image, FrameDirection.DOWNSTREAM)
+                    await asyncio.sleep(0.05)
+                image = OutputImageRawFrame(image=b"\x00" * 12, size=(2, 2), format="RGB")
+                await transport.process_frame(image, FrameDirection.DOWNSTREAM)
+                await asyncio.wait_for(written.wait(), timeout=2)
+            finally:
+                await transport.cancel(CancelFrame())
+
+        # Only the image that needs no resizing is written, and the missing
+        # extra is reported once, not for every image.
+        self.assertEqual(set(sizes), {(2, 2)})
+        transport.push_error.assert_awaited_once()
+        self.assertIn("pipecat-ai[image]", transport.push_error.await_args.args[0])

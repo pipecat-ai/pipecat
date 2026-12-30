@@ -21,7 +21,6 @@ from enum import StrEnum
 from typing import Any, cast
 
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel, Field
 from typing_extensions import override
 
@@ -79,6 +78,7 @@ from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.deprecation import deprecated
+from pipecat.utils.image import import_pil_image
 from pipecat.utils.string import match_endofsentence
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_gemini_live, traced_realtime_llm
@@ -2001,6 +2001,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         self._last_sent_time = now  # Update last sent time
         logger.trace(f"Sending video frame to Gemini: {frame}")
 
+        Image = import_pil_image()
         buffer = io.BytesIO()
         Image.frombytes(frame.format, frame.size, frame.image).save(buffer, format="JPEG")
 
