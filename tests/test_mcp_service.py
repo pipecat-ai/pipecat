@@ -8,6 +8,7 @@
 
 import asyncio
 import io
+import json
 import unittest
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -79,6 +80,7 @@ class _FakeServer:
         self.call_errors = []
         self.empty_results = False
         self.non_text_results = False
+        self.error_result = None
         self.on_connect = None
         self.on_call_once = None
         self.on_exit_once = None
@@ -141,6 +143,10 @@ class _FakeSession:
             # response must still leave alone. No SDK block carries text outside
             # TextContent, so the result stands in for a future one that does.
             return SimpleNamespace(content=[SimpleNamespace(text=f"{name}-IMAGE")])
+        if server.error_result is not None:
+            return CallToolResult(
+                content=[TextContent(type="text", text=server.error_result)], is_error=True
+            )
         return CallToolResult(content=[TextContent(type="text", text=f"{name}-RESULT")])
 
 
@@ -468,6 +474,19 @@ class TestTools(MCPClientTestBase):
         tools_schema = await client.tools()
         result_callback = await self._call_via_handler(tools_schema, "tool_a")
         result_callback.assert_awaited_once_with("Sorry, could not call the MCP tool")
+        await client.close()
+
+    async def test_a_failed_tool_result_skips_the_output_filter(self):
+        # A filter parses what the tool returns when it works. What a failed call
+        # returns is the reason it failed, and the model needs to read that.
+        client, server = self._make_client(
+            [_tool("tool_a")],
+            tools_output_filters={"tool_a": lambda text: json.loads(text)["temp"]},
+        )
+        server.error_result = "No weather station in Oz"
+        tools_schema = await client.tools()
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with("No weather station in Oz")
         await client.close()
 
 
