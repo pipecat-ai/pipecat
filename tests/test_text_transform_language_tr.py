@@ -69,6 +69,9 @@ CASES = {
         (TR, "%5-10 indirim", "yüzde beş ila on indirim"),
         (TR, "% 12,5'lik", "yüzde on iki virgül beşlik"),
         (TR, "5-10% indirim", "yüzde beş ila on indirim"),
+        # The word isn't said twice.
+        (TR, "Yüzde 5-10% indirim", "yüzde beş ila on indirim"),
+        (TR, "yüzde %18 KDV", "yüzde on sekiz KDV"),
     ],
     "expand_percentages(read_trailing_zeros=True)": [
         (TR, "%1,10", "yüzde bir virgül bir sıfır"),
