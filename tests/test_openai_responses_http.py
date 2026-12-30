@@ -8,6 +8,7 @@
 
 import asyncio
 import inspect
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -56,7 +57,7 @@ from pipecat.services.llm_service import FunctionCallFromLLM
 from pipecat.services.openai.responses.llm import OpenAIResponsesHttpLLMService
 from pipecat.tests.utils import run_test
 from pipecat.utils.errors import ErrorCategory
-from tests.openai_http_helpers import http
+from tests.openai_http_helpers import answered_by, http
 from tests.openai_responses_helpers import (
     FakeEventStream,
     FakeResponsesClient,
@@ -157,6 +158,7 @@ def _incomplete_event(incomplete_details, usage=None):
 def _error_event(message):
     """Build a top-level ResponseErrorEvent with the given message."""
     event = MagicMock(spec=ResponseErrorEvent)
+    event.code = None
     event.message = message
     return event
 
@@ -325,6 +327,43 @@ class TestHttpStreamErrorEvents:
 
         [message] = run.errors
         assert "Content filter triggered" in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "shape, code, category",
+        [
+            ("response.failed", "rate_limit_exceeded", ErrorCategory.RATE_LIMIT),
+            ("flat", "server_error", ErrorCategory.SERVER),
+            ("nested", "rate_limit_exceeded", ErrorCategory.RATE_LIMIT),
+            ("response.failed", "other_error", ErrorCategory.UNKNOWN),
+        ],
+    )
+    async def test_stream_error_code(self, shape, code, category):
+        """The SDK raises on a nested error and yields the other two as events."""
+        detail = {"code": code, "message": "Try later"}
+        if shape == "response.failed":
+            event = {"type": shape, "response": {"id": "resp_42", "error": detail}}
+        elif shape == "flat":
+            event = {"type": "error", **detail}
+        else:
+            event = {"type": "error", "error": detail}
+
+        def respond(request):
+            return http.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=f"data: {json.dumps(event)}\n\n",
+            )
+
+        with answered_by("pipecat.services.openai.responses.llm", respond):
+            service = _service()
+        _, up = await run_test(service, frames_to_send=[_context_frame()])
+
+        [error] = [frame for frame in up if isinstance(frame, ErrorFrame)]
+        assert error.category == category
+        details = "response_id=resp_42, " if shape == "response.failed" else ""
+        assert f"[{details}code={code}]: Try later" in error.error
+        assert service.is_usable
 
     @pytest.mark.asyncio
     async def test_response_failed_without_error_details(self):
@@ -716,6 +755,7 @@ class TestHttpErrorClassification:
         "code, category, usable",
         [
             ("content_filter", ErrorCategory.CONTENT_FILTERED, True),
+            ("rate_limit_exceeded", ErrorCategory.INVALID_REQUEST, False),
             (None, ErrorCategory.INVALID_REQUEST, False),
         ],
     )
