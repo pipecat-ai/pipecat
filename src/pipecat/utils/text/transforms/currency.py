@@ -7,6 +7,7 @@
 """Expand currency amounts into spoken form for TTS."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from functools import cache
 
@@ -57,6 +58,24 @@ class _CurrencyPatterns:
     amount_after: re.Pattern[str] | None
     range_after: re.Pattern[str] | None
     negative_after: re.Pattern[str] | None
+
+
+@cache
+def _word_end() -> str:
+    r"""Regex guard after a word: no letter or combining mark continues it.
+
+    ``re`` doesn't count combining marks as word characters, but they write the vowels
+    of scripts such as Devanagari and Tamil, so ``\b`` misses the end of a word that
+    ends in one and finds an end before one. Variation selectors are marks too, but only
+    change how a character is drawn. An invisible joiner (U+200C, U+200D) continues a
+    word only when more of it follows.
+    """
+    marks = "".join(
+        char
+        for char in map(chr, range(0x300, 0x20000))
+        if unicodedata.category(char) in ("Mn", "Mc") and not "\ufe00" <= char <= "\ufe0f"
+    )
+    return rf"(?![\u200c\u200d]*[\w{marks}])"
 
 
 @cache
@@ -119,6 +138,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
     scale_word = rf"(?:{alternation(spoken.scale_words)})"
     abbreviations = alternation(spoken.scale_abbreviations)
+    word_end = _word_end()
     # The whole part, grouped as the language groups numbers, or with spaces where
     # it groups amounts that way ("1 234,50 €").
     whole = spoken.grouped_digits
@@ -146,8 +166,8 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     # and in English also lakh/crore grouping, "₹1,00,000"), and may be left out
     # before a fraction ("$.99"); the lookbehind after the fraction keeps a bare
     # symbol from matching.
-    scale = rf"\s+({scale_word}(?:\s+{scale_word})*)\b"
-    abbreviation = rf"|({abbreviations})\b"
+    scale = rf"\s+({scale_word}(?:\s+{scale_word})*){word_end}"
+    abbreviation = rf"|({abbreviations}){word_end}"
     amount = re.compile(
         rf"({start})\s*({whole}|(?={d}\d))(?!\d)"
         rf"(?:{point}(\d+))?(?<=\d)(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
@@ -171,7 +191,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     # a word or a longer dashed number ("$10-20%", "$50-3-day pass"). The scale is
     # possessive, so a word joined to it ("$3-4 million-a-year") rejects the range
     # instead of leaving the scale out.
-    second_scale = rf"\s+{scale_word}(?:\s+{scale_word})*\b|(?:{abbreviations})\b"
+    second_scale = rf"(?:\s+{scale_word}(?:\s+{scale_word})*|(?:{abbreviations})){word_end}"
     shared_symbol_range = re.compile(
         rf"({amount.pattern})[-–](\d[\d{g}]*(?:{d}\d+)?)"
         rf"({second_scale})?+"
