@@ -14,6 +14,7 @@ from loguru import logger
 from pipecat.adapters.llm.services.mistral_adapter import MistralLLMAdapter
 from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.frames.frames import FunctionCallFromLLM
+from pipecat.processors.aggregators.llm_context import LLMSpecificMessage
 from pipecat.services.openai.base_llm import BaseOpenAILLMService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.utils.types import NOT_GIVEN, NotGiven
@@ -147,6 +148,9 @@ class MistralLLMService(OpenAILLMService):
         # Get all tool_call_ids that already have results
         executed_call_ids = set()
         for msg in messages:
+            # Another service's own messages, such as Gemini's thought signatures.
+            if isinstance(msg, LLMSpecificMessage):
+                continue
             if msg.get("role") == "tool" and msg.get("tool_call_id"):
                 executed_call_ids.add(msg.get("tool_call_id"))
 
