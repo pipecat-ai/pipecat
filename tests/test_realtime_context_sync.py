@@ -1070,6 +1070,74 @@ class RealtimeContextSyncConversationEditTests(unittest.IsolatedAsyncioTestCase)
 
         self.assertEqual(self.sent, [("delete", "item_second")])
 
+    def _record_function_call_outcomes(self):
+        async def send_result(context_sync, tool_call_id, result, is_final, run_llm):
+            self.sent.append(("result", tool_call_id, is_final))
+
+        async def cancel_call(context_sync, tool_call_id, run_llm):
+            self.sent.append(("cancel", tool_call_id))
+
+        self.context_sync.add_event_handler("on_send_function_call_result", send_result)
+        self.context_sync.add_event_handler("on_cancel_function_call", cancel_call)
+
+    async def test_a_deleted_function_call_gets_neither_its_result_nor_its_cancellation(self):
+        await self._set_up_with_a_function_call()
+        self._record_function_call_outcomes()
+        await self._update([self.first, self.second])
+        # Answers the update, so only the call's outcomes could leave content unanswered.
+        self.context_sync.response_started()
+
+        await self.context_sync.handle_pushed_frame(
+            _result_frame(is_final=False), FrameDirection.DOWNSTREAM
+        )
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallCancelFrame(function_name="f", tool_call_id="call_1"),
+            FrameDirection.DOWNSTREAM,
+        )
+        await self.context_sync.handle_pushed_frame(_result_frame(), FrameDirection.DOWNSTREAM)
+
+        self.assertEqual(self.sent, [("delete", "item_call"), ("delete", "item_output")])
+        self.assertFalse(self.context_sync.has_unanswered_content)
+
+    async def test_a_deleted_function_call_gets_its_result_once_an_update_puts_it_back(self):
+        call, result = await self._set_up_to_add_function_calls()
+        self._record_function_call_outcomes()
+        await self._update([self.first, self.second, call, result])
+        await self._update([self.first, self.second])
+        await self.context_sync.handle_pushed_frame(_result_frame(), FrameDirection.DOWNSTREAM)
+
+        await self._update([self.first, self.second, call, result])
+        await self.context_sync.handle_pushed_frame(_result_frame(), FrameDirection.DOWNSTREAM)
+
+        self.assertEqual(
+            self.sent,
+            [
+                ("insert", "item_call", "item_second"),
+                ("insert", "item_output", "item_call"),
+                ("delete", "item_call"),
+                ("delete", "item_output"),
+                ("insert", "item_call", "item_second"),
+                ("insert", "item_output", "item_call"),
+                ("result", "call_1", True),
+            ],
+        )
+
+    async def test_a_function_call_an_edit_removes_from_the_context_only_gets_its_cancellation(
+        self,
+    ):
+        await self._set_up_with_a_function_call()
+        self._record_function_call_outcomes()
+        # A message with no known item makes the update that removes it change the context only.
+        self.context.add_message(_message("And tomorrow?"))
+        await self._update([self.first, self.second])
+
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallCancelFrame(function_name="f", tool_call_id="call_1"),
+            FrameDirection.DOWNSTREAM,
+        )
+
+        self.assertEqual(self.sent, [("cancel", "call_1")])
+
     async def _write_spoken_message(self, text: str, provider_item_ids: list[str]) -> dict:
         """Have an aggregator write a message from text the service pushed."""
         message = _message(text)
