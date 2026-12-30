@@ -128,6 +128,9 @@ class FakeLiveSession:
     def client_contents(self) -> list[dict[str, Any]]:
         return [kwargs for kind, kwargs in self.sent if kind == "client_content"]
 
+    def context_updates(self) -> list[dict[str, Any]]:
+        return [kwargs for kind, kwargs in self.sent if kind == "context_update"]
+
     async def receive(self):
         self.receiving.set()
         while True:
@@ -146,6 +149,9 @@ class FakeLiveSession:
 
     async def send_tool_response(self, **kwargs):
         await self.record("tool_response", kwargs)
+
+    async def send_context_update(self, **kwargs):
+        await self.record("context_update", kwargs)
 
     async def record(self, kind: str, kwargs: dict[str, Any]):
         self.sent.append((kind, kwargs))
