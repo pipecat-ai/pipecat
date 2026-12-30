@@ -528,15 +528,17 @@ class CartesiaSTTService(WebsocketSTTService):
                 # Report usage before the transcription frame so tracing can
                 # attach it to the STT span the frame closes.
                 await self.emit_stt_usage_metrics()
-                await self.push_frame(
-                    TranscriptionFrame(
-                        transcript,
-                        self._user_id,
-                        time_now_iso8601(),
-                        language,
-                        result=data,
-                    )
+                frame = TranscriptionFrame(
+                    transcript,
+                    self._user_id,
+                    time_now_iso8601(),
+                    language,
+                    result=data,
                 )
+                # Final chunks carry their own spacing and can split a word, so
+                # nothing may be added between them.
+                frame.includes_inter_frame_spaces = True
+                await self.push_frame(frame)
                 await self._handle_transcription(transcript, is_final, language)
             else:
                 # For interim transcriptions, just push the frame without tracing

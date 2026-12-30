@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import json
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -13,23 +14,36 @@ from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
 from websockets.protocol import State
 
-from pipecat.frames.frames import ErrorFrame, InputAudioRawFrame, STTUpdateSettingsFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    InputAudioRawFrame,
+    STTUpdateSettingsFrame,
+    TranscriptionFrame,
+    VADUserStoppedSpeakingFrame,
+)
 from pipecat.services.cartesia.stt import CartesiaSTTService
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.errors import ErrorCategory
+from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 
 
 class _FakeWebsocket:
-    """A Cartesia connection that records what is sent and stays open until closed."""
+    """A Cartesia connection that records what is sent and stays open until closed.
 
-    def __init__(self, url: str, headers: dict, *, failed_sends: int = 0):
+    A ``finalize`` command is answered with ``final_chunks``, one final transcript each.
+    """
+
+    def __init__(
+        self, url: str, headers: dict, *, failed_sends: int = 0, final_chunks: tuple[str, ...] = ()
+    ):
         self.url = url
         self.headers = headers
         self.state = State.OPEN
         self.response = None
         self.sent = []
         self.failed_sends = failed_sends
-        self.closed = asyncio.Event()
+        self.final_chunks = final_chunks
+        self.incoming: asyncio.Queue[str | None] = asyncio.Queue()
 
     @property
     def query(self) -> dict:
@@ -44,35 +58,52 @@ class _FakeWebsocket:
             self.failed_sends -= 1
             raise RuntimeError("websocket closed")
         self.sent.append(message)
+        if message == "finalize":
+            for text in self.final_chunks:
+                self.incoming.put_nowait(
+                    json.dumps({"type": "transcript", "text": text, "is_final": True})
+                )
 
     async def ping(self):
         pass
 
     async def close(self):
         self.state = State.CLOSED
-        self.closed.set()
+        self.incoming.put_nowait(None)
 
     def __aiter__(self):
         return self
 
     async def __anext__(self):
-        await self.closed.wait()
-        raise StopAsyncIteration
+        message = await self.incoming.get()
+        if message is None:
+            raise StopAsyncIteration
+        return message
 
 
 class _FakeCartesia:
     """Stands in for ``websocket_connect``, failing or opening fake connections."""
 
-    def __init__(self, *, error: Exception | None = None, failed_sends: int = 0):
+    def __init__(
+        self,
+        *,
+        error: Exception | None = None,
+        failed_sends: int = 0,
+        final_chunks: tuple[str, ...] = (),
+    ):
         self.error = error
         self.failed_sends = failed_sends
+        self.final_chunks = final_chunks
         self.connections: list[_FakeWebsocket] = []
 
     async def connect(self, url, **kwargs):
         if self.error:
             raise self.error
         websocket = _FakeWebsocket(
-            url, kwargs.get("additional_headers") or {}, failed_sends=self.failed_sends
+            url,
+            kwargs.get("additional_headers") or {},
+            failed_sends=self.failed_sends,
+            final_chunks=self.final_chunks,
         )
         self.connections.append(websocket)
         return websocket
@@ -282,3 +313,29 @@ async def test_cartesia_connect_websocket_url_omits_language_when_not_set(monkey
     websocket = await _connect(monkeypatch, settings=CartesiaSTTService.Settings(language=None))
 
     assert "language" not in websocket.query
+
+
+@pytest.mark.asyncio
+async def test_cartesia_final_chunks_are_joined_without_added_spaces(monkeypatch):
+    """Cartesia's final chunks carry their own spacing and can split a word."""
+    chunks = ("I'", "d like to cancel", " a credit card.")
+    _fake_cartesia(monkeypatch, final_chunks=chunks)
+    service = CartesiaSTTService(api_key="test-key", sample_rate=16000)
+
+    down, _ = await run_test(
+        service, frames_to_send=[VADUserStoppedSpeakingFrame(), SleepFrame(sleep=0.05)]
+    )
+
+    transcriptions = [frame for frame in down if isinstance(frame, TranscriptionFrame)]
+    assert [frame.text for frame in transcriptions] == list(chunks)
+    assert (
+        concatenate_aggregated_text(
+            [
+                TextPartForConcatenation(
+                    frame.text, includes_inter_part_spaces=frame.includes_inter_frame_spaces
+                )
+                for frame in transcriptions
+            ]
+        )
+        == "I'd like to cancel a credit card."
+    )
