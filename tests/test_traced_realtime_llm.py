@@ -60,6 +60,20 @@ pytestmark = pytest.mark.skipif(not HAS_OPENTELEMETRY, reason="opentelemetry not
 
 UP = FrameDirection.UPSTREAM
 
+# Span times derived from time.time() are float seconds, which hold the current
+# time to a few hundred nanoseconds.
+_FLOAT_ERROR_NS = 1_000
+
+
+def _earliest_ns() -> int:
+    """The earliest time a span can record for something that happens after this call."""
+    return time.time_ns() - _FLOAT_ERROR_NS
+
+
+def _latest_ns() -> int:
+    """The latest time a span can record for something that happened before this call."""
+    return time.time_ns() + _FLOAT_ERROR_NS
+
 
 class _Stub:
     """A realtime service reduced to what the decorator touches."""
@@ -202,7 +216,7 @@ async def _normal_reply(svc, *, speech_end=None, text="Hi there.", usage=True):
 async def test_normal_reply_starts_at_speech_end_with_attributes(exporter, svc):
     speech_end = time.time() - 1.0
     await svc.push_frame(TranscriptionFrame("What time is it?", "", "", finalized=False), UP)
-    before_end = time.time_ns()
+    before_end = _earliest_ns()
     await _normal_reply(svc, speech_end=speech_end)
 
     (span,) = _spans(exporter)
@@ -227,9 +241,9 @@ async def test_usage_and_transcript_after_end_are_waited_for(exporter, svc):
     await svc.push_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2))
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMTextFrame("Sure."))
-    end_before = time.time_ns()
+    end_before = _earliest_ns()
     await svc.push_frame(LLMFullResponseEndFrame())
-    end_after = time.time_ns()
+    end_after = _latest_ns()
     assert _spans(exporter) == []
 
     await svc.start_llm_usage_metrics(_usage())
@@ -366,7 +380,7 @@ async def test_duplicate_starts_make_one_span_and_a_bare_end_makes_none(exporter
 async def test_upstream_copies_of_broadcast_frames_are_ignored(exporter, svc):
     long_ago = time.time() - 60
     await svc.push_frame(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=long_ago), UP)
-    before = time.time_ns()
+    before = _earliest_ns()
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMFullResponseEndFrame())
     await svc.start_llm_usage_metrics(_usage())
@@ -377,9 +391,9 @@ async def test_upstream_copies_of_broadcast_frames_are_ignored(exporter, svc):
 
 @pytest.mark.asyncio
 async def test_user_stopped_speaking_is_the_fallback_start_and_a_late_one_is_ignored(exporter, svc):
-    before = time.time_ns()
+    before = _earliest_ns()
     await svc.push_frame(UserStoppedSpeakingFrame())
-    after = time.time_ns()
+    after = _latest_ns()
     await svc.push_frame(TranscriptionFrame("Hi", "", "", finalized=False), UP)
     await asyncio.sleep(0.01)
     await svc.push_frame(LLMFullResponseStartFrame())
@@ -411,7 +425,7 @@ async def test_barge_in_after_a_late_user_stop_ends_the_reply_at_the_new_onset(e
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(UserStoppedSpeakingFrame())
     await asyncio.sleep(0.1)
-    before_barge_in = time.time_ns()
+    before_barge_in = _earliest_ns()
     await svc.push_frame(ProposedUserStartedSpeakingFrame())
     await svc.push_frame(InterruptionFrame())
     await svc.start_llm_usage_metrics(_usage())
@@ -439,7 +453,7 @@ async def test_vad_speech_end_wins_over_user_stopped_speaking(exporter, svc):
 
 @pytest.mark.asyncio
 async def test_reply_with_no_speech_before_it_has_no_input(exporter, svc):
-    before = time.time_ns()
+    before = _earliest_ns()
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMTextFrame("Hello! I'm your assistant."))
     await svc.push_frame(LLMFullResponseEndFrame())
@@ -643,9 +657,9 @@ async def test_interrupted_reply_ends_at_the_vad_onset(exporter, svc):
 async def test_interrupted_reply_ends_at_the_services_proposed_start(exporter, svc):
     await svc.push_frame(LLMFullResponseStartFrame())
     await asyncio.sleep(0.01)
-    before = time.time_ns()
+    before = _earliest_ns()
     await svc.push_frame(ProposedUserStartedSpeakingFrame())
-    after = time.time_ns()
+    after = _latest_ns()
     await asyncio.sleep(0.01)
     await svc.push_frame(InterruptionFrame())
     await svc.start_llm_usage_metrics(_usage())
@@ -676,7 +690,7 @@ async def test_end_pushed_by_the_interruption_handler_still_counts_as_interrupte
 async def test_interruption_after_a_normally_ended_reply_leaves_it_alone(exporter, svc):
     await svc.push_frame(LLMFullResponseStartFrame())
     await svc.push_frame(LLMFullResponseEndFrame())
-    end_ns = time.time_ns()
+    end_ns = _latest_ns()
     await asyncio.sleep(0.01)
     # The user speaks later, during silence; the aggregator still broadcasts an interruption.
     await svc.push_frame(VADUserStartedSpeakingFrame(start_secs=0.0))
