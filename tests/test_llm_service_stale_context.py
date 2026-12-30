@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
     LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMTextFrame,
+    ManuallySwitchServiceFrame,
     TextFrame,
     TranscriptionFrame,
     UserStartedSpeakingFrame,
@@ -28,6 +29,7 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.service_switcher import ServiceSwitcher
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -171,6 +173,25 @@ class _ContextThenInterruption(FrameProcessor):
             context_frame.interruptible = self.interruptible
             await self.push_frame(context_frame, self.direction)
             await self.broadcast_interruption()
+            return
+        await self.push_frame(frame, direction)
+
+
+class _SwitchAndInject(FrameProcessor):
+    """Switches to ``target`` and immediately pushes an upstream LLMContextFrame."""
+
+    def __init__(self, target: FrameProcessor):
+        super().__init__()
+        self.target = target
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TextFrame) and frame.text == "switch_and_run":
+            await self.push_frame(
+                ManuallySwitchServiceFrame(service=self.target),
+                FrameDirection.UPSTREAM,
+            )
+            await self.push_frame(LLMContextFrame(LLMContext()), FrameDirection.UPSTREAM)
             return
         await self.push_frame(frame, direction)
 
@@ -371,6 +392,75 @@ class TestStaleContextAfterInterruption(unittest.IsolatedAsyncioTestCase):
         llm = _RecordingLLM(kind=LLMServiceKind.REALTIME)
         await run_test(
             Pipeline([_ContextThenInterruption(), llm]),
+            frames_to_send=[TextFrame("go"), SleepFrame(0.05)],
+            expected_down_frames=None,
+        )
+        self.assertEqual(len(llm.runs), 1)
+
+    async def test_service_switcher_switch_back_after_turn_stop_allows_upstream_context(self):
+        """Switching A -> B -> stop -> A must not leave A stuck in user-speaking state."""
+        for direct_mode in (False, True):
+            with self.subTest(enable_direct_mode=direct_mode):
+                llm_a = _RecordingLLM(enable_direct_mode=direct_mode)
+                llm_b = _RecordingLLM(enable_direct_mode=direct_mode)
+                switcher = ServiceSwitcher([llm_a, llm_b])
+
+                await run_test(
+                    Pipeline([switcher, _SwitchAndInject(llm_a)]),
+                    frames_to_send=[
+                        UserStartedSpeakingFrame(),
+                        SleepFrame(0.02),
+                        ManuallySwitchServiceFrame(service=llm_b),
+                        SleepFrame(0.02),
+                        UserStoppedSpeakingFrame(),
+                        SleepFrame(0.02),
+                        TextFrame("switch_and_run"),
+                        SleepFrame(0.05),
+                    ],
+                    expected_down_frames=None,
+                )
+                self.assertEqual(len(llm_a.runs), 1)
+                self.assertEqual(len(llm_b.runs), 0)
+
+    async def test_service_switcher_switch_in_mid_turn_drops_upstream_context(self):
+        """Switching to B while the user is still speaking must keep B gated."""
+        for direct_mode in (False, True):
+            with self.subTest(enable_direct_mode=direct_mode):
+                llm_a = _RecordingLLM(enable_direct_mode=direct_mode)
+                llm_b = _RecordingLLM(enable_direct_mode=direct_mode)
+                switcher = ServiceSwitcher([llm_a, llm_b])
+
+                await run_test(
+                    Pipeline([switcher, _SwitchAndInject(llm_b)]),
+                    frames_to_send=[
+                        UserStartedSpeakingFrame(),
+                        SleepFrame(0.02),
+                        TextFrame("switch_and_run"),
+                        SleepFrame(0.05),
+                    ],
+                    expected_down_frames=None,
+                )
+                self.assertEqual(len(llm_a.runs), 0)
+                self.assertEqual(len(llm_b.runs), 0)
+
+    async def test_stale_user_started_frame_ignored_after_newer_sync(self):
+        """An older queued UserStartedSpeakingFrame must not undo a newer sync_user_speaking."""
+        llm = _RecordingLLM()
+        stale_started = UserStartedSpeakingFrame()
+        newer_stopped = UserStoppedSpeakingFrame()
+        llm.sync_user_speaking(False, newer_stopped.id)
+
+        class _ReplayStaleStartThenInject(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TextFrame) and frame.text == "go":
+                    await self.push_frame(stale_started, FrameDirection.UPSTREAM)
+                    await self.push_frame(LLMContextFrame(LLMContext()), FrameDirection.UPSTREAM)
+                    return
+                await self.push_frame(frame, direction)
+
+        await run_test(
+            Pipeline([llm, _ReplayStaleStartThenInject()]),
             frames_to_send=[TextFrame("go"), SleepFrame(0.05)],
             expected_down_frames=None,
         )

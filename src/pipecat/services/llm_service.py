@@ -445,6 +445,7 @@ class LLMService(AIService, Generic[TAdapter]):
         # mid-turn are dropped before starting a run. See `_is_stale_frame`.
         self._last_interruption_frame_id = 0
         self._user_speaking = False
+        self._last_user_speaking_frame_id = -1
         # Lazily read from `service_metadata_frame`. See `_is_stale_frame`.
         self._is_realtime_service: bool | None = None
         self._warn_turn_completion_settings_are_strategy_owned()
@@ -1215,9 +1216,13 @@ class LLMService(AIService, Generic[TAdapter]):
         if isinstance(frame, InterruptionFrame):
             self._last_interruption_frame_id = max(self._last_interruption_frame_id, frame.id)
         elif isinstance(frame, UserStartedSpeakingFrame):
-            self._user_speaking = True
+            if frame.id >= self._last_user_speaking_frame_id:
+                self._user_speaking = True
+                self._last_user_speaking_frame_id = frame.id
         elif isinstance(frame, UserStoppedSpeakingFrame):
-            self._user_speaking = False
+            if frame.id >= self._last_user_speaking_frame_id:
+                self._user_speaking = False
+                self._last_user_speaking_frame_id = frame.id
 
         await super().process_frame(frame, direction)
 
@@ -1348,6 +1353,27 @@ class LLMService(AIService, Generic[TAdapter]):
             await self.stop_ttfat_metrics()
 
         await self.push_frame(LLMTextFrame(text))
+
+    def sync_user_speaking(self, speaking: bool, frame_id: int = -1) -> None:
+        """Synchronize the tracked user-speaking state for stale-context filtering.
+
+        Used by :class:`~pipecat.pipeline.service_switcher.ServiceSwitcher`
+        when activating a member service whose branch filter may have dropped
+        ``UserStartedSpeakingFrame`` or ``UserStoppedSpeakingFrame`` while
+        inactive.
+
+        Args:
+            speaking: Whether the user is currently speaking.
+            frame_id: Optional id of the speaking frame that established
+                ``speaking``. When non-negative, ignores updates older than the
+                last applied speaking frame id so a stale queued frame cannot
+                overwrite a newer state.
+        """
+        if frame_id >= 0 and frame_id < self._last_user_speaking_frame_id:
+            return
+        self._user_speaking = speaking
+        if frame_id >= 0:
+            self._last_user_speaking_frame_id = frame_id
 
     def _is_stale_frame(self, frame: Frame, direction: FrameDirection) -> bool:
         """Drop a context frame overtaken by an interruption or arriving upstream mid-turn.
