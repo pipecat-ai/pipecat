@@ -31,6 +31,7 @@ from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
+    FunctionCallsStartedFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -947,6 +948,7 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
     - Token usage metrics
     - Performance metrics like TTFB
     - Aggregated output text
+    - Function calls the response makes
 
     Args:
         func: The LLM method to trace.
@@ -981,6 +983,8 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                         # Store original method and output aggregator
                         original_push_frame = self.push_frame
                         output_text = ""  # Simple string accumulation
+                        tool_calls: list[dict[str, Any]] = []
+                        inference_task = asyncio.current_task()
 
                         async def traced_push_frame(frame, direction=None):
                             nonlocal output_text
@@ -991,6 +995,22 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                                 and hasattr(frame, "text")
                             ):
                                 output_text += frame.text
+                            # Calls are broadcast both ways, so only the downstream copy counts.
+                            # Calls from another task (an extension's early delegation, another
+                            # service's calls passing through) are not this response's.
+                            elif (
+                                isinstance(frame, FunctionCallsStartedFrame)
+                                and direction != FrameDirection.UPSTREAM
+                                and asyncio.current_task() is inference_task
+                            ):
+                                tool_calls.extend(
+                                    {
+                                        "id": call.tool_call_id,
+                                        "name": call.function_name,
+                                        "arguments": _json_truncated(call.arguments),
+                                    }
+                                    for call in frame.function_calls
+                                )
 
                             # Call original
                             if direction is not None:
@@ -1117,6 +1137,8 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                         # completion.
                         if output_text:
                             current_span.set_attribute("output", output_text)
+                        if tool_calls:
+                            current_span.set_attribute("tool_calls", json.dumps(tool_calls))
 
                         # Update TTFB metric
                         ttfb: float | None = getattr(getattr(self, "_metrics", None), "ttfb", None)
