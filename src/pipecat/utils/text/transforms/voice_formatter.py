@@ -10,6 +10,10 @@ from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms.text_transform import apply_text_transform
 
+# Unicode hyphens that LLMs sometimes write ("800\u2011555\u20111234"). They are spoken like
+# "-", which is the one the transforms match.
+_HYPHENS = str.maketrans({"\u2010": "-", "\u2011": "-"})
+
 
 class VoiceFormatter:
     r"""Configurable bundle that applies a pipeline of voice-formatting transforms.
@@ -201,6 +205,7 @@ class VoiceFormatter:
         Returns:
             Transformed text ready for TTS synthesis.
         """
+        text = text.translate(_HYPHENS)
         for transform in self._transforms:
             text = await apply_text_transform(transform, text, text_type, language)
         return text
