@@ -126,6 +126,9 @@ class Mem0MemoryService(FrameProcessor):
         self.add_as_system_message = params.add_as_system_message
         self.position = params.position
         self.last_query = None
+        # The memory messages added to the context. One with the "user" role
+        # looks like something the user said, so these tell the two apart.
+        self._memory_messages: list[LLMStandardMessage] = []
         logger.info(f"Initialized Mem0MemoryService with {user_id=}, {agent_id=}, {run_id=}")
 
     async def get_memories(self) -> list[dict[str, Any]]:
@@ -292,6 +295,7 @@ class Mem0MemoryService(FrameProcessor):
         position = max(0, min(self.position, len(messages)))
         messages.insert(position, memory_message)
         context.set_messages(messages)
+        self._memory_messages.append(memory_message)
 
         logger.debug(f"Enhanced context with {len(memories)} memories")
 
@@ -307,31 +311,31 @@ class Mem0MemoryService(FrameProcessor):
         if isinstance(frame, LLMContextFrame):
             context = frame.context
             try:
+                # What the user and the assistant said, which is all Mem0 is given.
+                # Its API doesn't accept other roles (system, developer, etc.), and
+                # the memories it returned are not part of the conversation.
+                conversation = [
+                    m
+                    for m in context.get_messages()
+                    if not isinstance(m, LLMSpecificMessage)
+                    and m.get("role") in ("user", "assistant")
+                    and m not in self._memory_messages
+                ]
+
                 # Get the latest user message to use as a query for memory retrieval
-                context_messages = context.get_messages()
                 latest_user_message = None
 
-                for message in reversed(context_messages):
-                    if isinstance(message, LLMSpecificMessage):
-                        continue
+                for message in reversed(conversation):
                     content = message.get("content")
                     if message.get("role") == "user" and isinstance(content, str):
                         latest_user_message = content
                         break
 
                 if latest_user_message:
-                    # Filter to only user/assistant messages — Mem0 API
-                    # doesn't accept other roles (system, developer, etc.)
-                    messages_to_store = [
-                        m
-                        for m in context_messages
-                        if not isinstance(m, LLMSpecificMessage)
-                        and m.get("role") in ("user", "assistant")
-                    ]
                     # Enhance context with memories before passing it downstream
                     await self._enhance_context_with_memories(context, latest_user_message)
                     # Store the conversation in Mem0 as a background task
-                    self.create_task(self._store_messages(messages_to_store), name="mem0_store")
+                    self.create_task(self._store_messages(conversation), name="mem0_store")
 
                 # Pass the enhanced context frame downstream
                 await self.push_frame(frame)
