@@ -4,15 +4,19 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
+import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from openai.types.audio import Transcription, TranscriptionDiarized
+from websockets.protocol import State
 
 from pipecat.frames.frames import (
     InputAudioRawFrame,
     MetricsFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
     TranscriptionSpeaker,
     UserAudioRawFrame,
@@ -22,7 +26,8 @@ from pipecat.frames.frames import (
 from pipecat.metrics.metrics import STTUsageMetricsData
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
-from pipecat.tests.utils import run_test
+from pipecat.tests.utils import WaitUntilFrame, run_test
+from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 
 SAMPLE_RATE = 16000
@@ -87,6 +92,54 @@ async def test_segment_emits_usage_and_transcription(openai_client):
     # Usage precedes the transcript so tracing attaches it to the span the
     # finalized TranscriptionFrame closes.
     assert usage_indexes[0] < received_down.index(transcripts[0])
+
+
+@pytest.mark.parametrize(
+    ("languages", "expected"),
+    [
+        ([Language.EN], ["en"]),
+        ([Language.FR], ["en", "fr"]),
+        ([Language.FR, Language.ES], ["en", "es"]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_realtime_settings_changed_before_first_ack(languages, expected):
+    service = OpenAIRealtimeSTTService(api_key="test-key")
+    socket = AsyncMock(state=State.OPEN)
+    settings_applied = asyncio.Event()
+    ack_processed = asyncio.Event()
+
+    async def server_events():
+        yield json.dumps({"type": "session.created"})
+        await settings_applied.wait()
+        yield json.dumps({"type": "session.updated"})
+        ack_processed.set()
+        await asyncio.Event().wait()
+
+    socket.__aiter__.side_effect = server_events
+    updates = [STTUpdateSettingsFrame(delta=service.Settings(language=lang)) for lang in languages]
+
+    @service.event_handler("on_after_process_frame")
+    async def on_processed(processor, frame):
+        if frame is updates[-1]:
+            settings_applied.set()
+
+    with patch(
+        "pipecat.services.websocket_service.websocket_connect", AsyncMock(return_value=socket)
+    ):
+        await run_test(
+            service,
+            frames_to_send=[
+                WaitUntilFrame(condition=lambda: socket.send.await_count == 1),
+                *updates,
+                WaitUntilFrame(condition=ack_processed.is_set),
+            ],
+        )
+
+    requests = [json.loads(call.args[0]) for call in socket.send.await_args_list]
+    assert [
+        r["session"]["audio"]["input"]["transcription"]["language"] for r in requests
+    ] == expected
 
 
 def test_openai_realtime_should_interrupt_rides_on_recommended_strategies():
