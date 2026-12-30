@@ -29,6 +29,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
     LLMUserAggregatorParams,
 )
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.llm_service import LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.tests.utils import SleepFrame, run_test
@@ -857,3 +858,84 @@ class TestSpeechVoidsTheConfirmation(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([d.confirms_speculation for d in decisions], [True, False])
         await strategy.cleanup()
+
+
+class DelayedTurnEnd(FrameProcessor):
+    """Holds the turn end on its way to the LLM for a moment, like a busy processor."""
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, UserStoppedSpeakingFrame) and direction == FrameDirection.DOWNSTREAM:
+            await asyncio.sleep(0.01)
+        await self.push_frame(frame, direction)
+
+
+class ToolCallAfterTurnEndLLM(LLMService):
+    """Starts a response, then calls a tool once the user turn has ended upstream."""
+
+    def __init__(self, turn_ended: asyncio.Event):
+        super().__init__(settings=LLMSettings())
+        self.turn_ended = turn_ended
+        self.inferences = 0
+        self.tool_runs = 0
+        self.register_function("lookup", self.lookup)
+
+    async def lookup(self, params):
+        self.tool_runs += 1
+        await params.result_callback("ok")
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if not isinstance(frame, LLMContextFrame):
+            await self.push_frame(frame, direction)
+            return
+        # The tool's result runs one more inference, which has nothing left to do.
+        if self.tool_runs:
+            return
+        self.inferences += 1
+        await self.push_frame(LLMFullResponseStartFrame())
+        await self.turn_ended.wait()
+        await self.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name="lookup",
+                    tool_call_id=f"call-{self.inferences}",
+                    arguments={},
+                    context=frame.context,
+                )
+            ]
+        )
+        await self.push_frame(LLMFullResponseEndFrame())
+
+
+class TestAToolCallReachedAfterTheTurnEnds(unittest.IsolatedAsyncioTestCase):
+    async def test_a_confirmed_speculation_that_withdraws_itself_is_answered_again(self):
+        # The turn ends and confirms the speculation, so no second inference is
+        # started. The speculative response then reaches a tool call before the
+        # turn end reaches the LLM, and the LLM withdraws it. The turn is over,
+        # so its answer has to run again or the bot stays silent.
+        turn_ended = asyncio.Event()
+        context = LLMContext()
+        user_aggregator = aggregator(context)
+        llm = ToolCallAfterTurnEndLLM(turn_ended)
+
+        @user_aggregator.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(*args):
+            turn_ended.set()
+
+        await run_test(
+            Pipeline([user_aggregator, DelayedTurnEnd(), llm]),
+            frames_to_send=[
+                ProposedUserStartedSpeakingFrame(),
+                SleepFrame(sleep=0.2),
+                eager("book it"),
+                SleepFrame(sleep=0.2),
+                final("book it"),
+                ProposedUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=1),
+            ],
+        )
+
+        assert llm.tool_runs == 1
+        assert llm.inferences == 2
+        assert context.messages[0] == {"role": "user", "content": "book it"}
