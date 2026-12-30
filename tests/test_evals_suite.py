@@ -679,6 +679,126 @@ class TestRunFiles(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_concurrent_entries_with_the_same_flattened_name_keep_their_own_files(self):
+        # Let the other workers start before reading the config, as a subprocess would.
+        class RecordingProcesses(_SuiteProcesses):
+            async def spawn(self, *argv, **kwargs):
+                if argv[1] == "-m":
+                    await asyncio.sleep(0)
+                    config = json.loads(Path(argv[-1]).read_text())
+                    Path(config["params"]["record_path"]).write_text(config["bot_url"])
+                return await super().spawn(*argv, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "bot.py").touch()
+            (base / "greet.yaml").write_text(SCRIPT.format(name="greet"))
+            manifest = base / "manifest.yaml"
+            manifest.write_text(
+                "concurrency: 4\n"
+                "repeat: 2\n"
+                "suite:\n"
+                "  - bot: bot.py\n"
+                "    name: groq/llama\n"
+                "    runner_body: {data: {model: first}}\n"
+                "    scenarios: [greet.yaml]\n"
+                "  - bot: bot.py\n"
+                "    name: groq_llama\n"
+                "    runner_body: {data: {model: second}}\n"
+                "    scenarios: [greet.yaml]\n"
+            )
+            suite = EvalSuite(EvalManifest.load(manifest))
+            logs = base / "logs"
+            results = base / "results.jsonl"
+            self.addCleanup(_restore_logger)
+            with RecordingProcesses().patched():
+                await suite.run(logs, record_dir=base / "audio", results_path=results)
+
+            records = [json.loads(line) for line in results.read_text().splitlines()]
+            self.assertEqual(len(records), 4)
+            self.assertEqual(len({r["artifacts"]["log"] for r in records}), 4)
+            for i, run in enumerate(suite.runs):
+                record = next(
+                    r for r in records if (r["name"], r["attempt"]) == (run.label, run.attempt)
+                )
+                self.assertTrue(record["passed"], record["error"])
+                bot_log = Path(record["artifacts"]["log"])
+                self.assertEqual(
+                    json.loads(bot_log.with_suffix(".body.json").read_text()), run.runner_body
+                )
+                recording = Path(record["artifacts"]["recording"])
+                self.assertEqual(
+                    recording.read_text(), f"ws://localhost:{suite.manifest.base_port + i}/ws"
+                )
+            self.assertFalse(list(logs.glob("*.config.json")))
+            self.assertFalse(list(logs.glob("*.result.json")))
+
+    async def test_bot_logs_are_separate_from_trace_debug_and_worker_logs(self):
+        for suffix in ("eval", "debug", "harness"):
+            for reverse in (False, True):
+                with (
+                    self.subTest(suffix=suffix, reverse=reverse),
+                    tempfile.TemporaryDirectory() as tmp,
+                ):
+                    base = Path(tmp)
+                    names = ["answer", f"answer.{suffix}"]
+                    if reverse:
+                        names.reverse()
+                    runs = [
+                        EvalRun(
+                            bot="bot.py",
+                            bot_path=base / "bot.py",
+                            scenario=name,
+                            scenario_path=base / "s.yaml",
+                        )
+                        for name in names
+                    ]
+                    result = EvalScriptResult(
+                        scenario_name="answer", passed=True, debug_log=["trace"]
+                    )
+                    records = await _run_with_results(base, runs, {"answer": _worker_json(result)})
+                    artifacts = {r["scenario"]: r["artifacts"] for r in records}
+                    log = Path(artifacts["answer"]["log"])
+                    other_log = Path(artifacts[f"answer.{suffix}"]["log"])
+                    self.assertNotEqual(log.with_suffix(f".{suffix}.log"), other_log)
+                    self.assertTrue(other_log.exists())
+                    self.assertEqual(Path(artifacts["answer"]["eval_log"]).read_text(), "trace\n")
+
+    async def test_distinct_bot_paths_keep_separate_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runs = [
+                EvalRun(
+                    bot=bot,
+                    bot_path=base / "bot.py",
+                    scenario="greet",
+                    scenario_path=base / "s.yaml",
+                )
+                for bot in ("voice/demo.py", "voice_demo.py", r"voice\demo.py")
+            ]
+            records = await _run_with_results(base, runs, {})
+            logs = [Path(r["artifacts"]["log"]) for r in records]
+            self.assertEqual(len(set(logs)), len(runs))
+            self.assertTrue(all(log.parent == base and log.exists() for log in logs))
+
+    async def test_generated_suffixes_leave_other_default_names_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            runs = [
+                EvalRun(
+                    bot="bot.py",
+                    bot_path=base / "bot.py",
+                    scenario=name,
+                    scenario_path=base / "s.yaml",
+                )
+                for name in ("group/turn", "group__turn", "group__turn__run2", "GROUP/turn")
+            ]
+            records = await _run_with_results(base, runs, {})
+            logs = [Path(r["artifacts"]["log"]).name for r in records]
+            self.assertEqual(len({log.casefold() for log in logs}), len(runs))
+            self.assertEqual(logs[0], "bot.py__group__turn.log")
+            self.assertEqual(logs[2], "bot.py__group__turn__run2.log")
+
 
 class TestSpawnWithRunnerBody(unittest.IsolatedAsyncioTestCase):
     """An inline body reaches the bot as a file; a body file sets the bot's directory."""
