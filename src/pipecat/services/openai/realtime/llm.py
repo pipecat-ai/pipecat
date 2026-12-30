@@ -7,7 +7,6 @@
 """OpenAI Realtime LLM service implementation with WebSocket support."""
 
 import base64
-import io
 import json
 import time
 from collections.abc import Mapping
@@ -16,7 +15,6 @@ from dataclasses import fields as dataclass_fields
 from typing import Any, Self, cast, get_args
 
 from loguru import logger
-from PIL import Image
 from typing_extensions import override
 from websockets.asyncio.client import connect as websocket_connect
 
@@ -66,6 +64,7 @@ from pipecat.services.openai._constants import OPENAI_REALTIME_WHISPER_MODEL, OP
 from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.utils.image import encode_image
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_openai_realtime, traced_realtime_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
@@ -1475,14 +1474,15 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         self._last_sent_time = now  # Update last sent time
         logger.trace(f"Sending video frame to OpenAI Realtime: {frame}")
 
-        # Convert video frame to JPEG format and encode as base64
-        buffer = io.BytesIO()
-        assert frame.format is not None
-        Image.frombytes(frame.format, frame.size, frame.image).save(buffer, format="JPEG")
-        data = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        websocket = self._websocket
+        # Encoding runs in a thread so it doesn't hold up audio on the event loop.
+        image, mime_type = await encode_image(frame.image, frame.size, frame.format)
+        # Video may have been paused, or the connection replaced, while the frame was encoding.
+        if self._video_input_paused or self._disconnecting or self._websocket is not websocket:
+            return
 
         # Create data URI for the video frame
-        data_uri = f"data:image/jpeg;base64,{data}"
+        data_uri = f"data:{mime_type};base64,{base64.b64encode(image).decode('utf-8')}"
 
         # Create a conversation item with the video frame
         item = events.ConversationItem(
