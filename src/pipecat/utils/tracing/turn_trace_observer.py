@@ -137,6 +137,7 @@ class TurnTraceObserver(BaseObserver):
         self._conversation_span = self._tracer.start_span("conversation")
 
         # Set span attributes
+        self._conversation_span.set_attribute("gen_ai.conversation.id", conversation_id)
         self._conversation_span.set_attribute("conversation.id", conversation_id)
         self._conversation_span.set_attribute("conversation.type", "voice")
         # Set custom otel attributes if provided
@@ -202,6 +203,7 @@ class TurnTraceObserver(BaseObserver):
 
         # Add conversation ID attribute if available
         if self._conversation_id:
+            self._current_span.set_attribute("gen_ai.conversation.id", self._conversation_id)
             self._current_span.set_attribute("conversation.id", self._conversation_id)
 
         # Store the span context so services can become children of this span

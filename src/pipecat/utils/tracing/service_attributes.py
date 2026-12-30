@@ -53,14 +53,24 @@ def _get_provider_name_from_service_name(service_name: str) -> str:
         "GoogleVertexLLMService": "gcp.vertex_ai",
         "GeminiLiveLLMService": "gcp.gemini",
         "GeminiLiveVertexLLMService": "gcp.vertex_ai",
+        "GoogleInteractionsLLMService": "gcp.gemini",
+        "GoogleInteractionsVertexLLMService": "gcp.vertex_ai",
         # OpenAI
+        "OpenAILiveLLMService": "openai",
         "OpenAIRealtimeLLMService": "openai",
+        "OpenAIResponsesHttpLLMService": "openai",
+        "OpenAIResponsesLLMService": "openai",
         # Others
         "GrokLLMService": "x_ai",
         "GrokRealtimeLLMService": "x_ai",
         "InworldRealtimeLLMService": "inworld",
-        "MistralLLMService": "mistral_ai",
+        "MetaRealtimeLLMService": "meta",
+        "NvidiaOmniLLMService": "nvidia",
+        "PerplexityAgentHttpLLMService": "perplexity",
+        "RimeRealtimeLLMService": "rime",
+        "SonioxOmnioLLMService": "soniox",
         "UltravoxRealtimeLLMService": "ultravox",
+        "ZoomAIRealtimeLLMService": "zoomai",
     }
 
     if service_name in SPECIAL_CASE_MAPPINGS:
@@ -215,7 +225,7 @@ def add_llm_span_attributes(
         stream: Whether streaming is enabled.
         messages: JSON-serialized messages.
         output: Aggregated output text from the LLM.
-        tools: JSON-serialized tools configuration.
+        tools: JSON-serialized tools, in the ``gen_ai.tool.definitions`` format.
         tool_count: Number of tools available.
         tool_choice: Tool selection configuration.
         system_instructions: System instructions.
@@ -229,7 +239,7 @@ def add_llm_span_attributes(
     span.set_attribute("gen_ai.request.model", model)
     span.set_attribute("gen_ai.operation.name", "chat")
     span.set_attribute("gen_ai.output.type", "text")
-    span.set_attribute("stream", stream)
+    span.set_attribute("gen_ai.request.stream", stream)
 
     # Add optional attributes
     if messages:
@@ -239,7 +249,7 @@ def add_llm_span_attributes(
         span.set_attribute("output", output)
 
     if tools:
-        span.set_attribute("tools", tools)
+        span.set_attribute("gen_ai.tool.definitions", tools)
 
     if tool_count is not None:
         span.set_attribute("tool_count", tool_count)

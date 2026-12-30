@@ -279,7 +279,7 @@ def _add_token_usage_to_span(span, token_usage):
             and token_usage["cache_creation_input_tokens"] is not None
         ):
             span.set_attribute(
-                "gen_ai.usage.cache_creation.input_tokens",
+                "gen_ai.usage.cache_write.input_tokens",
                 token_usage["cache_creation_input_tokens"],
             )
         if "reasoning_tokens" in token_usage and token_usage["reasoning_tokens"] is not None:
@@ -314,7 +314,7 @@ def _add_token_usage_to_span(span, token_usage):
 
         cache_creation_tokens = getattr(token_usage, "cache_creation_input_tokens", None)
         if cache_creation_tokens is not None:
-            span.set_attribute("gen_ai.usage.cache_creation.input_tokens", cache_creation_tokens)
+            span.set_attribute("gen_ai.usage.cache_write.input_tokens", cache_creation_tokens)
 
         reasoning_tokens = getattr(token_usage, "reasoning_tokens", None)
         if reasoning_tokens is not None:
@@ -1063,6 +1063,14 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                                 and hasattr(frame, "text")
                             ):
                                 output_text += frame.text
+                            elif isinstance(frame, MetricsFrame):
+                                # Pushed once the first chunk arrives, so a request
+                                # that got none has no time to first chunk.
+                                for data in frame.data:
+                                    if isinstance(data, TTFBMetricsData):
+                                        current_span.set_attribute(
+                                            "gen_ai.response.time_to_first_chunk", data.value
+                                        )
 
                             # Call original
                             if direction is not None:
@@ -1118,10 +1126,12 @@ def traced_llm(func: Callable | None = None, *, name: str | None = None) -> Call
                                 tools = adapter.from_standard_tools(context.tools)
 
                             # Serialize and count tools if available
-                            # Check if tools is not None and not NOT_GIVEN
-                            if tools is not None and tools is not NOT_GIVEN:
-                                serialized_tools = json.dumps(tools)
-                                tool_count = len(tools) if isinstance(tools, list) else 1
+                            if tools and tools is not NOT_GIVEN:
+                                definitions = _get_tool_definitions(
+                                    tools, _get_provider_name_from_service_name(service_class_name)
+                                )
+                                serialized_tools = json.dumps(definitions)
+                                tool_count = len(definitions)
 
                             # Handle system message for different services
                             # settings.system_instruction takes priority (matches service behavior)
@@ -1676,7 +1686,7 @@ def traced_realtime_llm(cls: P) -> P:
                 _get_provider_name_from_service_name(service.__class__.__name__),
             )
             span.set_attribute("gen_ai.request.model", _get_model_name(service))
-            span.set_attribute("gen_ai.operation.name", "chat")
+            span.set_attribute("gen_ai.operation.name", "realtime_inference")
         except Exception as e:
             logging.warning(f"Error setting realtime llm_response attributes: {e}")
         # Data that arrived before the start frame belongs to this reply.
