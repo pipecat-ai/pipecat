@@ -86,6 +86,13 @@ class SincStreamAudioResampler(BaseAudioResampler):
         self._maybe_clear(resampler)
         return resampler.process(audio)
 
+    @property
+    def delay(self) -> float:
+        """Seconds of audio the filter holds back, zero before the first call."""
+        if not self._resampler:
+            return 0.0
+        return self._resampler.delay / self._resampler.in_rate
+
     async def flush(self) -> bytes:
         """Emit the audio the filter is delaying and reset for the next stream.
 

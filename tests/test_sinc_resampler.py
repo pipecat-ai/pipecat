@@ -87,3 +87,10 @@ async def test_rates_can_change_between_clips():
 
 def test_create_file_resampler_returns_a_sinc_resampler():
     assert isinstance(create_file_resampler(), SincAudioResampler)
+
+
+@pytest.mark.asyncio
+async def test_holds_no_audio_back():
+    resampler = SincAudioResampler()
+    await resampler.resample(clip(440, 24000, 2400), 24000, 16000)
+    assert resampler.delay == 0.0

@@ -41,6 +41,16 @@ class BaseAudioResampler(ABC):
         """
         pass
 
+    @property
+    def delay(self) -> float:
+        """Seconds of audio the resampler holds back in its filter.
+
+        The audio fed in most recently comes out of later calls (or
+        :meth:`flush`) once this much more audio has gone in. Zero unless the
+        resampler reports its delay.
+        """
+        return 0.0
+
     async def flush(self) -> bytes:
         """Emit any audio still held internally and reset the resampler.
 

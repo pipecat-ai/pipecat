@@ -654,8 +654,16 @@ class BaseOutputTransport(FrameProcessor):
             self._audio_buffer_channels = params.audio_out_channels
 
             # Resamples incoming audio to the output sample rate, created when
-            # audio first arrives at another rate.
+            # audio first arrives at another rate. Its filter holds back the
+            # last few milliseconds it was fed. That held audio can span a
+            # change of the ``interruptible`` flag, so the bytes still to come
+            # out from earlier runs are kept in order with their flag (None
+            # once an interruption has dropped them); anything after them
+            # belongs to the run being fed now.
             self._resampler: BaseAudioResampler | None = None
+            self._resampler_fed = False
+            self._resampler_uninterruptible = False
+            self._resampler_runs: deque[list] = deque()
 
             # The user can provide a single mixer, to be used by the default
             # destination, or a destination/mixer mapping.
@@ -803,8 +811,10 @@ class BaseOutputTransport(FrameProcessor):
             # the background audio (made worse by telephony serializers that
             # clear the playout buffer on interruptions).
             self._audio_queue.reset()
-            # The same goes for the audio still waiting to fill a chunk.
+            # The same goes for the audio still waiting to fill a chunk, and
+            # for the end of interruptible audio still inside the resampler.
             self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
+            await self._drop_interruptible_resampler_audio()
 
             # Likewise, keep the clock task running but drain its interruptible
             # frames, and cancel it if it's waiting to push one.
@@ -820,8 +830,18 @@ class BaseOutputTransport(FrameProcessor):
 
             # Let's send a bot stopped speaking if we have to. The bot keeps
             # speaking while there's uninterruptible audio still to play (after
-            # the reset, everything left in the queue is uninterruptible).
-            if not (self._audio_runs or self._audio_queue.has_frame(OutputAudioRawFrame)):
+            # the reset, everything left in the queue, the buffer and the
+            # resampler is uninterruptible). Audio held in the resampler only
+            # plays at the TTSStoppedFrame ending its run, which only TTS audio
+            # gets, and which comes for uninterruptible TTS audio.
+            tts_audio_held = self._resampler_fed and issubclass(
+                self._audio_buffer_cls, TTSAudioRawFrame
+            )
+            if not (
+                self._audio_runs
+                or tts_audio_held
+                or self._audio_queue.has_frame(OutputAudioRawFrame)
+            ):
                 await self._bot_stopped_speaking()
 
         async def handle_immediate_frame(self, frame: Frame):
@@ -841,16 +861,17 @@ class BaseOutputTransport(FrameProcessor):
             if not self._params.audio_out_enabled:
                 return
 
-            # We might need to resample if incoming audio doesn't match the
-            # transport sample rate.
-            resampled = frame.audio
-            if frame.sample_rate != self._sample_rate:
-                resampled = await self._resample(frame)
+            uninterruptible = not frame.interruptible
 
             cls = type(frame)
             self._audio_buffer_cls = cls
             self._audio_buffer_channels = frame.num_channels
-            self._buffer_audio(resampled, uninterruptible=not frame.interruptible)
+            # We might need to resample if incoming audio doesn't match the
+            # transport sample rate.
+            if frame.sample_rate != self._sample_rate:
+                await self._resample(frame, uninterruptible=uninterruptible)
+            else:
+                self._buffer_audio(frame.audio, uninterruptible=uninterruptible)
             while self._buffered_audio_bytes >= self._audio_chunk_size:
                 audio, uninterruptible = self._take_audio_chunk()
                 chunk = cls(audio, sample_rate=self._sample_rate, num_channels=frame.num_channels)
@@ -950,15 +971,13 @@ class BaseOutputTransport(FrameProcessor):
             relative to whatever is queued after it (e.g. a TTSStoppedFrame).
             """
             # The resampler holds the tail of the audio it was fed, which
-            # belongs at the end of this speech run, with the last run's flag.
-            tail = await self._resampler.flush() if self._resampler else b""
-            last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
-            self._buffer_audio(tail, uninterruptible=last_uninterruptible)
+            # belongs at the end of this speech run.
+            await self._buffer_resampler_tail()
+            await self._enqueue_buffered_audio()
 
-            if not self._audio_runs:
-                return
-
-            # The flushed tail can be longer than a chunk, so send whole chunks
+        async def _enqueue_buffered_audio(self):
+            """Queue all of `_audio_runs`, padding the last chunk with silence."""
+            # The buffer can hold more than a chunk, so send whole chunks
             # first and pad only what's left over.
             while self._buffered_audio_bytes >= self._audio_chunk_size:
                 audio, uninterruptible = self._take_audio_chunk()
@@ -969,8 +988,14 @@ class BaseOutputTransport(FrameProcessor):
                 padding = bytes(self._audio_chunk_size - len(audio))
                 await self._enqueue_audio_chunk(audio + padding, uninterruptible)
 
-        async def _resample(self, frame: OutputAudioRawFrame) -> bytes:
-            """Resample the frame's audio to the output sample rate."""
+        async def _resample(self, frame: OutputAudioRawFrame, *, uninterruptible: bool):
+            """Resample the frame's audio to the output sample rate into the buffer.
+
+            The resampler keeps running when the ``interruptible`` flag
+            changes, since ending its stream there would break up continuous
+            audio. What it still holds of the earlier run comes out first,
+            with that run's flag.
+            """
             if not self._resampler:
                 destination = f" [{self._destination}]" if self._destination else ""
                 logger.debug(
@@ -978,7 +1003,80 @@ class BaseOutputTransport(FrameProcessor):
                     f"{frame.sample_rate} Hz to {self._sample_rate} Hz"
                 )
                 self._resampler = create_stream_resampler()
-            return await self._resampler.resample(frame.audio, frame.sample_rate, self._sample_rate)
+            if self._resampler_fed and uninterruptible != self._resampler_uninterruptible:
+                sample_bytes = 2 * frame.num_channels
+                held = round(self._resampler.delay * self._sample_rate) * sample_bytes
+                held -= sum(size for size, _ in self._resampler_runs)
+                if held > 0:
+                    self._resampler_runs.append([held, self._resampler_uninterruptible])
+            self._resampler_fed = True
+            self._resampler_uninterruptible = uninterruptible
+            audio = await self._resampler.resample(
+                frame.audio, frame.sample_rate, self._sample_rate
+            )
+            self._buffer_resampled(audio, uninterruptible=uninterruptible)
+
+        def _buffer_resampled(self, audio: bytes, *, uninterruptible: bool | None):
+            """Buffer resampler output, each part with the flag of the run it came from.
+
+            Args:
+                audio: The resampler output.
+                uninterruptible: The flag of the run being fed, or None to drop
+                    what comes from it.
+            """
+            while audio and self._resampler_runs:
+                run = self._resampler_runs[0]
+                size = min(run[0], len(audio))
+                if run[1] is not None:
+                    self._buffer_audio(audio[:size], uninterruptible=run[1])
+                audio = audio[size:]
+                run[0] -= size
+                if not run[0]:
+                    self._resampler_runs.popleft()
+            if uninterruptible is not None:
+                self._buffer_audio(audio, uninterruptible=uninterruptible)
+
+        async def _buffer_resampler_tail(self):
+            """Move the audio held in the resampler into the buffer, ending its stream."""
+            if not self._resampler or not self._resampler_fed:
+                return
+            tail = await self._resampler.flush()
+            self._buffer_resampled(tail, uninterruptible=self._resampler_uninterruptible)
+            self._end_resampler_stream()
+
+        async def _drop_interruptible_resampler_audio(self):
+            """Drop the interruptible audio held in the resampler, keeping the rest.
+
+            While uninterruptible audio is being fed, its stream keeps running
+            and only the interruptible runs held before it are dropped.
+            Otherwise the stream ends here, and the uninterruptible audio fed
+            before the interrupted audio is over. If any of it is still to
+            play, what the resampler holds of it is queued after it now.
+            If not, those last few milliseconds are dropped, since nothing else
+            would play them and they would keep the bot speaking.
+            """
+            if not self._resampler or not self._resampler_fed:
+                return
+            for run in self._resampler_runs:
+                if run[1] is False:
+                    run[1] = None
+            if self._resampler_uninterruptible:
+                return
+            tail = await self._resampler.flush()
+            if self._audio_runs or self._audio_queue.has_frame(OutputAudioRawFrame):
+                self._buffer_resampled(tail, uninterruptible=None)
+                await self._enqueue_buffered_audio()
+            self._end_resampler_stream()
+
+        async def _reset_resampler(self):
+            """Discard the audio held in the resampler."""
+            if self._resampler:
+                await self._resampler.reset()
+            self._end_resampler_stream()
+
+        def _end_resampler_stream(self):
+            self._resampler_fed = False
+            self._resampler_runs.clear()
 
         @property
         def _buffered_audio_bytes(self) -> int:
@@ -1036,8 +1134,7 @@ class BaseOutputTransport(FrameProcessor):
             # same goes for the audio still inside the resampler, which would
             # otherwise be prepended to whatever the bot says next.
             self._clear_audio_buffer()
-            if self._resampler:
-                await self._resampler.reset()
+            await self._reset_resampler()
 
             logger.debug(
                 f"Bot{f' [{self._destination}]' if self._destination else ''} stopped speaking"

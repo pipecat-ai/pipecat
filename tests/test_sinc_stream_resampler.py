@@ -187,6 +187,16 @@ class TestSincStreamAudioResamplerLifecycle(unittest.IsolatedAsyncioTestCase):
             await resampler.resample(self.CHUNK.tobytes(), 24000, 8000), await self._fresh_output()
         )
 
+    async def test_delay_is_how_much_audio_flush_emits(self):
+        self.assertEqual(SincStreamAudioResampler().delay, 0.0)
+        for in_rate, out_rate in [(24000, 16000), (16000, 8000), (8000, 16000), (22050, 16000)]:
+            resampler = SincStreamAudioResampler()
+            await resampler.resample(tone(440, in_rate, 0.1).tobytes(), in_rate, out_rate)
+            delayed = resampler.delay * out_rate
+            tail_samples = len(await resampler.flush()) // 2
+            self.assertGreater(tail_samples, 0)
+            self.assertLessEqual(abs(tail_samples - delayed), 1)
+
     async def test_flush_before_any_audio_is_empty(self):
         self.assertEqual(await SincStreamAudioResampler().flush(), b"")
 
