@@ -7,6 +7,7 @@
 """Service switcher for switching between different services at runtime, with different switching strategies."""
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, Generic, TypeVar
 
@@ -20,6 +21,8 @@ from pipecat.frames.frames import (
     ServiceSwitcherFrame,
     ServiceSwitcherRequestMetadataFrame,
     ServiceUpdateSettingsFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.parallel_pipeline import ParallelPipeline
 from pipecat.processors.filters.function_filter import FunctionFilter
@@ -62,6 +65,9 @@ class ServiceSwitcherStrategy(BaseObject):
 
         self._services = services
         self._active_service = services[0]
+        # Internal synchronous hook used by ServiceSwitcher to copy tracked
+        # state onto the newly active service before any frame reaches it.
+        self._on_active_service_changed: Callable[[FrameProcessor], None] | None = None
 
         self._register_event_handler("on_service_switched")
 
@@ -140,6 +146,8 @@ class ServiceSwitcherStrategy(BaseObject):
             return None
 
         self._active_service = service
+        if self._on_active_service_changed:
+            self._on_active_service_changed(service)
         await service.queue_frame(ServiceSwitcherRequestMetadataFrame(service=service))
         await self._call_event_handler("on_service_switched", service)
         return service
@@ -283,6 +291,11 @@ class ServiceSwitcher(ParallelPipeline, Generic[StrategyType]):
         super().__init__(*self._make_pipeline_definitions(services, _strategy))
         self._services = services
         self._strategy = _strategy
+        # Track user-speaking state across switches because inactive services
+        # sit behind filters that block UserStarted/StoppedSpeakingFrame.
+        self._user_speaking: bool = False
+        self._last_user_speaking_frame_id: int = -1
+        self._strategy._on_active_service_changed = self._sync_active_service_state
         # Ids of the settings updates handed to services that weren't active, so
         # they can be consumed again on their way out. A small ring is enough: an
         # update crosses its service long before the ring wraps.
@@ -297,6 +310,12 @@ class ServiceSwitcher(ParallelPipeline, Generic[StrategyType]):
         self._announced_usable = self.is_usable
         for service in services:
             service.add_event_handler("on_usable_changed", self._on_service_usable_changed)
+
+    def _sync_active_service_state(self, service: FrameProcessor) -> None:
+        """Synchronize tracked user-speaking state onto the newly active service."""
+        sync = getattr(service, "sync_user_speaking", None)
+        if callable(sync):
+            sync(self._user_speaking, self._last_user_speaking_frame_id)
 
     async def set_usable(self, is_usable: bool):
         """Ignore an attempt to set this switcher's usability directly.
@@ -516,6 +535,15 @@ class ServiceSwitcher(ParallelPipeline, Generic[StrategyType]):
             if not service:
                 await super().process_frame(frame, direction)
         else:
+            if isinstance(frame, UserStartedSpeakingFrame):
+                if frame.id >= self._last_user_speaking_frame_id:
+                    self._user_speaking = True
+                    self._last_user_speaking_frame_id = frame.id
+            elif isinstance(frame, UserStoppedSpeakingFrame):
+                if frame.id >= self._last_user_speaking_frame_id:
+                    self._user_speaking = False
+                    self._last_user_speaking_frame_id = frame.id
+
             await super().process_frame(frame, direction)
 
             if isinstance(frame, ServiceUpdateSettingsFrame):

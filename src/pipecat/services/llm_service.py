@@ -60,6 +60,7 @@ from pipecat.frames.frames import (
     LLMContextSummaryResultFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMTextFrame,
     LLMUpdateSettingsFrame,
@@ -67,6 +68,8 @@ from pipecat.frames.frames import (
     ServiceMetadataFrame,
     StartFrame,
     TTSMetadataFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
     UserTurnResponseCancelFrame,
 )
 from pipecat.processors.aggregators.llm_context import (
@@ -437,6 +440,14 @@ class LLMService(AIService, Generic[TAdapter]):
         # Holds a speculative response until its turn is confirmed. Frames are
         # routed through it on the way out, in `push_frame`.
         self._speculation_gate = SpeculationGate(name=f"{self}::SpeculationGate")
+        # Tracks the latest interruption and whether the user's turn is open so
+        # stale context frames overtaken by an interruption or arriving upstream
+        # mid-turn are dropped before starting a run. See `_is_stale_frame`.
+        self._last_interruption_frame_id = 0
+        self._user_speaking = False
+        self._last_user_speaking_frame_id = -1
+        # Lazily read from `service_metadata_frame`. See `_is_stale_frame`.
+        self._is_realtime_service: bool | None = None
         self._warn_turn_completion_settings_are_strategy_owned()
         # The extensions' built-in tools currently advertised, by name.
         self._extension_tool_names: set[str] = set()
@@ -1200,6 +1211,19 @@ class LLMService(AIService, Generic[TAdapter]):
             frame: The frame to process.
             direction: The direction of frame processing.
         """
+        # Update before super().process_frame() yields on _start_interruption()
+        # so queued context frames see the new boundary immediately.
+        if isinstance(frame, InterruptionFrame):
+            self._last_interruption_frame_id = max(self._last_interruption_frame_id, frame.id)
+        elif isinstance(frame, UserStartedSpeakingFrame):
+            if frame.id >= self._last_user_speaking_frame_id:
+                self._user_speaking = True
+                self._last_user_speaking_frame_id = frame.id
+        elif isinstance(frame, UserStoppedSpeakingFrame):
+            if frame.id >= self._last_user_speaking_frame_id:
+                self._user_speaking = False
+                self._last_user_speaking_frame_id = frame.id
+
         await super().process_frame(frame, direction)
 
         if isinstance(frame, ServiceMetadataFrame):
@@ -1329,6 +1353,55 @@ class LLMService(AIService, Generic[TAdapter]):
             await self.stop_ttfat_metrics()
 
         await self.push_frame(LLMTextFrame(text))
+
+    def sync_user_speaking(self, speaking: bool, frame_id: int = -1) -> None:
+        """Synchronize the tracked user-speaking state for stale-context filtering.
+
+        Used by :class:`~pipecat.pipeline.service_switcher.ServiceSwitcher`
+        when activating a member service whose branch filter may have dropped
+        ``UserStartedSpeakingFrame`` or ``UserStoppedSpeakingFrame`` while
+        inactive.
+
+        Args:
+            speaking: Whether the user is currently speaking.
+            frame_id: Optional id of the speaking frame that established
+                ``speaking``. When non-negative, ignores updates older than the
+                last applied speaking frame id so a stale queued frame cannot
+                overwrite a newer state.
+        """
+        if frame_id >= 0 and frame_id < self._last_user_speaking_frame_id:
+            return
+        self._user_speaking = speaking
+        if frame_id >= 0:
+            self._last_user_speaking_frame_id = frame_id
+
+    def _is_stale_frame(self, frame: Frame, direction: FrameDirection) -> bool:
+        """Drop a context frame overtaken by an interruption or arriving upstream mid-turn.
+
+        An interruptible ``LLMContextFrame`` pushed upstream by the assistant
+        aggregator (or downstream by the user aggregator) can be overtaken by an
+        ``InterruptionFrame`` while in flight, leaving nothing for the
+        interruption to cancel before the context starts a run. It can also be
+        created after the user's turn starts but before
+        ``UserStartedSpeakingFrame`` reaches the assistant aggregator, so it
+        carries an id newer than the interruption and arrives upstream while the
+        user is still speaking.
+
+        Non-interruptible frames and realtime services are left alone, since
+        their context frames configure or sync the session rather than starting
+        a run.
+        """
+        if not isinstance(frame, LLMContextFrame) or not frame.interruptible:
+            return False
+        if self._is_realtime_service is None:
+            self._is_realtime_service = (
+                self.service_metadata_frame().kind is LLMServiceKind.REALTIME
+            )
+        if self._is_realtime_service:
+            return False
+        if frame.id < self._last_interruption_frame_id:
+            return True
+        return direction == FrameDirection.UPSTREAM and self._user_speaking
 
     async def _handle_interruptions(self, _: InterruptionFrame):
         for function_name, entry in self._functions.items():
