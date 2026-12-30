@@ -71,7 +71,11 @@ _VALUE = re.compile(
     r"""|(?P<oq>["']?)(?P<bare>(?:\[REDACTED\]|[^\s,;&"'}\])\[])+)"""
 )
 
-_URL_PASSWORD = re.compile(r"(?P<prefix>\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s/@]+(?=@)", re.I)
+# A password in a URL. It stops at a quote that closes a JSON or dict value, so
+# a URL with a port isn't joined to an email address in the next field.
+_URL_PASSWORD = re.compile(
+    r"""(?P<prefix>\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)(?:(?!["']\s*[,:}\]])[^\s/@])+(?=@)""", re.I
+)
 
 # Formats after gitleaks' rules for the same credentials
 # (github.com/gitleaks/gitleaks, config/gitleaks.toml), loosened where a
