@@ -105,6 +105,11 @@ EXCLUDED_SERVICES: dict[str, str] = {
     "NvidiaSegmentedSTTService": "The streaming NvidiaSTTService is offered.",
     "WhisperSTTServiceMLX": "Runs only on Apple Silicon; WhisperSTTService is offered.",
     # Doesn't fit the CLI's bot templates
+    "FishAudioConverseSTTService": (
+        "One FishAudioConverse makes it together with FishAudioConverseTTSService; "
+        "the bot templates create the STT and the TTS service separately."
+    ),
+    "FishAudioConverseTTSService": "See FishAudioConverseSTTService.",
     "NvidiaOmniLLMService": (
         "Hears the user but replies with text, so it needs a TTS service and no STT; "
         "neither the cascade nor the realtime bot template fits that."

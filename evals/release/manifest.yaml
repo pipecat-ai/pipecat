@@ -88,6 +88,11 @@ suite:
     scenarios: [scripted/capital_question]
   - bot: voice/voice-fish.py
     scenarios: [scripted/capital_question]
+  - bot: voice/voice-fish-converse.py
+    scenarios:
+      - scripted/capital_question
+      - scripted/weather_function_call_audio
+      - scripted/interruption_spoken_text
   - bot: voice/voice-funasr.py
     scenarios: [scripted/capital_question]
   - bot: voice/voice-gladia.py
