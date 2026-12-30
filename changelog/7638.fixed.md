@@ -1,0 +1,1 @@
+- Fixed `FishAudioTTSService` hiding why Fish Audio refused a request, such as an unknown voice or an unsupported sample rate. The `ErrorFrame` it pushes now carries Fish Audio's message.

@@ -1,0 +1,1 @@
+- Fixed `FishAudioTTSService` losing or cutting off speech when a `TTSSpeakFrame`, a settings change or a model change came in the middle of a reply. Each is now spoken in order, and text already sent to Fish Audio keeps its voice and model.

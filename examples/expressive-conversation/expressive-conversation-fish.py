@@ -32,7 +32,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     stt = DeepgramSTTService(api_key=os.environ["DEEPGRAM_API_KEY"])
 
-    # Fish Audio's S2 and S3 models perform bracketed tags; s3-pro is the default.
+    # Fish Audio recommends s3-pro, the default model, for voice agents. It performs
+    # bracketed tags such as [laughing], and paired tags such as <whisper> that change
+    # only the words they wrap. This example also works with model="drama-3".
     tts = FishAudioTTSService(
         api_key=os.environ["FISH_API_KEY"],
         settings=FishAudioTTSService.Settings(voice="933563129e564b19a115bedd57b7406a"),
@@ -61,6 +63,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
             ExpressionDelivery.FRUSTRATED,
             ExpressionDelivery.SARCASTIC,
             ExpressionDelivery.WHISPERING,
+            ExpressionDelivery.SOFT,
         ],
         sounds=[
             ExpressionSound.LAUGH,
