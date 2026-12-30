@@ -1254,6 +1254,15 @@ class ServiceRegistry:
             ],
         ),
         ServiceDefinition(
+            value="fish_realtime",
+            label="Fish Audio Realtime",
+            package="pipecat-ai[fish]",
+            class_name=["FishAudioRealtimeLLMService"],
+            env_prefix="FISH",
+            include_params=[],
+            manual_config=True,
+        ),
+        ServiceDefinition(
             value="gemini_live_realtime",
             label="Gemini Live",
             package="pipecat-ai[google]",
@@ -1538,6 +1547,14 @@ MANUAL_SERVICE_CONFIGS = {
         "llm = ZoomAIRealtimeLLMService(\n"
         '    api_key=os.getenv("ZOOM_AI_API_KEY"),\n'
         "    settings=ZoomAIRealtimeLLMService.Settings(\n"
+        f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
+        "    ),\n"
+        ")"
+    ),
+    "fish_realtime": (
+        "llm = FishAudioRealtimeLLMService(\n"
+        '    api_key=os.getenv("FISH_API_KEY"),\n'
+        "    settings=FishAudioRealtimeLLMService.Settings(\n"
         f'        system_instruction="{DEFAULT_SYSTEM_INSTRUCTION}",\n'
         "    ),\n"
         ")"
