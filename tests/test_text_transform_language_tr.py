@@ -87,6 +87,12 @@ CASES = {
         (TR, "25TL, $25 ve 25$", "yirmi beş Türk lirası, yirmi beş dolar ve yirmi beş dolar"),
         (TR, "₺5 ve £10", "beş Türk lirası ve on sterlin"),
         (TR, "$2,5 milyon", "iki virgül beş milyon dolar"),
+        # A scale written once applies to both amounts.
+        (TR, "$2 ila $3 milyon", "iki milyon dolar ila üç milyon dolar"),
+        (TR, "₺2 ila 3 milyon", "iki milyon Türk lirası ila üç milyon Türk lirası"),
+        (TR, "$1.5 ila $2.5 milyon", "bir virgül beş milyon dolar ila iki virgül beş milyon dolar"),
+        # Named again in other words, the amounts are left as written.
+        (TR, "₺2 ila ₺3 milyon liraya", "iki Türk lirası ila ₺3 milyon liraya"),
         (TR, "25 TL'den", "yirmi beş Türk lirasından"),
         (TR, "25 TL'ye", "yirmi beş Türk lirasına"),
         (TR, "25 TL'm", "yirmi beş Türk liram"),

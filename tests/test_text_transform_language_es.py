@@ -161,6 +161,21 @@ CASES = {
         (Language.ES, "Cuesta $20 pesos", "Cuesta veinte pesos"),
         (Language.ES_MX, "De $10-20 dólares", "De diez dólares a veinte dólares"),
         (Language.ES_MX, "De $10 a $20 USD", "De diez dólares a veinte dólares"),
+        # A scale written once applies to both amounts.
+        (
+            Language.ES,
+            "Son $2 a $3 millones",
+            "Son dos millones de dólares a tres millones de dólares",
+        ),
+        (
+            Language.ES_MX,
+            "Son $2 a 3 millones de pesos",
+            "Son dos millones de pesos a tres millones de pesos",
+        ),
+        # "$1,500" may be thousands, so it is left as written.
+        (Language.ES, "De $1,500 a $2 millones", "De $1,500 a dos millones de dólares"),
+        # The last number may count people.
+        (Language.ES, "Dio €2 a 3 millones de personas", "Dio dos euros a 3 millones de personas"),
         # The first "$" may be either currency.
         (Language.ES_MX, "Entre $10 y $20 dólares", "Entre $10 y veinte dólares"),
         (Language.ES_MX, "Entre $10 y $20 pesos", "Entre diez pesos y veinte pesos"),
