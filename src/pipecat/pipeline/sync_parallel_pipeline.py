@@ -24,10 +24,18 @@ from itertools import chain
 
 from loguru import logger
 
-from pipecat.frames.frames import ControlFrame, EndFrame, Frame, StartFrame, SystemFrame
+from pipecat.frames.frames import (
+    ControlFrame,
+    EndFrame,
+    Frame,
+    InterruptionFrame,
+    StartFrame,
+    SystemFrame,
+)
 from pipecat.pipeline.base_pipeline import BasePipeline
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
+from pipecat.utils.frame_queue import FrameQueue
 
 
 class FrameOrder(Enum):
@@ -66,9 +74,10 @@ class SyncParallelPipelineSource(FrameProcessor):
 
     Forwards downstream frames into the pipeline and captures upstream frames
     into a queue so the parent SyncParallelPipeline can release them later.
+    An InterruptionFrame drops the interruptible frames captured before it.
     """
 
-    def __init__(self, upstream_queue: asyncio.Queue):
+    def __init__(self, upstream_queue: FrameQueue):
         """Initialize the sync parallel pipeline source.
 
         Args:
@@ -88,6 +97,8 @@ class SyncParallelPipelineSource(FrameProcessor):
 
         match direction:
             case FrameDirection.UPSTREAM:
+                if isinstance(frame, InterruptionFrame):
+                    self._up_queue.reset()
                 await self._up_queue.put(frame)
             case FrameDirection.DOWNSTREAM:
                 await self.push_frame(frame, direction)
@@ -98,10 +109,11 @@ class SyncParallelPipelineSink(FrameProcessor):
 
     Captures downstream output frames into a queue so the parent
     SyncParallelPipeline can release them later, and forwards upstream
-    frames back through the pipeline.
+    frames back through the pipeline. An InterruptionFrame drops the
+    interruptible frames captured before it.
     """
 
-    def __init__(self, downstream_queue: asyncio.Queue):
+    def __init__(self, downstream_queue: FrameQueue):
         """Initialize the sync parallel pipeline sink.
 
         Args:
@@ -123,6 +135,8 @@ class SyncParallelPipelineSink(FrameProcessor):
             case FrameDirection.UPSTREAM:
                 await self.push_frame(frame, direction)
             case FrameDirection.DOWNSTREAM:
+                if isinstance(frame, InterruptionFrame):
+                    self._down_queue.reset()
                 await self._down_queue.put(frame)
 
 
@@ -142,6 +156,9 @@ class SyncParallelPipeline(BasePipeline):
     forwarded through each pipeline and pushed immediately, since system frames
     are expected to race ahead of regular data frames. The copies that later
     come out of the pipelines are dropped.
+
+    An interruption drops the interruptible output held for the frame it
+    interrupts.
 
     By default, output frames are pushed in the order they arrive from any pipeline
     (``FrameOrder.ARRIVAL``). Set ``frame_order=FrameOrder.PIPELINE`` to push frames
@@ -174,8 +191,8 @@ class SyncParallelPipeline(BasePipeline):
         self._sources = []
         self._pipelines = []
 
-        self._up_queue = asyncio.Queue()
-        self._down_queue = asyncio.Queue()
+        self._up_queue = FrameQueue()
+        self._down_queue = FrameQueue()
 
         # Frames already pushed, so the copies that come out of the pipelines
         # later are dropped. Held weakly: a frame no pipeline holds can't come
@@ -188,8 +205,8 @@ class SyncParallelPipeline(BasePipeline):
                 raise TypeError(f"SyncParallelPipeline argument {processors} is not a list")
 
             # We add a source at the beginning of the pipeline and a sink at the end.
-            up_queue = asyncio.Queue()
-            down_queue = asyncio.Queue()
+            up_queue = FrameQueue()
+            down_queue = FrameQueue()
             source = SyncParallelPipelineSource(up_queue)
             sink = SyncParallelPipelineSink(down_queue)
 
@@ -276,6 +293,12 @@ class SyncParallelPipeline(BasePipeline):
             await self._start_pipelines(frame)
             return
 
+        # Output held for the frame that was interrupted must not come out with
+        # the next one.
+        if isinstance(frame, InterruptionFrame):
+            self._up_queue.reset()
+            self._down_queue.reset()
+
         # SystemFrames are simply passed through all internal pipelines without
         # draining queued output. This avoids the race condition where a
         # SystemFrame's wait_for_sync steals frames from a concurrent
@@ -317,7 +340,11 @@ class SyncParallelPipeline(BasePipeline):
             if isinstance(frame, EndFrame):
                 sentinel = EndFrame
             else:
-                await processor.process_frame(SyncFrame(), direction)
+                # An interruption doesn't stop the wait for an uninterruptible
+                # frame, so it must not drop the SyncFrame that ends it.
+                sync_frame = SyncFrame()
+                sync_frame.interruptible = frame.interruptible
+                await processor.process_frame(sync_frame, direction)
                 sentinel = SyncFrame
 
             new_frame = await queue.get()
