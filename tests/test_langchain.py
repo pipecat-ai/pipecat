@@ -6,7 +6,7 @@
 
 import unittest
 
-from langchain_core.language_models import FakeStreamingListLLM
+from langchain_core.language_models import FakeListChatModel, FakeStreamingListLLM
 from langchain_core.messages import AIMessageChunk
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableGenerator
@@ -132,6 +132,20 @@ class TestLangchain(unittest.IsolatedAsyncioTestCase):
         context = LLMContext([{"role": "user", "content": "Hi"}])
         down_frames, _ = await run_test(
             LangchainProcessor(chain=RunnableGenerator(stream)),
+            frames_to_send=[LLMContextFrame(context)],
+            expected_down_frames=None,
+        )
+
+        text = "".join(f.text for f in down_frames if isinstance(f, TextFrame))
+        self.assertEqual(text, self.expected_response)
+
+    async def test_langchain_model_that_does_not_stream(self):
+        prompt = ChatPromptTemplate.from_messages([("human", "{input}")])
+        model = FakeListChatModel(responses=[self.expected_response], disable_streaming=True)
+
+        context = LLMContext([{"role": "user", "content": "Hi"}])
+        down_frames, _ = await run_test(
+            LangchainProcessor(chain=prompt | model),
             frames_to_send=[LLMContextFrame(context)],
             expected_down_frames=None,
         )
