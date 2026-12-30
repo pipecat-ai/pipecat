@@ -15,6 +15,7 @@ from pipecat.frames.frames import (
     DataFrame,
     EndFrame,
     Frame,
+    InterimTranscriptionFrame,
     InterruptionFrame,
     LLMConfigureOutputFrame,
     LLMContextFrame,
@@ -23,6 +24,9 @@ from pipecat.frames.frames import (
     StopFrame,
     SystemFrame,
     TextFrame,
+    TranscriptionFinalizedFrame,
+    TranscriptionFrame,
+    TranslationFrame,
     UserStartedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
@@ -931,6 +935,54 @@ class TestFrameProcessor(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.1)
 
             self.assertEqual(processed, ["InterruptionFrame", "skip_tts=False"])
+        finally:
+            await processor.cleanup()
+
+    async def test_interruption_overtaking_input_queue_preserves_transcriptions(self):
+        """Caller transcriptions queued ahead of an InterruptionFrame in
+        __input_queue must not be dropped while stale LLMContextFrames still are."""
+        heard: list[str] = []
+
+        class RecordingProcessor(FrameProcessor):
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, TranscriptionFrame):
+                    heard.append(f"transcription:{frame.text}")
+                elif isinstance(frame, InterimTranscriptionFrame):
+                    heard.append(f"interim:{frame.text}")
+                elif isinstance(frame, TranscriptionFinalizedFrame):
+                    heard.append("finalized")
+                elif isinstance(frame, TranslationFrame):
+                    heard.append(f"translation:{frame.text}")
+                elif isinstance(frame, LLMContextFrame):
+                    heard.append(f"ctx:{frame.context.messages[-1]['content']}")
+
+        processor = RecordingProcessor()
+        await processor.setup(frame_processor_setup(TaskManager()))
+        try:
+            await processor.queue_frame(StartFrame())
+            await asyncio.sleep(0.05)
+
+            stale_ctx = LLMContextFrame(LLMContext([{"role": "user", "content": "stale"}]))
+            await processor.queue_frame(stale_ctx)
+            await processor.queue_frame(TranscriptionFrame("Book", "user", "now"))
+            await processor.queue_frame(InterimTranscriptionFrame("for", "user", "now"))
+            await processor.queue_frame(TranscriptionFinalizedFrame("user", "now"))
+            await processor.queue_frame(TranslationFrame("Reservar", "user", "now"))
+            await processor.queue_frame(InterruptionFrame())
+            await processor.queue_frame(TranscriptionFrame("for two", "user", "later"))
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(
+                heard,
+                [
+                    "transcription:Book",
+                    "interim:for",
+                    "finalized",
+                    "translation:Reservar",
+                    "transcription:for two",
+                ],
+            )
         finally:
             await processor.cleanup()
 

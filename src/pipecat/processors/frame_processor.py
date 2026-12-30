@@ -35,9 +35,13 @@ from pipecat.frames.frames import (
     FrameProcessorPauseUrgentFrame,
     FrameProcessorResumeFrame,
     FrameProcessorResumeUrgentFrame,
+    InterimTranscriptionFrame,
     InterruptionFrame,
     StartFrame,
     SystemFrame,
+    TranscriptionFinalizedFrame,
+    TranscriptionFrame,
+    TranslationFrame,
     TTSAudioRawFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage, MetricsData, STTUsage
@@ -205,6 +209,13 @@ class FrameProcessorQueue(asyncio.PriorityQueue):
         _, seq, item = await super().get()
         return seq, item
 
+    _TRANSCRIPTION_FRAMES = (
+        TranscriptionFrame,
+        InterimTranscriptionFrame,
+        TranscriptionFinalizedFrame,
+        TranslationFrame,
+    )
+
     def discard_interruptible_before(self, seq: int) -> None:
         """Drop queued interruptible non-system frames enqueued before ``seq``.
 
@@ -213,8 +224,8 @@ class FrameProcessorQueue(asyncio.PriorityQueue):
         the downstream process queue would leave the overtaken frame behind to
         be processed after the interruption. Removing interruptible non-system
         frames whose enqueue sequence precedes ``seq`` closes that window while
-        preserving system frames, uninterruptible frames, and any frames
-        enqueued after the interruption.
+        preserving system frames, uninterruptible frames, user transcription
+        frames, and any frames enqueued after the interruption.
 
         Args:
             seq: The enqueue sequence number of the ``InterruptionFrame``.
@@ -223,7 +234,11 @@ class FrameProcessorQueue(asyncio.PriorityQueue):
         while not self.empty():
             entry = super().get_nowait()
             _, entry_seq, (frame, _, _) = entry
-            if not isinstance(frame, SystemFrame) and frame.interruptible and entry_seq < seq:
+            if (
+                not isinstance(frame, (SystemFrame, *self._TRANSCRIPTION_FRAMES))
+                and frame.interruptible
+                and entry_seq < seq
+            ):
                 self.task_done()
                 continue
             kept.append(entry)
