@@ -526,6 +526,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
 
         # Held until a session opens.
         self._pending_audio = bytearray()
+        self._pending_instructions: list[LLMContextMessage] = []
         self._response_pending = False
 
         # From response.create, or response.created, until response.done.
@@ -893,8 +894,20 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         While a session is open, the context sync hands this service system
         and developer messages only. With no session open, nothing is sent:
         the next session's preseeded history comes from the context sync's
-        current context, which holds the messages.
+        current context, which holds the messages. A session that is opening
+        may have been built without them, so they are held until it opens,
+        unless a user or an assistant message came with them.
         """
+        if self._websocket is None:
+            if self._connect_task is not None and not any(
+                isinstance(m, dict) and m.get("role") in ("user", "assistant") for m in messages
+            ):
+                self._pending_instructions.extend(messages)
+            return
+        if self._pending_instructions:
+            # The held instructions are still being sent: these go after them.
+            self._pending_instructions.extend(messages)
+            return
         for message in messages:
             text = self._item_text(standard_message_text(message))
             if text:
@@ -916,7 +929,7 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         return text[: events.MAX_ITEM_TEXT_CHARS]
 
     async def _create_response(self):
-        if self._websocket is None:
+        if self._websocket is None or self._pending_instructions:
             self._response_pending = self._start_session()
             return
         if self._response_active:
@@ -1359,6 +1372,8 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
             while True:
                 if delay:
                     await asyncio.sleep(delay)
+                # The handshake's preseeded history holds the instructions held so far.
+                self._pending_instructions.clear()
                 handshake = await self._build_handshake()
                 opened = await self._open_session(handshake)
                 if isinstance(opened, _SessionFailure):
@@ -1468,6 +1483,16 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         self._session_handshake = handshake
         # The handshake's preseeded history set the conversation up.
         self._context_sync.conversation_set_up()
+        # After the set-up, so the context sync checks the roles of what is appended meanwhile.
+        while self._pending_instructions:
+            message = self._pending_instructions[0]
+            context = self._context_sync.current_context or LLMContext()
+            # An update or a transform may have taken it out of the context since.
+            if any(m is message for m in context.get_messages()):
+                text = self._item_text(standard_message_text(message))
+                if text:
+                    await self._send_item(events.ConversationItem.instruction(text))
+            del self._pending_instructions[0]
         self._session_opened_at = time.monotonic()
         # The whole history is preseeded. The delegation backend answers only a
         # user turn that is new in the session, so a preseeded last user turn

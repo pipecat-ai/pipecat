@@ -1,0 +1,1 @@
+- Fixed `MetaRealtimeLLMService` leaving out a system or developer message appended while a Muse Realtime Voice session was opening. The session's preseeded history didn't have it and it wasn't sent to the session, though the `LLMContext` recorded it.
