@@ -1,0 +1,1 @@
+- Fixed `run_inference(max_tokens=...)` on OpenAI and OpenAI-compatible LLM services sending the service's configured `max_tokens` alongside the override in `max_completion_tokens`. The override now replaces the configured limit, so the request carries one limit. This affects context summarization and anything else that passes `max_tokens` to `run_inference()`.

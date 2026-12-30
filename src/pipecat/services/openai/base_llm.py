@@ -492,13 +492,20 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         params["stream"] = False
         params.pop("stream_options", None)
 
-        # Override max_tokens if provided
+        # The override replaces the configured limit, so the request carries a
+        # single limit: max_tokens when it is the only limit set or the request
+        # has no max_completion_tokens field, otherwise max_completion_tokens,
+        # which reasoning models require.
         if max_tokens is not None:
-            # Use max_completion_tokens for newer models, fallback to max_tokens
-            if "max_completion_tokens" in params:
-                params["max_completion_tokens"] = max_tokens
+            only_max_tokens_set = isinstance(params.get("max_tokens"), int) and not isinstance(
+                params.get("max_completion_tokens"), int
+            )
+            if only_max_tokens_set or "max_completion_tokens" not in params:
+                key, other = "max_tokens", "max_completion_tokens"
             else:
-                params["max_tokens"] = max_tokens
+                key, other = "max_completion_tokens", "max_tokens"
+            params[key] = max_tokens
+            params.pop(other, None)
 
         response_schema = self._check_response_schema(response_schema)
         if response_schema is not None:
