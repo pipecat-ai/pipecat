@@ -21,6 +21,7 @@ from pipecat.frames.frames import (
     Frame,
     TTSStoppedFrame,
 )
+from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.utils.tracing.service_decorators import traced_tts
@@ -143,7 +144,27 @@ class PiperTTSService(TTSService):
             **kwargs,
         )
 
-        download_dir = download_dir or PIPER_CACHE_DIR
+        require_given(self._settings.voice, "Piper TTS voice")
+        self._download_dir = download_dir or PIPER_CACHE_DIR
+        self._force_redownload = force_redownload
+        self._use_cuda = use_cuda
+        self._voice: PiperVoice | None = None
+
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and load the voice.
+
+        Loading (and, on first use, downloading) takes a while, so it runs in a
+        thread to keep the event loop free for other work.
+
+        Args:
+            setup: Configuration object containing setup parameters.
+        """
+        await super().setup(setup)
+        await asyncio.to_thread(self._load)
+
+    def _load(self):
+        """Download (if needed) and load the Piper voice."""
+        download_dir = self._download_dir
         if not download_dir.exists():
             download_dir.mkdir(parents=True, exist_ok=True)
 
@@ -153,11 +174,11 @@ class PiperTTSService(TTSService):
 
         if not model_path_resolved.exists():
             logger.debug(f"Downloading Piper '{_voice}' model")
-            download_voice(_voice, download_dir, force_redownload=force_redownload)
+            download_voice(_voice, download_dir, force_redownload=self._force_redownload)
 
         logger.debug(f"Loading Piper '{_voice}' model from {model_path_resolved}")
 
-        self._voice = PiperVoice.load(model_path_resolved, use_cuda=use_cuda)
+        self._voice = PiperVoice.load(model_path_resolved, use_cuda=self._use_cuda)
 
         logger.debug(f"Loaded Piper '{_voice}' model")
 
@@ -193,6 +214,9 @@ class PiperTTSService(TTSService):
         Yields:
             Frame: Audio frames containing the synthesized speech and status frames.
         """
+        if not self._voice:
+            yield ErrorFrame("Piper voice not available")
+            return
 
         def async_next(it):
             try:

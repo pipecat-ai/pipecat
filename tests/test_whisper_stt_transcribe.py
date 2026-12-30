@@ -57,7 +57,10 @@ class _LazyModel:
 
 def _build(model: _LazyModel, **kwargs) -> WhisperSTTService:
     with patch("pipecat.services.whisper.stt.WhisperModel", return_value=model):
-        return WhisperSTTService(settings=WhisperSTTService.Settings(model="small.en"), **kwargs)
+        service = WhisperSTTService(settings=WhisperSTTService.Settings(model="small.en"), **kwargs)
+        service._load()
+    service._load = lambda: None  # setup() must not load the real model
+    return service
 
 
 @pytest.mark.asyncio
@@ -94,3 +97,21 @@ async def test_audio_reaches_whisper_at_16khz(sample_rate):
     )
 
     assert [len(audio) for audio in model.received] == [16000]
+
+
+@pytest.mark.asyncio
+async def test_model_is_loaded_during_setup_off_the_event_loop():
+    """Loading takes seconds, so it must not happen in the constructor or on the loop."""
+    loading_threads: list[int] = []
+
+    def load_model(*args, **kwargs):
+        loading_threads.append(threading.get_ident())
+        return _LazyModel()
+
+    with patch("pipecat.services.whisper.stt.WhisperModel", side_effect=load_model):
+        service = WhisperSTTService(settings=WhisperSTTService.Settings(model="small.en"))
+        assert loading_threads == []
+        await run_test(service, frames_to_send=[])
+
+    assert len(loading_threads) == 1
+    assert loading_threads[0] != threading.get_ident()

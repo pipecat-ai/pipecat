@@ -9,6 +9,7 @@
 import asyncio
 import subprocess
 import sys
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -239,10 +240,35 @@ async def test_local_piper_passes_synthesis_settings_to_the_voice(tmp_path, synt
             download_dir=tmp_path,
             settings=PiperTTSService.Settings(voice="en_US-ryan-high", **synthesis),
         )
-    await run_test(
-        tts_service, frames_to_send=[TTSSpeakFrame(text="Hello.", append_to_context=False)]
-    )
+        await run_test(
+            tts_service,
+            frames_to_send=[TTSSpeakFrame(text="Hello.", append_to_context=False)],
+        )
 
     syn_config = voice.synthesize.call_args.kwargs["syn_config"]
     for name in ("speaker_id", "length_scale", "noise_scale", "noise_w_scale"):
         assert getattr(syn_config, name) == synthesis.get(name)
+
+
+@pytest.mark.asyncio
+async def test_local_piper_loads_the_voice_during_setup_off_the_event_loop(tmp_path):
+    pytest.importorskip("piper_tts")
+    from pipecat.services.piper.tts import PiperTTSService
+
+    (tmp_path / "en_US-ryan-high.onnx").touch()
+    loading_threads: list[int] = []
+
+    def load_voice(*args, **kwargs):
+        loading_threads.append(threading.get_ident())
+        return MagicMock()
+
+    with patch("pipecat.services.piper.tts.PiperVoice.load", side_effect=load_voice):
+        tts_service = PiperTTSService(
+            download_dir=tmp_path,
+            settings=PiperTTSService.Settings(voice="en_US-ryan-high"),
+        )
+        assert loading_threads == []
+        await run_test(tts_service, frames_to_send=[])
+
+    assert len(loading_threads) == 1
+    assert loading_threads[0] != threading.get_ident()

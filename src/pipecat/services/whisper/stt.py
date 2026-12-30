@@ -22,6 +22,7 @@ from loguru import logger
 from typing_extensions import override
 
 from pipecat.frames.frames import ErrorFrame, Frame, TranscriptionFrame
+from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_service import SegmentedSTTService
 from pipecat.transcriptions.language import Language, resolve_language
@@ -324,9 +325,20 @@ class WhisperSTTService(SegmentedSTTService):
         self._device = device
         self._compute_type = compute_type
 
+        require_given(self._settings.model, "Whisper model")
         self._model: WhisperModel | None = None
 
-        self._load()
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the service and load the model.
+
+        Loading (and, on first use, downloading) takes seconds, so it runs in a
+        thread to keep the event loop free for other work.
+
+        Args:
+            setup: Configuration object containing setup parameters.
+        """
+        await super().setup(setup)
+        await asyncio.to_thread(self._load)
 
     def can_generate_metrics(self) -> bool:
         """Indicates whether this service can generate metrics.
@@ -363,6 +375,7 @@ class WhisperSTTService(SegmentedSTTService):
         logger.debug("Loaded Whisper model")
         unsupported = self._unsupported_language()
         if unsupported:
+            self._model = None
             raise ValueError(unsupported)
 
     def _unsupported_language(self) -> str | None:
