@@ -30,7 +30,7 @@ from pipecat.turns.types import UserTurnResumedParams, UserTurnSpeculation
 from pipecat.turns.user_idle_controller import UserIdleController
 from pipecat.turns.user_start import BaseUserTurnStartStrategy, UserTurnStartedParams
 from pipecat.turns.user_stop import BaseUserTurnStopStrategy, UserTurnStoppedParams
-from pipecat.turns.user_turn_controller import UserTurnController
+from pipecat.turns.user_turn_controller import UserTurnController, _ProposedTurnStartMarkerFrame
 from pipecat.turns.user_turn_strategies import UserTurnStrategies, UserTurnStrategiesParams
 
 
@@ -195,6 +195,10 @@ class UserTurnProcessor(FrameProcessor):
         """
         await super().process_frame(frame, direction)
 
+        if isinstance(frame, _ProposedTurnStartMarkerFrame):
+            await self._user_turn_controller.process_frame(frame)
+            return
+
         if isinstance(frame, StartFrame):
             await self.push_frame(frame, direction)
             await self._user_turn_controller.start()
@@ -218,7 +222,9 @@ class UserTurnProcessor(FrameProcessor):
         else:
             await self.push_frame(frame, direction)
 
-        await self._user_turn_controller.process_frame(frame)
+        marker = await self._user_turn_controller.process_frame(frame)
+        if marker is not None:
+            await self.queue_frame(marker, direction)
 
         await self._user_idle_controller.process_frame(frame)
 

@@ -126,7 +126,7 @@ from pipecat.turns.user_stop import (
     UserTurnStoppedParams,
 )
 from pipecat.turns.user_turn_completion import UserTurnCompletionConfig
-from pipecat.turns.user_turn_controller import UserTurnController
+from pipecat.turns.user_turn_controller import UserTurnController, _ProposedTurnStartMarkerFrame
 from pipecat.turns.user_turn_strategies import (
     ExternalUserTurnStrategies,
     FilterIncompleteUserTurnStrategies,
@@ -1032,6 +1032,10 @@ class LLMUserAggregator(LLMContextAggregator):
         """
         await super().process_frame(frame, direction)
 
+        if isinstance(frame, _ProposedTurnStartMarkerFrame):
+            await self._user_turn_controller.process_frame(frame)
+            return
+
         if await self._maybe_mute_frame(frame):
             return
 
@@ -1110,7 +1114,9 @@ class LLMUserAggregator(LLMContextAggregator):
         if self._vad_controller and self._vad_active:
             await self._vad_controller.process_frame(frame)
 
-        await self._user_turn_controller.process_frame(frame)
+        marker = await self._user_turn_controller.process_frame(frame)
+        if marker is not None:
+            await self.queue_frame(marker, direction)
 
         await self._user_idle_controller.process_frame(frame)
 
