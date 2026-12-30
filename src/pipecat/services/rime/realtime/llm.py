@@ -1435,13 +1435,13 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
         tool.progress = True
 
     async def _on_context_sync_cancel_function_call(
-        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str, run_llm: bool
     ) -> None:
-        """Queue ``"CANCELLED"`` as a cancelled call's result, as the context sync asks."""
-        await self._enqueue_tool_result(self._calls[tool_call_id], "CANCELLED")
+        """Queue the result that settles a cancelled call, as the context sync asks."""
+        await self._enqueue_tool_result(self._calls[tool_call_id], result)
 
     async def _enqueue_tool_result(self, tool: Tool, result: str) -> None:
-        """Queue a call's final result, or ``"CANCELLED"`` for a cancelled call."""
+        """Queue a call's final result, or the result that settles a cancelled call."""
         message = None
         if tool.progress:
             # Prism files the result beside its call, ahead of the progress
@@ -1450,7 +1450,11 @@ class RimeRealtimeLLMService(LLMService[RimeRealtimeLLMAdapter]):
             message = self._function_call_history_message(
                 tool,
                 async_tool_messages.build_cancelled_message(call_id)
-                if result == "CANCELLED"
+                if result
+                in (
+                    async_tool_messages.CANCELLED_ASYNC_CALL_RESULT,
+                    async_tool_messages.CANCELLED_CALL_RESULT,
+                )
                 else async_tool_messages.build_final_result_message(call_id, result),
             )
         await self._enqueue_tool_update(tool, output=result, message=message, final=True)

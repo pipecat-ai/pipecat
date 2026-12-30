@@ -17,6 +17,7 @@ from loguru import logger
 from pipecat.frames.frames import (
     Frame,
     FunctionCallCancelFrame,
+    FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     LLMContextFrame,
     LLMContextRealtimeAttachFrame,
@@ -288,9 +289,11 @@ class RealtimeContextSync(BaseObject):
         intermediate one, and whether the result asks the model to respond.
       - `on_cancel_function_call`: One of the service's function calls was
         cancelled. The service tells the provider, so that it stops waiting
-        for a result. The handler gets the call's id and whether the
-        cancellation asks the model to respond, which only a call cancelled
-        by its own timeout does.
+        for a result. The handler gets the call's id, the result that settles
+        it, the same one the ``LLMContext`` records (what the handler reported
+        while being cancelled, or else the cancellation notice for a
+        synchronous or an async call), and whether the cancellation asks the
+        model to respond, which only a call cancelled by its own timeout does.
       - `on_request_response`: The assistant aggregator asked for a response.
         The service asks the provider for one.
       - `on_delete_provider_item`: An update or a transform removed the
@@ -350,6 +353,9 @@ class RealtimeContextSync(BaseObject):
         self._inserts_after_an_item_only = inserts_after_an_item_only
         self._cannot_add_roles = frozenset(cannot_add_roles)
         self._context: LLMContext | None = None
+        # The running calls of async tools (cancel_on_interruption=False),
+        # whose cancellation the context records with the async notice.
+        self._async_function_calls: set[str] = set()
         # The context as an LLMContextRealtimeAttachFrame brought it, to work
         # out a change that passes before the session is seeded.
         self._attached_context: LLMContext | None = None
@@ -522,7 +528,7 @@ class RealtimeContextSync(BaseObject):
             await self._handle_messages_transform(frame)
 
     async def handle_pushed_frame(self, frame: Frame, direction: FrameDirection):
-        """Act on a frame the service is pushing, if it is a function call's outcome.
+        """Act on a frame the service is pushing, if it is about a function call.
 
         The service calls this from its ``push_frame()`` for every frame,
         before ``super().push_frame()``. The base service broadcasts a
@@ -535,7 +541,10 @@ class RealtimeContextSync(BaseObject):
         """
         if direction != FrameDirection.DOWNSTREAM:
             return
-        if isinstance(frame, FunctionCallResultFrame):
+        if isinstance(frame, FunctionCallInProgressFrame):
+            if not frame.cancel_on_interruption:
+                self._async_function_calls.add(frame.tool_call_id)
+        elif isinstance(frame, FunctionCallResultFrame):
             await self._handle_function_call_result(frame)
         elif isinstance(frame, FunctionCallCancelFrame):
             await self._handle_function_call_cancel(frame)
@@ -670,6 +679,8 @@ class RealtimeContextSync(BaseObject):
             else "COMPLETED"
         )
         is_final = properties.is_final if properties else True
+        if is_final:
+            self._async_function_calls.discard(frame.tool_call_id)
         run_llm = properties.run_llm if properties else None
         if run_llm is None:
             run_llm = frame.run_llm if frame.run_llm is not None else True
@@ -691,7 +702,14 @@ class RealtimeContextSync(BaseObject):
         """
         if not self._function_call_results_trigger_response:
             self._has_unanswered_content = True
-        await self._call_event_handler("on_cancel_function_call", frame.tool_call_id, frame.run_llm)
+        async_call = frame.tool_call_id in self._async_function_calls
+        self._async_function_calls.discard(frame.tool_call_id)
+        await self._call_event_handler(
+            "on_cancel_function_call",
+            frame.tool_call_id,
+            async_tool_messages.cancelled_call_result(frame.result, async_call=async_call),
+            frame.run_llm,
+        )
 
     def _attach_patch(
         self,

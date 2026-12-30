@@ -19,6 +19,7 @@ from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
     FunctionCallCancelFrame,
+    FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     LLMContextFrame,
@@ -277,8 +278,111 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
             FunctionCallCancelFrame(function_name="get_weather", tool_call_id="call_1"),
             FrameDirection.DOWNSTREAM,
         )
-        self.assertEqual(self.fired, [("on_cancel_function_call", "call_1", False)])
+        self.assertEqual(
+            self.fired,
+            [
+                (
+                    "on_cancel_function_call",
+                    "call_1",
+                    async_tool_messages.CANCELLED_CALL_RESULT,
+                    False,
+                )
+            ],
+        )
         self.assertTrue(self.context_sync.has_unanswered_content)
+
+    async def test_a_cancelled_call_is_settled_with_what_its_handler_reported(self):
+        await self._seed()
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallCancelFrame(
+                function_name="get_weather",
+                tool_call_id="call_1",
+                result={"status": "submitted"},
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+        self.assertEqual(
+            self.fired,
+            [("on_cancel_function_call", "call_1", '{"status": "submitted"}', False)],
+        )
+
+    async def test_a_cancelled_async_call_is_settled_as_the_context_settles_it(self):
+        await self._seed()
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="call_1",
+                arguments={},
+                cancel_on_interruption=False,
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="call_1"),
+            FrameDirection.DOWNSTREAM,
+        )
+        self.assertEqual(
+            self.fired,
+            [
+                (
+                    "on_cancel_function_call",
+                    "call_1",
+                    async_tool_messages.CANCELLED_ASYNC_CALL_RESULT,
+                    False,
+                )
+            ],
+        )
+
+    async def test_a_cancelled_async_call_is_settled_with_what_its_handler_reported(self):
+        await self._seed()
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="call_1",
+                arguments={},
+                cancel_on_interruption=False,
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallCancelFrame(
+                function_name="get_weather",
+                tool_call_id="call_1",
+                result={"status": "submitted"},
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+        self.assertEqual(
+            self.fired,
+            [("on_cancel_function_call", "call_1", '{"status": "submitted"}', False)],
+        )
+
+    async def test_a_cancelled_sync_call_is_settled_with_an_unknown_outcome(self):
+        await self._seed()
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="call_1",
+                arguments={},
+                cancel_on_interruption=True,
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+        await self.context_sync.handle_pushed_frame(
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="call_1"),
+            FrameDirection.DOWNSTREAM,
+        )
+        self.assertEqual(
+            self.fired,
+            [
+                (
+                    "on_cancel_function_call",
+                    "call_1",
+                    async_tool_messages.CANCELLED_CALL_RESULT,
+                    False,
+                )
+            ],
+        )
 
     async def test_a_call_cancelled_by_its_timeout_is_answered_when_asked(self):
         context = await self._seed()
@@ -288,7 +392,17 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
             ),
             FrameDirection.DOWNSTREAM,
         )
-        self.assertEqual(self.fired, [("on_cancel_function_call", "call_1", True)])
+        self.assertEqual(
+            self.fired,
+            [
+                (
+                    "on_cancel_function_call",
+                    "call_1",
+                    async_tool_messages.CANCELLED_CALL_RESULT,
+                    True,
+                )
+            ],
+        )
         self.fired.clear()
         # The assistant aggregator asks, as the cancellation's run_llm tells it to.
         await self.context_sync.handle_frame(

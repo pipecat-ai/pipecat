@@ -333,7 +333,17 @@ class OpenAIProtocolIntermediateResultsTests(OpenAIProtocolHarness):
 
         (item,) = self._items()
         self.assertEqual(item["type"], "function_call_output")
-        self.assertEqual(item["output"], "CANCELLED")
+        self.assertEqual(item["output"], async_tool_messages.CANCELLED_ASYNC_CALL_RESULT)
+
+    async def test_a_cancelled_call_is_settled_with_what_the_handler_reported(self):
+        await self.service.push_frame(
+            FunctionCallCancelFrame(
+                function_name="delegate", tool_call_id="call_1", result={"status": "submitted"}
+            )
+        )
+
+        (item,) = self._items()
+        self.assertEqual(json.loads(item["output"]), {"status": "submitted"})
 
     async def test_an_appended_message_goes_in_as_an_item_and_runs_when_the_aggregator_asks(self):
         await self.service.process_frame(_append(), FrameDirection.DOWNSTREAM)
@@ -568,7 +578,9 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
 
         (response,) = self.session.tool_responses
         self.assertEqual(response.id, "call_1")
-        self.assertEqual(response.response["value"], "CANCELLED")
+        self.assertEqual(
+            response.response["value"], async_tool_messages.CANCELLED_ASYNC_CALL_RESULT
+        )
 
     async def test_a_call_cancelled_by_an_interruption_is_left_without_a_result(self):
         # An interruption cancels the calls of tools that aren't async. Gemini
@@ -585,7 +597,9 @@ class TestGeminiLiveIntermediateResults(unittest.IsolatedAsyncioTestCase):
         await self.service.push_frame(_cancel())
 
         (response,) = self.session.tool_responses
-        self.assertEqual(response.response["value"], "CANCELLED")
+        self.assertEqual(
+            response.response["value"], async_tool_messages.CANCELLED_ASYNC_CALL_RESULT
+        )
         self.assertEqual(response.scheduling, "SILENT")
         self.assertFalse(response.will_continue)
 
@@ -770,8 +784,24 @@ class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
         await self._set_up_session()
         await self.service.push_frame(_cancel(run_llm=True))
 
-        # Nova Sonic takes a tool result as JSON.
-        self.assertEqual(self.stream.tool_results(), [("call_1", '{"status": "CANCELLED"}')])
+        # Nova Sonic takes a tool result as a JSON object.
+        self.assertEqual(
+            self.stream.tool_results(),
+            [("call_1", json.dumps({"status": async_tool_messages.CANCELLED_CALL_RESULT}))],
+        )
+
+    async def test_a_timed_out_call_is_answered_with_what_its_handler_reported(self):
+        await self._set_up_session()
+        await self.service.push_frame(
+            FunctionCallCancelFrame(
+                function_name="delegate",
+                tool_call_id="call_1",
+                run_llm=True,
+                result={"status": "submitted"},
+            )
+        )
+
+        self.assertEqual(self.stream.tool_results(), [("call_1", '{"status": "submitted"}')])
 
     async def test_a_call_cancelled_by_an_interruption_is_left_without_a_result(self):
         # Nova Sonic folds every tool result into what it says next, so one
@@ -859,7 +889,7 @@ class TestUltravoxIntermediateResults(unittest.IsolatedAsyncioTestCase):
         (message,) = self.socket.sent
         self.assertEqual(message["type"], "client_tool_result")
         self.assertEqual(message["invocationId"], "call_1")
-        self.assertEqual(message["result"], "CANCELLED")
+        self.assertEqual(message["result"], async_tool_messages.CANCELLED_CALL_RESULT)
 
     async def test_a_call_cancelled_by_an_interruption_is_left_without_a_result(self):
         # Ultravox answers a result by itself, so one sent here would have the

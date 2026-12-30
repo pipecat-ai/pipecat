@@ -153,7 +153,17 @@ class FunctionCallParams:
         result_callback: Callback to deliver the result of the function call.
             For async function calls (``cancel_on_interruption=False``), call
             it with ``properties=FunctionCallResultProperties(is_final=False)``
-            to push intermediate updates before the final result.
+            to push intermediate updates before the final result. A handler
+            that is cancelled (by an interruption, a timeout, or the LLM) can
+            catch its ``asyncio.CancelledError`` and call it before re-raising
+            to report how far it got, such as whether its request had already
+            been sent; the report settles the cancelled call in place of a
+            notice that its outcome is unknown. A handler still unwinding
+            ``LLMService.FUNCTION_CALL_CANCEL_TIMEOUT_SECS`` (1 second) after
+            the cancellation is cancelled again and the call settled without
+            its report, and a report it makes later is rejected, so the
+            report should say what the handler already knows rather than
+            await a slow lookup.
         app_resources: The application-defined resources passed to
             ``PipelineWorker(..., app_resources=...)``. Same object — passed by
             reference, not a copy. Use it to share DB handles, clients, state,
@@ -254,6 +264,11 @@ class FunctionCallRunnerItem:
             final result, a timeout, or a cancellation. Results reported after
             that are rejected, since the rest of the pipeline has stopped
             tracking the call.
+        cancelling: Whether the call has been settled as cancelled but the
+            cancellation hasn't been broadcast yet. A final result the handler
+            reports in that window is kept in ``cancelled_result``.
+        cancelled_result: What the handler reported while being cancelled,
+            carried by the ``FunctionCallCancelFrame`` that settles the call.
         in_progress_sent: Whether the call's in-progress frame has been
             broadcast. A call cancelled before then has it broadcast ahead of
             the cancel, so the aggregator always has a call to settle.
@@ -270,6 +285,8 @@ class FunctionCallRunnerItem:
     run_llm: bool | None = None
     group_id: str | None = None
     settled: bool = False
+    cancelling: bool = False
+    cancelled_result: Any = None
     in_progress_sent: bool = False
     result_delivered: bool = False
 
@@ -345,6 +362,13 @@ class LLMService(AIService, Generic[TAdapter]):
     FUNCTION_CALL_ERROR_MESSAGE_TEMPLATE = (
         "The function `{function_name}` failed and returned no result."
     )
+
+    # How long a cancelled function call's handler has to finish unwinding. A
+    # report it makes in that time settles the call. A handler still unwinding
+    # after it is cancelled again, and the call is settled without its report.
+    # A longer wait would hold up the interruption or timeout that cancelled
+    # the call.
+    FUNCTION_CALL_CANCEL_TIMEOUT_SECS: float = 1.0
 
     supports_response_schema: bool = False
     """Whether the provider can enforce a response schema in ``run_inference()``.
@@ -2432,6 +2456,15 @@ class LLMService(AIService, Generic[TAdapter]):
                 )
                 return
 
+            # A handler being cancelled can still say how far it got: its
+            # report settles the call in place of a notice that the outcome is
+            # unknown.
+            if runner_item.cancelling and is_final:
+                # None is reported by a handler that returns nothing, and settles
+                # a call as "COMPLETED", as it does one that wasn't cancelled.
+                runner_item.cancelled_result = "COMPLETED" if result is None else result
+                return
+
             # A handler can outlive its call and still hold this callback, so
             # late results are rejected here rather than broadcast for the
             # aggregator to drop.
@@ -2480,8 +2513,9 @@ class LLMService(AIService, Generic[TAdapter]):
                 f" or set a global default via `function_call_timeout_secs` on the LLM constructor."
             )
             # Settle the call before cancelling, so a result racing in while the
-            # handler unwinds is rejected instead of broadcast.
+            # handler unwinds settles it as cancelled instead of being broadcast.
             runner_item.settled = True
+            runner_item.cancelling = True
             # Cancelling goes through a detached task because it awaits the
             # function call task this handler runs inside of.
             self.create_task(self._timeout_function_call(runner_item))
@@ -2535,13 +2569,15 @@ class LLMService(AIService, Generic[TAdapter]):
                 category=ErrorCategory.APPLICATION,
             )
             # A handler that raised will never report, so settle the call on its
-            # behalf.
+            # behalf. A call being cancelled is settled by its cancellation,
+            # with whatever the handler reported before raising.
             call_error = f"{type(e).__name__}: {e}"
-            await function_call_result_callback(
-                self.FUNCTION_CALL_ERROR_MESSAGE_TEMPLATE.format(
-                    function_name=runner_item.function_name
+            if not runner_item.cancelling:
+                await function_call_result_callback(
+                    self.FUNCTION_CALL_ERROR_MESSAGE_TEMPLATE.format(
+                        function_name=runner_item.function_name
+                    )
                 )
-            )
         finally:
             self._client_function_calls.pop(runner_item.tool_call_id, None)
             if timeout_task and not timeout_task.done():
@@ -2673,15 +2709,23 @@ class LLMService(AIService, Generic[TAdapter]):
 
             # Settle before cancelling: a handler that catches its
             # CancelledError and reports a result while unwinding must not be
-            # able to reopen a call the pipeline has stopped tracking.
+            # able to reopen a call the pipeline has stopped tracking. Its
+            # report is carried by the cancellation instead.
             runner_item.settled = True
+            runner_item.cancelling = True
 
             if task:
                 # We remove the callback because we are going to cancel the
                 # task next, otherwise we will be removing it from the set
                 # while we are iterating.
                 task.remove_done_callback(self._function_call_task_finished)
-                await self.cancel_task(task)
+                try:
+                    await self._cancel_function_call_task(task)
+                except asyncio.CancelledError:
+                    # The call won't be settled as cancelled, so a report the
+                    # handler makes from here on is rejected as late.
+                    runner_item.cancelling = False
+                    raise
                 cancelled_tasks.add(task)
 
             cancelled_items.append(
@@ -2697,6 +2741,32 @@ class LLMService(AIService, Generic[TAdapter]):
             await self._call_event_handler("on_function_calls_cancelled", cancelled_items)
 
         return cancelled_items
+
+    async def _cancel_function_call_task(self, task: asyncio.Task):
+        """Cancel a function call's task, waiting for it to unwind for a bounded time.
+
+        A handler still unwinding after ``FUNCTION_CALL_CANCEL_TIMEOUT_SECS`` is
+        cancelled again and no longer waited on, so a handler that catches its
+        cancellation can't hold up the interruption or timeout that cancelled
+        it. The task manager forgets the task once it finishes.
+
+        Args:
+            task: The task running the function call's handler.
+        """
+        if task is asyncio.current_task():
+            # A handler cancelling its own call: the task manager logs and
+            # ignores it, since a task can't wait for itself.
+            await self.cancel_task(task)
+            return
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=self.FUNCTION_CALL_CANCEL_TIMEOUT_SECS)
+        if not done:
+            logger.warning(
+                f"{self} Function call task {task.get_name()} still unwinding"
+                f" {self.FUNCTION_CALL_CANCEL_TIMEOUT_SECS}s after being cancelled;"
+                " cancelling it again and settling the call without its report."
+            )
+            task.cancel()
 
     async def _broadcast_function_call_cancelled(
         self, runner_item: FunctionCallRunnerItem, *, run_llm: bool = False
@@ -2716,11 +2786,15 @@ class LLMService(AIService, Generic[TAdapter]):
         # frame, isn't left waiting for one that never comes.
         if not runner_item.in_progress_sent:
             await self._broadcast_function_call_in_progress(runner_item, runner_item.registry_item)
+        # Anything the handler reports from here on is too late to settle the
+        # call, and is rejected like any other late result.
+        runner_item.cancelling = False
         await self.broadcast_frame(
             FunctionCallCancelFrame,
             function_name=runner_item.function_name,
             tool_call_id=runner_item.tool_call_id,
             run_llm=run_llm,
+            result=runner_item.cancelled_result,
         )
         # A call cancelled before its task started never reaches the task's
         # cleanup, so its client answer is forgotten here.
@@ -2742,8 +2816,9 @@ class LLMService(AIService, Generic[TAdapter]):
         The handler usually still owns the call and is cancelled outright. If it
         happened to finish while the timeout was being processed its task is
         already gone and there is nothing left to cancel, but the deadline has
-        settled the call, so its result is rejected — the pipeline is told the
-        call is over regardless, or it waits on a result that can never arrive.
+        settled the call, so its result is carried by the cancellation rather
+        than broadcast — the pipeline is told the call is over regardless, or it
+        waits on a result that can never arrive.
 
         A deadline is the one cancellation nothing else follows up on, so it
         asks for inference: without it the LLM never learns the call is over and
@@ -2752,11 +2827,17 @@ class LLMService(AIService, Generic[TAdapter]):
         Args:
             runner_item: The function call that timed out.
         """
-        cancelled = await self._cancel_function_call_tasks(
-            lambda item: item.tool_call_id == runner_item.tool_call_id,
-            reason="timeout",
-            run_llm=True,
-        )
+        try:
+            cancelled = await self._cancel_function_call_tasks(
+                lambda item: item.tool_call_id == runner_item.tool_call_id,
+                reason="timeout",
+                run_llm=True,
+            )
+        except asyncio.CancelledError:
+            # The call won't be settled as cancelled, so a report the handler
+            # makes from here on is rejected as late.
+            runner_item.cancelling = False
+            raise
         if cancelled:
             return
 

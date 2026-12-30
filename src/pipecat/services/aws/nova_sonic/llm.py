@@ -683,13 +683,13 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         )
 
     async def _on_context_sync_cancel_function_call(
-        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str, run_llm: bool
     ):
-        """Answer a call cancelled by its timeout with a cancelled result, as the context sync asks.
+        """Answer a call cancelled by its timeout with the result that settles it, as the context sync asks.
 
-        The result is the JSON object ``{"status": "CANCELLED"}``. Nova Sonic
-        rejects a tool result that isn't JSON, and its model says nothing
-        about one that is a JSON string.
+        Nova Sonic rejects a tool result that isn't JSON, and its model says
+        nothing about one that is a JSON string, so a result that isn't a JSON
+        object is sent as the object's ``status``.
 
         A call cancelled any other way is left without a result. Nova Sonic
         folds every tool result into what it says next, so a result for a call
@@ -698,7 +698,13 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         """
         if not run_llm:
             return
-        await self._send_tool_result(tool_call_id, json.dumps({"status": "CANCELLED"}))
+        try:
+            output = json.loads(result)
+        except json.JSONDecodeError:
+            output = result
+        if not isinstance(output, dict):
+            output = {"status": output}
+        await self._send_tool_result(tool_call_id, json.dumps(output, ensure_ascii=False))
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming frames and handle service-specific logic.

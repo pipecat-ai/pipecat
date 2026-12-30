@@ -188,7 +188,7 @@ async def test_a_cancelled_call_is_answered_as_cancelled():
             FunctionCallCancelFrame(function_name="get_current_weather", tool_call_id=CALL_ID)
         )
 
-        assert live.socket.tool_outputs() == [(CALL_ID, "CANCELLED")]
+        assert live.socket.tool_outputs() == [(CALL_ID, async_tool_messages.CANCELLED_CALL_RESULT)]
         assert live.socket.of_type("response.create") == []
 
 

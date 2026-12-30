@@ -553,18 +553,18 @@ class UltravoxRealtimeLLMService(LLMService):
         await self._send_final_tool_result(tool_call_id, result)
 
     async def _on_context_sync_cancel_function_call(
-        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str, run_llm: bool
     ):
-        """Answer a call cancelled by its timeout with ``"CANCELLED"``, as the context sync asks.
+        """Answer a call cancelled by its timeout with the result that settles it, as the context sync asks.
 
         A call cancelled any other way is left without a result. Ultravox
-        answers a function call's result by itself, so ``"CANCELLED"`` for a
-        call that an interruption cancelled would have the model start
-        speaking after the interruption, unprompted.
+        answers a function call's result by itself, so a result for a call
+        that an interruption cancelled would have the model start speaking
+        after the interruption, unprompted.
         """
         if not run_llm:
             return
-        await self._send_final_tool_result(tool_call_id, "CANCELLED")
+        await self._send_final_tool_result(tool_call_id, result)
 
     async def _send_final_tool_result(self, tool_call_id: str, result: str):
         """Send a call's final result on the channel the call is on.

@@ -1155,15 +1155,15 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         )
 
     async def _on_context_sync_cancel_function_call(
-        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str, run_llm: bool
     ):
-        """Answer a cancelled call with ``"CANCELLED"``, as the context sync asks.
+        """Answer a cancelled call with the result that settles it, as the context sync asks.
 
         The API answers a function call's result by itself, and only a call
         cancelled by its timeout asks the model to respond. An async tool's
         call is answered either way, since the API can take its result
         without answering it. Any other call is answered only when its
-        timeout cancelled it: ``"CANCELLED"`` for a call that an interruption
+        timeout cancelled it: a result for a call that an interruption
         cancelled would have the model start speaking after the interruption,
         unprompted.
         """
@@ -1174,7 +1174,7 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         await self._tool_result(
             tool_call_id,
             tool_name,
-            GeminiLiveLLMAdapter.to_function_response_dict("CANCELLED"),
+            GeminiLiveLLMAdapter.to_function_response_dict(result),
             spoken=run_llm,
         )
 

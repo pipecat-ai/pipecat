@@ -960,10 +960,10 @@ class MetaRealtimeLLMService(LLMService[MetaRealtimeLLMAdapter]):
         await self._answer_call(tool_call_id, result)
 
     async def _on_context_sync_cancel_function_call(
-        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str, run_llm: bool
     ):
-        """Answer a cancelled call with ``"CANCELLED"``, as the context sync asks."""
-        await self._answer_call(tool_call_id, "CANCELLED")
+        """Answer a cancelled call with the result that settles it, as the context sync asks."""
+        await self._answer_call(tool_call_id, result)
 
     async def _answer_call(self, call_id: str, text: str):
         """Give the Responses backend a function call's result.

@@ -732,13 +732,13 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
 
     async def _on_context_sync_cancel_function_call(
-        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+        self, context_sync: RealtimeContextSync, tool_call_id: str, result: str, run_llm: bool
     ):
-        """Answer a cancelled call with ``"CANCELLED"``, as the context sync asks.
+        """Answer a cancelled call with the result that settles it, as the context sync asks.
 
         The answer closes the call, so the API isn't left waiting on it.
         """
-        await self._send_tool_result(tool_call_id, "CANCELLED")
+        await self._send_tool_result(tool_call_id, result)
 
     async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
         """Start the session from its first context, as the context sync asks."""

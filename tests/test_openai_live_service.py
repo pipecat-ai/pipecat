@@ -57,6 +57,7 @@ from pipecat.frames.frames import (
 from pipecat.metrics.metrics import LLMUsageMetricsData
 from pipecat.pipeline.job_context import JobStatus
 from pipecat.pipeline.job_decorator import job
+from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameCallback, FrameDirection, FrameProcessor
 from pipecat.services.llm_service import FunctionCallParams
@@ -956,7 +957,7 @@ async def test_intermediate_function_call_result_is_dropped():
 
 
 @pytest.mark.asyncio
-async def test_cancelled_function_call_reports_cancellation_to_the_backend():
+async def test_cancelled_async_function_call_reports_its_cancellation_to_the_backend():
     async with _responses_live() as (live, tool):
         await live.feed(_response_event(_function_call_item("call_1")))
         await _until(lambda: tool.calls)
@@ -967,7 +968,39 @@ async def test_cancelled_function_call_reports_cancellation_to_the_backend():
 
     (item,) = live.sent("response.item.create")
     assert item["item"]["call_id"] == "call_1"
-    assert "cancelled" in json.loads(item["item"]["output"])["error"]
+    assert item["item"]["output"] == async_tool_messages.CANCELLED_ASYNC_CALL_RESULT
+
+
+@pytest.mark.asyncio
+async def test_cancelled_function_call_reports_an_unknown_outcome_to_the_backend():
+    async with _responses_live() as (live, tool):
+        live.service.register_function("get_weather", tool, cancel_on_interruption=True)
+        await live.feed(_response_event(_function_call_item("call_1")))
+        await _until(lambda: tool.calls)
+
+        await live.service.push_frame(
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="call_1")
+        )
+
+    (item,) = live.sent("response.item.create")
+    assert item["item"]["call_id"] == "call_1"
+    assert item["item"]["output"] == async_tool_messages.CANCELLED_CALL_RESULT
+
+
+@pytest.mark.asyncio
+async def test_cancelled_function_call_sends_what_the_handler_reported():
+    async with _responses_live() as (live, tool):
+        await live.feed(_response_event(_function_call_item("call_1")))
+        await _until(lambda: tool.calls)
+
+        await live.service.push_frame(
+            FunctionCallCancelFrame(
+                function_name="get_weather", tool_call_id="call_1", result={"status": "submitted"}
+            )
+        )
+
+    (item,) = live.sent("response.item.create")
+    assert json.loads(item["item"]["output"]) == {"status": "submitted"}
 
 
 @pytest.mark.asyncio

@@ -148,6 +148,29 @@ async def test_a_conversation_becomes_history_items(adapter):
 
 
 @pytest.mark.asyncio
+async def test_a_call_settled_with_an_unknown_outcome_reads_as_cancelled(adapter):
+    context = LLMContext(
+        [
+            _tool_call_message("call_1"),
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": async_tool_messages.CANCELLED_CALL_RESULT,
+            },
+        ]
+    )
+
+    params = await adapter.get_llm_invocation_params(context)
+
+    assert params["history"][-1] == {
+        "type": "tool_result",
+        "call_id": "call_1",
+        "output": "",
+        "status": "cancelled",
+    }
+
+
+@pytest.mark.asyncio
 async def test_messages_without_a_history_form_are_skipped(adapter):
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
     context = LLMContext(

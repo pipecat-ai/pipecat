@@ -91,7 +91,7 @@ _INTERMEDIATE_DESCRIPTION = (
 # call as the thing that was cancelled: a bare "CANCELLED" reads as a statement
 # about whatever the tool looks up, and a model relaying it will tell the user
 # their flight, order, or booking was cancelled.
-_CANCELLED_RESULT = "CANCELLED: this tool call was cancelled before it returned a result"
+CANCELLED_ASYNC_CALL_RESULT = "CANCELLED: this tool call was cancelled before it returned a result"
 
 # Description shipped on the message that settles a cancelled task.
 _CANCELLED_DESCRIPTION = (
@@ -100,6 +100,17 @@ _CANCELLED_DESCRIPTION = (
     "because cancellation was requested. No further results will arrive for "
     "this tool_call_id. If the user is still waiting on it, tell them it did "
     "not complete rather than leaving it unanswered."
+)
+
+# Result given to the LLM for a synchronous call cancelled before it returned, by an
+# interruption or a timeout. Cancelling the handler doesn't undo what it had already
+# sent, so the call's outcome is unknown: the model must not tell the user the action
+# didn't happen, nor retry an action that may have gone through.
+CANCELLED_CALL_RESULT = (
+    "CANCELLED: this tool call was stopped before it returned a result, so its "
+    "outcome is unknown and its action may already have taken effect. Do not tell "
+    "the user it did or did not happen; if it matters, say you can't confirm "
+    "whether it went through. Do not call it again unless the user asks you to."
 )
 
 # Standing guidance composed into the system instruction whenever an async tool is
@@ -299,9 +310,29 @@ def build_cancelled_message(tool_call_id: str) -> LLMStandardMessage:
             tool_call_id=tool_call_id,
             status=_STATUS_FINISHED,
             description=_CANCELLED_DESCRIPTION,
-            result=_CANCELLED_RESULT,
+            result=CANCELLED_ASYNC_CALL_RESULT,
         )
     )
+
+
+def cancelled_call_result(reported: Any = None, *, async_call: bool = False) -> str:
+    """Build the result that settles a call cancelled before it returned.
+
+    Args:
+        reported: What the handler reported while it was being cancelled (see
+            ``FunctionCallCancelFrame.result``), or None if it reported nothing.
+        async_call: Whether the call is an async tool's
+            (``cancel_on_interruption=False``).
+
+    Returns:
+        The reported result, JSON-encoded. When the handler reported nothing,
+        :data:`CANCELLED_CALL_RESULT` for a synchronous call, whose outcome is
+        unknown, or :data:`CANCELLED_ASYNC_CALL_RESULT` for an async one, the
+        result :func:`build_cancelled_message` carries.
+    """
+    if reported is not None:
+        return json.dumps(reported, ensure_ascii=False)
+    return CANCELLED_ASYNC_CALL_RESULT if async_call else CANCELLED_CALL_RESULT
 
 
 # --- Parsing -----------------------------------------------------------------
