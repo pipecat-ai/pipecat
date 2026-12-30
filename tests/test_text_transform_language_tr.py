@@ -69,6 +69,9 @@ CASES = {
         (TR, "%5-10 indirim", "yüzde beş ila on indirim"),
         (TR, "% 12,5'lik", "yüzde on iki virgül beşlik"),
         (TR, "5-10% indirim", "yüzde beş ila on indirim"),
+        (TR, "-5-10% arası", "eksi yüzde beş ile on arası"),
+        (TR, "-10–-5% fark", "eksi yüzde on ila eksi beş fark"),
+        (TR, ",5-1% faiz", "yüzde sıfır virgül beş ila bir faiz"),
     ],
     "expand_percentages(read_trailing_zeros=True)": [
         (TR, "%1,10", "yüzde bir virgül bir sıfır"),

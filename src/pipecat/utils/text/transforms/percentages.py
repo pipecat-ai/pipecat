@@ -49,6 +49,9 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
     """Build the patterns for numbers written with these separators."""
     d, g = re.escape(decimal), re.escape(group)
     number = rf"\d(?:[\d{g}]*\d)?(?:{d}\d+)?"
+    # A range bound may carry a minus sign; "+/-5-10%" and "5%-3-5%" do not.
+    low = rf"(?:(?<![/+%])[-−])?(?:{number}|{d}\d+)"
+    high = rf"[-−]?{number}"
     # A percentage written with its sign first. The number must not go on after it, so
     # one with the other language's separators ("%12.5" in Turkish) is left whole.
     first = rf"%{SPACES}?({grouped_digits(group, lakh=False)})(?:{d}(\d+))?(?!\d|[{d}{g}]\d)"
@@ -64,11 +67,11 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
         # A percentage written with its sign first ("%18", "% 18").
         percent_first=re.compile(rf"(?<![\w%]){first}"),
         missing_zero=missing_zero(r"\s*%", decimal),
-        # A range such as "5-10%" or "5 – 10%", the sign written after either number
-        # or both. The first number must not be glued to a word or another dash
+        # A range such as "5-10%", "-10–-5%" or ".5 – 1%", the sign written after either
+        # number or both. The first number must not be glued to a word or another dash
         # ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or neither, so
         # "5% -2%" keeps its minus sign.
-        range=re.compile(rf"(?<![\w.,\-–])({number})(\s*%)?(?:[-–]|\s[-–]\s)({number})(\s*%)"),
+        range=re.compile(rf"(?<![\w.,\-–−])({low})(\s*%)?(?:[-–]|\s[-–]\s)({high})(\s*%)"),
         # A range written with the sign first ("%5-10", "% 5-10", "%5-%10").
         range_first=re.compile(
             rf"(?<![\w%])%{SPACES}?({number})[-–]%?({number})(?![\d%]|[{d}{g}]\d)"
@@ -162,17 +165,29 @@ def _percent_transform(
             fraction = fraction.rstrip("0")
         return spoken.spell_decimal(int(whole), fraction)
 
+    def _split_bound(spoken: SpokenLanguage, number: str) -> tuple[str, str]:
+        """Split a range bound into its spoken sign and its number written in full."""
+        sign = f"{spoken.minus} " if number[0] in "-−" else ""
+        digits = number.lstrip("-−")
+        if digits.startswith(spoken.decimal):
+            digits = f"0{digits}"
+        return sign, digits
+
     def _say_range(match: re.Match, spoken: SpokenLanguage, low: str, high: str) -> str:
         """Say a range whole, as the language says it, or leave it as written.
 
         A range with a number not written with the language's separators is left too.
         """
         number = _patterns(spoken.decimal, spoken.group).number
+        low_sign, low = _split_bound(spoken, low)
+        high_sign, high = _split_bound(spoken, high)
         if not (number.fullmatch(low) and number.fullmatch(high)):
             return match.group(0)
         word = spoken.range_word(word_after(match.string, match.end()))
-        said = spoken.say_percent_range(_spell(spoken, low), _spell(spoken, high), word)
-        return match.group(0) if said is None else said
+        said = spoken.say_percent_range(_spell(spoken, low), high_sign + _spell(spoken, high), word)
+        # The first number's sign goes in front of the whole range, as it does in
+        # front of a single percentage.
+        return match.group(0) if said is None else low_sign + said
 
     def _write_ranges(spoken: SpokenLanguage, patterns: _PercentPatterns, text: str) -> str:
         # A range the language says whole is said first; any other is read as any
@@ -190,7 +205,10 @@ def _percent_transform(
             if not _sure(spoken, m):
                 return m.group(0)
             word = spoken.range_word(word_after(m.string, m.end()))
-            return f"{(m[1] + (m[2] or '')).rstrip()} {word} {m[3]}{m[4]}"
+            first = (m[1] + (m[2] or "")).rstrip()
+            low = "".join(_split_bound(spoken, first))
+            high = "".join(_split_bound(spoken, m[3]))
+            return f"{low} {word} {high}{m[4]}"
 
         def dash_first(m: re.Match) -> str:
             if not _sure(spoken, m):
