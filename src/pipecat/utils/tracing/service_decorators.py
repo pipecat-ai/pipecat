@@ -693,10 +693,18 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                 """
                 if isinstance(frame, VADUserStartedSpeakingFrame):
                     # Anchor the next span at the moment speech began.
-                    # Skip if we already have an anchor (intra-turn VAD
-                    # re-trigger) or a span open.
-                    if state["span"] is None and state["segment_start_time"] is None:
+                    # Skip if this turn already has an anchor (intra-turn VAD
+                    # re-trigger) or a span open. An anchor left by a turn
+                    # that ended without a transcript is replaced.
+                    if state["span"] is None and (
+                        state["segment_start_time"] is None or state["turn_ended"]
+                    ):
                         state["segment_start_time"] = frame.timestamp - frame.start_secs
+                        state["turn_ended"] = False
+                elif isinstance(frame, UserStartedSpeakingFrame):
+                    # The previous turn's stop can arrive after this turn's
+                    # first speech. The anchor belongs to this turn.
+                    state["turn_ended"] = False
                 elif isinstance(frame, TranscriptionFrame) and state["span"] is None:
                     open_span(service, state)
 
@@ -735,6 +743,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                 ever finalized for the span.
                 """
                 if isinstance(frame, UserStoppedSpeakingFrame):
+                    state["turn_ended"] = True
                     prev_span = state["span"]
                     if prev_span is None:
                         return
@@ -802,6 +811,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                     state = {
                         "span": None,
                         "segment_start_time": None,
+                        "turn_ended": False,
                         "segments": [],
                         "pending_usage": None,
                     }
@@ -891,6 +901,7 @@ def traced_stt(func: Callable | None = None, *, name: str | None = None) -> Call
                         state = {
                             "span": None,
                             "segment_start_time": None,
+                            "turn_ended": False,
                             "segments": [],
                             "pending_usage": None,
                         }
