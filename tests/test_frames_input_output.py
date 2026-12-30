@@ -6,12 +6,16 @@
 
 import inspect
 
+import pytest
+
 from pipecat.frames import frames
 from pipecat.frames.frames import (
     Frame,
+    InputAudioRawFrame,
     InputFrame,
     InputTransportStartAudioStreamingFrame,
     LLMConfigureOutputFrame,
+    OutputAudioRawFrame,
     OutputFrame,
     OutputTransportReadyFrame,
 )
@@ -57,3 +61,12 @@ def test_no_frame_is_both_input_and_output():
         if issubclass(cls, InputFrame) and issubclass(cls, OutputFrame)
     ]
     assert both == []
+
+
+@pytest.mark.parametrize("frame_type", [InputAudioRawFrame, OutputAudioRawFrame])
+def test_audio_frame_string_distinguishes_zero_pts_from_missing(frame_type):
+    frame = frame_type(audio=b"\x00\x00", sample_rate=16000, num_channels=1)
+    assert "pts: None" in str(frame)
+
+    frame.pts = 0
+    assert "pts: 0:00:00.000000" in str(frame)
