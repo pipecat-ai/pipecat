@@ -723,6 +723,81 @@ async def test_a_language_sets_how_it_writes_each_category(marked, transform, wr
     assert await transform(written, "*", Language.FI) == spoken
 
 
+# Scale words written with combining marks, which ``re`` doesn't count as word characters.
+# The Hindi word for crore is spelled out because its last mark is easily lost.
+_CRORE = "करोड\u093c"
+
+
+class _CombiningMarks(SpokenLanguage):
+    language = Language.FI
+    categories = frozenset({TransformCategory.CURRENCY})
+    decimal, group = ".", ","
+    point, minus, to = "<point>", "<minus>", "<to>"
+    currency_names = {
+        Currency.RUPEE: CurrencyName(Noun("<rupee>", "<rupees>"), Noun("<p>", "<ps>"))
+    }
+    scale_words = {"लाख": "<lakh>", _CRORE: "<crore>", "கோடி": "<kodi>"}
+    scale_abbreviations = {"ल": "<lakh>", _CRORE: "<crore>"}
+    cents_joiner = ""
+
+    def cardinal(self, n: int) -> str:
+        return f"<{n}>"
+
+
+@pytest.fixture
+def combining_marks():
+    register_language(_CombiningMarks)
+    yield
+    unregister_language(_CombiningMarks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        (f"₹2 {_CRORE} का", "<2> <crore> <rupees> का"),
+        (f"₹2.5 {_CRORE}", "<2> <point> <5> <crore> <rupees>"),
+        (f"₹2 लाख {_CRORE}", "<2> <lakh> <crore> <rupees>"),
+        (f"₹2-3 {_CRORE}", "<2> <crore> <rupees> <to> <3> <crore> <rupees>"),
+        ("₹2 கோடி", "<2> <kodi> <rupees>"),
+        (f"₹2{_CRORE}", "<2> <crore> <rupees>"),
+        (f"₹2-3{_CRORE}", "<2> <crore> <rupees> <to> <3> <crore> <rupees>"),
+    ],
+)
+async def test_a_scale_word_may_end_in_a_combining_mark(combining_marks, written, spoken):
+    assert await expand_currency(written, "*", Language.FI) == spoken
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("₹2 लाखों का", "<2> <rupees> लाखों का"),
+        ("₹2-3 लाखों का", "<2> <rupees> <to> <3> <rupees> लाखों का"),
+        ("₹2लाख", "₹2लाख"),
+    ],
+)
+async def test_a_scale_word_is_not_read_in_a_word_a_combining_mark_continues(
+    combining_marks, written, spoken
+):
+    assert await expand_currency(written, "*", Language.FI) == spoken
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("joiner", ["\u200c", "\u200d"])
+async def test_an_invisible_joiner_continues_a_scale_word_only_before_a_letter(
+    combining_marks, joiner
+):
+    # The joiners shape the letters around them, and "लाख" with one before "वाला" is one word.
+    longer = f"लाख{joiner}वाला"
+    assert await expand_currency(f"₹2 {longer}", "*", Language.FI) == f"<2> <rupees> {longer}"
+    # One left at the end of a word joins nothing.
+    assert (
+        await expand_currency(f"₹2 लाख{joiner} का", "*", Language.FI)
+        == f"<2> <lakh> <rupees>{joiner} का"
+    )
+
+
 @pytest.mark.parametrize(
     ("category", "attributes", "problem"),
     [
