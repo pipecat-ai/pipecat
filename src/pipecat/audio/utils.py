@@ -470,10 +470,9 @@ def detect_speech_onset(
 
     gate = 10.0 ** (threshold_db / 20.0)  # normalized RMS gate (-40 dBFS = 0.01)
 
-    # Edge-pad so each window stays centered on its hop position and a constant
-    # start isn't read as a step (which would carry energy).
-    pad = frame // 2
-    padded = np.pad(mono, pad, mode="edge")
+    # Pad the start to center the first window without creating a step.
+    # Start with complete windows at the growing right edge.
+    padded = np.pad(mono, (frame // 2, 0), mode="edge")
     windows = np.lib.stride_tricks.sliding_window_view(padded, frame)[::hop]
     rms = np.sqrt(np.mean((windows - windows.mean(axis=1, keepdims=True)) ** 2, axis=1))
 
@@ -493,5 +492,19 @@ def detect_speech_onset(
                 return int((i - min_windows + 1) * hop)
         else:
             run = 0
+
+    # Missing samples contribute least centered energy at the observed mean.
+    # If even that clears the gate, later audio cannot undo this run.
+    if run:
+        onset = (len(active) - run) * hop
+        end = onset + min_windows * hop
+        if end <= n:
+            # Allow for float32 roundoff when the full window is evaluated.
+            cutoff = frame * (gate * (1 + frame * np.finfo(mono.dtype).eps)) ** 2
+            for pos in range(len(active) * hop, end, hop):
+                tail = padded[pos:]
+                if np.var(tail, dtype=np.float64) * tail.size <= cutoff:
+                    return None
+            return onset
 
     return None
