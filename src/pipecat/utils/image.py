@@ -9,8 +9,6 @@
 import asyncio
 import io
 
-from PIL import Image
-
 
 async def encode_image(
     image: bytes, size: tuple[int, int], format: str | None
@@ -33,6 +31,9 @@ async def encode_image(
         return image, format
 
     def encode() -> bytes:
+        # Imported here so audio-only pipelines don't need Pillow.
+        from PIL import Image
+
         buffer = io.BytesIO()
         Image.frombytes(format or "RGB", size, image).convert("RGB").save(buffer, format="JPEG")
         return buffer.getvalue()

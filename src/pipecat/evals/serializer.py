@@ -22,7 +22,6 @@ import json
 from typing import Any
 
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
@@ -186,6 +185,10 @@ class EvalSerializer(FrameSerializer):
         """
         if self._user_image is None:
             return None
+
+        # Imported here so audio-only pipelines don't need Pillow.
+        from PIL import Image
+
         data, _fmt = self._user_image
         decoded = await asyncio.to_thread(lambda: Image.open(io.BytesIO(data)).convert("RGB"))
         return UserImageRawFrame(
