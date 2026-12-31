@@ -9,13 +9,20 @@
 import asyncio
 import contextlib
 import io
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from loguru import logger
 from starlette.websockets import WebSocketDisconnect
 
-from pipecat.frames.frames import Frame, InputAudioRawFrame, OutputAudioRawFrame, TextFrame
+from pipecat.frames.frames import (
+    Frame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+    OutputAudioRawFrame,
+    TextFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.serializers.base_serializer import FrameSerializer
 from pipecat.serializers.protobuf import ProtobufFrameSerializer
 from pipecat.transports.websocket.fastapi import (
@@ -410,3 +417,35 @@ async def test_a_frame_is_not_written_when_serializing_fails():
     assert not written
     assert clock.sleeps == []
     assert websocket.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("may_hold_speech", [True, False])
+async def test_interruption_is_sent_only_when_speech_may_be_buffered(may_hold_speech):
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(return_value=["clear"])
+    output, websocket = await _make_output(serializer)
+    output.may_hold_buffered_speech = lambda: may_hold_speech
+    output._next_send_time = 123.0
+
+    await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    assert websocket.sent == (["clear"] if may_hold_speech else [])
+    assert output._next_send_time == (0 if may_hold_speech else 123.0)
+
+
+@pytest.mark.asyncio
+async def test_the_decision_is_made_before_the_base_class_ends_bot_speech():
+    serializer = _CoalescingSerializer()
+    serializer.serialize = AsyncMock(return_value=["clear"])
+    output, websocket = await _make_output(serializer)
+    state = {"speaking": True}
+    output.may_hold_buffered_speech = lambda: state["speaking"]
+
+    async def end_speech(self, frame, direction):
+        state["speaking"] = False
+
+    with patch.object(type(output).__mro__[1], "process_frame", end_speech):
+        await output.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+
+    assert websocket.sent == ["clear"]

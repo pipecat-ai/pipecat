@@ -67,6 +67,10 @@ BOT_VAD_STOP_SECS = 0.35
 # Only used as a fallback
 BOT_VAD_STOP_FALLBACK_SECS = 3
 
+# How long after the bot's last speech audio a carrier may still hold some of it
+# in its playout buffer. Audio is sent paced, so the backlog stays small.
+BOT_SPEECH_PLAYOUT_GRACE_SECS = 0.5
+
 
 class BaseOutputTransport(FrameProcessor):
     """Base class for output transport implementations.
@@ -597,6 +601,15 @@ class BaseOutputTransport(FrameProcessor):
 
         await sender.handle_immediate_frame(frame)
 
+    def may_hold_buffered_speech(self) -> bool:
+        """Whether bot speech may still be in the far end's playout buffer.
+
+        Returns:
+            False only when every destination has a mixer and none has spoken
+            recently, so an interruption would only discard background audio.
+        """
+        return any(s.may_hold_buffered_speech() for s in self._media_senders.values())
+
     def _media_sender(self, frame: Frame) -> "BaseOutputTransport.MediaSender | None":
         """Return the media sender for the frame's destination, if it has one."""
         sender = self._media_senders.get(frame.transport_destination)
@@ -684,6 +697,9 @@ class BaseOutputTransport(FrameProcessor):
             self._bot_speaking_frame_period = 0.2
             # Last time the bot actually spoke.
             self._bot_speech_last_time = 0
+            # Last time audio other than the mixer's own was taken for output
+            # (speech, or audio the application queued itself).
+            self._last_audio_write_time = 0
 
             self._audio_task: asyncio.Task | None = None
             self._video_task: asyncio.Task | None = None
@@ -789,6 +805,26 @@ class BaseOutputTransport(FrameProcessor):
                     await self._mixer.stop()
             finally:
                 self._executor.shutdown(wait=False)
+
+        def may_hold_buffered_speech(self) -> bool:
+            """Whether bot speech may still be in the far end's playout buffer.
+
+            Without a mixer this is always true. With one, the background audio
+            keeps flowing while the bot is silent, so a caller can tell whether a
+            buffer clear would only discard background.
+
+            Returns:
+                False only when a mixer is set and the bot has not spoken for
+                `BOT_SPEECH_PLAYOUT_GRACE_SECS` plus one audio chunk, which may
+                still be playing.
+            """
+            if not self._mixer or self._bot_speaking:
+                return True
+            chunk_secs = self._audio_chunk_size / (
+                self._sample_rate * 2 * self._params.audio_out_channels
+            )
+            last_audio_time = max(self._bot_speech_last_time, self._last_audio_write_time)
+            return time.time() - last_audio_time < BOT_SPEECH_PLAYOUT_GRACE_SECS + chunk_secs
 
         async def handle_interruptions(self, _: InterruptionFrame):
             """Handle interruption events by restarting tasks and clearing buffers.
@@ -1221,6 +1257,7 @@ class BaseOutputTransport(FrameProcessor):
                         if isinstance(frame, OutputAudioRawFrame):
                             frame.audio = await mixer.mix(frame.audio)
                             last_frame_time = time.time()
+                            self._last_audio_write_time = last_frame_time
                         yield frame
                         self._audio_queue.task_done()
                     except asyncio.QueueEmpty:
