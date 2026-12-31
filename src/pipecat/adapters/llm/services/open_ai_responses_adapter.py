@@ -220,7 +220,7 @@ class OpenAIResponsesLLMAdapter(BaseLLMAdapter[OpenAIResponsesLLMInvocationParam
                 else:
                     content = message.get("content", "")
                     if isinstance(content, list):
-                        content = self._convert_multimodal_content(content)
+                        content = self._convert_assistant_content(content)
                     result.append(
                         cast(ResponseInputItemParam, {"role": "assistant", "content": content})
                     )
@@ -268,6 +268,25 @@ class OpenAIResponsesLLMAdapter(BaseLLMAdapter[OpenAIResponsesLLMInvocationParam
     def supports_file_url(self, url: str, mime_type: str) -> bool:
         """The Responses API fetches image and file URLs itself."""
         return url.startswith(("http://", "https://"))
+
+    def _convert_assistant_content(self, content: list) -> list:
+        """Convert an assistant message's content parts to Responses API format.
+
+        The Responses API takes assistant text as ``output_text`` parts, not
+        ``input_text``. Other parts (e.g. ``refusal``) already match its shape.
+
+        Args:
+            content: List of content parts from an assistant LLMContext message.
+
+        Returns:
+            List of content parts in Responses API format.
+        """
+        return [
+            {"type": "output_text", "text": part.get("text", "")}
+            if part.get("type") == "text"
+            else part
+            for part in content
+        ]
 
     def _convert_multimodal_content(self, content: list) -> list:
         """Convert multimodal content parts to Responses API format.
