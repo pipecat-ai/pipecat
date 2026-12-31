@@ -36,6 +36,7 @@ from pipecat.frames.frames import (
     FrameProcessorResumeFrame,
     FrameProcessorResumeUrgentFrame,
     InterruptionFrame,
+    LLMContextFrame,
     StartFrame,
     SystemFrame,
     TTSAudioRawFrame,
@@ -277,6 +278,7 @@ class FrameProcessor(BaseObject):
         # frames right away and queues non-system frames for later processing.
         self.__should_block_system_frames = False
         self.__input_queue = FrameProcessorQueue()
+        self.__last_interruption_frame_id: int | None = None
         self.__input_event: asyncio.Event | None = None
         self.__input_frame_task: asyncio.Task | None = None
         # Watches the readiness condition passed to
@@ -1368,6 +1370,13 @@ class FrameProcessor(BaseObject):
         while True:
             (frame, direction, callback) = await self.__input_queue.get()
 
+            if isinstance(frame, InterruptionFrame):
+                self.__last_interruption_frame_id = (
+                    frame.id
+                    if self.__last_interruption_frame_id is None
+                    else max(self.__last_interruption_frame_id, frame.id)
+                )
+
             if self.__should_block_system_frames and self.__input_event:
                 logger.trace(f"{self}: system frame processing paused")
                 await self.__input_event.wait()
@@ -1377,6 +1386,20 @@ class FrameProcessor(BaseObject):
 
             if isinstance(frame, SystemFrame):
                 await self.__process_frame(frame, direction, callback)
+            # Output text and audio can still belong to the interrupted turn;
+            # only a queued inference context should be superseded here.
+            elif (
+                isinstance(frame, LLMContextFrame)
+                and frame.interruptible
+                and self.__last_interruption_frame_id is not None
+                and frame.id < self.__last_interruption_frame_id
+            ):
+                logger.trace(
+                    "{}: dropping {} superseded by interruption {}",
+                    self,
+                    frame,
+                    self.__last_interruption_frame_id,
+                )
             elif self.__process_queue:
                 await self.__process_queue.put((frame, direction, callback))
             else:
