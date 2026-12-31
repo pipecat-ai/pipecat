@@ -1,0 +1,1 @@
+- `DeepgramFluxSTTService` and `DeepgramFluxSageMakerSTTService` now accept Deepgram's versioned Flux model names (`flux-general-en-v1.0`, `flux-general-en-v1.5`, `flux-general-multi-v1.0`, `flux-general-multi-v1.5`) to pin a model version. Language hints and the English fallback for `TranscriptionFrame.language` work with versioned names the same way they do with the bare names.

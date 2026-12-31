@@ -24,26 +24,28 @@ from loguru import logger
 from typing_extensions import override
 from websockets.asyncio.client import connect as websocket_connect
 
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
-from pipecat.adapters.services.inworld_realtime_adapter import InworldRealtimeLLMAdapter
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.adapters.llm.services.inworld_realtime_adapter import InworldRealtimeLLMAdapter
 from pipecat.frames.frames import (
-    AggregationType,
     BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
     Frame,
+    FunctionCallCancelFrame,
+    FunctionCallResultFrame,
     InputAudioRawFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
-    LLMMessagesAppendFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    TextType,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
@@ -54,12 +56,18 @@ from pipecat.frames.frames import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators import async_tool_messages
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    LLMSpecificMessage,
+)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
-from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
+from pipecat.services.llm_service import FunctionCallFromLLM, LLMService, LLMWithBackendRole
+from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
+from pipecat.utils.tracing.service_decorators import traced_realtime_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 from . import events
@@ -183,7 +191,12 @@ _NON_FATAL_ERROR_CODES = {
     "conversation_already_has_active_response",
 }
 
+# The API refused one change to the conversation because it names an item the
+# conversation doesn't hold. The session carries on.
+_REFUSED_CONVERSATION_CHANGE_ERROR_CODES = {"item_not_found"}
 
+
+@traced_realtime_llm
 class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
     """Inworld Realtime LLM service for real-time audio and text communication.
 
@@ -205,6 +218,13 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
     ``turn_detection=None`` (manual mode); otherwise both sources
     broadcast duplicate user-turn frames. See
     ``examples/realtime/realtime-inworld-locally-driven-turns.py``.
+
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
 
     Example::
 
@@ -352,8 +372,6 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         self._interim_transcription_text = ""
         self._websocket = None
         self._receive_task = None
-        self._context: LLMContext | None = None
-        self._last_context_message_count = 0
 
         self._llm_needs_conversation_setup = True
 
@@ -363,12 +381,42 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
 
         self._current_assistant_response = None
         self._current_audio_response = None
-        self._server_vad_handled_turn = False
 
         self._messages_added_manually = {}
         self._pending_function_calls = {}
-        self._completed_tool_calls = set()
         self._async_tool_warning_logged: bool = False
+        # Calls the API is waiting on, by call_id: only these can be answered
+        # with a function_call_output. Cleared on disconnect, since the model
+        # made none of the calls a new session's conversation is set up with.
+        self._open_function_calls: set[str] = set()
+        # A response was asked for while one was already running, and is owed
+        # once that one is done.
+        self._response_create_owed = False
+        self._response_active = False
+        # Keeps the API's conversation in sync with appended messages, function
+        # call results, updates and transforms as their frames pass, and says
+        # when the assistant aggregator wants a response. It asks this service
+        # to act through the `_on_context_sync_*` handlers.
+        self._context_sync = RealtimeContextSync(service_name=self.name)
+        self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
+        self._context_sync.add_event_handler(
+            "on_append_messages", self._on_context_sync_append_messages
+        )
+        self._context_sync.add_event_handler(
+            "on_send_function_call_result", self._on_context_sync_send_function_call_result
+        )
+        self._context_sync.add_event_handler(
+            "on_cancel_function_call", self._on_context_sync_cancel_function_call
+        )
+        self._context_sync.add_event_handler(
+            "on_request_response", self._on_context_sync_request_response
+        )
+        self._context_sync.add_event_handler(
+            "on_delete_provider_item", self._on_context_sync_delete_provider_item
+        )
+        self._context_sync.add_event_handler(
+            "on_insert_message", self._on_context_sync_insert_message
+        )
 
         self._register_event_handler("on_conversation_item_created")
         self._register_event_handler("on_conversation_item_updated")
@@ -376,6 +424,15 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate usage metrics."""
         return True
+
+    @property
+    def _context(self) -> LLMContext | None:
+        """The ``LLMContext`` the pipeline records the conversation in.
+
+        Known once the first context frame arrives. To read the conversation,
+        use the context sync's ``current_context``.
+        """
+        return self._context_sync.recorded_context
 
     def set_audio_input_paused(self, paused: bool):
         """Set whether audio input is paused.
@@ -435,6 +492,27 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             and session_properties.audio.input.turn_detection is None
         )
 
+    def llm_with_backend_role_objection(self, role: LLMWithBackendRole) -> str | None:
+        """Decline the frontend role: the model calls a tool again when told a result beside it."""
+        if role == "frontend":
+            return (
+                "InworldRealtimeLLMService cannot be an LLMWithBackend frontend: given a "
+                "message beside an open tool call, its model calls the tool again instead of "
+                "taking the message in"
+            )
+        return None
+
+    @property
+    def accepts_intermediate_function_call_results(self) -> bool:
+        """Intermediate results don't reach the model here.
+
+        The API takes one output per function call, and the model behind it
+        does not act on a result put in beside the call: given one it calls the
+        tool again rather than telling the user about it. This is the same
+        model that makes ``cancel_on_interruption=False`` unreliable here.
+        """
+        return False
+
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Realtime service; recommends external turn strategies when server-side VAD is active."""
         # In manual mode the server doesn't emit VAD events, so there are no turn frames.
@@ -442,7 +520,7 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         self._warn_if_realtime_service_emits_no_turn_frames(emits_turn_frames)
         return LLMServiceMetadataFrame(
             service_name=self.name,
-            is_realtime_service=True,
+            kind=LLMServiceKind.REALTIME,
             user_turn_strategies=ExternalUserTurnStrategies() if emits_turn_frames else None,
         )
 
@@ -458,6 +536,9 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             await self.send_client_event(events.ResponseCancelEvent())
         await self._truncate_current_audio_response()
         await self.stop_all_metrics()
+        # Whatever the interrupted response was going to say is moot, and so is
+        # a response owed behind it: the user's turn makes one of its own.
+        self._response_create_owed = False
 
         if self._current_assistant_response:
             await self.push_frame(LLMFullResponseEndFrame())
@@ -561,10 +642,12 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         """Process incoming frames from the pipeline."""
         await super().process_frame(frame, direction)
 
+        if isinstance(frame, LLMContextFrame):
+            await self._warn_if_async_tools_unsupported(frame.context)
+        await self._context_sync.handle_frame(frame, direction)
+
         if isinstance(frame, TranscriptionFrame):
             pass
-        elif isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context)
         elif isinstance(frame, InputAudioRawFrame):
             if not self._audio_input_paused:
                 await self._send_user_audio(frame)
@@ -576,8 +659,6 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             await self._handle_user_stopped_speaking(frame)
         elif isinstance(frame, BotStoppedSpeakingFrame):
             await self._handle_bot_stopped_speaking()
-        elif isinstance(frame, LLMMessagesAppendFrame):
-            await self._handle_messages_append(frame)
         elif isinstance(frame, LLMSetToolsFrame):
             # Continuous session: no fresh context frame per turn, so sync the
             # registered tool handlers to the new tool set here (the base service
@@ -587,65 +668,157 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
 
         await self.push_frame(frame, direction)
 
-    async def _handle_context(self, context: LLMContext):
-        """Handle LLM context updates."""
-        if not self._context:
-            self._context = context
-            self._last_context_message_count = len(context.get_messages())
-            await self._process_completed_function_calls(send_new_results=False)
-            await self._create_response()
-        else:
-            self._context = context
-            await self._process_completed_function_calls(send_new_results=True)
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Push a frame, delivering function call outcomes to the API on the way.
 
-            # Check for new user messages (e.g. from text input).
-            # The context is a shared mutable object, so we track the last
-            # known message count to detect new additions.
-            messages = self._context.get_messages()
-            current_count = len(messages)
-            if current_count > self._last_context_message_count:
-                new_messages = messages[self._last_context_message_count :]
-                last_msg = messages[-1]
-                self._last_context_message_count = current_count
+        Function call results and cancellations are broadcast by the base
+        service; the downstream copy is observed here and sent to the API as it
+        is produced, intermediate results included. The frames travel on to the
+        assistant aggregator, which records them in the context and decides when
+        inference should run.
 
-                # When server-side VAD handled this turn, the server already
-                # has the user's audio and auto-created a response. Skip the
-                # corresponding context message, but do not consume this marker
-                # for assistant/tool updates that can arrive before the deferred
-                # realtime transcript.
-                server_user_message_added = any(
-                    isinstance(message, Mapping) and message.get("role") == "user"
-                    for message in new_messages
+        Args:
+            frame: The frame to push.
+            direction: The direction of frame pushing.
+        """
+        if not self._keeps_from_context_sync(frame, direction):
+            await self._context_sync.handle_pushed_frame(frame, direction)
+        await super().push_frame(frame, direction)
+
+    def _keeps_from_context_sync(self, frame: Frame, direction: FrameDirection) -> bool:
+        """Whether a function call's frame stays out of the API's conversation.
+
+        An intermediate result is dropped: the API takes one output per call,
+        and the model doesn't act on a result put in beside the call (see
+        :attr:`accepts_intermediate_function_call_results`). The API hears of
+        a cancellation only for a call it is waiting on.
+        """
+        if direction != FrameDirection.DOWNSTREAM:
+            return False
+        if isinstance(frame, FunctionCallResultFrame):
+            is_final = frame.properties.is_final if frame.properties else True
+            if not is_final:
+                logger.warning(
+                    f"{self}: Inworld Realtime does not act on a tool's intermediate results; "
+                    f"dropping the one for {frame.function_name}"
                 )
-                if self._server_vad_handled_turn and server_user_message_added:
-                    self._server_vad_handled_turn = False
-                    return
+            return not is_final
+        if isinstance(frame, FunctionCallCancelFrame):
+            return frame.tool_call_id not in self._open_function_calls
+        return False
 
-                # LLMSpecificMessages are opaque provider-specific payloads, not
-                # standard user messages — skip them.
-                if isinstance(last_msg, LLMSpecificMessage):
-                    return
+    async def _on_context_sync_send_function_call_result(
+        self,
+        context_sync: RealtimeContextSync,
+        tool_call_id: str,
+        result: str,
+        is_final: bool,
+        run_llm: bool,
+    ):
+        """Send a function call's final result to the API, as the context sync asks.
 
-                if last_msg.get("role") == "user":
-                    content = cast("str | list[dict[str, Any]]", last_msg.get("content", ""))
-                    if isinstance(content, list):
-                        content = " ".join(
-                            c.get("text", "") for c in content if c.get("type") == "text"
-                        )
-                    if content:
-                        item = events.ConversationItem(
-                            role="user",
-                            type="message",
-                            content=[events.ItemContent(type="input_text", text=content)],
-                        )
-                        await self.send_client_event(events.ConversationItemCreateEvent(item=item))
-                        await self.start_processing_metrics()
-                        await self.start_ttfb_metrics()
-                        await self.send_client_event(events.ResponseCreateEvent())
+        The result answers the call, unless the API isn't waiting on it, as after
+        a reconnect, in which case it goes in as a message.
+        """
+        if tool_call_id in self._open_function_calls:
+            await self._send_tool_result(tool_call_id, result)
+        else:
+            message = async_tool_messages.build_final_result_message(tool_call_id, result)
+            item = self.get_llm_adapter().message_item(
+                cast(str, message.get("content", "")), "user"
+            )
+            # The API will report the item back as added. Make sure we don't
+            # treat that as the model starting a response.
+            self._messages_added_manually[item.id] = True
+            await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+            self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
 
-    async def _handle_messages_append(self, frame):
-        """Handle appending messages to the context (not yet supported)."""
-        logger.warning(f"{self}: LLMMessagesAppendFrame is not yet supported by Inworld Realtime")
+    async def _on_context_sync_cancel_function_call(
+        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+    ):
+        """Answer a cancelled call with ``"CANCELLED"``, as the context sync asks.
+
+        The answer closes the call, so the API isn't left waiting on it.
+        """
+        await self._send_tool_result(tool_call_id, "CANCELLED")
+
+    async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
+        """Start the session from its first context, as the context sync asks."""
+        # The response creates the conversation from the context on its way.
+        await self._create_response()
+
+    async def _on_context_sync_request_response(self, context_sync: RealtimeContextSync):
+        """Create the response the context sync asks for."""
+        await self._create_response()
+
+    async def _on_context_sync_append_messages(
+        self,
+        context_sync: RealtimeContextSync,
+        messages: list[LLMContextMessage],
+        run_llm: bool | None,
+    ):
+        """Put messages into the conversation as items, as the context sync asks.
+
+        Before the session's conversation is set up, nothing is sent: the setup
+        sends the context sync's current context, which holds the messages.
+        """
+        if not self._context_sync.conversation_is_set_up:
+            return
+        for message in messages:
+            await self._send_message(message)
+
+    async def _on_context_sync_delete_provider_item(
+        self, context_sync: RealtimeContextSync, item_id: str
+    ):
+        """Delete an item from the conversation, as the context sync asks."""
+        await self.send_client_event(events.ConversationItemDeleteEvent(item_id=item_id))
+
+    async def _on_context_sync_insert_message(
+        self,
+        context_sync: RealtimeContextSync,
+        message: LLMContextMessage,
+        previous_item_id: str | None,
+    ):
+        """Put a message into the conversation after an item, as the context sync asks."""
+        # The API's name for the start of the conversation is "root".
+        await self._send_message(message, previous_item_id=previous_item_id or "root")
+
+    async def _send_message(
+        self, message: LLMContextMessage, *, previous_item_id: str | None = None
+    ):
+        """Put a context message into the conversation as the items that carry it.
+
+        The items go after the one named, each after the one before it, or at
+        the end. The adapter decides the items: one for the message's text,
+        one for each function call it makes, one for a function call's result.
+        """
+        for item in self.get_llm_adapter().to_conversation_items(message):
+            await self._send_context_item(item, message, previous_item_id=previous_item_id)
+            if previous_item_id is not None:
+                previous_item_id = item.id
+
+    async def _send_context_item(
+        self,
+        item: events.ConversationItem,
+        message: LLMContextMessage,
+        *,
+        previous_item_id: str | None = None,
+    ):
+        """Put an item that carries a context message into the conversation.
+
+        The item goes after the one named, or at the end. The context sync is
+        told which message, or which function call, the item stands for.
+        """
+        # The API will report the item back as added. Make sure we don't
+        # treat that as the model starting a response or calling a function.
+        self._messages_added_manually[item.id] = True
+        await self.send_client_event(
+            events.ConversationItemCreateEvent(item=item, previous_item_id=previous_item_id)
+        )
+        if item.call_id:
+            self._context_sync.record_function_call_provider_item(item.id, item.call_id)
+        else:
+            self._context_sync.record_provider_item(item.id, message)
 
     #
     # WebSocket communication
@@ -705,7 +878,12 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
                 await self.cancel_task(self._receive_task, timeout=1.0)
                 self._receive_task = None
 
-            self._completed_tool_calls = set()
+            self._context_sync.session_ended()
+            # A new session is waiting on none of the old calls, and no response
+            # is running in it.
+            self._open_function_calls = set()
+            self._response_active = False
+            self._response_create_owed = False
             self._async_tool_warning_logged = False
             self._audio_buffer = b""
             self._interim_transcription_text = ""
@@ -733,7 +911,7 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         if "session_properties" in changed and input_rate and output_rate:
             self._ensure_audio_config(input_rate, output_rate)
 
-        handled = {"session_properties", "system_instruction", "model"}
+        handled = {"session_properties", "system_instruction", "model", "temperature"}
         if changed.keys() & handled:
             await self._send_session_update()
         self._warn_unhandled_updated_settings(changed.keys() - handled)
@@ -746,23 +924,24 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         settings = assert_given(self._settings.session_properties).model_copy()
         adapter = self.get_llm_adapter()
 
-        if self._context:
-            llm_invocation_params = adapter.get_llm_invocation_params(
-                self._context,
+        context = self._context_sync.current_context
+        if context:
+            llm_invocation_params = await adapter.get_llm_invocation_params(
+                context,
                 system_instruction=assert_given(self._settings.system_instruction),
+                service_tools=settings.tools,
             )
-
-            # tools given in the context override the tools in the session properties
-            if llm_invocation_params["tools"]:
-                settings.tools = cast(list[events.InworldTool], llm_invocation_params["tools"])
 
             # The adapter resolves conflicts between init-provided and
             # context-provided system instructions (preferring init-provided).
             if llm_invocation_params["system_instruction"]:
                 settings.instructions = llm_invocation_params["system_instruction"]
 
-        # Convert ToolsSchema to list of dicts if needed
-        if settings.tools and isinstance(settings.tools, ToolsSchema):
+            # The adapter settles the tools too: the context's own when it has
+            # any, else the init-provided ones; built-in tools ride along either way.
+            settings.tools = cast(list[events.InworldTool], llm_invocation_params["tools"])
+        else:
+            # No context yet: the init-provided tools; built-in tools ride along.
             settings.tools = cast(
                 list[events.InworldTool], adapter.from_standard_tools(settings.tools)
             )
@@ -813,7 +992,7 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             elif evt.type == "session.updated":
                 await self._handle_evt_session_updated(evt)
             elif evt.type == "response.created":
-                pass
+                await self._handle_evt_response_created(evt)
             elif evt.type == "response.output_audio.delta":
                 await self._handle_evt_audio_delta(evt)
             elif evt.type == "response.output_audio.done":
@@ -845,6 +1024,8 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             elif evt.type == "error":
                 if evt.error.code in _NON_FATAL_ERROR_CODES:
                     logger.debug(f"{self} {evt.error.message}")
+                elif evt.error.code in _REFUSED_CONVERSATION_CHANGE_ERROR_CODES:
+                    logger.warning(f"{self} {evt.error.message}")
                 else:
                     await self._handle_evt_error(evt)
                     return
@@ -898,7 +1079,10 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
 
     async def _handle_evt_conversation_item_added(self, evt):
         """Handle conversation.item.added event."""
-        if evt.item.type == "function_call":
+        # A function call the model makes. One the service set the conversation
+        # up with is recorded there.
+        if evt.item.type == "function_call" and evt.item.id not in self._messages_added_manually:
+            self._context_sync.record_function_call_provider_item(evt.item.id, evt.item.call_id)
             if evt.item.call_id not in self._pending_function_calls:
                 self._pending_function_calls[evt.item.call_id] = evt.item
             else:
@@ -913,6 +1097,10 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         if evt.item.role == "assistant":
             self._current_assistant_response = evt.item
             await self.push_frame(LLMFullResponseStartFrame())
+        elif evt.item.role == "user":
+            # What the user said. An update that arrives before an aggregator
+            # writes the turn to the context deletes this item too.
+            self._context_sync.record_user_speech_provider_item(evt.item.id)
 
     async def _handle_evt_input_audio_transcription_delta(self, evt):
         """Handle streaming input audio transcription delta.
@@ -934,13 +1122,20 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
 
         transcript = evt.transcript.strip() if evt.transcript else ""
         if transcript:
-            await self.push_frame(
-                TranscriptionFrame(transcript, "", time_now_iso8601(), result=evt),
-                FrameDirection.UPSTREAM,
-            )
+            frame = TranscriptionFrame(transcript, "", time_now_iso8601(), result=evt)
+            frame.llm_provider_item_id = evt.item_id
+            await self.push_frame(frame, FrameDirection.UPSTREAM)
 
     async def _handle_evt_response_done(self, evt):
         """Handle response.done event."""
+        self._response_active = False
+        # A response asked for while this one was running is owed now, unless
+        # this one took in what it was for.
+        if self._response_create_owed:
+            self._response_create_owed = False
+            if self._context_sync.has_unanswered_content:
+                await self._create_response()
+
         usage = evt.usage or evt.response.usage
         if usage and usage.total_tokens:
             tokens = LLMTokenUsage(
@@ -967,18 +1162,20 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
     async def _handle_evt_audio_transcript_delta(self, evt):
         """Handle audio transcript delta event."""
         if evt.delta:
-            await self._push_output_transcript_text_frames(evt.delta)
+            await self._push_output_transcript_text_frames(evt.delta, evt.item_id)
 
-    async def _push_output_transcript_text_frames(self, text: str):
+    async def _push_output_transcript_text_frames(self, text: str, item_id: str):
         # Push LLMTextFrame for RTVI "bot-llm-text" events (not appended to context
         # to avoid duplication since the realtime API manages its own context).
         llm_text_frame = LLMTextFrame(text)
         llm_text_frame.append_to_context = False
+        llm_text_frame.llm_provider_item_id = item_id
         await self.push_frame(llm_text_frame)
 
         # Push TTSTextFrame for output aggregation
-        tts_text_frame = TTSTextFrame(text, aggregated_by=AggregationType.SENTENCE)
+        tts_text_frame = TTSTextFrame(text, text_type=TextType.SENTENCE)
         tts_text_frame.includes_inter_frame_spaces = True
+        tts_text_frame.llm_provider_item_id = item_id
         await self.push_frame(tts_text_frame)
 
     async def _handle_evt_function_call_arguments_done(self, evt):
@@ -989,6 +1186,10 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             function_call_item = self._pending_function_calls.get(evt.call_id)
             if function_call_item:
                 del self._pending_function_calls[evt.call_id]
+
+                # The API is waiting on this call now, so its id can be answered
+                # with a function_call_output.
+                self._open_function_calls.add(evt.call_id)
 
                 # Inworld may omit `name` from the done event — resolve from
                 # the tracked function call item.
@@ -1014,12 +1215,18 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         except Exception as e:
             logger.error(f"Failed to process function call arguments: {e}")
 
+    async def _handle_evt_response_created(self, evt):
+        """Note the response, which takes in everything delivered before it."""
+        self._response_active = True
+        self._context_sync.response_started()
+
     async def _handle_evt_speech_started(self, evt):
         """Handle speech started event from server-side VAD."""
         if self._is_manual_turn_detection():
             # In manual mode, the client is responsible for broadcasting user turn frames
             return
 
+        self._response_create_owed = False
         await self._truncate_current_audio_response()
         await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
 
@@ -1029,11 +1236,6 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             # In manual mode, the client is responsible for broadcasting user turn frames
             return
 
-        # Mark that the server is handling this turn (and will auto-create a
-        # response when create_response=True).  This prevents _handle_context
-        # from sending a duplicate ResponseCreateEvent when the user aggregator
-        # appends the transcribed text to the context.
-        self._server_vad_handled_turn = True
         await self.start_ttfb_metrics()
         await self.start_processing_metrics()
         await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
@@ -1056,7 +1258,6 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
         await self._disconnect()
 
         self._llm_needs_conversation_setup = True
-        await self._process_completed_function_calls(send_new_results=False)
 
         await self._connect()
 
@@ -1066,26 +1267,29 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             self._run_llm_when_api_session_ready = True
             return
 
-        assert self._context is not None
+        if self._response_active:
+            # The API refuses a second response while one is running. Hold this
+            # one for response.done rather than losing it to that error.
+            logger.debug("Response already active — holding the next one until it is done")
+            self._response_create_owed = True
+            return
 
         adapter = self.get_llm_adapter()
 
         if self._llm_needs_conversation_setup:
-            logger.debug(
-                f"Setting up Inworld conversation with initial messages: "
-                f"{adapter.get_messages_for_logging(self._context)}"
-            )
+            context = self._context_sync.current_context
+            assert context is not None
+            self._log_llm_conversation_setup(context)
 
-            llm_invocation_params = adapter.get_llm_invocation_params(
-                self._context,
+            llm_invocation_params = await adapter.get_llm_invocation_params(
+                context,
                 system_instruction=assert_given(self._settings.system_instruction),
             )
-            messages = llm_invocation_params["messages"]
-
-            for item in messages:
-                evt = events.ConversationItemCreateEvent(item=item)
-                self._messages_added_manually[evt.item.id] = True
-                await self.send_client_event(evt)
+            for item, message in zip(
+                llm_invocation_params["messages"], llm_invocation_params["item_messages"]
+            ):
+                await self._send_context_item(item, message)
+            self._context_sync.conversation_set_up()
 
             await self._send_session_update()
             self._llm_needs_conversation_setup = False
@@ -1103,98 +1307,34 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             events.ResponseCreateEvent(response=events.ResponseProperties(modalities=modalities))
         )
 
-    async def _process_completed_function_calls(self, send_new_results: bool):
-        """Process completed function calls and send results to the service."""
-        assert self._context is not None
+    async def _warn_if_async_tools_unsupported(self, context: LLMContext):
+        """Report, once per session, an async tool, which Inworld Realtime doesn't handle reliably.
 
-        # If the user registered a function with cancel_on_interruption=False,
-        # the aggregator emits async-tool-style messages into the context. As
-        # of this writing, Inworld Realtime doesn't appear to handle the
-        # resulting delayed tool result reliably — the routing code below
-        # is best-effort. Surface a one-time warning so users see they're not
-        # getting what they expect.
-        if not self._async_tool_warning_logged:
-            for message in self._context.get_messages():
-                if isinstance(message, LLMSpecificMessage):
-                    continue
-                if async_tool_messages.parse_message(message) is not None:
-                    logger.error(
-                        f"{self}: cancel_on_interruption=False is not reliably "
-                        f"supported by Inworld Realtime as of this writing. "
-                        f"Use cancel_on_interruption=True (the default), or "
-                        f"consider another LLM service if your tool needs the "
-                        f"async semantics."
-                    )
-                    await self.push_error(
-                        error_msg=(
-                            "cancel_on_interruption=False is not reliably supported "
-                            "by Inworld Realtime as of this writing."
-                        ),
-                    )
-                    self._async_tool_warning_logged = True
-                    break
-
-        sent_new_result = False
-
-        for message in self._context.get_messages():
-            # LLMSpecificMessages are opaque provider-specific payloads, not
-            # standard tool-result messages — skip them.
+        For a function registered with ``cancel_on_interruption=False`` the
+        aggregator writes async-tool messages into the context, and the
+        model doesn't act reliably on the delayed result.
+        """
+        if self._async_tool_warning_logged:
+            return
+        for message in context.get_messages():
             if isinstance(message, LLMSpecificMessage):
                 continue
-
-            # Async-tool messages live alongside regular tool messages in the
-            # context; detect and route them before the regular logic so we
-            # don't try to send the async-tool envelope JSON as a tool result.
-            async_payload = async_tool_messages.parse_message(message)
-            if async_payload is not None:
-                if async_payload.tool_call_id in self._completed_tool_calls:
-                    continue
-                if async_payload.kind == "started":
-                    # The provider already issued the tool call and natively
-                    # awaits a result; nothing to send for the started marker.
-                    continue
-                if async_payload.kind == "intermediate":
-                    logger.error(
-                        f"{self}: Inworld Realtime does not support streamed async "
-                        f"tool results; dropping intermediate result for "
-                        f"tool_call_id={async_payload.tool_call_id}. Consider "
-                        f"another LLM service if your tool needs to stream "
-                        f"intermediate results."
-                    )
-                    await self.push_error(
-                        error_msg="Inworld Realtime does not support streamed async tool results.",
-                    )
-                    continue
-                if async_payload.kind == "final":
-                    # Deliver via the formal tool-result channel — same path
-                    # as a synchronous tool result, just delayed.
-                    if send_new_results:
-                        sent_new_result = True
-                        await self._send_tool_result(
-                            async_payload.tool_call_id, async_payload.result
-                        )
-                    self._completed_tool_calls.add(async_payload.tool_call_id)
-                    continue
-                # Defensive: any async-tool message must not fall through
-                # to the regular tool-result block below, even if it
-                # carries a kind we don't recognize.
-                continue
-
-            # Look for newly-completed "regular" (as opposed to async-tool) results
-            if message.get("role") == "tool" and message.get("content") != "IN_PROGRESS":
-                tool_call_id = message.get("tool_call_id")
-                if tool_call_id and tool_call_id not in self._completed_tool_calls:
-                    if send_new_results:
-                        sent_new_result = True
-                        await self._send_tool_result(
-                            tool_call_id, cast(str | None, message.get("content"))
-                        )
-                    self._completed_tool_calls.add(tool_call_id)
-
-        # If we reported any new tool call results to the service, trigger
-        # another response
-        if sent_new_result:
-            await self._create_response()
+            if async_tool_messages.parse_message(message) is not None:
+                logger.error(
+                    f"{self}: cancel_on_interruption=False is not reliably "
+                    f"supported by Inworld Realtime as of this writing. "
+                    f"Use cancel_on_interruption=True (the default), or "
+                    f"consider another LLM service if your tool needs the "
+                    f"async semantics."
+                )
+                await self.push_error(
+                    error_msg=(
+                        "cancel_on_interruption=False is not reliably supported "
+                        "by Inworld Realtime as of this writing."
+                    ),
+                )
+                self._async_tool_warning_logged = True
+                break
 
     async def _send_user_audio(self, frame):
         """Send user audio to Inworld, buffered to ~60ms chunks."""
@@ -1221,9 +1361,11 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
 
     async def _send_tool_result(self, tool_call_id: str, result: str | None):
         """Send a tool call result to Inworld."""
+        self._open_function_calls.discard(tool_call_id)
         item = events.ConversationItem(
             type="function_call_output",
             call_id=tool_call_id,
             output=result,
         )
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+        self._context_sync.record_function_call_provider_item(item.id, tool_call_id)

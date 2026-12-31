@@ -30,18 +30,18 @@ class GroqSTTSettings(BaseWhisperSTTService.Settings):
 class GroqSTTService(BaseWhisperSTTService):
     """Groq Whisper speech-to-text service.
 
-    Uses Groq's Whisper API to convert audio to text. Requires a Groq API key
-    set via the api_key parameter or GROQ_API_KEY environment variable.
+    Uses Groq's Whisper API to convert audio to text.
     """
 
     Settings = GroqSTTSettings
     _settings: Settings
+    _requires_api_key = True
 
     def __init__(
         self,
         *,
         model: str | None = None,
-        api_key: str | None = None,
+        api_key: str,
         base_url: str = "https://api.groq.com/openai/v1",
         language: Language | None = None,
         prompt: str | None = None,
@@ -59,7 +59,7 @@ class GroqSTTService(BaseWhisperSTTService):
                     Use ``settings=GroqSTTService.Settings(model=...)`` instead.
                     Will be removed in 2.0.0.
 
-            api_key: Groq API key. Defaults to None.
+            api_key: Groq API key.
             base_url: API base URL. Defaults to "https://api.groq.com/openai/v1".
             language: Language of the audio input.
 
@@ -122,16 +122,17 @@ class GroqSTTService(BaseWhisperSTTService):
         )
 
     async def _transcribe(self, audio: bytes) -> Transcription:
-        assert self._settings.language is not None
-
         # Build kwargs dict with only set parameters
         kwargs = {
             "file": ("audio.wav", audio, "audio/wav"),
             "model": self._settings.model,
             # Use verbose_json to get probability metrics
             "response_format": "verbose_json" if self._include_prob_metrics else "json",
-            "language": self._settings.language,
         }
+
+        # With no language, the API detects it from the audio.
+        if self._settings.language:
+            kwargs["language"] = self._settings.language
 
         if self._settings.prompt is not None:
             kwargs["prompt"] = self._settings.prompt

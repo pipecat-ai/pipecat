@@ -24,7 +24,8 @@ import time
 import wave
 from pathlib import Path
 
-from pipecat.audio.utils import create_stream_resampler, mix_audio
+from pipecat.audio.utils import create_file_resampler, mix_audio
+from pipecat.evals.serializer import EvalConnectionFlags, eval_connect_message
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
@@ -40,7 +41,7 @@ from pipecat.transports.websocket.client import (
     WebsocketClientInputTransport,
     WebsocketClientOutputTransport,
 )
-from pipecat.transports.websocket.rtvi_client import RTVIClientTransport
+from pipecat.transports.websocket.rtvi_client import RTVIClientInputTransport, RTVIClientTransport
 
 # One audio frame per tick, on both edges. 40ms matches the bot's output chunking
 # (``audio_out_10ms_chunks`` defaults to 4), so the receive side re-emits the bot's
@@ -169,7 +170,7 @@ class _RecorderTrack:
             return b""
         audio = self._layout()
         if self._rate != out_rate:
-            audio = await create_stream_resampler().resample(audio, self._rate, out_rate)
+            audio = await create_file_resampler().resample(audio, self._rate, out_rate)
         lead = int((self.first - start) * out_rate * 2) & ~1
         return b"\x00" * lead + audio
 
@@ -229,7 +230,7 @@ class EvalClientOutputTransport(WebsocketClientOutputTransport):
             self._pending.clear()
         await super().process_frame(frame, direction)
 
-    async def write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
+    async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:
         """Queue the user audio for the send task.
 
         Returns False so the media sender does not push this un-paced frame
@@ -264,7 +265,7 @@ class EvalClientOutputTransport(WebsocketClientOutputTransport):
                 sample_rate=self.sample_rate,
                 num_channels=self._params.audio_out_channels,
             )
-            await self._send_frame(frame)
+            await self._send_audio_frame(frame)
             # Push every frame (audio and silence) downstream at this paced cadence:
             # the harness recorder aligns tracks by wall-clock, so a continuous
             # stream keeps the user turn at the right time (pushing only audio would
@@ -272,11 +273,11 @@ class EvalClientOutputTransport(WebsocketClientOutputTransport):
             await self.push_frame(frame)
             next_send = await _sleep_to_next_tick(next_send)
 
-    async def _send_frame(self, frame: OutputAudioRawFrame):
+    async def _send_audio_frame(self, frame: OutputAudioRawFrame):
         """Serialize and send one frame (raw PCM, via the RTVI serializer)."""
         if self._session.is_closing or not self._session.is_connected:
             return
-        await self._write_frame(frame)
+        await self._send_frame(frame)
 
     async def _cancel_send_task(self):
         if self._send_task is not None:
@@ -284,7 +285,7 @@ class EvalClientOutputTransport(WebsocketClientOutputTransport):
             self._send_task = None
 
 
-class EvalClientInputTransport(WebsocketClientInputTransport):
+class EvalClientInputTransport(RTVIClientInputTransport):
     """Feeds the bot's audio to the harness's VAD and STT as a continuous stream.
 
     The bot sends audio only while its TTS produces it, with gaps at its
@@ -367,20 +368,36 @@ class EvalClientTransport(RTVIClientTransport):
     """The harness's RTVI client transport, with audio edges that behave like a live transport.
 
     The input fills the gaps in the bot's audio and the output paces the
-    user's; both feed the recorder the raw audio when one is given.
+    user's; both feed the recorder the raw audio when one is given. On connect
+    it sends the connection's flags in an ``eval-connect`` message, ahead of
+    the RTVI handshake.
     """
 
-    def __init__(self, *args, recorder: "EvalClientRecorder | None" = None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        flags: EvalConnectionFlags | None = None,
+        recorder: "EvalClientRecorder | None" = None,
+        **kwargs,
+    ):
         """Initialize the transport, optionally wiring a recorder to both edges.
 
         Args:
+            flags: The connection's flags, sent first on connect; ``None``
+                sends the defaults.
             recorder: Optional :class:`EvalClientRecorder` fed the raw audio on both
                 edges; ``None`` disables recording.
             *args: Forwarded to :class:`~pipecat.transports.websocket.rtvi_client.RTVIClientTransport`.
             **kwargs: Forwarded to the parent transport.
         """
         super().__init__(*args, **kwargs)
+        self._flags = flags or EvalConnectionFlags()
         self._recorder = recorder
+
+    async def _on_connected(self, websocket):
+        """Send ``eval-connect`` first, then fire the user's handler and start the handshake."""
+        await self._session.send(eval_connect_message(self._flags))
+        await super()._on_connected(websocket)
 
     def input(self) -> WebsocketClientInputTransport:
         """Return the gap-filling input transport."""

@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 
 from loguru import logger
 
-from pipecat.frames.frames import AggregationType
+from pipecat.frames.frames import TextType
 
 PronunciationFormatter = Callable[[str, str], str | None]
 
@@ -40,12 +40,12 @@ class PronunciationTransform:
         self._pattern = pattern
         self._replace = replace
 
-    async def __call__(self, text: str, aggregation_type: str | AggregationType) -> str:
+    async def __call__(self, text: str, text_type: str | TextType) -> str:
         """Replace every matched word in ``text``.
 
         Args:
             text: The text about to be sent to the service.
-            aggregation_type: The aggregation type of the text (unused).
+            text_type: The text type of the text (unused).
 
         Returns:
             The text with each matched word replaced.
@@ -97,15 +97,23 @@ def pronunciation_transform(
         )
 
     pattern = None
+    ipa_by_group: dict[str, str] = {}
     if phonemes:
         words = sorted(phonemes, key=len, reverse=True)
+        alternatives = []
+        for index, word in enumerate(words):
+            group = f"word_{index}"
+            alternatives.append(f"(?P<{group}>{re.escape(word)})")
+            ipa_by_group[group] = phonemes[word]
         pattern = re.compile(
-            r"(?<![\w-])(?:" + "|".join(re.escape(w) for w in words) + r")(?![\w-])",
+            r"(?<![\w-])(?:" + "|".join(alternatives) + r")(?![\w-])",
             re.IGNORECASE,
         )
 
     def _replace(match: re.Match) -> str:
         word = match.group(0)
-        return format_pronunciation(word, phonemes[word.lower()]) or word
+        group = match.lastgroup
+        assert group is not None
+        return format_pronunciation(word, ipa_by_group[group]) or word
 
     return PronunciationTransform(pattern, _replace)

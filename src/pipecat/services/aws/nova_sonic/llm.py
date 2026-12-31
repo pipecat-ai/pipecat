@@ -20,19 +20,19 @@ import wave
 from dataclasses import dataclass, field
 from enum import Enum
 from importlib.resources import files
-from typing import Any
+from typing import Any, cast
 
 from loguru import logger
 from pydantic import BaseModel, Field
 from typing_extensions import override
 
-from pipecat.adapters.schemas.direct_function import DirectFunction
-from pipecat.adapters.schemas.function_schema import FunctionSchema
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
-from pipecat.adapters.services.aws_nova_sonic_adapter import AWSNovaSonicLLMAdapter, Role
+from pipecat.adapters.llm.schemas.direct_function import DirectFunction
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.adapters.llm.services.aws_nova_sonic_adapter import AWSNovaSonicLLMAdapter, Role
+from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
     AggregatedTextFrame,
-    AggregationType,
     CancelFrame,
     EndFrame,
     Frame,
@@ -42,8 +42,10 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMTextFrame,
+    TextType,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
@@ -54,16 +56,22 @@ from pipecat.frames.frames import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators import async_tool_messages
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    standard_message_text,
+)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.aws.nova_sonic.session_continuation import (
     SessionContinuationHelper,
     SessionContinuationParams,
 )
 from pipecat.services.llm_service import LLMService
+from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
-from pipecat.utils.deprecation import deprecated
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.time import time_now_iso8601
+from pipecat.utils.tracing.service_decorators import traced_realtime_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 try:
@@ -255,6 +263,7 @@ class AWSNovaSonicLLMSettings(LLMSettings):
     endpointing_sensitivity: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
+@traced_realtime_llm
 class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
     """AWS Nova Sonic speech-to-speech LLM service.
 
@@ -271,6 +280,15 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
     locally, wire ``vad_analyzer=SileroVADAnalyzer()`` (or similar) into
     ``LLMUserAggregatorParams``; locally-generated turn boundaries are a
     heuristic and may not match Nova Sonic's server-side turn decisions.
+
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``. Nova Sonic only adds to the end of its
+    conversation, so an update or a transform that does anything else changes
+    the ``LLMContext`` only.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
     """
 
     Settings = AWSNovaSonicLLMSettings
@@ -282,7 +300,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Realtime service; emits no server-side turn frames, so recommends no external strategies."""
         self._warn_if_realtime_service_emits_no_turn_frames(emits_turn_frames=False)
-        return LLMServiceMetadataFrame(service_name=self.name, is_realtime_service=True)
+        return LLMServiceMetadataFrame(service_name=self.name, kind=LLMServiceKind.REALTIME)
 
     def __init__(
         self,
@@ -291,7 +309,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         access_key_id: str,
         session_token: str | None = None,
         region: str,
-        model: str = "amazon.nova-2-sonic-v1:0",
+        model: str = "amazon.nova-2-5-sonic",
         voice_id: str = "matthew",
         params: Params | None = None,
         audio_config: AudioConfig | None = None,
@@ -309,7 +327,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             session_token: AWS session token for authentication.
             region: AWS region where the service is hosted. Supported regions:
                 "us-east-1", "us-west-2", "eu-north-1", "ap-northeast-1".
-            model: Model identifier. Defaults to "amazon.nova-2-sonic-v1:0".
+            model: Model identifier. Defaults to "amazon.nova-2-5-sonic".
 
                 .. deprecated:: 0.0.105
                     Use ``settings=AWSNovaSonicLLMService.Settings(model=...)`` instead.
@@ -353,7 +371,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
-            model="amazon.nova-2-sonic-v1:0",
+            model="amazon.nova-2-5-sonic",
             system_instruction=None,
             voice="matthew",
             temperature=0.7,
@@ -369,7 +387,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         )
 
         # 2. Apply direct init arg overrides (deprecated)
-        if model != "amazon.nova-2-sonic-v1:0":
+        if model != "amazon.nova-2-5-sonic":
             self._warn_init_param_moved_to_settings("model", "model")
             default_settings.model = model
         if voice_id != "matthew":
@@ -381,19 +399,14 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
 
         # 3. Apply params overrides — only if settings not provided
         if params is not None:
-            import warnings
-
-            with warnings.catch_warnings():
-                warnings.simplefilter("always")
-                warnings.warn(
-                    "The `params` parameter is deprecated. "
-                    "Use `settings=self.Settings(...)` for inference settings "
-                    "(temperature, max_tokens, top_p, endpointing_sensitivity) "
-                    "and `audio_config=AudioConfig(...)` for audio configuration "
-                    "(sample rates, sample sizes, channel counts).",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
+            warn_deprecated(
+                "`AWSNovaSonicLLMService(params=...)` is deprecated since 0.0.105 and will be "
+                "removed in 2.0.0. Use `settings=AWSNovaSonicLLMService.Settings(...)` for "
+                "inference settings (temperature, max_tokens, top_p, endpointing_sensitivity) "
+                "and `audio_config=AudioConfig(...)` for audio configuration "
+                "(sample rates, sample sizes, channel counts) instead.",
+                stacklevel=2,
+            )
             if not settings:
                 default_settings.temperature = params.temperature
                 default_settings.max_tokens = params.max_tokens
@@ -419,6 +432,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         self._audio_config = audio_config or (
             params.audio_config if params is not None else AudioConfig()
         )
+        self._input_resampler = create_stream_resampler()
         # Accept a plain list of standard tools as a convenience; normalize it to a
         # ToolsSchema so the rest of the service has a single form to handle.
         if isinstance(tools, list):
@@ -433,11 +447,10 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         ):
             logger.warning(
                 f"endpointing_sensitivity is not supported for model '{self._settings.model}' and will be ignored. "
-                "This parameter is only supported starting with Nova 2 Sonic (amazon.nova-2-sonic-v1:0)."
+                "This parameter is supported starting with Nova 2 Sonic (amazon.nova-2-sonic-v1:0) and later models such as Nova 2.5 Sonic."
             )
             self._settings.endpointing_sensitivity = None
 
-        self._context: LLMContext | None = None
         self._stream: (
             DuplexEventStream[
                 InvokeModelWithBidirectionalStreamInput,
@@ -458,8 +471,28 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         self._connected_time: float | None = None
         self._wants_connection = False
         self._user_text_buffer = ""
-        self._completed_tool_calls = set()
         self._audio_input_started = False
+        # Keeps the session's conversation in sync with appended messages and
+        # function call results as their frames pass. It asks this service to
+        # act through the `_on_context_sync_*` handlers. Nova Sonic answers a
+        # tool result by itself, and answers appended text when the text is
+        # sent as interactive, so this service has no response to request and
+        # leaves `on_request_response` unhandled.
+        self._context_sync = RealtimeContextSync(
+            service_name=self.name,
+            function_call_results_trigger_response=True,
+            cannot_add_roles={"assistant"},
+        )
+        self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
+        self._context_sync.add_event_handler(
+            "on_append_messages", self._on_context_sync_append_messages
+        )
+        self._context_sync.add_event_handler(
+            "on_send_function_call_result", self._on_context_sync_send_function_call_result
+        )
+        self._context_sync.add_event_handler(
+            "on_cancel_function_call", self._on_context_sync_cancel_function_call
+        )
 
         # Session continuation helper. The service itself implements the
         # NovaSonicSessionSender protocol (see methods below) so the helper can
@@ -568,9 +601,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         """
         logger.debug("Resetting conversation")
 
-        # Grab context to carry through disconnect/reconnect
-        context = self._context
-        if context is None:
+        if self._context is None:
             logger.warning(
                 "reset_conversation called before an initial context was received; nothing to reset"
             )
@@ -581,8 +612,8 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             await self._report_assistant_response_ended()
 
         await self._disconnect()
+        # The context is known, so connecting sets the new session up from it.
         await self._start_connecting()
-        await self._handle_context(context)
 
     #
     # frame processing
@@ -593,6 +624,82 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         """Return the tools configured via ``tools=`` at construction, if any."""
         return self._tools
 
+    @property
+    def _context(self) -> LLMContext | None:
+        """The ``LLMContext`` the pipeline records the conversation in.
+
+        Known once the first context frame arrives. To read the conversation,
+        use the context sync's ``current_context``.
+        """
+        return self._context_sync.recorded_context
+
+    @property
+    def accepts_intermediate_function_call_results(self) -> bool:
+        """Intermediate results reach the model as text input.
+
+        Nova Sonic takes one ``toolResult`` per call, so an intermediate result
+        goes in as text beside the call — which is what the docs suggest for
+        keeping a conversation going while an async tool runs.
+        """
+        return True
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Push a frame, sending function call results and cancellations to the API on the way.
+
+        Results are broadcast by the base service; the downstream copy is
+        observed here and sent as it is produced, so a tool that reports
+        progress reaches the model while it is still working.
+
+        Args:
+            frame: The frame to push.
+            direction: The direction of frame pushing.
+        """
+        await self._context_sync.handle_pushed_frame(frame, direction)
+        await super().push_frame(frame, direction)
+
+    async def _on_context_sync_send_function_call_result(
+        self,
+        context_sync: RealtimeContextSync,
+        tool_call_id: str,
+        result: str,
+        is_final: bool,
+        run_llm: bool,
+    ):
+        """Send one result to the API, as the context sync asks.
+
+        A final result goes through the tool-result channel, which Nova Sonic
+        always folds into what it says next. An intermediate one goes in as
+        text: interactive when the model should say something about it,
+        plain text for it to take in otherwise.
+        """
+        if is_final:
+            await self._send_tool_result(tool_call_id, result)
+            return
+        message = async_tool_messages.build_intermediate_result_message(tool_call_id, result)
+        await self._send_text_event(
+            text=cast(str, message.get("content", "")),
+            role=Role.USER,
+            interactive=run_llm,
+        )
+
+    async def _on_context_sync_cancel_function_call(
+        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+    ):
+        """Answer a call cancelled by its timeout with a cancelled result, as the context sync asks.
+
+        The result is the JSON object ``{"status": "CANCELLED"}``. Nova Sonic
+        rejects a tool result that isn't JSON, and its model says nothing
+        about one that is a JSON string.
+
+        A call cancelled any other way is left without a result. Nova Sonic
+        folds every tool result into what it says next, so a result for a call
+        that an interruption cancelled would have the model start speaking
+        after the interruption, unprompted.
+        """
+        if not run_llm:
+            return
+        await self._send_tool_result(tool_call_id, json.dumps({"status": "CANCELLED"}))
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process incoming frames and handle service-specific logic.
 
@@ -602,28 +709,48 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         """
         await super().process_frame(frame, direction)
 
-        if isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context)
-        elif isinstance(frame, InputAudioRawFrame):
+        # A context frame that arrives while the service is disconnecting is
+        # left alone.
+        if not (isinstance(frame, LLMContextFrame) and self._disconnecting):
+            await self._context_sync.handle_frame(frame, direction)
+
+        if isinstance(frame, InputAudioRawFrame):
             await self._handle_input_audio_frame(frame)
         elif isinstance(frame, InterruptionFrame):
             await self._handle_interruption_frame()
 
         await self.push_frame(frame, direction)
 
-    async def _handle_context(self, context: LLMContext):
-        if self._disconnecting:
-            return
+    async def _on_context_sync_append_messages(
+        self,
+        context_sync: RealtimeContextSync,
+        messages: list[LLMContextMessage],
+        run_llm: bool | None,
+    ):
+        """Put messages into the session as user text, as the context sync asks.
 
-        if not self._context:
-            # We got our initial context
-            # Try to finish connecting
-            self._context = context
-            await self._finish_connecting_if_context_available()
-        else:
-            # We got an updated context
-            # Send results for any newly-completed function calls
-            await self._process_completed_function_calls(send_new_results=True)
+        Nova Sonic takes no system text once a session has started, and its
+        model doesn't use assistant text sent then. So a system or developer
+        message goes in as user text, and the context sync hands this service
+        no assistant message.
+
+        The text is interactive when the append asks to run, which the model
+        answers as it would the user speaking, and plain otherwise, which it
+        takes in without answering.
+
+        Before the session is set up, nothing is sent: the setup sends the
+        context sync's current context, which holds the messages.
+        """
+        if not self._audio_input_started:
+            return
+        for message in messages:
+            text = standard_message_text(message)
+            if text:
+                await self._send_text_event(text=text, role=Role.USER, interactive=bool(run_llm))
+
+    async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
+        """Finish connecting now that the session's first context is here, as the context sync asks."""
+        await self._finish_connecting_if_context_available()
 
     async def _handle_input_audio_frame(self, frame: InputAudioRawFrame):
         # Wait until we're done sending the assistant response trigger audio before sending audio
@@ -631,8 +758,10 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         if self._triggering_assistant_response:
             return
 
+        audio = await self._resample_input_audio(frame)
+
         # Session continuation: let the helper buffer audio during the transition window
-        self._sc.on_audio_input(frame.audio)
+        self._sc.on_audio_input(audio)
 
         # Stop sending audio to the old stream once a handoff is in progress.
         # Audio is still being buffered above and will be replayed to the new
@@ -641,7 +770,14 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         if self._sc.handoff_in_progress:
             return
 
-        await self._send_user_audio_event(frame.audio)
+        await self._send_user_audio_event(audio)
+
+    async def _resample_input_audio(self, frame: InputAudioRawFrame) -> bytes:
+        """Convert the user's audio to the input rate the session declares."""
+        rate = self._audio_config.input_sample_rate
+        if frame.sample_rate == rate:
+            return frame.audio
+        return await self._input_resampler.resample(frame.audio, frame.sample_rate, rate)
 
     async def _handle_interruption_frame(self):
         pass
@@ -682,90 +818,26 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             await self.push_error(error_msg=f"Initialization error: {e}", exception=e)
             await self._disconnect()
 
-    async def _process_completed_function_calls(self, send_new_results: bool):
-        if not self._context:  # should never happen
-            return
-        # Check for set of completed function calls in the context
-        for message in self._context.get_messages():
-            # LLMSpecificMessages are opaque provider-specific payloads, not
-            # standard tool-result messages — skip them.
-            if isinstance(message, LLMSpecificMessage):
-                continue
-
-            # Async-tool messages live alongside regular tool messages in the
-            # context; detect and route them before the regular logic so we
-            # don't try to send the async-tool envelope JSON as a tool result.
-            async_payload = async_tool_messages.parse_message(message)
-            if async_payload is not None:
-                if async_payload.tool_call_id in self._completed_tool_calls:
-                    continue
-                if async_payload.kind == "started":
-                    # The provider already issued the tool call and natively
-                    # awaits a result; nothing to send for the started marker.
-                    continue
-                if async_payload.kind == "intermediate":
-                    logger.error(
-                        f"{self}: Nova Sonic does not support streamed async "
-                        f"tool results; dropping intermediate result for "
-                        f"tool_call_id={async_payload.tool_call_id}. Use a "
-                        f"non-realtime LLM service if your tool needs to "
-                        f"stream intermediate results."
-                    )
-                    await self.push_error(
-                        error_msg="Nova Sonic does not support streamed async tool results.",
-                    )
-                    continue
-                if async_payload.kind == "final":
-                    # Deliver via the formal toolResult channel — same path
-                    # as a synchronous tool result, just delayed.
-                    if send_new_results:
-                        await self._send_tool_result(
-                            async_payload.tool_call_id, async_payload.result
-                        )
-                    self._completed_tool_calls.add(async_payload.tool_call_id)
-                    continue
-                # Defensive: any async-tool message must not fall through
-                # to the regular tool-result block below, even if it
-                # carries a kind we don't recognize.
-                continue
-
-            # Look for newly-completed "regular" (as opposed to async-tool) results
-            if message.get("role") == "tool" and message.get("content") not in [
-                "IN_PROGRESS",
-                "CANCELLED",
-            ]:
-                tool_call_id = message.get("tool_call_id")
-                if tool_call_id and tool_call_id not in self._completed_tool_calls:
-                    # Found a newly-completed function call - send the result to the service
-                    if send_new_results:
-                        await self._send_tool_result(tool_call_id, message.get("content"))
-                    self._completed_tool_calls.add(tool_call_id)
-
     async def _finish_connecting_if_context_available(self):
         # We can only finish connecting once we've gotten our initial context and we're ready to
         # send it
-        if not (self._context and self._ready_to_send_context):
+        context = self._context_sync.current_context
+        if not (context and self._ready_to_send_context):
             return
 
         logger.info("Finishing connecting (setting up session)...")
 
-        # Initialize our bookkeeping of already-completed tool calls in the
-        # context
-        await self._process_completed_function_calls(send_new_results=False)
-
         # Read context
         adapter = self.get_llm_adapter()
-        llm_connection_params = adapter.get_llm_invocation_params(
-            self._context, system_instruction=assert_given(self._settings.system_instruction)
+        llm_connection_params = await adapter.get_llm_invocation_params(
+            context,
+            system_instruction=assert_given(self._settings.system_instruction),
+            service_tools=self._tools,
         )
 
-        # Send prompt start event, specifying tools.
-        # Tools from context take priority over self._tools.
-        tools = (
-            llm_connection_params["tools"]
-            if llm_connection_params["tools"]
-            else (adapter.from_standard_tools(self._tools) or [])
-        )
+        # Send prompt start event, specifying tools: the context's own when it
+        # has any, else the init-provided ones; built-in tools ride along either way.
+        tools = llm_connection_params["tools"]
         logger.debug(f"Using tools: {tools}")
         await self._send_prompt_start_event(tools)
 
@@ -800,6 +872,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             await self._send_text_event(
                 text=last_user_message.text, role=last_user_message.role, interactive=True
             )
+        self._context_sync.conversation_set_up()
 
         # Start receiving events (bound to the current stream)
         self._receive_task = self.create_task(self._receive_task_handler(stream=self._stream))
@@ -833,9 +906,6 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
                 await self._send_session_end_events()
                 self._client = None
 
-            # Clean up context
-            self._context = None
-
             # Clean up stream
             if self._stream:
                 await self._stream.close()
@@ -867,9 +937,9 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             self._disconnecting = False
             self._connected_time = None
             self._user_text_buffer = ""
-            self._completed_tool_calls = set()
             self._audio_input_started = False
             self._pending_speculative_text = None
+            self._context_sync.session_ended()
 
             # Stop session continuation monitor and notify of disconnect
             await self._sc.stop_monitor()
@@ -1240,20 +1310,18 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         '''
         await self.send_event(event_json, stream)
 
-    def get_setup_params(self) -> tuple[str | None, list]:
+    async def get_setup_params(self) -> tuple[str | None, list]:
         """Return ``(system_instruction, tools)`` for the next session setup."""
-        if not self._context:
+        context = self._context_sync.current_context
+        if not context:
             return None, []
         adapter = self.get_llm_adapter()
-        llm_params = adapter.get_llm_invocation_params(
-            self._context, system_instruction=assert_given(self._settings.system_instruction)
+        llm_params = await adapter.get_llm_invocation_params(
+            context,
+            system_instruction=assert_given(self._settings.system_instruction),
+            service_tools=self._tools,
         )
-        tools = (
-            llm_params["tools"]
-            if llm_params["tools"]
-            else (adapter.from_standard_tools(self._tools) or [])
-        )
-        return llm_params["system_instruction"], tools
+        return llm_params["system_instruction"], llm_params["tools"]
 
     async def _run_sc_handoff(self):
         """Swap the current session with the pre-created next one."""
@@ -1616,7 +1684,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         llm_text_frame.append_to_context = False
         await self.push_frame(llm_text_frame)
 
-        aggregated_text_frame = AggregatedTextFrame(text, aggregated_by=AggregationType.SENTENCE)
+        aggregated_text_frame = AggregatedTextFrame(text, text_type=TextType.SENTENCE)
         aggregated_text_frame.append_to_context = False
         await self.push_frame(aggregated_text_frame)
 
@@ -1625,7 +1693,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
     async def _report_tts_text(self):
         if self._pending_speculative_text:
             tts_text_frame = TTSTextFrame(
-                self._pending_speculative_text, aggregated_by=AggregationType.SENTENCE
+                self._pending_speculative_text, text_type=TextType.SENTENCE
             )
             tts_text_frame.includes_inter_frame_spaces = True
             await self.push_frame(tts_text_frame)
@@ -1745,6 +1813,9 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             return
 
         self._triggering_assistant_response = True
+        # User audio is dropped while the trigger plays, so the audio after it
+        # must not start with the end of the audio before.
+        await self._input_resampler.reset()
 
         # Send the trigger audio, if we're fully connected and set up
         if self._connected_time:

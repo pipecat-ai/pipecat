@@ -28,7 +28,7 @@ _JSON_NATIVE = (str, int, float, bool, type(None))
 class JSONMessageSerializer(MessageSerializer):
     """Serialize bus messages as JSON with pluggable type adapters.
 
-    Handles JSON-native types, enums, bytes, dataclasses, and any type
+    Handles JSON-native types, enums, tuples, bytes, dataclasses, and any type
     with a registered ``TypeAdapter`` (e.g. ``LLMContext``, ``ToolsSchema``).
     Adapters for common Pipecat types are registered by default.
     Additional type adapters can be registered via ``register_adapter()``.
@@ -43,7 +43,7 @@ class JSONMessageSerializer(MessageSerializer):
 
     def __init__(self):
         """Create a serializer with default adapters for `LLMContext` and `ToolsSchema`."""
-        from pipecat.adapters.schemas.tools_schema import ToolsSchema
+        from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
         from pipecat.bus.adapters import LLMContextAdapter, ToolsSchemaAdapter
         from pipecat.processors.aggregators.llm_context import LLMContext
 
@@ -87,13 +87,14 @@ class JSONMessageSerializer(MessageSerializer):
 
     def _serialize_value(self, value: Any) -> Any:
         """Recursively serialize a value to a JSON-compatible representation."""
-        if isinstance(value, _JSON_NATIVE):
-            return value
+        # Before the native types: a StrEnum or IntEnum is also a str or int.
         if isinstance(value, Enum):
             return {
                 "__type__": f"{type(value).__module__}.{type(value).__name__}",
                 "__data__": value.name,
             }
+        if isinstance(value, _JSON_NATIVE):
+            return value
         if isinstance(value, dict):
             return {k: self._serialize_value(v) for k, v in value.items()}
         if isinstance(value, list):
@@ -103,8 +104,11 @@ class JSONMessageSerializer(MessageSerializer):
         if isinstance(value, BaseModel):
             return {
                 "__type__": f"{type(value).__module__}.{type(value).__name__}",
+                # Skip unset nulls so they stay out of the rebuilt model's `model_fields_set`.
                 "__data__": {
-                    k: self._serialize_value(v) for k, v in value.__dict__.items() if v is not None
+                    k: self._serialize_value(v)
+                    for k, v in value.__dict__.items()
+                    if v is not None or k in value.model_fields_set
                 },
             }
         if callable(value):
@@ -115,14 +119,15 @@ class JSONMessageSerializer(MessageSerializer):
                 "__type__": f"{type(value).__module__}.{type(value).__name__}",
                 "__data__": adapter.serialize(value, self._serialize_value),
             }
+        if isinstance(value, tuple):
+            return {"__type__": "tuple", "__data__": [self._serialize_value(v) for v in value]}
         if dataclasses.is_dataclass(value) and not isinstance(value, type):
             fields = {}
             for f in dataclasses.fields(value):
                 v = getattr(value, f.name)
-                if v is None:
-                    continue
                 serialized = self._serialize_value(v)
-                if serialized is not None:
+                # Preserve explicit nulls without retaining unsupported values.
+                if v is None or serialized is not None:
                     fields[f.name] = serialized
             return {
                 "__type__": f"{type(value).__module__}.{type(value).__name__}",
@@ -149,6 +154,8 @@ class JSONMessageSerializer(MessageSerializer):
         """Deserialize a tagged value using its fully qualified type name."""
         if type_name == "bytes":
             return base64.b64decode(data)
+        if type_name == "tuple":
+            return tuple(self._deserialize_value(v) for v in data)
         cls = _resolve_type(type_name)
         if cls is None:
             logger.warning(f"JSONMessageSerializer: could not resolve type {type_name}")

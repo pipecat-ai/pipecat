@@ -18,8 +18,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from pipecat.frames.frames import InterruptionFrame, LLMContextFrame, MetricsFrame
+from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.services.baseten.llm import BasetenLLMService
 from pipecat.services.novita.llm import NovitaLLMService
 from pipecat.services.nvidia.llm import NvidiaLLMService
@@ -27,6 +29,7 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.perplexity.llm import PerplexityLLMService
 from pipecat.services.sambanova.llm import SambaNovaLLMService
 from pipecat.services.xai.llm import GrokLLMService
+from pipecat.tests.utils import SleepFrame, run_test
 
 # SambaNova keeps its own copy of the streaming loop, so it is covered here
 # alongside the services that inherit the base one.
@@ -61,21 +64,22 @@ class _FakeStream:
 
     Satisfies the base streaming loop, which iterates and then closes the
     stream, as well as SambaNova's copy, which enters it as an async context
-    manager.
+    manager. With ``hang_at_end`` the stream waits after its chunks until the
+    completion is cancelled.
     """
 
-    def __init__(self, chunks, raise_at_end=None):
-        self._chunks = list(chunks)
-        self._raise_at_end = raise_at_end
+    def __init__(self, chunks, hang_at_end=False):
+        self.chunks = list(chunks)
+        self.hang_at_end = hang_at_end
 
     def __aiter__(self):
-        return self._iterate()
+        return self.iterate()
 
-    async def _iterate(self):
-        for chunk in self._chunks:
+    async def iterate(self):
+        for chunk in self.chunks:
             yield chunk
-        if self._raise_at_end:
-            raise self._raise_at_end
+        if self.hang_at_end:
+            await asyncio.Event().wait()
 
     async def __aenter__(self):
         return self
@@ -87,19 +91,32 @@ class _FakeStream:
         pass
 
 
-def _service(service_class, init_kwargs, chunks, raise_at_end=None):
-    """A service whose stream yields the given chunks."""
-    with patch.object(service_class, "create_client"):
-        service = service_class(settings=service_class.Settings(model="test-model"), **init_kwargs)
-    service._client = AsyncMock()
-    service.get_chat_completions = AsyncMock(return_value=_FakeStream(chunks, raise_at_end))
-    service.start_ttfb_metrics = AsyncMock()
-    service.stop_ttfb_metrics = AsyncMock()
-    return service
+def _service(service_class, init_kwargs, *streams):
+    """A service whose completions stream the given streams, one per completion."""
+    client = AsyncMock()
+    client.chat.completions.create.side_effect = list(streams)
+    with patch.object(service_class, "create_client", return_value=client):
+        return service_class(settings=service_class.Settings(model="test-model"), **init_kwargs)
 
 
 def _context():
     return LLMContext(messages=[{"role": "user", "content": "Hi"}])
+
+
+async def _reported_usage(service, frames_to_send=None) -> list[LLMTokenUsage]:
+    """Run completions through the service and return the token usage it reports."""
+    down, _ = await run_test(
+        service,
+        frames_to_send=frames_to_send or [LLMContextFrame(_context())],
+        pipeline_params=PipelineParams(enable_usage_metrics=True),
+    )
+    return [
+        data.value
+        for frame in down
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, LLMUsageMetricsData)
+    ]
 
 
 @pytest.mark.parametrize(("service_class", "init_kwargs"), SERVICES)
@@ -109,14 +126,13 @@ async def test_the_snapshots_are_reported_once_as_a_final_total(service_class, i
     service = _service(
         service_class,
         init_kwargs,
-        [_usage_chunk(20, 5), _usage_chunk(20, 12), _usage_chunk(20, 30)],
+        _FakeStream([_usage_chunk(20, 5), _usage_chunk(20, 12), _usage_chunk(20, 30)]),
     )
 
-    with patch.object(FrameProcessor, "start_llm_usage_metrics", AsyncMock()) as reported:
-        await service._process_context(_context())
+    reported = await _reported_usage(service)
 
-    reported.assert_called_once()
-    usage = reported.call_args.args[0]
+    assert len(reported) == 1
+    usage = reported[0]
     assert usage.prompt_tokens == 20
     assert usage.completion_tokens == 30
     assert usage.total_tokens == 50
@@ -129,16 +145,16 @@ async def test_usage_is_reported_when_the_response_is_interrupted(service_class,
     service = _service(
         service_class,
         init_kwargs,
-        [_usage_chunk(20, 5), _usage_chunk(20, 12)],
-        raise_at_end=asyncio.CancelledError(),
+        _FakeStream([_usage_chunk(20, 5), _usage_chunk(20, 12)], hang_at_end=True),
     )
 
-    with patch.object(FrameProcessor, "start_llm_usage_metrics", AsyncMock()) as reported:
-        with pytest.raises(asyncio.CancelledError):
-            await service._process_context(_context())
+    reported = await _reported_usage(
+        service,
+        [LLMContextFrame(_context()), SleepFrame(sleep=0.1), InterruptionFrame()],
+    )
 
-    reported.assert_called_once()
-    assert reported.call_args.args[0].completion_tokens == 12
+    assert len(reported) == 1
+    assert reported[0].completion_tokens == 12
 
 
 @pytest.mark.parametrize(("service_class", "init_kwargs"), SERVICES)
@@ -147,12 +163,10 @@ async def test_cached_and_reasoning_counts_reach_the_report(service_class, init_
     """The snapshot is reported whole, so every count the provider sent survives."""
     chunk = _usage_chunk(20, 30, reasoning_tokens=8)
     chunk.usage.prompt_tokens_details.cached_tokens = 15
-    service = _service(service_class, init_kwargs, [chunk])
+    service = _service(service_class, init_kwargs, _FakeStream([chunk]))
 
-    with patch.object(FrameProcessor, "start_llm_usage_metrics", AsyncMock()) as reported:
-        await service._process_context(_context())
+    [usage] = await _reported_usage(service)
 
-    usage = reported.call_args.args[0]
     assert usage.cache_read_input_tokens == 15
     assert usage.reasoning_tokens == 8
 
@@ -165,12 +179,10 @@ async def test_cache_write_counts_reach_the_report(service_class, init_kwargs):
     chunk = _usage_chunk(20, 30)
     chunk.usage.prompt_tokens_details.cached_tokens = 12
     chunk.usage.prompt_tokens_details.cache_write_tokens = 8
-    service = _service(service_class, init_kwargs, [chunk])
+    service = _service(service_class, init_kwargs, _FakeStream([chunk]))
 
-    with patch.object(FrameProcessor, "start_llm_usage_metrics", AsyncMock()) as reported:
-        await service._process_context(_context())
+    [usage] = await _reported_usage(service)
 
-    usage = reported.call_args.args[0]
     assert usage.cache_creation_input_tokens == 8
     assert usage.cache_read_input_tokens == 12
     # the provider's own totals stay exactly as sent
@@ -185,12 +197,11 @@ async def test_a_provider_that_sends_no_cache_write_field_still_reports(service_
     must read as absent, not raise and not become a zero that looks measured."""
     chunk = _usage_chunk(20, 30)
     del chunk.usage.prompt_tokens_details.cache_write_tokens
-    service = _service(service_class, init_kwargs, [chunk])
+    service = _service(service_class, init_kwargs, _FakeStream([chunk]))
 
-    with patch.object(FrameProcessor, "start_llm_usage_metrics", AsyncMock()) as reported:
-        await service._process_context(_context())
+    [usage] = await _reported_usage(service)
 
-    assert reported.call_args.args[0].cache_creation_input_tokens is None
+    assert usage.cache_creation_input_tokens is None
 
 
 @pytest.mark.parametrize(("service_class", "init_kwargs"), SERVICES)
@@ -198,27 +209,27 @@ async def test_a_provider_that_sends_no_cache_write_field_still_reports(service_
 async def test_a_completion_without_usage_reports_nothing(service_class, init_kwargs):
     """Streams that carry no usage snapshot produce no metrics."""
     service = _service(
-        service_class, init_kwargs, [SimpleNamespace(usage=None, model=None, choices=[])]
+        service_class,
+        init_kwargs,
+        _FakeStream([SimpleNamespace(usage=None, model=None, choices=[])]),
     )
 
-    with patch.object(FrameProcessor, "start_llm_usage_metrics", AsyncMock()) as reported:
-        await service._process_context(_context())
-
-    reported.assert_not_called()
+    assert await _reported_usage(service) == []
 
 
 @pytest.mark.parametrize(("service_class", "init_kwargs"), SERVICES)
 @pytest.mark.asyncio
 async def test_a_later_completion_does_not_inherit_earlier_usage(service_class, init_kwargs):
     """Each completion starts from a clean slate."""
-    service = _service(service_class, init_kwargs, [_usage_chunk(20, 30)])
+    service = _service(
+        service_class,
+        init_kwargs,
+        _FakeStream([_usage_chunk(20, 30)]),
+        _FakeStream([SimpleNamespace(usage=None, model=None, choices=[])]),
+    )
 
-    with patch.object(FrameProcessor, "start_llm_usage_metrics", AsyncMock()) as reported:
-        await service._process_context(_context())
+    reported = await _reported_usage(
+        service, [LLMContextFrame(_context()), LLMContextFrame(_context())]
+    )
 
-        service.get_chat_completions = AsyncMock(
-            return_value=_FakeStream([SimpleNamespace(usage=None, model=None, choices=[])])
-        )
-        await service._process_context(_context())
-
-    reported.assert_called_once()
+    assert len(reported) == 1

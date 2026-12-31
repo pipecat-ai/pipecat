@@ -17,6 +17,7 @@ from pipecat.bus import (
     BusDeactivateWorkerMessage,
     BusEndMessage,
     BusEndWorkerMessage,
+    BusFlushProgressMessage,
     BusFrameMessage,
     BusJobCancelMessage,
     BusJobRequestMessage,
@@ -32,7 +33,7 @@ from pipecat.frames.frames import EndFrame, Frame, TextFrame, TTSSpeakFrame
 from pipecat.pipeline.job_context import JobGroupParams, JobParams, JobStatus
 from pipecat.pipeline.job_decorator import job
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineWorker
+from pipecat.pipeline.worker import FLUSH_PROGRESS_PERIOD_SECS, PipelineWorker
 from pipecat.processors.filters.identity_filter import IdentityFilter
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.registry import WorkerRegistry
@@ -96,6 +97,7 @@ def make_stub_pipeline_task(name, *, bridged=None, active=True):
         Pipeline([IdentityFilter()]),
         name=name,
         bridged=bridged,
+        active=active,
         cancel_on_idle_timeout=False,
         handle_flush_frame=True,
     )
@@ -309,7 +311,7 @@ class TestDrainBeforeTransition(unittest.IsolatedAsyncioTestCase):
         # A short wait rather than the production default: a test that stops
         # draining should fail in a second, not a minute.
         async def spy(timeout: float = 1.0):
-            result = await real(timeout)
+            result = await real(timeout=timeout)
             flushed.append(result)
             return result
 
@@ -403,6 +405,7 @@ class TestForeignFlushProbes(unittest.IsolatedAsyncioTestCase):
 
         workers = (origin, bystander, holder)
         runner = WorkerRunner(bus=self.bus, handle_sigint=False)
+        sent = capture_bus(self.bus)
         await runner.add_workers(*workers)
 
         # The probe crosses the bus, so every pipeline has to be up before it
@@ -415,21 +418,80 @@ class TestForeignFlushProbes(unittest.IsolatedAsyncioTestCase):
             )
 
         flushed = None
-        # Read while the workers are up: cleanup drops whatever is left.
-        bystander_probes = None
 
         async def drive():
-            nonlocal flushed, bystander_probes
+            nonlocal flushed
             await asyncio.gather(*(event.wait() for event in running))
             flushed = await origin.flush_pipeline(timeout=1.0)
-            bystander_probes = dict(bystander._foreign_probes)
+            # A worker holding a probe reports progress on it as soon as a
+            # frame reaches its sink, as the EndFrame does.
             for worker in workers:
                 await worker.queue_frame(EndFrame())
 
         await asyncio.wait_for(asyncio.gather(runner.run(), drive()), timeout=10.0)
 
         self.assertTrue(flushed)
-        self.assertEqual(bystander_probes, {})
+        progress = [m for m in sent if isinstance(m, BusFlushProgressMessage)]
+        self.assertNotIn("bystander", {m.source for m in progress})
+
+    async def test_the_worker_answering_a_probe_lets_go_of_it_once_settled(self):
+        """Each leg of the trip is a new frame, all of them under one flush id.
+
+        A holder that kept the probe would go on reporting progress on a flush
+        that is over.
+        """
+        # Leaves the probe for the holder to answer.
+        origin = PipelineWorker(
+            Pipeline([IdentityFilter()]), name="origin", bridged=(), cancel_on_idle_timeout=False
+        )
+        holder = PipelineWorker(
+            Pipeline([BusBridgeProcessor(bus=self.bus, worker_name="holder"), IdentityFilter()]),
+            name="holder",
+            cancel_on_idle_timeout=False,
+        )
+
+        tracked = []
+        track_flush_probe = holder.track_flush_probe
+
+        def track_and_record(frame):
+            tracked.append(frame.flush_id)
+            track_flush_probe(frame)
+
+        holder.track_flush_probe = track_and_record  # type: ignore[method-assign]
+
+        workers = (origin, holder)
+        runner = WorkerRunner(bus=self.bus, handle_sigint=False)
+        sent = capture_bus(self.bus)
+        await runner.add_workers(*workers)
+
+        running = [asyncio.Event() for _ in workers]
+
+        for worker, event in zip(workers, running):
+            worker.event_handler("on_pipeline_started")(
+                lambda _worker, _frame, event=event: event.set()
+            )
+
+        flushed = None
+        progress_during_flush = None
+
+        async def drive():
+            nonlocal flushed, progress_during_flush
+            await asyncio.gather(*(event.wait() for event in running))
+            flushed = await origin.flush_pipeline(timeout=1.0)
+            progress_during_flush = [m for m in sent if isinstance(m, BusFlushProgressMessage)]
+            # Progress goes out at most once a period: past it, a holder still
+            # holding the probe would report again when the EndFrame reaches
+            # its sink.
+            await asyncio.sleep(FLUSH_PROGRESS_PERIOD_SECS)
+            for worker in workers:
+                await worker.queue_frame(EndFrame())
+
+        await asyncio.wait_for(asyncio.gather(runner.run(), drive()), timeout=10.0)
+
+        self.assertTrue(flushed)
+        self.assertEqual(len(set(tracked)), 1)
+        progress = [m for m in sent if isinstance(m, BusFlushProgressMessage)]
+        self.assertEqual(progress, progress_during_flush)
 
 
 class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
@@ -440,16 +502,12 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_task_starts_inactive_by_default(self):
         """Bridged worker is inactive by default."""
-        worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = False
-        worker._pending_activation = False
+        worker = make_stub_pipeline_task("test", bridged=(), active=False)
         self.assertFalse(worker.active)
 
     async def test_handoff_via_bus_message_after_pipeline_start(self):
         """Task activates when BusActivateWorkerMessage received and pipeline started."""
-        worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = False
-        worker._pending_activation = False
+        worker = make_stub_pipeline_task("test", bridged=(), active=False)
         await worker.attach(registry=self.registry, bus=self.bus, worker_runner=self.runner)
 
         handoff_done = asyncio.Event()
@@ -501,8 +559,6 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
         """activate_worker(deactivate_self=True) deactivates before the bus
         round-trip, so this worker and the target are never both active."""
         worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = True
-        worker._pending_activation = False
         await worker.attach(registry=self.registry, bus=self.bus, worker_runner=self.runner)
 
         sent: list[tuple[str, bool]] = []
@@ -527,9 +583,7 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_activation_args_property_set_and_cleared(self):
         """activation_args returns the latest args while active and is cleared on deactivate."""
-        worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = False
-        worker._pending_activation = False
+        worker = make_stub_pipeline_task("test", bridged=(), active=False)
 
         activated = asyncio.Event()
         deactivated = asyncio.Event()
@@ -566,9 +620,7 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
 
     async def test_activation_args_none_before_activation(self):
         """activation_args is None before any activation has occurred."""
-        worker = make_stub_pipeline_task("test", bridged=())
-        worker._active = False
-        worker._pending_activation = False
+        worker = make_stub_pipeline_task("test", bridged=(), active=False)
         self.assertIsNone(worker.activation_args)
 
     async def test_activate_task_with_deactivate_self_sends_both_messages(self):
@@ -913,8 +965,8 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
         await parent.add_workers(child_b)
 
         # Pre-set children as finished so gather returns immediately
-        child_a._finished_event.set()
-        child_b._finished_event.set()
+        await child_a.stop()
+        await child_b.stop()
 
         await parent.on_bus_message(
             BusEndWorkerMessage(source="runner", target="parent", reason="shutdown")
@@ -937,7 +989,7 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
         async def delayed_child_finish():
             await asyncio.sleep(0.1)
             order.append("child_finished")
-            child._finished_event.set()
+            await child.stop()
 
         async def send_end():
             await asyncio.sleep(0.05)
@@ -1486,6 +1538,32 @@ class TestJobLifecycle(unittest.IsolatedAsyncioTestCase):
         # Yield to let the cancel coroutine complete its work.
         await asyncio.sleep(0.05)
         self.assertNotIn("t1", worker.active_jobs)
+
+    async def test_stop_cancels_a_job_handler_still_running(self):
+        """A handler holding a long-lived job open does not outlive the worker."""
+
+        holding = asyncio.Event()
+        cancelled = []
+
+        class Holder(BaseWorker):
+            @job(name="hold")
+            async def hold(self, message):
+                holding.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled.append(message.job_id)
+                    raise
+
+        worker = await self._attach(Holder("worker"))
+        await worker.on_bus_message(
+            BusJobRequestMessage(source="parent", target="worker", job_id="t1", job_name="hold")
+        )
+        await asyncio.wait_for(holding.wait(), timeout=1.0)
+
+        await worker.stop()
+
+        self.assertEqual(cancelled, ["t1"])
 
     async def test_on_job_cancelled_fires(self):
         """BusJobCancelMessage triggers on_job_cancelled with the message."""

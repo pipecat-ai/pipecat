@@ -26,16 +26,17 @@ The flow manager coordinates all aspects of a conversation, including:
 
 import asyncio
 import inspect
+import json
 import re
-import warnings
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 from loguru import logger
 
-from pipecat.adapters.schemas.direct_function import tool_options
-from pipecat.adapters.schemas.function_schema import FunctionSchema
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
+import pipecat.processors.frameworks.rtvi.models as RTVI
+from pipecat.adapters.llm.schemas.direct_function import tool_options
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.flows.actions import ActionError, ActionManager
 from pipecat.flows.adapters import LLMAdapter
 from pipecat.flows.exceptions import (
@@ -59,6 +60,7 @@ from pipecat.flows.types import (
     FunctionHandler,
     LegacyFunctionHandler,
     NodeConfig,
+    NodeEntered,
     ZeroArgFunctionHandler,
     get_or_generate_node_name,
 )
@@ -73,10 +75,12 @@ from pipecat.frames.frames import (
 from pipecat.pipeline.llm_switcher import LLMSwitcher
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import NOT_GIVEN, LLMContext, NotGiven
+from pipecat.processors.frameworks.rtvi.frames import RTVIFlowNodeEnteredFrame
 from pipecat.services.llm_service import FunctionCallParams, LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.transports.base_transport import BaseTransport
-from pipecat.utils.deprecation import deprecated
+from pipecat.utils.base_object import BaseObject
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 
 # A ``{{ key }}`` or ``{{ key.sub.key }}`` placeholder in a node's prompt text.
 # Only identifiers and dots are accepted, so prose braces are left alone. A
@@ -86,7 +90,23 @@ _PLACEHOLDER = re.compile(
 )
 
 
-class FlowManager:
+def _as_json_object(value: Mapping[str, Any] | None, field: str, node: str) -> dict | None:
+    """``value`` as a client receives it, or None when it isn't a JSON object."""
+    if value is None:
+        return None
+    try:
+        sent = json.loads(json.dumps(value))
+    except (TypeError, ValueError):
+        sent = None
+    if not isinstance(sent, dict):
+        logger.warning(
+            f"Node '{node}': {field} is not a JSON object, so it is left out of the RTVI message"
+        )
+        return None
+    return sent
+
+
+class FlowManager(BaseObject):
     r"""Manages conversation flows.
 
     The FlowManager orchestrates conversation flows by managing state transitions,
@@ -96,13 +116,52 @@ class FlowManager:
     The manager coordinates all aspects of a conversation including LLM context
     management, function registration, state transitions, and action execution.
 
-    A node's prompts may refer to ``state`` with ``{{ key }}`` placeholders, in
-    ``role_message``, ``task_messages`` content, and ``tts_say`` text. They are
-    filled in each time the node is entered, so a value a handler stored
-    earlier in the conversation can appear in a later prompt, including after
-    a context reset. ``{{ order.size }}`` walks into a stored mapping, a
-    key that is missing raises :class:`~pipecat.flows.FlowError` on entry,
-    and ``\{{ key }}`` is left as the literal ``{{ key }}``.
+    A node with ``render_placeholders`` set may refer to ``state`` with
+    ``{{ key }}`` placeholders, in ``role_message``, ``task_messages`` content,
+    and ``tts_say`` text. They are filled in each time the node is entered, so
+    a value a handler stored earlier in the conversation can appear in a later
+    prompt, including after a context reset. ``{{ order.size }}`` walks into a
+    stored mapping, a key that is missing raises
+    :class:`~pipecat.flows.FlowError` on entry, and ``\{{ key }}`` is left as
+    the literal ``{{ key }}``. :class:`~pipecat.flows.Flow` sets
+    ``render_placeholders`` on the nodes it builds. Any other node is sent as
+    written, so text a handler builds from caller or LLM input is never read as
+    a placeholder.
+
+    Event handlers available:
+
+    - on_node_entered: Called each time the flow enters a node, including the
+      first node and a node it re-enters, with a
+      :class:`~pipecat.flows.NodeEntered`. Handlers run in order before the
+      node's LLM response starts, so they must be fast; create a task for
+      slow work.
+
+    Example::
+
+        @flow_manager.event_handler("on_node_entered")
+        async def on_node_entered(flow_manager, entered: NodeEntered):
+            ...
+
+    An RTVI client is told about each node too, so it can follow the
+    conversation through the flow. On entering a node the manager sends an
+    RTVI ``flow-node-entered`` message whose data is::
+
+        {
+            "node": "booking.find_slot",
+            "previous_node": "start",
+            "function": "begin",
+            "metadata": {"step": 2},
+            "function_metadata": {"exit": "chosen"},
+            "parent": "booking"
+        }
+
+    The fields are those of :class:`~pipecat.flows.NodeEntered`; ``node`` is
+    always present, and a field with no value is left out. The message is sent
+    to RTVI clients of protocol 2.4.0 or later, and to any client before it
+    sends ``client-ready``, so keep anything the end user should not see out of
+    node names, function names and metadata. Metadata that is
+    not a JSON object is left out of the message, with a warning;
+    ``on_node_entered`` handlers still receive it.
     """
 
     def __init__(
@@ -135,13 +194,14 @@ class FlowManager:
                 during initialization and automatically included alongside node-specific
                 functions.
         """
+        super().__init__()
+
         if worker is not None and task is not None:
             raise ValueError("Pass either 'worker' or 'task' (deprecated), not both.")
         if task is not None:
-            warnings.warn(
-                "The 'task' parameter is deprecated since 1.5.0 and will be removed "
-                "in 2.0.0. Use 'worker' instead.",
-                DeprecationWarning,
+            warn_deprecated(
+                "`FlowManager(task=...)` is deprecated since 1.5.0 and will be removed "
+                "in 2.0.0. Use `worker` instead.",
                 stacklevel=2,
             )
             worker = task
@@ -163,12 +223,15 @@ class FlowManager:
 
         self._state: dict[str, Any] = {}  # Internal state storage
         self._current_functions: set[str] = set()  # Track registered functions
+        self._current_function_metadata: dict[str, dict[str, Any]] = {}
         self._current_node: str | None = None
 
         self._showed_deprecation_warning_for_role_messages = False
         self._showed_deprecation_warning_for_reset_with_summary = False
         self._showed_deprecation_warning_for_zero_arg_handler = False
         self._showed_deprecation_warning_for_legacy_handler = False
+
+        self._register_event_handler("on_node_entered", sync=True)
 
     @property
     def state(self) -> dict[str, Any]:
@@ -435,22 +498,20 @@ class FlowManager:
         if effective_param_count == 0:
             if not self._showed_deprecation_warning_for_zero_arg_handler:
                 self._showed_deprecation_warning_for_zero_arg_handler = True
-                warnings.warn(
-                    "Zero-argument function handlers are deprecated and will be "
-                    "removed in 2.0.0. Update handlers to accept "
-                    "(args: FlowArgs, flow_manager: FlowManager) instead.",
-                    DeprecationWarning,
+                warn_deprecated(
+                    "`async def handler()` is deprecated since 1.5.0 and will be "
+                    "removed in 2.0.0. Use `async def handler(args: FlowArgs, "
+                    "flow_manager: FlowManager)` instead.",
                     stacklevel=2,
                 )
             return await cast(ZeroArgFunctionHandler, handler)()
         elif effective_param_count == 1:
             if not self._showed_deprecation_warning_for_legacy_handler:
                 self._showed_deprecation_warning_for_legacy_handler = True
-                warnings.warn(
-                    "Single-argument (legacy) function handlers are deprecated "
-                    "and will be removed in 2.0.0. Update handlers to accept "
-                    "(args: FlowArgs, flow_manager: FlowManager) instead.",
-                    DeprecationWarning,
+                warn_deprecated(
+                    "`async def handler(args)` is deprecated since 1.5.0 and will be "
+                    "removed in 2.0.0. Use `async def handler(args: FlowArgs, "
+                    "flow_manager: FlowManager)` instead.",
                     stacklevel=2,
                 )
             return await cast(LegacyFunctionHandler, handler)(args)
@@ -568,7 +629,7 @@ class FlowManager:
             if next_node:
                 node_name = get_or_generate_node_name(next_node)
                 logger.debug(f"Transition to function-returned node: {node_name}")
-                await self._set_node(node_name, next_node)
+                await self._set_node(node_name, next_node, via=transition_info.get("function_name"))
         except Exception as e:
             logger.error(f"Error executing transition: {str(e)}")
             raise
@@ -623,14 +684,34 @@ class FlowManager:
         """
         await self._set_node(get_or_generate_node_name(node_config), node_config)
 
-    def _render_node(self, node_id: str, node_config: NodeConfig) -> NodeConfig:
-        r"""Fill ``{{ key }}`` placeholders in the node's prompts from ``self.state``.
+    @staticmethod
+    def _node_entered_data(entered: NodeEntered) -> RTVI.FlowNodeEnteredMessageData:
+        """The ``flow-node-entered`` message data that announces a node; see the class docstring."""
+        return RTVI.FlowNodeEnteredMessageData(
+            node=entered.node,
+            previous_node=entered.previous_node,
+            function=entered.function,
+            metadata=_as_json_object(entered.metadata, "metadata", entered.node),
+            function_metadata=_as_json_object(
+                entered.function_metadata, "function_metadata", entered.node
+            ),
+            parent=entered.parent,
+        )
 
-        Placeholders are rendered in ``role_message``, each ``task_messages``
-        content, and ``tts_say`` action text. ``{{ order.size }}`` walks into
-        a stored mapping, and ``\{{ key }}`` is left as the literal
-        ``{{ key }}``. Rendering happens on every entry, so a prompt sees
-        whatever handlers have stored by then.
+    def _prepare_node(self, node_id: str, node_config: NodeConfig) -> NodeConfig:
+        r"""Copy the node for one entry, filling placeholders if it asks for it.
+
+        Every ``task_messages`` entry and action is copied, so the context and
+        deferred post-actions never hold the application's own dicts and lists:
+        an in-place edit to them can't change a node that is entered again or
+        shared by other conversations.
+
+        With ``render_placeholders`` set, ``{{ key }}`` placeholders are filled
+        from ``self.state`` in ``role_message``, each ``task_messages`` content,
+        and ``tts_say`` action text. ``{{ order.size }}`` walks into a stored
+        mapping, and ``\{{ key }}`` is left as the literal ``{{ key }}``. This
+        happens on every entry, so a prompt sees whatever handlers have stored
+        by then.
 
         Raises:
             ~pipecat.flows.FlowError: If a placeholder names a key that is
@@ -647,34 +728,38 @@ class FlowManager:
                 current = current[part]
             return str(current)
 
-        def render(text: str) -> str:
-            def substitute(match: re.Match) -> str:
-                if match.group(1):
-                    return match.group(0)[1:]
-                return value(match.group(2))
+        def substitute(match: re.Match) -> str:
+            if match.group(1):
+                return match.group(0)[1:]
+            return value(match.group(2))
 
-            return _PLACEHOLDER.sub(substitute, text)
+        def render(text: Any) -> Any:
+            if node_config.get("render_placeholders") and isinstance(text, str):
+                return _PLACEHOLDER.sub(substitute, text)
+            return text
 
-        rendered = dict(node_config)
+        prepared = dict(node_config)
         if role_message := node_config.get("role_message"):
-            rendered["role_message"] = render(role_message)
-        rendered["task_messages"] = [
+            prepared["role_message"] = render(role_message)
+        prepared["task_messages"] = [
             {**message, "content": render(message["content"])}
-            if isinstance(message.get("content"), str)
-            else message
+            if "content" in message
+            else dict(message)
             for message in node_config["task_messages"]
         ]
         for key in ("pre_actions", "post_actions"):
             if actions := node_config.get(key):
-                rendered[key] = [
+                prepared[key] = [
                     {**action, "text": render(action["text"])}
-                    if action.get("type") == "tts_say" and isinstance(action.get("text"), str)
-                    else action
+                    if action.get("type") == "tts_say" and "text" in action
+                    else dict(action)
                     for action in actions
                 ]
-        return cast(NodeConfig, rendered)
+        return cast(NodeConfig, prepared)
 
-    async def _set_node(self, node_id: str, node_config: NodeConfig) -> None:
+    async def _set_node(
+        self, node_id: str, node_config: NodeConfig, *, via: str | None = None
+    ) -> None:
         """Set up a new conversation node and transition to it.
 
         Handles the complete node transition process in the following order:
@@ -683,12 +768,14 @@ class FlowManager:
         3. Register node functions
         4. Update LLM context with messages and tools
         5. Update state (current node and functions)
-        6. Trigger LLM completion with new context
-        7. Execute post-actions (if any)
+        6. Call ``on_node_entered`` handlers and tell an RTVI client
+        7. Trigger LLM completion with new context
+        8. Execute post-actions (if any)
 
         Args:
             node_id: Identifier for the new node.
             node_config: Complete configuration for the node.
+            via: Name of the function whose call caused the move, if any.
 
         Raises:
             ~pipecat.flows.FlowTransitionError: If manager not initialized.
@@ -697,6 +784,9 @@ class FlowManager:
         if not self._initialized:
             raise FlowTransitionError(f"{self.__class__.__name__} must be initialized first")
 
+        previous_node = self._current_node
+        previous_post_actions: list[ActionConfig] = []
+        took_over = False
         try:
             # Clear any pending transition state when starting a new node
             # This ensures clean state regardless of how we arrived here:
@@ -705,11 +795,12 @@ class FlowManager:
             self._pending_transition = None
 
             self._validate_node_config(node_id, node_config)
-            node_config = self._render_node(node_id, node_config)
+            node_config = self._prepare_node(node_id, node_config)
             logger.debug(f"Setting node: {node_id}")
 
-            # Clear any deferred post-actions from previous node
-            self._action_manager.clear_deferred_post_actions()
+            # Set aside the previous node's deferred post-actions, so they can't
+            # run while this node is set up, and are back if setup fails.
+            previous_post_actions = self._action_manager.clear_deferred_post_actions()
 
             # Register action handlers from config
             for action_list in [
@@ -725,6 +816,7 @@ class FlowManager:
 
             # Build the node's function schemas (carrying handlers)
             new_functions: set[str] = set()
+            new_function_metadata: dict[str, dict[str, Any]] = {}
 
             # Mix in global functions that should be available at every node
             functions_list = self._global_functions + node_config.get("functions", [])
@@ -742,6 +834,8 @@ class FlowManager:
                     )
                 standard_functions.append(await self._create_function_schema(tool))
                 new_functions.add(tool.name)
+                if isinstance(tool, FlowsFunctionSchema) and tool.metadata is not None:
+                    new_function_metadata[tool.name] = tool.metadata
 
             formatted_tools = (
                 ToolsSchema(standard_tools=standard_functions) if standard_functions else NOT_GIVEN
@@ -758,10 +852,9 @@ class FlowManager:
             if role_messages and not role_message:
                 if not self._showed_deprecation_warning_for_role_messages:
                     self._showed_deprecation_warning_for_role_messages = True
-                    warnings.warn(
-                        "'role_messages' is deprecated and will be removed in 2.0.0. "
-                        "Use 'role_message' (singular, str) instead.",
-                        DeprecationWarning,
+                    warn_deprecated(
+                        "`role_messages` is deprecated since 1.5.0 and will be removed in "
+                        "2.0.0. Use `role_message` (singular, str) instead.",
                         stacklevel=2,
                     )
 
@@ -775,9 +868,25 @@ class FlowManager:
             )
             logger.debug("Updated LLM context")
 
-            # Update state
+            # Update state. ``via`` is a function of the node being left, so
+            # its metadata is read before that node's functions are replaced.
+            entered = NodeEntered(
+                node=node_id,
+                previous_node=self._current_node,
+                function=via,
+                metadata=node_config.get("metadata"),
+                function_metadata=self._current_function_metadata.get(via) if via else None,
+                parent=node_config.get("parent"),
+            )
             self._current_node = node_id
+            took_over = True
             self._current_functions = new_functions
+            self._current_function_metadata = new_function_metadata
+
+            await self._call_event_handler("on_node_entered", entered)
+            await self._worker.queue_frame(
+                RTVIFlowNodeEnteredFrame(data=self._node_entered_data(entered))
+            )
 
             # Trigger completion with new context
             respond_immediately = node_config.get("respond_immediately", True)
@@ -795,6 +904,10 @@ class FlowManager:
             logger.debug(f"Successfully set node: {node_id}")
 
         except Exception as e:
+            # A pre-action may itself have moved the flow on; the previous
+            # node's post-actions only come back if it is still current.
+            if not took_over and self._current_node == previous_node and previous_post_actions:
+                self._schedule_deferred_post_actions(post_actions=previous_post_actions)
             logger.error(f"Error setting node {node_id}: {str(e)}")
             raise FlowError(f"Failed to set node {node_id}: {str(e)}") from e
 
@@ -855,13 +968,12 @@ class FlowManager:
             if update_config.strategy == ContextStrategy.RESET_WITH_SUMMARY:
                 if not self._showed_deprecation_warning_for_reset_with_summary:
                     self._showed_deprecation_warning_for_reset_with_summary = True
-                    warnings.warn(
-                        "RESET_WITH_SUMMARY is deprecated and will be removed in 2.0.0. "
-                        "Use Pipecat's native context summarization instead. To trigger "
+                    warn_deprecated(
+                        "`RESET_WITH_SUMMARY` is deprecated since 1.5.0 and will be removed "
+                        "in 2.0.0. Use Pipecat's native context summarization instead. To trigger "
                         "on-demand summarization during a node transition, push an "
                         "LLMSummarizeContextFrame in a pre-action. See "
                         "https://docs.pipecat.ai/guides/fundamentals/context-summarization",
-                        DeprecationWarning,
                         stacklevel=2,
                     )
 

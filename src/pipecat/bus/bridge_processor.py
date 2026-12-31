@@ -16,7 +16,6 @@ Provides:
   to the bus).
 """
 
-import warnings
 from typing import TYPE_CHECKING
 
 from pipecat.bus.bus import WorkerBus
@@ -32,6 +31,7 @@ from pipecat.frames.frames import (
     StopFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor, FrameProcessorSetup
+from pipecat.utils.deprecation import warn_deprecated
 
 if TYPE_CHECKING:
     from pipecat.pipeline.worker import PipelineWorker
@@ -46,13 +46,17 @@ class BusBridgeProcessor(FrameProcessor, BusSubscriber):
     Placed in a transport or session worker's pipeline to exchange frames
     with other workers via the `WorkerBus`. Lifecycle and excluded frames
     pass through locally without crossing the bus.
+
+    Without a ``bus`` or ``worker_name``, the bridge uses those of the worker
+    running its pipeline, from setup on, so it can be built before the worker
+    is added to a runner.
     """
 
     def __init__(
         self,
         *,
-        bus: WorkerBus,
-        worker_name: str,
+        bus: WorkerBus | None = None,
+        worker_name: str | None = None,
         target_worker: str | None = None,
         bridge: str | None = None,
         exclude_frames: tuple[type[Frame], ...] | None = None,
@@ -62,8 +66,10 @@ class BusBridgeProcessor(FrameProcessor, BusSubscriber):
         """Initialize the BusBridgeProcessor.
 
         Args:
-            bus: The `WorkerBus` to exchange frames with.
+            bus: The `WorkerBus` to exchange frames with. When None, the bus
+                of the worker running the pipeline.
             worker_name: Name of the owning worker, used as message source.
+                When None, the name of the worker running the pipeline.
             target_worker: When set, only exchange frames with this worker.
             bridge: Optional bridge name for routing. When set, outgoing
                 frames are tagged with this name and only incoming frames
@@ -78,14 +84,11 @@ class BusBridgeProcessor(FrameProcessor, BusSubscriber):
         """
         super().__init__(**kwargs)
         if target_task is not None:
-            with warnings.catch_warnings():
-                warnings.simplefilter("always")
-                warnings.warn(
-                    "`BusBridgeProcessor(target_task=...)` is deprecated since 1.8.0, "
-                    "use `target_worker` instead.",
-                    DeprecationWarning,
-                    stacklevel=2,
-                )
+            warn_deprecated(
+                "`BusBridgeProcessor(target_task=...)` is deprecated since 1.8.0 and will be "
+                "removed in 2.0.0. Use `target_worker` instead.",
+                stacklevel=2,
+            )
             if target_worker is None:
                 target_worker = target_task
         self._bus = bus
@@ -97,12 +100,17 @@ class BusBridgeProcessor(FrameProcessor, BusSubscriber):
     async def setup(self, setup: FrameProcessorSetup):
         """Subscribe to the bus during processor setup."""
         await super().setup(setup)
+        if self._bus is None:
+            self._bus = setup.pipeline_worker.bus
+        if self._worker_name is None:
+            self._worker_name = setup.pipeline_worker.name
         await self._bus.subscribe(self)
 
     async def cleanup(self):
         """Unsubscribe from the bus on cleanup."""
         await super().cleanup()
-        await self._bus.unsubscribe(self)
+        if self._bus:
+            await self._bus.unsubscribe(self)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Process a frame: send to bus, or pass through locally if excluded.
@@ -129,7 +137,9 @@ class BusBridgeProcessor(FrameProcessor, BusSubscriber):
             await self.push_frame(frame, direction)
             return
 
-        # Send to bus
+        # Send to bus. Both are set by setup() at the latest.
+        if self._bus is None or self._worker_name is None:
+            raise RuntimeError(f"{self} received a frame before it was set up")
         msg = BusFrameMessage(
             source=self._worker_name,
             frame=frame,

@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMRunFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     TranscriptionFrame,
     TTSTextFrame,
@@ -41,7 +42,7 @@ from pipecat.turns.user_start import (
 )
 from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
-from pipecat.utils.text.base_text_aggregator import AggregationType
+from pipecat.utils.text.base_text_aggregator import TextType
 
 USER_TURN_STOP_TIMEOUT = 0.2
 USER_SPEECH_TIMEOUT = 0.1
@@ -105,7 +106,7 @@ def _bot_speaking() -> list[Frame]:
         SleepFrame(),
         LLMFullResponseStartFrame(),
         BotStartedSpeakingFrame(),
-        TTSTextFrame("Where would", aggregated_by=AggregationType.WORD),
+        TTSTextFrame("Where would", text_type=TextType.WORD),
         SleepFrame(),
     ]
 
@@ -278,26 +279,35 @@ class TestEmptyUserTurnIdle(unittest.IsolatedAsyncioTestCase):
 
 class TestEmptyUserTurnRealtime(unittest.IsolatedAsyncioTestCase):
     async def test_disabled_in_explicit_realtime_mode(self):
-        pair = LLMContextAggregatorPair(LLMContext(), realtime_service_mode=True)
-        self.assertIsNone(pair.user()._params.empty_user_turn)
+        params = _user_params()
+        LLMContextAggregatorPair(LLMContext(), user_params=params, realtime_service_mode=True)
+        self.assertIsNone(params.empty_user_turn)
 
     async def test_disabled_when_realtime_service_announces_itself(self):
-        pair = LLMContextAggregatorPair(LLMContext(), user_params=_user_params())
+        params = _user_params()
+        user, assistant = LLMContextAggregatorPair(LLMContext(), user_params=params)
         await run_test(
-            Pipeline([pair.user(), pair.assistant()]),
+            Pipeline([user, assistant]),
             frames_to_send=[
-                LLMServiceMetadataFrame(service_name="FakeRealtimeLLM", is_realtime_service=True)
+                LLMServiceMetadataFrame(
+                    service_name="FakeRealtimeLLM", kind=LLMServiceKind.REALTIME
+                )
             ],
         )
-        self.assertIsNone(pair.user()._params.empty_user_turn)
+        self.assertIsNone(params.empty_user_turn)
 
     async def test_kept_for_a_non_realtime_service(self):
-        pair = LLMContextAggregatorPair(LLMContext(), user_params=_user_params())
+        context = LLMContext()
+        user, assistant = LLMContextAggregatorPair(context, user_params=_user_params())
         await run_test(
-            Pipeline([pair.user(), pair.assistant()]),
-            frames_to_send=[LLMServiceMetadataFrame(service_name="FakeLLM")],
+            Pipeline([user, assistant]),
+            frames_to_send=[
+                LLMServiceMetadataFrame(service_name="FakeLLM"),
+                *_bot_speaking(),
+                *_empty_turn(),
+            ],
         )
-        self.assertIsNotNone(pair.user()._params.empty_user_turn)
+        self.assertEqual(_developer_messages(context), [DEFAULT_EMPTY_USER_TURN_INTERRUPTED_PROMPT])
 
 
 if __name__ == "__main__":

@@ -18,7 +18,9 @@ from pipecat.frames.frames import (
     TTSStartedFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    TTSUpdateSettingsFrame,
 )
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.google.tts import GeminiTTSService
 from pipecat.tests.utils import run_test
 
@@ -95,8 +97,7 @@ async def test_genai_backend_success(mock_genai_client_class):
         ),
     )
 
-    assert tts._use_genai
-    assert tts._api_key == "test-api-key"
+    assert mock_genai_client_class.call_args.kwargs["api_key"] == "test-api-key"
 
     # Run test pipeline
     frames_to_send = [
@@ -122,9 +123,12 @@ async def test_genai_backend_success(mock_genai_client_class):
         assert a_frame.sample_rate == 24000
 
 
+@patch("google.genai.Client")
 @patch("google.oauth2.service_account.Credentials.from_service_account_info")
 @patch("google.cloud.texttospeech_v1.TextToSpeechAsyncClient")
-def test_env_var_does_not_select_genai_backend(mock_gcp_client_class, mock_from_info):
+def test_env_var_does_not_select_genai_backend(
+    mock_gcp_client_class, mock_from_info, mock_genai_client_class
+):
     """GOOGLE_API_KEY in the env must not flip a credentialed service onto GenAI.
 
     The env var is commonly set for other Google services (e.g. the LLM), so it
@@ -133,49 +137,50 @@ def test_env_var_does_not_select_genai_backend(mock_gcp_client_class, mock_from_
     mock_from_info.return_value = MagicMock()
 
     with patch.dict(os.environ, {"GOOGLE_API_KEY": "env-key"}):
-        tts = GeminiTTSService(credentials='{"type": "service_account"}')
+        GeminiTTSService(credentials='{"type": "service_account"}')
 
-    assert not tts._use_genai
-    # The key is only resolved for the GenAI backend; on GCP it stays unset.
-    assert tts._api_key is None
+    mock_gcp_client_class.assert_called_once()
+    mock_genai_client_class.assert_not_called()
 
 
 @patch("google.genai.Client")
 def test_use_genai_true_resolves_env_api_key(mock_genai_client_class):
     """``use_genai=True`` selects GenAI and resolves the key from the env."""
     with patch.dict(os.environ, {"GOOGLE_API_KEY": "env-key"}):
-        tts = GeminiTTSService(use_genai=True)
+        GeminiTTSService(use_genai=True)
 
-    assert tts._use_genai
-    assert tts._api_key == "env-key"
+    assert mock_genai_client_class.call_args.kwargs["api_key"] == "env-key"
 
 
+@patch("google.genai.Client")
 @patch("google.oauth2.service_account.Credentials.from_service_account_info")
 @patch("google.cloud.texttospeech_v1.TextToSpeechAsyncClient")
-def test_use_genai_false_overrides_api_key(mock_gcp_client_class, mock_from_info):
+def test_use_genai_false_overrides_api_key(
+    mock_gcp_client_class, mock_from_info, mock_genai_client_class
+):
     """An explicit ``use_genai=False`` wins even when an ``api_key`` is passed."""
     mock_from_info.return_value = MagicMock()
 
-    tts = GeminiTTSService(
+    GeminiTTSService(
         use_genai=False,
         api_key="explicit-key",
         credentials='{"type": "service_account"}',
     )
 
-    assert not tts._use_genai
-    assert tts._api_key is None
+    mock_gcp_client_class.assert_called_once()
+    mock_genai_client_class.assert_not_called()
 
 
 @pytest.mark.asyncio
 @patch("google.genai.Client")
-async def test_close_client_closes_genai_session(mock_genai_client_class):
-    """The GenAI client's async session is closed; the GCP path is a no-op."""
+async def test_stop_closes_genai_session(mock_genai_client_class):
+    """The GenAI client's async session is closed when the service stops."""
     mock_client = MagicMock()
     mock_client.aio.aclose = AsyncMock()
     mock_genai_client_class.return_value = mock_client
 
     tts = GeminiTTSService(api_key="test-api-key")
-    await tts._close_client()
+    await run_test(tts, frames_to_send=[])
 
     mock_client.aio.aclose.assert_awaited_once()
 
@@ -188,7 +193,9 @@ def test_warns_for_unsupported_genai_settings_at_init(mock_logger, mock_genai_cl
 
     GeminiTTSService(
         api_key="test-api-key",
-        settings=GeminiTTSService.Settings(prompt="Speak clearly", multi_speaker=True),
+        settings=GeminiTTSService.Settings(
+            model="gemini-3.1-flash-tts-preview", prompt="Speak clearly", multi_speaker=True
+        ),
     )
 
     warnings = " ".join(str(call.args[0]) for call in mock_logger.warning.call_args_list)
@@ -238,10 +245,18 @@ async def test_update_settings_warns_for_unsupported_genai_prompt(
     """A runtime settings change to an unsupported field warns on the GenAI backend."""
     mock_genai_client_class.return_value = MagicMock()
 
-    tts = GeminiTTSService(api_key="test-api-key")
+    tts = GeminiTTSService(
+        api_key="test-api-key",
+        settings=GeminiTTSService.Settings(model="gemini-3.1-flash-tts-preview"),
+    )
     mock_logger.reset_mock()
 
-    await tts._update_settings(GeminiTTSService.Settings(prompt="Now use a style"))
+    await run_test(
+        tts,
+        frames_to_send=[
+            TTSUpdateSettingsFrame(delta=GeminiTTSService.Settings(prompt="Now use a style"))
+        ],
+    )
 
     warnings = " ".join(str(call.args[0]) for call in mock_logger.warning.call_args_list)
     assert "Prompt" in warnings
@@ -260,10 +275,36 @@ async def test_update_settings_no_prompt_warning_on_genai_38(mock_logger, mock_g
     )
     mock_logger.reset_mock()
 
-    await tts._update_settings(GeminiTTSService.Settings(prompt="Now use a style"))
+    await run_test(
+        tts,
+        frames_to_send=[
+            TTSUpdateSettingsFrame(delta=GeminiTTSService.Settings(prompt="Now use a style"))
+        ],
+    )
 
     warnings = " ".join(str(call.args[0]) for call in mock_logger.warning.call_args_list)
     assert "Prompt" not in warnings
+
+
+@patch("google.genai.Client")
+def test_default_model_on_genai_backend(mock_genai_client_class):
+    """The Gemini API default is the 3.8 model that replaces the retiring preview one."""
+    mock_genai_client_class.return_value = MagicMock()
+
+    tts = GeminiTTSService(api_key="test-api-key")
+
+    assert tts.settings.model == "gemini-3.8-flash-lite-tts"
+
+
+@patch("google.oauth2.service_account.Credentials.from_service_account_info")
+@patch("google.cloud.texttospeech_v1.TextToSpeechAsyncClient")
+def test_default_model_on_gcp_backend(mock_gcp_client_class, mock_from_info):
+    """Cloud Text-to-Speech serves no 3.8 model, so it keeps the preview default."""
+    mock_from_info.return_value = MagicMock()
+
+    tts = GeminiTTSService(credentials='{"type": "service_account"}')
+
+    assert tts.settings.model == "gemini-3.1-flash-tts-preview"
 
 
 @patch("google.oauth2.service_account.Credentials.from_service_account_info")
@@ -318,8 +359,6 @@ async def test_gcp_backend_success(mock_gcp_client_class, mock_from_info):
         ),
     )
 
-    assert not tts._use_genai
-
     # Run test pipeline
     frames_to_send = [
         TTSSpeakFrame(text="Hello world."),
@@ -340,6 +379,7 @@ async def test_gcp_backend_success(mock_gcp_client_class, mock_from_info):
 
     audio_frames = [f for f in down_frames if isinstance(f, TTSAudioRawFrame)]
     assert len(audio_frames) >= 1
+    mock_streaming_synthesize.assert_awaited_once()
 
 
 @requires_speech_metadata
@@ -411,6 +451,51 @@ async def test_genai_38_strips_wav_header(mock_genai_client_class):
     audio = b"".join(f.audio for f in down_frames if isinstance(f, TTSAudioRawFrame))
     assert not audio.startswith(b"RIFF")
     assert audio == payload + b"\x03\x04" * 2400
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-3.1-flash-tts-preview",
+        pytest.param("gemini-3.8-flash-tts", marks=requires_speech_metadata),
+    ],
+)
+@pytest.mark.asyncio
+@patch("google.genai.Client")
+async def test_genai_headerless_stream_resampled_to_pipeline_rate(mock_genai_client_class, model):
+    """A headerless 24 kHz stream is resampled to an 8 kHz pipeline, not played 3x slow."""
+    mock_client = MagicMock()
+    mock_genai_client_class.return_value = mock_client
+
+    mock_stream = AsyncMock()
+    mock_client.aio.models.generate_content_stream = mock_stream
+
+    # Half a second of 24 kHz 16-bit mono audio, sent as streaming does: raw L16, no RIFF.
+    source_audio = b"\x10\x00" * 12000
+
+    async def mock_generator(*args, **kwargs):
+        yield MockChunk(source_audio)
+
+    mock_stream.side_effect = mock_generator
+
+    tts = GeminiTTSService(
+        api_key="test-api-key",
+        settings=GeminiTTSService.Settings(model=model, voice="Puck"),
+    )
+
+    frames_received = await run_test(
+        tts,
+        frames_to_send=[TTSSpeakFrame(text="Hello world.")],
+        pipeline_params=PipelineParams(audio_out_sample_rate=8000),
+    )
+    audio_frames = [f for f in frames_received[0] if isinstance(f, TTSAudioRawFrame)]
+
+    assert audio_frames
+    assert all(f.sample_rate == 8000 for f in audio_frames)
+    # Half a second at 8 kHz is 8000 bytes, plus the few milliseconds the resampler
+    # holds until the end. Unresampled, all 24000 bytes would be stamped as 8 kHz.
+    total = sum(len(f.audio) for f in audio_frames)
+    assert len(source_audio) // 3 <= total < len(source_audio) // 3 + 160
 
 
 @pytest.mark.asyncio

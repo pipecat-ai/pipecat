@@ -66,6 +66,13 @@ export function Thinking({
 
 export interface MessageRoleProps {
   role: ConversationMessage["role"];
+  /** The speaker's name, shown in place of the role's label. */
+  speaker?: string;
+  /**
+   * The speaker's number, from 1. The first speaker keeps the role's color;
+   * later ones take the `speaker-2` to `speaker-4` colors in turn.
+   */
+  speakerNumber?: number;
   assistantLabel?: string;
   clientLabel?: string;
   systemLabel?: string;
@@ -73,9 +80,42 @@ export interface MessageRoleProps {
   className?: string;
 }
 
-/** Role label for a conversation message, colored by participant. */
+// Literal class names, so Tailwind generates them. Each falls back to its
+// role's color when an app's CSS doesn't define the speaker variables.
+const SPEAKER_COLORS: Partial<Record<ConversationMessage["role"], string[]>> = {
+  assistant: [
+    "text-[color:var(--speaker-2-foreground,var(--agent-foreground))]",
+    "text-[color:var(--speaker-3-foreground,var(--agent-foreground))]",
+    "text-[color:var(--speaker-4-foreground,var(--agent-foreground))]",
+  ],
+  user: [
+    "text-[color:var(--speaker-2-foreground,var(--client-foreground))]",
+    "text-[color:var(--speaker-3-foreground,var(--client-foreground))]",
+    "text-[color:var(--speaker-4-foreground,var(--client-foreground))]",
+  ],
+};
+
+/**
+ * The color of a role's speaker after the first, cycling through the
+ * palette.
+ */
+function speakerColor(
+  role: ConversationMessage["role"],
+  speakerNumber?: number,
+): string | undefined {
+  const colors = SPEAKER_COLORS[role];
+  if (!colors || !speakerNumber || speakerNumber < 2) return undefined;
+  return colors[(speakerNumber - 2) % colors.length];
+}
+
+/**
+ * Role label for a conversation message, colored by participant, and by
+ * speaker when a role has several.
+ */
 export function MessageRole({
   role,
+  speaker,
+  speakerNumber,
   assistantLabel = "assistant",
   clientLabel = "user",
   systemLabel = "system",
@@ -88,13 +128,14 @@ export function MessageRole({
     system: systemLabel,
     function_call: functionCallLabel,
   };
+  const speakerClass = speakerColor(role, speakerNumber);
 
   return (
     <div
       data-slot="message-role"
       className={cn(
         "w-max font-mono text-xs leading-6 font-semibold",
-        {
+        speakerClass ?? {
           "text-client-foreground": role === "user",
           "text-agent-foreground": role === "assistant",
           "text-muted-foreground":
@@ -103,7 +144,7 @@ export function MessageRole({
         className,
       )}
     >
-      {labels[role] || role}
+      {speaker || labels[role] || role}
     </div>
   );
 }
@@ -375,7 +416,7 @@ export function MessageContent({
         ),
       )}
       {isMessageEmpty(message) ? <Thinking /> : null}
-      <div className="text-muted-foreground mb-1 self-end text-xs">
+      <div className="text-muted-foreground mb-1 self-end text-xs not-italic">
         {timeFormatter.format(new Date(message.createdAt))}
       </div>
     </div>
@@ -424,9 +465,18 @@ export function ConversationMessageItem({
   }
 
   return (
-    <div className={cn("flex flex-col gap-2", className)}>
+    <div
+      data-backchannel={message.backchannel || undefined}
+      className={cn(
+        "flex flex-col gap-2",
+        message.backchannel && "gap-0",
+        className,
+      )}
+    >
       <MessageRole
         role={message.role}
+        speaker={message.speaker?.label}
+        speakerNumber={message.speaker?.number}
         assistantLabel={assistantLabel}
         clientLabel={clientLabel}
         systemLabel={systemLabel}
@@ -437,6 +487,11 @@ export function ConversationMessageItem({
         botOutputRenderers={botOutputRenderers}
         aggregationMetadata={aggregationMetadata}
         textRenderMode={textRenderMode}
+        // A backchannel's words read as a quiet aside; its label and
+        // timestamp keep their own colors.
+        className={cn(
+          message.backchannel && "text-muted-foreground text-sm italic",
+        )}
       />
     </div>
   );

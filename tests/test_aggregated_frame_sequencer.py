@@ -31,13 +31,10 @@ import unittest
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     AggregatedTextProgressFrame,
-    AggregationType,
+    TextType,
     TTSTextFrame,
 )
-from pipecat.utils.context.aggregated_frame_sequencer import (
-    AggregatedFrameSequencer,
-    _ParallelSentenceAggregator,
-)
+from pipecat.utils.context.aggregated_frame_sequencer import AggregatedFrameSequencer
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
 from pipecat.utils.text.word_timestamp_utils import merge_punct_tokens
 
@@ -51,11 +48,25 @@ def _seq(streaming: bool = False) -> AggregatedFrameSequencer:
 
 
 def _spoken_frame(text: str, raw_text: str | None = None) -> AggregatedTextFrame:
-    return AggregatedTextFrame(text, AggregationType.SENTENCE, raw_text=raw_text)
+    return AggregatedTextFrame(text, TextType.SENTENCE, raw_text=raw_text)
 
 
 def _skipped_frame(text: str) -> AggregatedTextFrame:
     return AggregatedTextFrame(text, "code")
+
+
+async def _skipped_waits(seq: AggregatedFrameSequencer) -> bool:
+    """Whether a skipped frame registered now waits behind an unspoken slot."""
+    return not await seq.register_skipped(_skipped_frame("probe"), "probe", None)
+
+
+def _promoted(frames) -> list[AggregatedTextFrame]:
+    """The sentence frames a streaming sequencer announced among *frames*."""
+    return [f for f in frames if type(f) is AggregatedTextFrame]
+
+
+def _words(frames) -> list[str]:
+    return [f.text for f in frames if isinstance(f, TTSTextFrame)]
 
 
 # ---------------------------------------------------------------------------
@@ -202,8 +213,7 @@ class TestFlush(unittest.IsolatedAsyncioTestCase):
             _spoken_frame("hello"), "ctx1", "hello", append_to_context=True, build_tracker=False
         )
         seq.complete_spoken_slot()
-        # Queue should be empty after sweeping the complete spoken slot
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
 
 
 # ---------------------------------------------------------------------------
@@ -229,6 +239,13 @@ class TestProcessWordBasic(unittest.IsolatedAsyncioTestCase):
         result = seq.process_word("hello", pts=100, context_id="ctx1")
         self.assertEqual(result[0].text, "hello")
         self.assertEqual(result[0].pts, 100)
+
+    async def test_frame_segment_id(self):
+        seq = _seq()
+        segment = _spoken_frame("hello")
+        await seq.register_spoken(segment, "ctx1", "hello", True)
+        result = seq.process_word("hello", pts=1, context_id="ctx1")
+        self.assertEqual(result[0].segment_id, segment.id)
 
     async def test_frame_context_id(self):
         seq = await self._seq_with_spoken("hello", ctx="ctx99")
@@ -311,7 +328,7 @@ class TestProcessWordBasic(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([f.text for f in word_frames], ["hello"])
         self.assertEqual(word_frames[0].context_id, "ctx1")
         # The completed slot flushed out; nothing is left pending.
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +378,16 @@ class TestProcessWordOverflow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(word_frames), 2)
         self.assertEqual(word_frames[0].text, "abc")
         self.assertEqual(word_frames[1].text, "def")
+
+    async def test_overflow_words_carry_their_own_segment_id(self):
+        seq = _seq()
+        first, second = _spoken_frame("abc"), _spoken_frame("def")
+        await seq.register_spoken(first, "ctx1", "abc", True)
+        await seq.register_spoken(second, "ctx1", "def", True)
+
+        result = seq.process_word("abcdef", pts=100, context_id="ctx1")
+        word_frames = [f for f in result if isinstance(f, TTSTextFrame)]
+        self.assertEqual([f.segment_id for f in word_frames], [first.id, second.id])
 
     async def test_overflow_stays_within_context(self):
         seq = _seq()
@@ -461,6 +488,71 @@ class TestForceComplete(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tts_frames[0].text, "world")
         self.assertEqual(tts_frames[0].pts, 50)
 
+    async def test_remaining_text_leaves_out_the_services_markup(self):
+        """Markup the service was sent isn't spoken, so the rest of the text is
+        emitted without it, and the context still gets the LLM's text."""
+        seq = _seq()
+        await seq.register_spoken(
+            _spoken_frame("hello world", raw_text="hello [happy] world"),
+            "ctx1",
+            "hello <[happy]>world <[laughter]>",
+            True,
+        )
+        seq.process_word("hello", pts=10, context_id="ctx1")  # "world" never arrives
+
+        result = seq.force_complete("ctx1", last_word_pts=50)
+        [frame] = [f for f in result if isinstance(f, TTSTextFrame)]
+        self.assertEqual(frame.text, "world")
+        self.assertEqual(frame.raw_text, "[happy] world")
+
+    async def test_a_slot_of_markup_alone_leaves_out_the_markup_and_keeps_its_llm_text(self):
+        """A slot whose text is only the service's markup is completed by the
+        next slot's word: nothing is shown for it, but its LLM text still
+        reaches the context."""
+        seq = _seq()
+        await seq.register_spoken(
+            _spoken_frame("", raw_text="[[react: wow]]"), "ctx1", "<[[wow]]>", True
+        )
+        await seq.register_spoken(_spoken_frame("Yes."), "ctx1", "Yes.", True)
+
+        frames = seq.process_word("Yes.", pts=10, context_id="ctx1")
+        words = [(f.text, f.raw_text) for f in frames if isinstance(f, TTSTextFrame)]
+
+        self.assertEqual(words, [("", "[[react: wow]]"), ("Yes.", "Yes.")])
+
+    async def test_remaining_text_carries_the_segment_id(self):
+        seq = _seq()
+        segment = _spoken_frame("hello world")
+        await seq.register_spoken(segment, "ctx1", "hello world", True)
+        seq.process_word("hello", pts=10, context_id="ctx1")
+
+        result = seq.force_complete("ctx1", last_word_pts=50)
+        tts_frames = [f for f in result if isinstance(f, TTSTextFrame)]
+        self.assertEqual(tts_frames[0].segment_id, segment.id)
+
+    async def test_remaining_text_keeps_its_space_when_words_carry_spacing(self):
+        seq = _seq()
+        sentence = "สวัสดีค่ะ คุณต้องการอะไรคะ"
+        await seq.register_spoken(
+            _spoken_frame(sentence), "ctx1", sentence, True, includes_inter_frame_spaces=True
+        )
+        frames = seq.process_word(
+            "สวัสดีค่ะ", pts=10, context_id="ctx1", includes_inter_frame_spaces=True
+        )
+        frames += seq.force_complete("ctx1", last_word_pts=50)  # the rest never arrives
+
+        words = [f for f in frames if isinstance(f, TTSTextFrame)]
+        self.assertEqual([f.text for f in words], ["สวัสดีค่ะ", " คุณต้องการอะไรคะ"])
+        context = concatenate_aggregated_text(
+            [
+                TextPartForConcatenation(
+                    f.raw_text or f.text, includes_inter_part_spaces=f.includes_inter_frame_spaces
+                )
+                for f in words
+            ]
+        )
+        self.assertEqual(context, sentence)
+
     async def test_emits_full_text_when_no_words_arrived(self):
         seq = _seq()
         await seq.register_spoken(_spoken_frame("hello world"), "ctx1", "hello world", True)
@@ -469,6 +561,25 @@ class TestForceComplete(unittest.IsolatedAsyncioTestCase):
         tts_frames = [f for f in result if isinstance(f, TTSTextFrame)]
         self.assertEqual(len(tts_frames), 1)
         self.assertEqual(tts_frames[0].text, "hello world")
+
+    async def test_drops_remaining_text_without_audio(self):
+        seq = _seq()
+        await seq.register_spoken(_spoken_frame("hello world"), "ctx1", "hello world", True)
+
+        result = seq.force_complete("ctx1", last_word_pts=0, emit_remaining=False)
+        self.assertEqual(result, [])
+        # The slot is complete, so a word arriving afterwards emits nothing.
+        self.assertEqual(seq.process_word("hello", pts=10, context_id="ctx1"), [])
+
+    async def test_flushes_skipped_frames_without_audio(self):
+        seq = _seq()
+        await seq.register_spoken(_spoken_frame("hello"), "ctx1", "hello", True)
+        skipped = _skipped_frame("code")
+        await seq.register_skipped(skipped, "ctx2", None)
+
+        result = seq.force_complete("ctx1", last_word_pts=20, emit_remaining=False)
+        self.assertEqual(result, [skipped])
+        self.assertTrue(skipped.append_to_context)
 
     async def test_already_complete_slot_emits_nothing(self):
         seq = _seq()
@@ -762,13 +873,8 @@ class TestClear(unittest.IsolatedAsyncioTestCase):
         await seq.register_spoken(_spoken_frame("hello"), "ctx1", "hello", True)
         await seq.register_skipped(_skipped_frame("code"), "ctx2", None)
         seq.clear()
-        self.assertEqual(seq._slots, [])
-
-    async def test_clears_context_map(self):
-        seq = _seq()
-        await seq.register_spoken(_spoken_frame("hello"), "ctx1", "hello", True)
-        seq.clear()
-        self.assertEqual(seq._context_append_to_context, {})
+        # Neither the spoken text nor the skipped frame is left to emit.
+        self.assertEqual(seq.force_complete("ctx1", last_word_pts=0), [])
 
     async def test_after_clear_skipped_emits_immediately(self):
         seq = _seq()
@@ -1038,7 +1144,7 @@ class TestAggregatedTextProgressFrame(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(progress), 1)
         p = progress[0]
         self.assertEqual(p.text, "hello")
-        self.assertEqual(p.aggregated_by, AggregationType.SENTENCE)
+        self.assertEqual(p.text_type, TextType.SENTENCE)
         self.assertEqual(p.accumulated_text, "hello")
         self.assertEqual(p.remaining_text, "")
         self.assertEqual(p.context_id, "ctx1")
@@ -1105,8 +1211,7 @@ class TestAggregatedTextProgressFrame(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(progress[0].accumulated_text, exp_acc)
             self.assertEqual(progress[0].remaining_text, exp_rem)
 
-        # The "va" (last alnum) word must NOT complete the slot; only "?" does.
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
 
     async def test_french_same_sentence_twice_word_by_word(self):
         """Two consecutive identical French sentences each complete on their own ``?``.
@@ -1141,8 +1246,8 @@ class TestAggregatedTextProgressFrame(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(progress[0].accumulated_text, exp_acc)
             self.assertEqual(progress[0].remaining_text, exp_rem)
 
-        # ctx1 is complete and swept; ctx2 is now the active slot.
-        self.assertEqual(len(seq._slots), 1)
+        # ctx1 is complete; ctx2 still holds back a skipped frame.
+        self.assertTrue(await _skipped_waits(seq))
 
         # Second sentence: consumes ctx2 and empties the queue.
         for word, exp_acc, exp_rem in steps:
@@ -1156,7 +1261,7 @@ class TestAggregatedTextProgressFrame(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(progress[0].accumulated_text, exp_acc)
             self.assertEqual(progress[0].remaining_text, exp_rem)
 
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
 
     async def test_card_scenario_word_by_word(self):
         """Progress accumulated/remaining track user_facing_text through all four digit groups."""
@@ -1333,7 +1438,7 @@ class TestVoiceFormattingTransforms(unittest.IsolatedAsyncioTestCase):
 
     async def _setup(self):
         seq = AggregatedFrameSequencer(name="test-billing")
-        source = AggregatedTextFrame(_BILL_UF, AggregationType.SENTENCE, raw_text=_BILL_UF)
+        source = AggregatedTextFrame(_BILL_UF, TextType.SENTENCE, raw_text=_BILL_UF)
         await seq.register_spoken(source, "ctx1", _BILL_TTS, append_to_context=True)
         return seq, source
 
@@ -1434,7 +1539,7 @@ class TestVoiceFormattingTransforms(unittest.IsolatedAsyncioTestCase):
         seq, _ = await self._setup()
         for word in _BILL_WORDS:
             seq.process_word(word, pts=10, context_id="ctx1")
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
 
     # --- force_complete during transform ---
 
@@ -1479,26 +1584,52 @@ async def _stream(seq, ctx, *tokens):
 
 
 class TestRegisterSpokenStreaming(unittest.IsolatedAsyncioTestCase):
+    async def test_promoted_sentence_keeps_the_type_its_text_was_given_with(self):
+        seq = _seq(streaming=True)
+        frame = AggregatedTextFrame("One moment, please.", "status")
+        await seq.register_spoken(frame, "ctx1", "One moment, please.", append_to_context=False)
+        sentences = _promoted(await seq.finalize("ctx1"))
+        self.assertEqual([f.text_type for f in sentences], ["status"])
+
+    async def test_sentence_spoken_in_one_piece_carries_its_segment_id(self):
+        seq = _seq(streaming=True)
+        frame = AggregatedTextFrame("Hi there.", TextType.TOKEN)
+        result = await seq.register_spoken(
+            frame, "ctx1", "Hi there.", append_to_context=True, build_tracker=False
+        )
+        result += await seq.finalize("ctx1")
+        sentence = next(f for f in result if type(f) is AggregatedTextFrame)
+        spoken = next(f for f in result if isinstance(f, TTSTextFrame))
+        self.assertEqual(spoken.segment_id, sentence.id)
+
+    async def test_streamed_tokens_promote_as_a_sentence(self):
+        seq = _seq(streaming=True)
+        frames = []
+        for token in ("Hi", " there", "!"):
+            frame = AggregatedTextFrame(token, TextType.TOKEN)
+            frames += await seq.register_spoken(frame, "ctx1", token, append_to_context=True)
+        frames += await seq.finalize("ctx1")
+        self.assertEqual([f.text_type for f in _promoted(frames)], [TextType.SENTENCE])
+
     async def test_non_terminal_tokens_do_not_promote(self):
         seq = _seq(streaming=True)
-        await _stream(seq, "ctx1", "Hi", " there")
-        self.assertEqual(seq._slots, [])
+        self.assertEqual(await _stream(seq, "ctx1", "Hi", " there"), [])
+        self.assertFalse(await _skipped_waits(seq))
 
     async def test_terminal_token_alone_does_not_promote(self):
         # Needs the next sentence's lookahead token before the boundary confirms.
         seq = _seq(streaming=True)
-        await _stream(seq, "ctx1", "Hi", " there", "!")
-        self.assertEqual(seq._slots, [])
+        self.assertEqual(await _stream(seq, "ctx1", "Hi", " there", "!"), [])
+        self.assertFalse(await _skipped_waits(seq))
 
     async def test_next_sentence_token_promotes_clean_first_sentence(self):
         seq = _seq(streaming=True)
         # The lookahead token " How" confirms "Hi there!" but is NOT folded in.
-        await _stream(seq, "ctx1", "Hi", " there", "!", " How")
-        self.assertEqual(len(seq._slots), 1)
-        slot = seq._slots[0]
-        self.assertIsNotNone(slot.tracker)
-        self.assertEqual(slot.frame.aggregated_by, AggregationType.SENTENCE)
-        self.assertEqual(slot.frame.text, "Hi there!")
+        sentences = _promoted(await _stream(seq, "ctx1", "Hi", " there", "!", " How"))
+        self.assertEqual([f.text for f in sentences], ["Hi there!"])
+        self.assertEqual(sentences[0].text_type, TextType.SENTENCE)
+        # The sentence waits for its words.
+        self.assertTrue(await _skipped_waits(seq))
 
     async def test_promoted_slot_processes_words_normally(self):
         seq = _seq(streaming=True)
@@ -1517,7 +1648,6 @@ class TestRegisterSpokenStreaming(unittest.IsolatedAsyncioTestCase):
         # word timestamps must still be joined with spaces in the context.
         seq = _seq(streaming=True)
         await _stream(seq, "ctx1", "Hi", " there", "!", " How")
-        self.assertFalse(seq._slots[0].includes_inter_frame_spaces)
         r1 = seq.process_word("Hi", pts=10, context_id="ctx1")
         r2 = seq.process_word("there!", pts=20, context_id="ctx1")
         parts = [
@@ -1532,20 +1662,22 @@ class TestRegisterSpokenStreaming(unittest.IsolatedAsyncioTestCase):
     async def test_multi_sentence_promotes_each_cleanly(self):
         seq = _seq(streaming=True)
         # Two sentences streamed; the first promotes when the second starts.
-        await _stream(seq, "ctx1", "Hi", " there", "!", " How", " are", " you", "?")
-        self.assertEqual([s.frame.text for s in seq._slots], ["Hi there!"])
+        frames = await _stream(seq, "ctx1", "Hi", " there", "!", " How", " are", " you", "?")
+        self.assertEqual([f.text for f in _promoted(frames)], ["Hi there!"])
         # The trailing sentence promotes on finalize.
-        await seq.finalize("ctx1")
-        self.assertEqual([s.frame.text for s in seq._slots], ["Hi there!", " How are you?"])
+        frames = await seq.finalize("ctx1")
+        self.assertEqual([f.text for f in _promoted(frames)], [" How are you?"])
 
     async def test_transformed_tts_text_preserved_through_promotion(self):
         seq = _seq(streaming=True)
         # tts differs from user-facing (a simulated transform): "$5" -> "five dollars".
+        frames = []
         for tts, txt in [("five dollars", "$5"), (".", "."), (" Ok", " Ok")]:
-            await seq.register_spoken(_spoken_frame(txt), "ctx1", tts, append_to_context=True)
-        self.assertEqual(len(seq._slots), 1)
-        slot = seq._slots[0]
-        self.assertEqual(slot.frame.text, "$5.")  # user-facing unaffected
+            frames += await seq.register_spoken(
+                _spoken_frame(txt), "ctx1", tts, append_to_context=True
+            )
+        # User-facing text is unaffected.
+        self.assertEqual([f.text for f in _promoted(frames)], ["$5."])
         result = seq.process_word("five", pts=10, context_id="ctx1")
         word_frames = [f for f in result if isinstance(f, TTSTextFrame)]
         self.assertEqual(word_frames[0].text, "five")
@@ -1556,16 +1688,15 @@ class TestRegisterSpokenStreaming(unittest.IsolatedAsyncioTestCase):
         # slot completes immediately (no tracker to progress it), so it's swept from
         # _slots as soon as it promotes.
         seq = _seq(streaming=True)
-        await seq.register_spoken(
+        result = await seq.register_spoken(
             _spoken_frame("Hi"), "ctx1", "Hi", append_to_context=True, build_tracker=False
         )
-        self.assertEqual(seq._slots, [])  # nothing promoted yet
-        result = []
+        self.assertEqual(result, [])  # nothing promoted yet
         for t in (" there", "!", " How"):
             result += await seq.register_spoken(
                 _spoken_frame(t), "ctx1", t, append_to_context=True, build_tracker=False
             )
-        self.assertEqual(seq._slots, [])  # promoted and immediately completed
+        self.assertFalse(await _skipped_waits(seq))  # promoted and immediately completed
         agg_frames = [f for f in result if type(f) is AggregatedTextFrame]
         word_frames = [f for f in result if isinstance(f, TTSTextFrame)]
         self.assertEqual([f.text for f in agg_frames], ["Hi there!"])
@@ -1574,6 +1705,18 @@ class TestRegisterSpokenStreaming(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([f.text for f in word_frames], ["Hi there!"])
         self.assertTrue(word_frames[0].will_be_spoken)
         self.assertTrue(word_frames[0].append_to_context)
+
+    async def test_no_tracker_sentence_text_is_trimmed_for_the_context(self):
+        # The context joins its parts with a space, so a second sentence that
+        # keeps its token's leading space would be joined with two.
+        seq = _seq(streaming=True)
+        result = []
+        for t in ("Hi.", " Bye", " now", ".", " Ok"):
+            result += await seq.register_spoken(
+                _spoken_frame(t), "ctx1", t, append_to_context=True, build_tracker=False
+            )
+        word_frames = [f for f in result if isinstance(f, TTSTextFrame)]
+        self.assertEqual([(f.text, f.raw_text) for f in word_frames][-1], ("Bye now.", "Bye now."))
 
 
 # ---------------------------------------------------------------------------
@@ -1587,7 +1730,8 @@ class TestRegisterSpokenBufferedWords(unittest.IsolatedAsyncioTestCase):
         await _stream(seq, "ctx1", "Hi", " there")  # nothing promoted yet
         result = seq.process_word("Hi", pts=10, context_id="ctx1")
         self.assertEqual(result, [])
-        self.assertEqual(len(seq._buffered_words), 1)
+        # The word is replayed once its sentence promotes.
+        self.assertEqual(_words(await seq.finalize("ctx1")), ["Hi"])
 
     async def test_buffered_word_replayed_once_boundary_confirmed(self):
         seq = _seq(streaming=True)
@@ -1602,14 +1746,12 @@ class TestRegisterSpokenBufferedWords(unittest.IsolatedAsyncioTestCase):
     async def test_word_still_unmatched_after_one_promotion_is_rebuffered(self):
         seq = _seq(streaming=True)
         await _stream(seq, "ctx1", "Hi", " there", "!", " How")  # promotes "Hi there!"
-        self.assertEqual(len(seq._slots), 1)
         # A word for the second (not-yet-promoted) sentence is buffered.
         self.assertEqual(seq.process_word("How", pts=5, context_id="ctx1"), [])
-        self.assertEqual(len(seq._buffered_words), 1)
         # First sentence completes via its own words.
         seq.process_word("Hi", pts=10, context_id="ctx1")
         seq.process_word("there!", pts=20, context_id="ctx1")
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
         # Second sentence promotes; the buffered "How" now matches.
         result = await seq.finalize("ctx1")
         word_frames = [f for f in result if isinstance(f, TTSTextFrame)]
@@ -1621,7 +1763,6 @@ class TestRegisterSpokenBufferedWords(unittest.IsolatedAsyncioTestCase):
         seq = _seq(streaming=False)
         await seq.register_spoken(_spoken_frame("hello world"), "ctx1", "hello world", True)
         self.assertEqual(seq.process_word("zzz", pts=5, context_id="ctx1"), [])
-        self.assertEqual(seq._buffered_words, [])
 
 
 # ---------------------------------------------------------------------------
@@ -1636,12 +1777,13 @@ class TestRegisterSkippedForcesFinalize(unittest.IsolatedAsyncioTestCase):
         skipped = _skipped_frame("code")
         # A turn's skipped frame shares the turn context ID, so register_skipped
         # finalizes this same context's pending sentence first.
-        await seq.register_skipped(skipped, "ctx1", None)
-        self.assertEqual(len(seq._slots), 2)
-        self.assertTrue(seq._slots[0].spoken)
-        self.assertEqual(seq._slots[0].frame.text, "Hi there")
-        self.assertFalse(seq._slots[1].spoken)
-        self.assertIs(seq._slots[1].frame, skipped)
+        result = await seq.register_skipped(skipped, "ctx1", None)
+        self.assertEqual([f.text for f in _promoted(result)], ["Hi there"])
+        # The sentence comes first: ending the context emits its text, then the
+        # skipped frame.
+        result = seq.force_complete("ctx1", last_word_pts=0)
+        self.assertEqual(_words(result), ["Hi there"])
+        self.assertIs(result[-1], skipped)
 
     async def test_register_skipped_with_nothing_pending_behaves_as_today(self):
         seq = _seq(streaming=True)
@@ -1671,21 +1813,20 @@ class TestRegisterSkippedForcesFinalize(unittest.IsolatedAsyncioTestCase):
 class TestFinalizeEndOfTurn(unittest.IsolatedAsyncioTestCase):
     async def test_finalize_promotes_pending_sentence_with_no_terminal_punctuation(self):
         seq = _seq(streaming=True)
-        await _stream(seq, "ctx1", "Hi", " there")
-        self.assertEqual(seq._slots, [])
+        self.assertEqual(await _stream(seq, "ctx1", "Hi", " there"), [])
         result = await seq.finalize("ctx1")
         # The promoted sentence frame is emitted (the "new" announcement).
         self.assertEqual(len(result), 1)
         self.assertIsInstance(result[0], AggregatedTextFrame)
         self.assertEqual(result[0].text, "Hi there")
         self.assertTrue(result[0].will_be_spoken)
-        self.assertEqual(len(seq._slots), 1)
-        self.assertEqual(seq._slots[0].frame.text, "Hi there")
+        # The sentence waits for its words.
+        self.assertTrue(await _skipped_waits(seq))
 
     async def test_finalize_with_nothing_pending_is_a_noop(self):
         seq = _seq(streaming=True)
         self.assertEqual(await seq.finalize("ctx1"), [])
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
 
     async def test_finalize_on_non_streaming_is_a_noop(self):
         seq = _seq(streaming=False)
@@ -1696,7 +1837,7 @@ class TestFinalizeEndOfTurn(unittest.IsolatedAsyncioTestCase):
         await _stream(seq, "ctx1", "   ")
         result = await seq.finalize("ctx1")
         self.assertEqual(result, [])
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
 
     async def test_finalize_then_processing_words_drains_the_slot(self):
         seq = _seq(streaming=True)
@@ -1704,7 +1845,7 @@ class TestFinalizeEndOfTurn(unittest.IsolatedAsyncioTestCase):
         await seq.finalize("ctx1")
         seq.process_word("Hi", pts=10, context_id="ctx1")
         seq.process_word("there", pts=20, context_id="ctx1")
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
 
     async def test_finalize_keeps_context_live_for_later_words(self):
         # finalize releases the pending-sentence aggregator but must keep the context
@@ -1721,10 +1862,10 @@ class TestFinalizeEndOfTurn(unittest.IsolatedAsyncioTestCase):
         seq = _seq(streaming=True)
         await _stream(seq, "ctx1", "Hello")
         await _stream(seq, "ctx2", "World")
-        await seq.finalize("ctx1")
-        self.assertEqual([s.frame.text for s in seq._slots], ["Hello"])
-        await seq.finalize("ctx2")
-        self.assertEqual([s.frame.text for s in seq._slots], ["Hello", "World"])
+        frames = await seq.finalize("ctx1")
+        self.assertEqual([f.text for f in _promoted(frames)], ["Hello"])
+        frames = await seq.finalize("ctx2")
+        self.assertEqual([f.text for f in _promoted(frames)], ["World"])
 
 
 # ---------------------------------------------------------------------------
@@ -1741,8 +1882,7 @@ class TestFinalizeRescuesMidSentencePrefix(unittest.IsolatedAsyncioTestCase):
     async def test_word_after_finalize_emits_progress_for_heard_prefix(self):
         seq = _seq(streaming=True)
         # A sentence is mid-stream: two tokens, no terminal boundary yet.
-        await _stream(seq, "ctx1", "Hi", " there")
-        self.assertEqual(seq._slots, [])
+        self.assertEqual(await _stream(seq, "ctx1", "Hi", " there"), [])
         # The context is closed early — finalize force-promotes the prefix.
         await seq.finalize("ctx1")
         # A word-timestamp for the flushed prefix now lands on the promoted slot
@@ -1758,12 +1898,10 @@ class TestFinalizeRescuesMidSentencePrefix(unittest.IsolatedAsyncioTestCase):
         # word for the still-pending sentence is buffered and no progress frame
         # is emitted for the heard prefix.
         seq = _seq(streaming=True)
-        await _stream(seq, "ctx1", "Hi", " there")
-        self.assertEqual(seq._slots, [])
+        self.assertEqual(await _stream(seq, "ctx1", "Hi", " there"), [])
         result = seq.process_word("Hi", pts=10, context_id="ctx1")
         self.assertEqual(result, [])
         self.assertFalse(any(isinstance(f, AggregatedTextProgressFrame) for f in result))
-        self.assertEqual(len(seq._buffered_words), 1)
 
 
 # ---------------------------------------------------------------------------
@@ -1805,9 +1943,8 @@ class TestConcurrentContexts(unittest.IsolatedAsyncioTestCase):
         word_frames = [f for f in result if isinstance(f, TTSTextFrame)]
         self.assertEqual([f.text for f in word_frames], ["world"])
         self.assertEqual(word_frames[0].context_id, "ctx2")
-        # ctx1's slot is untouched (still the first, still incomplete).
-        self.assertEqual(seq._slots[0].context_id, "ctx1")
-        self.assertFalse(seq._slots[0].complete)
+        # ctx1's slot is untouched: its whole text is still left to emit.
+        self.assertEqual(_words(seq.force_complete("ctx1", last_word_pts=0)), ["hello"])
 
     async def test_force_complete_scoped_to_context_id_streaming(self):
         """force_complete on a streamed context leaves a concurrent context intact."""
@@ -1821,7 +1958,7 @@ class TestConcurrentContexts(unittest.IsolatedAsyncioTestCase):
         texts = {f.text for f in result if isinstance(f, TTSTextFrame)}
         self.assertEqual(texts, {"Hello"})
         # ctx2's slot survives.
-        self.assertEqual([s.frame.text for s in seq._slots], ["World"])
+        self.assertEqual(_words(seq.force_complete("ctx2", last_word_pts=0)), ["World"])
 
     async def test_stale_gate_recognizes_non_latest_pending_context(self):
         """A word for an earlier-registered pending context is not dropped as stale."""
@@ -1831,8 +1968,9 @@ class TestConcurrentContexts(unittest.IsolatedAsyncioTestCase):
         # The word for ctx1 (registered first) must be buffered, not dropped.
         result = seq.process_word("Comment", pts=10, context_id="ctx1")
         self.assertEqual(result, [])
-        self.assertEqual(len(seq._buffered_words), 1)
-        self.assertEqual(seq._buffered_words[0].context_id, "ctx1")
+        result = await seq.finalize("ctx1")
+        words = [f for f in result if isinstance(f, TTSTextFrame)]
+        self.assertEqual([(f.text, f.context_id) for f in words], [("Comment", "ctx1")])
 
 
 # ---------------------------------------------------------------------------
@@ -1847,23 +1985,23 @@ class TestClearResetsStreamingState(unittest.IsolatedAsyncioTestCase):
         seq.clear()
         # No streaming contexts remain: finalize now yields nothing.
         self.assertEqual(await seq.finalize("ctx1"), [])
-        self.assertEqual(seq._streaming_contexts, {})
 
     async def test_clear_empties_buffered_words(self):
         seq = _seq(streaming=True)
         await _stream(seq, "ctx1", "Hi", " there")
         seq.process_word("Hi", pts=10, context_id="ctx1")  # buffered
-        self.assertEqual(len(seq._buffered_words), 1)
         seq.clear()
-        self.assertEqual(seq._buffered_words, [])
+        # The same sentence again promotes without replaying the old word.
+        await _stream(seq, "ctx1", "Hi", " there")
+        result = await seq.finalize("ctx1")
+        self.assertEqual([f.text for f in result], ["Hi there"])
 
     async def test_sequencer_behaves_fresh_after_clear(self):
         seq = _seq(streaming=True)
         await _stream(seq, "ctx1", "Hi")
         seq.clear()
-        await _stream(seq, "ctx1", "Bye", "!", " Ok")
-        self.assertEqual(len(seq._slots), 1)
-        self.assertEqual(seq._slots[0].frame.text, "Bye!")
+        frames = await _stream(seq, "ctx1", "Bye", "!", " Ok")
+        self.assertEqual([f.text for f in _promoted(frames)], ["Bye!"])
 
     async def test_clear_wipes_all_concurrent_contexts(self):
         """An interruption with two contexts in flight wipes every context's state.
@@ -1877,209 +2015,127 @@ class TestClearResetsStreamingState(unittest.IsolatedAsyncioTestCase):
         await _stream(seq, "ctx2", "World")
         await seq.finalize("ctx1")  # promoted slot; ctx1 stays live for later words
         seq.process_word("World", pts=1, context_id="ctx2")  # buffered: ctx2 still pending
-        self.assertEqual(len(seq._buffered_words), 1)
 
         seq.clear()
 
-        self.assertEqual(seq._slots, [])
-        self.assertEqual(seq._streaming_contexts, {})
-        self.assertEqual(seq._context_append_to_context, {})
-        self.assertEqual(seq._buffered_words, [])
+        self.assertEqual(seq.force_complete("ctx1", last_word_pts=2), [])
         # Delayed words from both wiped contexts are stale and dropped.
         self.assertEqual(seq.process_word("Hello", pts=2, context_id="ctx1"), [])
         self.assertEqual(seq.process_word("World", pts=2, context_id="ctx2"), [])
         self.assertEqual(await seq.finalize("ctx2"), [])
+        # A new sentence for ctx2 does not replay the word buffered before.
+        await _stream(seq, "ctx2", "World")
+        self.assertEqual([f.text for f in await seq.finalize("ctx2")], ["World"])
 
 
 # ---------------------------------------------------------------------------
-# _ParallelSentenceAggregator — the sequencer's internal token→sentence grouper
+# Streamed sentence grouping: how tokens are cut into sentences
 #
-# Emits a sentence only once the NEXT sentence's first token supplies the
-# lookahead (no over-grouping), and keeps the three channels token-aligned.
+# A sentence is promoted only once the NEXT sentence's first token supplies the
+# lookahead, and its text, LLM text and TTS text cover the same span.
 # ---------------------------------------------------------------------------
 
 
-async def _agg_feed(agg, *tokens):
-    """Feed same-text tokens through the aggregator, collecting emitted sentences.
+class TestStreamedSentenceGrouping(unittest.IsolatedAsyncioTestCase):
+    async def _feed(self, seq, *parts) -> list[AggregatedTextFrame]:
+        """Stream parts and return the sentences they promote.
 
-    Each token is used for all three channels. Returns the list of
-    (tts, llm, user) tuples emitted across the whole run.
-    """
-    out = []
-    for t in tokens:
-        async for s in agg.aggregate(t, t, t):
-            out.append((s.tts_text, s.llm_text, s.user_facing_text))
-    return out
+        A part is one text for every channel, or a (tts, llm, user) triple.
+        """
+        frames = []
+        for part in parts:
+            tts, llm, user = part if isinstance(part, tuple) else (part, part, part)
+            frame = AggregatedTextFrame(user, TextType.TOKEN, raw_text=llm)
+            frames += await seq.register_spoken(frame, "ctx1", tts, append_to_context=True)
+        return _promoted(frames)
 
+    async def _finalized(self, seq) -> list[str]:
+        """The sentences finalizing ctx1 promotes."""
+        return [f.text for f in _promoted(await seq.finalize("ctx1"))]
 
-class TestParallelSentenceAggregator(unittest.IsolatedAsyncioTestCase):
-    async def test_no_boundary_yields_nothing(self):
-        agg = _ParallelSentenceAggregator()
-        self.assertEqual(await _agg_feed(agg, "Hi", " there"), [])
-
-    async def test_terminal_token_alone_does_not_emit(self):
-        # A sentence-ending token needs lookahead (the next sentence's first
-        # token) before it is confirmed, so "!" alone emits nothing.
-        agg = _ParallelSentenceAggregator()
-        self.assertEqual(await _agg_feed(agg, "Hi", " there", "!"), [])
-
-    async def test_next_sentence_token_confirms_first_sentence_only(self):
-        # The lookahead token (" How") confirms "Hi there!" — but must NOT be
-        # folded into it (that was the over-grouping bug that broke progress).
-        agg = _ParallelSentenceAggregator()
-        out = await _agg_feed(agg, "Hi", " there", "!", " How")
-        self.assertEqual([e[0] for e in out], ["Hi there!"])
-
-    async def test_multi_sentence_stream_yields_each_cleanly(self):
-        agg = _ParallelSentenceAggregator()
-        emitted = await _agg_feed(agg, "Hi", " there", "!", " How", " are", " you", "?")
-        # Only the first sentence is confirmed mid-stream; the second waits.
-        self.assertEqual([e[0] for e in emitted], ["Hi there!"])
-        # The trailing sentence comes out on flush.
-        f = await agg.flush()
-        self.assertIsNotNone(f)
-        self.assertEqual(f.tts_text, " How are you?")
-
-    async def test_flush_emits_trailing_partial_sentence(self):
-        agg = _ParallelSentenceAggregator()
-        await _agg_feed(agg, "Just", " a", " fragment")
-        f = await agg.flush()
-        self.assertIsNotNone(f)
-        self.assertEqual(f.user_facing_text, "Just a fragment")
-
-    async def test_flush_returns_none_when_empty(self):
-        self.assertIsNone(await _ParallelSentenceAggregator().flush())
-
-    async def test_flush_returns_none_for_whitespace_only(self):
-        agg = _ParallelSentenceAggregator()
-        await _agg_feed(agg, "   ")
-        self.assertIsNone(await agg.flush())
-
-    async def test_handle_interruption_resets(self):
-        agg = _ParallelSentenceAggregator()
-        await _agg_feed(agg, "Hi", " there")
-        await agg.handle_interruption()
-        self.assertIsNone(await agg.flush())
-        # Behaves fresh afterwards.
-        out = await _agg_feed(agg, "Bye", "!", " Next")
-        self.assertEqual([e[0] for e in out], ["Bye!"])
+    async def test_numbered_list_marker_stays_with_item(self):
+        seq = _seq(streaming=True)
+        sentences = await self._feed(
+            seq, "1", ".", " Take", " a", " walk", ".", "\n", "2", ".", " Read"
+        )
+        self.assertEqual([f.text for f in sentences], ["1. Take a walk."])
+        self.assertEqual(await self._finalized(seq), ["\n2. Read"])
 
     async def test_channels_stay_token_aligned_under_transform(self):
-        # tts_text differs from user-facing/llm (a simulated transform), but
-        # because emission is token-aligned (whole tokens only), the three
-        # channels correspond to the same sentence span.
-        agg = _ParallelSentenceAggregator()
-        out = []
-        # (tts, llm, user) per token: "$5" is spoken as "five dollars".
-        triples = [
-            ("five dollars", "$5", "$5"),
-            (".", ".", "."),
-            (" Thanks", " Thanks", " Thanks"),
-        ]
-        for tts, llm, user in triples:
-            async for s in agg.aggregate(tts, llm, user):
-                out.append((s.tts_text, s.llm_text, s.user_facing_text))
-        self.assertEqual(out, [("five dollars.", "$5.", "$5.")])
+        # The TTS text differs from the user-facing and LLM text (a simulated
+        # transform), but whole tokens are grouped, so every channel covers the
+        # same sentence.
+        seq = _seq(streaming=True)
+        sentences = await self._feed(
+            seq, ("five dollars", "$5", "$5"), ".", (" Thanks", " Thanks", " Thanks")
+        )
+        self.assertEqual([(f.text, f.raw_text) for f in sentences], [("$5.", "$5.")])
+        spoken = seq.force_complete("ctx1", last_word_pts=0)
+        self.assertEqual(_words(spoken), ["five dollars."])
 
     async def test_coarse_chunk_straddling_boundary_splits_inside_token(self):
         # A coarse chunk carries the tail of one sentence and the head of the
         # next ("Hey" then " there! I'm ..."). The boundary must be sliced
-        # inside the chunk so "Hey there!" is emitted whole — not split into a
+        # inside the chunk so "Hey there!" is promoted whole, not split into a
         # bare "Hey" with " there!" wrongly carried into the next sentence.
-        agg = _ParallelSentenceAggregator()
-        out = await _agg_feed(agg, "Hey", " there! I'm your friendly assistant, here to")
-        self.assertEqual([e[0] for e in out], ["Hey there!"])
-        # The remainder (post-boundary head of the chunk) stays buffered.
-        f = await agg.flush()
-        self.assertIsNotNone(f)
-        self.assertEqual(f.tts_text, " I'm your friendly assistant, here to")
+        seq = _seq(streaming=True)
+        sentences = await self._feed(seq, "Hey", " there! I'm your friendly assistant, here to")
+        self.assertEqual([f.text for f in sentences], ["Hey there!"])
+        self.assertEqual(await self._finalized(seq), [" I'm your friendly assistant, here to"])
 
     async def test_single_chunk_with_two_boundaries_splits_both(self):
         # One chunk containing two full sentence endings plus the lookahead of a
         # third confirms both completed sentences at once, sliced cleanly.
-        agg = _ParallelSentenceAggregator()
-        out = await _agg_feed(agg, "One. Two. Three")
-        self.assertEqual([e[0] for e in out], ["One.", " Two."])
-        f = await agg.flush()
-        self.assertIsNotNone(f)
-        self.assertEqual(f.tts_text, " Three")
+        seq = _seq(streaming=True)
+        sentences = await self._feed(seq, "One. Two. Three")
+        self.assertEqual([f.text for f in sentences], ["One.", " Two."])
+        self.assertEqual(await self._finalized(seq), [" Three"])
 
     async def test_straddling_split_keeps_all_three_channels_equal(self):
-        # On the identical-channel path the sliced sentence is reported the same
-        # in every channel, so downstream user/llm/tts stay in agreement.
-        agg = _ParallelSentenceAggregator()
-        out = []
-        async for s in agg.aggregate("Hi", "Hi", "Hi"):
-            out.append(s)
-        async for s in agg.aggregate(" there! Next", " there! Next", " there! Next"):
-            out.append(s)
-        self.assertEqual(len(out), 1)
-        self.assertEqual(
-            (out[0].tts_text, out[0].llm_text, out[0].user_facing_text),
-            ("Hi there!", "Hi there!", "Hi there!"),
-        )
+        # With identical channels, a sentence sliced inside a token is the same
+        # in every channel, so user, LLM and TTS text stay in agreement.
+        seq = _seq(streaming=True)
+        sentences = await self._feed(seq, "Hi", " there! Next")
+        self.assertEqual([(f.text, f.raw_text) for f in sentences], [("Hi there!", "Hi there!")])
+        self.assertEqual(_words(seq.force_complete("ctx1", last_word_pts=0)), ["Hi there!"])
 
     async def test_divergent_channel_straddle_falls_back_to_token_boundary(self):
         # When a transform has diverged the channels, a straddling chunk cannot be
-        # split at a shared offset, so emission falls back to the token boundary:
-        # the text accumulated before the chunk is emitted whole.
-        agg = _ParallelSentenceAggregator()
-        out = []
-        triples = [
-            ("five dollars", "$5", "$5"),
-            (" spent! More", " spent! More", " spent! More"),
-        ]
-        for tts, llm, user in triples:
-            async for s in agg.aggregate(tts, llm, user):
-                out.append((s.tts_text, s.llm_text, s.user_facing_text))
-        self.assertEqual(out, [("five dollars", "$5", "$5")])
+        # split at a shared offset, so the cut falls back to the token boundary:
+        # the text accumulated before the chunk is promoted whole.
+        seq = _seq(streaming=True)
+        sentences = await self._feed(seq, ("five dollars", "$5", "$5"), " spent! More")
+        self.assertEqual([(f.text, f.raw_text) for f in sentences], [("$5", "$5")])
+        self.assertEqual(_words(seq.force_complete("ctx1", last_word_pts=0)), ["five dollars"])
 
     async def test_divergent_cut_does_not_poison_later_sentences(self):
-        # After a divergent-channel token-boundary cut whose triggering token
-        # straddled a boundary, the inner aggregator has consumed past that boundary
-        # while the whole token stays buffered here. Alignment must NOT be falsely
-        # restored: a later identical-channel chunk must still be grouped correctly
-        # instead of being sliced against a stale buffer (which used to emit a
-        # spurious partial-sentence anchor and drop a real sentence).
-        agg = _ParallelSentenceAggregator()
-        out = []
-        # "$5" is spoken as "five dollars" (length-changing transform diverges the
+        # After a token-boundary cut whose triggering token straddled a boundary,
+        # a later identical-channel chunk must still be grouped correctly instead
+        # of being sliced against a stale buffer, which would promote a spurious
+        # partial sentence and drop a real one.
+        seq = _seq(streaming=True)
+        # "$5" is spoken as "five dollars" (a length-changing transform diverges the
         # channels); " spent! More" then straddles a sentence boundary.
-        triples = [
-            ("five dollars", "$5", "$5"),
-            (" spent! More", " spent! More", " spent! More"),
-            (" stuff.", " stuff.", " stuff."),
-            (" X", " X", " X"),
-        ]
-        for tts, llm, user in triples:
-            async for s in agg.aggregate(tts, llm, user):
-                out.append((s.tts_text, s.llm_text, s.user_facing_text))
-        # Token-boundary cuts only — no spurious " spent!" anchor, and " More stuff."
-        # is not lost (it rides out with the second emitted unit).
-        self.assertEqual(
-            [e[0] for e in out],
-            ["five dollars", " spent! More stuff."],
+        sentences = await self._feed(
+            seq, ("five dollars", "$5", "$5"), " spent! More", " stuff.", " X"
         )
+        # Token-boundary cuts only: no spurious " spent!" sentence, and " More
+        # stuff." is not lost (it rides out with the second sentence).
+        self.assertEqual([f.text for f in sentences], ["$5", " spent! More stuff."])
 
     async def test_alignment_recovers_after_divergent_cut(self):
         # Once a divergent run resolves back to identical channels at a token edge,
-        # the fast path must re-engage so a later straddling chunk is again sliced
-        # inside the token rather than cut coarsely at the token boundary.
-        agg = _ParallelSentenceAggregator()
-        out = []
-        triples = [
+        # a later straddling chunk is again sliced inside the token rather than cut
+        # coarsely at the token boundary.
+        seq = _seq(streaming=True)
+        sentences = await self._feed(
+            seq,
             ("five dollars", "$5", "$5"),  # diverge the channels
-            (" spent!", " spent!", " spent!"),  # completes the diverged sentence
-            (" Buy", " Buy", " Buy"),  # confirms the cut; buffer realigns to " Buy"
-            (" more! Now", " more! Now", " more! Now"),  # fast path slices inside token
-        ]
-        for tts, llm, user in triples:
-            async for s in agg.aggregate(tts, llm, user):
-                out.append((s.tts_text, s.llm_text, s.user_facing_text))
-        self.assertEqual(
-            [e[0] for e in out],
-            ["five dollars spent!", " Buy more!"],
+            " spent!",  # completes the diverged sentence
+            " Buy",  # confirms the cut; the buffer realigns to " Buy"
+            " more! Now",  # sliced inside the token
         )
+        self.assertEqual([f.text for f in sentences], ["$5 spent!", " Buy more!"])
 
 
 # ---------------------------------------------------------------------------
@@ -2204,7 +2260,19 @@ class TestProcessWordResyncWithMarkup(unittest.IsolatedAsyncioTestCase):
         seq = await self._seq_past_the_tag()
         self.assertEqual(seq.process_word("whenx", pts=20, context_id="ctx1"), [])
 
-    async def test_resync_carries_the_closing_delimiter_into_context(self):
+    async def test_the_closing_delimiter_goes_into_context_with_the_word_it_touches(self):
+        seq = _seq()
+        frame = _spoken_frame(self.USER_FACING, raw_text=self.LLM)
+        await seq.register_spoken(frame, "ctx1", self.TTS, append_to_context=True)
+        seq.process_word("Call", pts=10, context_id="ctx1")
+        words = [
+            f
+            for f in seq.process_word("4111", pts=20, context_id="ctx1")
+            if isinstance(f, TTSTextFrame)
+        ]
+        self.assertEqual(words[0].raw_text, "<card>4111</card>")
+
+    async def test_resync_carries_the_skipped_words_into_context(self):
         seq = await self._seq_past_the_tag()
         seq.process_word("whenx", pts=20, context_id="ctx1")
         words = [
@@ -2213,14 +2281,14 @@ class TestProcessWordResyncWithMarkup(unittest.IsolatedAsyncioTestCase):
             if isinstance(f, TTSTextFrame)
         ]
         self.assertEqual([f.text for f in words], ["when it is"])
-        self.assertEqual(words[0].raw_text, "</card> when it is")
+        self.assertEqual(words[0].raw_text, "when it is")
 
     async def test_slot_completes_after_the_resync(self):
         seq = await self._seq_past_the_tag()
         seq.process_word("whenx", pts=20, context_id="ctx1")
         seq.process_word("ís", pts=30, context_id="ctx1")
         seq.process_word("ready", pts=40, context_id="ctx1")
-        self.assertEqual(seq._slots, [])
+        self.assertFalse(await _skipped_waits(seq))
 
 
 class TestForceCompleteWordStream(unittest.IsolatedAsyncioTestCase):
@@ -2241,19 +2309,18 @@ class TestForceCompleteWordStream(unittest.IsolatedAsyncioTestCase):
         seq = await self._streamed_slot("您好", "。", "谢谢")
         for i, ch in enumerate(["您", "好", "。"]):
             seq.process_word(ch, pts=(i + 1) * 10, context_id="ctx1")
-        self.assertEqual([w.word for w in seq._buffered_words], ["。"])
-
-        words = [f for f in seq.force_complete("ctx1", 30) if isinstance(f, TTSTextFrame)]
-        self.assertEqual(words, [])
-        self.assertEqual(seq._buffered_words, [])
+        self.assertEqual(_words(seq.force_complete("ctx1", 30)), [])
+        # A later sentence under the same context ID does not replay it.
+        await seq.register_spoken(_spoken_frame("。", raw_text="。"), "ctx1", "。", True)
+        self.assertEqual(_words(await seq.finalize("ctx1")), [])
 
     async def test_buffered_word_for_another_context_is_left_alone(self):
         seq = await self._streamed_slot("您好", "。", "谢谢")
-        for i, ch in enumerate(["您", "好", "。"]):
-            seq.process_word(ch, pts=(i + 1) * 10, context_id="ctx1")
-        seq._buffered_words[0].context_id = "ctx2"
+        await seq.register_spoken(_spoken_frame("Hi", raw_text="Hi"), "ctx2", "Hi", True)
+        # Buffered: ctx2's sentence is still pending.
+        self.assertEqual(seq.process_word("Hi", pts=10, context_id="ctx2"), [])
         seq.force_complete("ctx1", 30)
-        self.assertEqual([w.word for w in seq._buffered_words], ["。"])
+        self.assertEqual(_words(await seq.finalize("ctx2")), ["Hi"])
 
     async def test_forced_tail_reports_progress_to_the_end(self):
         seq = _seq()

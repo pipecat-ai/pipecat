@@ -1,0 +1,1 @@
+- `SmallestTTSService` settings now take `pronunciation_dicts`, the IDs of the Waves pronunciation dictionaries to apply to the synthesized text.

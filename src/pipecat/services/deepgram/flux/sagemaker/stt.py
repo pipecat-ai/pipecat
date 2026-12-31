@@ -27,12 +27,17 @@ from pipecat.frames.frames import (
     ErrorFrame,
     Frame,
 )
-from pipecat.services.aws.sagemaker.bidi_client import SageMakerBidiClient
+from pipecat.services.aws.sagemaker.bidi_client import (
+    SageMakerBidiClient,
+    SageMakerBidiSessionError,
+    classify_sagemaker_bidi_error,
+)
 from pipecat.services.deepgram.flux.stt_base import (
     DeepgramFluxSTTBase,
     DeepgramFluxSTTSettings,
     FluxConnectionNotConfirmedError,
 )
+from pipecat.utils.errors import ErrorCategory
 
 
 @dataclass
@@ -59,6 +64,9 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
     ``STTMetadataFrame`` it broadcasts); pass your own ``user_turn_strategies`` only to
     override that.
 
+    With ``vad_force_turn_endpoint=True`` the service requests none, leaving
+    turns to the pipeline's user turn strategies.
+
     Requirements:
 
     - AWS credentials configured (via environment variables, AWS CLI, or instance metadata)
@@ -74,6 +82,10 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
     - on_eager_end_of_turn: Deepgram Flux predicted end of turn
     - on_turn_resumed: User resumed speaking after EagerEndOfTurn
     - on_update: Interim transcript update during a turn
+
+    The turn events follow Flux's turns. With ``vad_force_turn_endpoint=True``
+    those aren't the pipeline's turns: ``on_end_of_turn`` fires on every Flux
+    finalization, so possibly several times per user turn.
 
     Example::
 
@@ -101,8 +113,10 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
         mip_opt_out: bool | None = None,
         tag: list | None = None,
         should_interrupt: bool = True,
+        vad_force_turn_endpoint: bool = False,
         watchdog_min_timeout: float = 0.5,
         enable_eager_end_of_turn: bool = False,
+        connection_timeout: float = 10.0,
         settings: Settings | None = None,
         **kwargs,
     ):
@@ -122,6 +136,11 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
                 this service recommends, which own the interruption; a
                 user-supplied ``user_turn_strategies`` overrides the
                 recommendation and this setting with it. Defaults to True.
+                Ignored with ``vad_force_turn_endpoint=True``.
+            vad_force_turn_endpoint: Whether the pipeline's user turn strategies
+                decide when user turns end, instead of Flux. Each
+                ``VADUserStoppedSpeakingFrame`` then asks Flux to finalize the
+                audio sent so far. Defaults to False.
             watchdog_min_timeout: Minimum silence duration in seconds before the watchdog
                 sends silence to prevent dangling turns. Defaults to 0.5.
             enable_eager_end_of_turn: Whether to answer Flux's predicted end
@@ -133,8 +152,15 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
                 withdraws. Turning it on sets ``eager_eot_threshold`` to 0.5
                 when the settings leave it unset, since Flux reports no
                 prediction without it.
+            connection_timeout: Seconds to wait for the SageMaker session to
+                open and Flux to confirm it before treating the connection as
+                failed. Defaults to 10.0.
             settings: Runtime-updatable settings.
             **kwargs: Additional arguments passed to the parent STTService.
+
+        Raises:
+            ValueError: If ``enable_eager_end_of_turn`` and
+                ``vad_force_turn_endpoint`` are both set.
         """
         # Initialize default settings
         default_settings = self.Settings(
@@ -149,6 +175,7 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
             numerals=None,
             profanity_filter=None,
             redact=None,
+            redact_usage=None,
         )
 
         # Apply settings delta
@@ -160,8 +187,10 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
             mip_opt_out=mip_opt_out,
             tag=tag,
             should_interrupt=should_interrupt,
+            vad_force_turn_endpoint=vad_force_turn_endpoint,
             watchdog_min_timeout=watchdog_min_timeout,
             enable_eager_end_of_turn=enable_eager_end_of_turn,
+            connection_timeout=connection_timeout,
             settings=default_settings,
             sample_rate=sample_rate,
             **kwargs,
@@ -172,6 +201,9 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
 
         self._client: SageMakerBidiClient | None = None
         self._response_task: asyncio.Task | None = None
+        # Set while the service is stopping, so the session it closes doesn't
+        # end the turn in progress.
+        self._disconnecting = False
 
     # ------------------------------------------------------------------
     # Transport interface implementation
@@ -191,6 +223,10 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
             return
         await self._client.send_json(message)
 
+    def _classify_error(self, exception: Exception) -> ErrorCategory | None:
+        """Classify Flux protocol failures, then SageMaker session failures."""
+        return super()._classify_error(exception) or classify_sagemaker_bidi_error(exception)
+
     def _transport_is_active(self) -> bool:
         return self._client is not None and self._client.is_active
 
@@ -206,6 +242,7 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
         """
         logger.debug("Connecting to Deepgram Flux on SageMaker...")
 
+        self._disconnecting = False
         self._connection_established_event.clear()
 
         self._client = SageMakerBidiClient(
@@ -236,7 +273,13 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
             await self._call_event_handler("on_connected")
 
         except Exception as e:
-            await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
+            # Nothing reconnects after a failed session start, so the service
+            # can't do any more work in this session.
+            await self.push_error(
+                error_msg=f"Unknown error occurred: {e}",
+                exception=e,
+                force_treat_as_permanent=isinstance(e, SageMakerBidiSessionError),
+            )
             await self._call_event_handler("on_connection_error", str(e))
 
     async def _start_session_within_timeout(self):
@@ -244,20 +287,21 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
 
         Raises:
             FluxConnectionNotConfirmedError: If the session does not open within
-                ``_CONNECTION_TIMEOUT``.
+                ``connection_timeout``.
         """
         assert self._client is not None
         try:
-            await asyncio.wait_for(self._client.start_session(), timeout=self._CONNECTION_TIMEOUT)
+            await asyncio.wait_for(self._client.start_session(), timeout=self._connection_timeout)
         except TimeoutError:
             raise FluxConnectionNotConfirmedError(
-                f"SageMaker session did not open within {self._CONNECTION_TIMEOUT}s; "
+                f"SageMaker session did not open within {self._connection_timeout}s; "
                 "the endpoint may not accept the current connection settings (see "
                 f"CloudWatch log group /aws/sagemaker/Endpoints/{self._endpoint_name})"
             ) from None
 
     async def _disconnect(self):
         """Disconnect from the SageMaker endpoint."""
+        self._disconnecting = True
         self._connection_established_event.clear()
         # Discard any in-flight/pending Configure — the connection is going
         # away, so it can no longer be acked or sent.
@@ -331,3 +375,7 @@ class DeepgramFluxSageMakerSTTService(DeepgramFluxSTTBase):
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
         finally:
             logger.debug("Response processor stopped")
+            # A turn lives in one session, so it ends when the session does,
+            # unless the service is stopping.
+            if not self._disconnecting:
+                await self._end_turn_cut_short()

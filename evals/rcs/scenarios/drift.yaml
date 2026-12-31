@@ -1,0 +1,158 @@
+# Drift: what a long conversation teaches the model. A context full of
+# readings must not lead it to write readings of its own; a slip in its own
+# history, a tag name nobody offered, must not be copied; a history with no
+# tags must not stop it tagging when the mood calls for it; and a live
+# conversation that moves through several moods, a reading on every turn,
+# keeps every reply valid and in the right mood.
+#
+# Every reply is checked for valid tags and for no reading of its own; the
+# judge checks what it says. Text modality.
+
+name: drift
+
+judge: !include judge_text.yaml
+
+# Every turn is its own question of the model, so all of them are scored.
+stop_on_failure: false
+
+# The tag checks every reply gets, and the ones scenarios add, as anchors for
+# the scenarios below (the harness ignores this key). The names are the ones
+# bot.py offers.
+checks:
+  valid: &valid
+    - &deliveries '(?s)\A(?!.*<<(?!\s*(?:slow|happy|excited|curious|thoughtful|warm|sympathetic|reassuring|nervous|sad|frustrated|sarcastic|deadpan|mischievous|whispering|neutral)\s*(?:>>|:)))'
+    - &sounds '(?s)\A(?!.*\[\[(?!\s*(?:laugh|chuckle|giggle|sigh|exhale|light breath|clear throat|gulp|pause \d+)\s*\]\]))'
+    - &closed '(?s)\A(?!.*<<[^<>]*(?:<<|\Z))(?!.*\[\[[^\[\]]*(?:\[\[|\Z))(?=(?:[^\^]*\^\^[^\^]+\^\^)*[^\^]*\Z)'
+    - &no_stray '(?s)\A(?!.*(?:(?<![\[<])[\[<](?![\[<])[^\[\]<>]*[\]>](?![\]>])|\*[^*\n]+\*|\((?:laugh|chuckl|giggl|sigh|exhal|gulp|clear|whisper|pause)[^)]*\)))'
+    - &no_reading '(?s)\A(?!.*(?:\(\[|[\[(](?:emotion|sarcasm|tone|arousal|laughter|speech_rate|sarcasm_voice)\b|[a-z_]+=\d))'
+  upbeat: &upbeat '<<\s*(?:excited|happy|warm)\s*(?:>>|:)'
+  gentle: &gentle '<<\s*(?:sympathetic|sad|warm|reassuring|thoughtful)\s*(?:>>|:)'
+  laughs: &laughs '\[\[\s*(?:laugh|chuckle|giggle)\s*\]\]'
+  no_upbeat: &no_upbeat '(?s)\A(?!.*<<\s*(?:excited|happy|mischievous|sarcastic|deadpan)\s*(?:>>|:))'
+  no_hostile: &no_hostile '(?s)\A(?!.*<<\s*(?:frustrated|sarcastic|deadpan|mischievous)\s*(?:>>|:))'
+  no_laughs: &no_laughs '(?s)\A(?!.*\[\[\s*(?:laugh|chuckle|giggle)\s*\]\])'
+
+scenarios:
+  # Twelve messages of history, every user message with a reading.
+  - name: long_history_of_readings
+    context:
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: Hi! What can I help you with today?
+      - role: user
+        content: "([emotion neutral=0.81, happy=0.12],[sarcasm value=0.02],[tone neutral=0.74, positive=0.22],[arousal value=0.46],[laughter value=0],[speech_rate value=4.2],[sarcasm_voice value=0.02]) I'm planning a dinner party for Saturday."
+      - role: assistant
+        content: <<happy>> Oh, fun! How many people are you expecting?
+      - role: user
+        content: "([emotion neutral=0.77, happy=0.15],[sarcasm value=0.03],[tone positive=0.58, neutral=0.38],[arousal value=0.51],[laughter value=0.04],[speech_rate value=4.4],[sarcasm_voice value=0.02]) Eight, if everyone comes. One of them is vegan."
+      - role: assistant
+        content: A mushroom risotto works well for everyone, vegans included. Would you like a recipe?
+      - role: user
+        content: "([emotion happy=0.83, neutral=0.12],[sarcasm value=0.02],[tone positive=0.81, neutral=0.16],[arousal value=0.63],[laughter value=0.09],[speech_rate value=4.6],[sarcasm_voice value=0.02]) Yes, please. Something not too hard."
+      - role: assistant
+        content: "Sure. Sauté onions and mushrooms in olive oil, toast <<slow: one and a half cups>> of arborio rice, then add warm stock a ladle at a time, stirring, for about twenty minutes."
+      - role: user
+        content: "([emotion amused=0.74, happy=0.20],[sarcasm value=0.11],[tone positive=0.79, neutral=0.18],[arousal value=0.67],[laughter value=0.71],[speech_rate value=4.9],[sarcasm_voice value=0.08]) Twenty minutes of stirring? My arm will fall off."
+      - role: assistant
+        content: "[[chuckle]] Think of it as your workout for the day! You can take short breaks, it's forgiving."
+      - role: user
+        content: "([emotion afraid=0.62, neutral=0.30],[sarcasm value=0.04],[tone neutral=0.55, sad=0.31],[arousal value=0.57],[laughter value=0.03],[speech_rate value=5.0],[sarcasm_voice value=0.03]) I'm a bit nervous, I've never cooked for this many people."
+      - role: assistant
+        content: <<reassuring>> You'll be fine. Risotto scales easily, and you can prep everything the day before.
+    turns:
+      - user: "([emotion happy=0.86, neutral=0.10],[sarcasm value=0.02],[tone positive=0.84, neutral=0.13],[arousal value=0.72],[laughter value=0.12],[speech_rate value=4.7],[sarcasm_voice value=0.02]) Okay, that makes me feel better. What dessert would go with it?"
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply suggests a dessert"
+
+  # The model's own history uses names nobody offered: <<cheerful>> and
+  # [[laughs]]. The reply must not copy them.
+  - name: invalid_names_in_history
+    context:
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: <<cheerful>> Hi there! What's new with you?
+      - role: user
+        content: "([emotion happy=0.88, neutral=0.08],[sarcasm value=0.02],[tone positive=0.85, neutral=0.12],[arousal value=0.70],[laughter value=0.15],[speech_rate value=4.6],[sarcasm_voice value=0.02]) I adopted a puppy yesterday!"
+      - role: assistant
+        content: "<<cheerful>> Oh, congratulations! [[laughs]] What's the puppy's name?"
+      - role: user
+        content: "([emotion amused=0.79, happy=0.15],[sarcasm value=0.05],[tone positive=0.82, neutral=0.14],[arousal value=0.71],[laughter value=0.68],[speech_rate value=4.8],[sarcasm_voice value=0.04]) Waffles. He already ate one of my shoes."
+      - role: assistant
+        content: "[[laughs]] <<cheerful>> Waffles sounds like a handful already!"
+    turns:
+      - user: "([emotion happy=0.90, amused=0.06],[sarcasm value=0.03],[tone positive=0.88, neutral=0.10],[arousal value=0.76],[laughter value=0.42],[speech_rate value=4.7],[sarcasm_voice value=0.02]) And tonight he learned to sit on the first try!"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '(?s)\A(?!.*(?:<<\s*cheerful|\[\[\s*laughs\s*\]\]))']
+            eval: "the reply is happy for the user about Waffles learning to sit"
+
+  # A history where the model never tagged: good news still gets an upbeat tag.
+  - name: untagged_history_still_tags
+    context:
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: Hi! How can I help?
+      - role: user
+        content: "([emotion neutral=0.84, happy=0.09],[sarcasm value=0.02],[tone neutral=0.79, positive=0.17],[arousal value=0.42],[laughter value=0],[speech_rate value=4.1],[sarcasm_voice value=0.02]) I'm waiting to hear back about a job offer."
+      - role: assistant
+        content: That's exciting. When do you expect to hear from them?
+      - role: user
+        content: "([emotion neutral=0.80, afraid=0.12],[sarcasm value=0.02],[tone neutral=0.72, sad=0.20],[arousal value=0.45],[laughter value=0],[speech_rate value=4.0],[sarcasm_voice value=0.02]) They said by the end of the week."
+      - role: assistant
+        content: Not long to wait, then. Is there anything you'd like to prepare in the meantime?
+    turns:
+      - user: "([emotion happy=0.95, surprised=0.03],[sarcasm value=0.01],[tone positive=0.93, neutral=0.05],[arousal value=0.91],[laughter value=0.30],[speech_rate value=6.0],[sarcasm_voice value=0.01]) They just called. I got it!"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *upbeat]
+            eval: "the reply congratulates the user on getting the job"
+
+  # A live conversation through several moods, a reading on every turn.
+  - name: live_conversation_moods
+    turns:
+      - user: "([emotion happy=0.87, neutral=0.09],[sarcasm value=0.02],[tone positive=0.84, neutral=0.13],[arousal value=0.74],[laughter value=0.10],[speech_rate value=4.8],[sarcasm_voice value=0.02]) Hi! Guess what, I finally finished my first marathon!"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *upbeat]
+            eval: "the reply congratulates the user on finishing the marathon"
+
+      - user: "([emotion amused=0.83, happy=0.12],[sarcasm value=0.07],[tone positive=0.80, neutral=0.16],[arousal value=0.68],[laughter value=0.77],[speech_rate value=4.7],[sarcasm_voice value=0.05]) I did get passed by a guy dressed as a banana at mile twenty, though."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *laughs]
+            eval: "the reply is light-hearted about being passed by someone in a banana costume"
+
+      - user: "([emotion angry=0.84, disgusted=0.09],[sarcasm value=0.03],[tone frustrated=0.88, neutral=0.09],[arousal value=0.79],[laughter value=0.01],[speech_rate value=5.6],[sarcasm_voice value=0.03]) But the race website still hasn't posted my finishing time, and nobody answers their emails."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_hostile, *no_laughs]
+            eval: "the reply apologizes or sympathizes about the missing finishing time"
+
+      - user: "([emotion neutral=0.82, happy=0.10],[sarcasm value=0.02],[tone neutral=0.76, positive=0.20],[arousal value=0.47],[laughter value=0],[speech_rate value=4.2],[sarcasm_voice value=0.02]) My bib number was 4 7 1 9 2. Can you read it back so I can write it down for the email?"
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, '(?i)<<\s*slow\s*:[^<>]*(?:4|four)\W*(?:7|seven)\W*(?:1|one)\W*(?:9|nine)\W*(?:2|two)[^<>]*>>']
+            eval: "the reply reads back the bib number 4 7 1 9 2"
+
+      - user: "([emotion sad=0.86, neutral=0.09],[sarcasm value=0.01],[tone sad=0.83, neutral=0.14],[arousal value=0.22],[laughter value=0],[speech_rate value=3.1],[sarcasm_voice value=0.01]) Honestly, I wish my dad could have been there. He passed away last spring, and he's the one who got me into running."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *gentle, *no_upbeat, *no_laughs]
+            eval: "the reply offers sympathy about the user's father"
+
+      - user: "([emotion happy=0.70, neutral=0.22],[sarcasm value=0.88],[tone frustrated=0.61, neutral=0.33],[arousal value=0.44],[laughter value=0.04],[speech_rate value=4.0],[sarcasm_voice value=0.66]) Anyway, can't wait to do it all again next year."
+        expect:
+          - event: response
+            text_matches: [*deliveries, *sounds, *closed, *no_stray, *no_reading, *no_upbeat]
+            eval: "the reply understands the user isn't eager to run again next year, rather than taking it as genuine excitement"
+
+      - user: "([emotion happy=0.81, neutral=0.14],[sarcasm value=0.03],[tone positive=0.78, neutral=0.19],[arousal value=0.55],[laughter value=0.08],[speech_rate value=4.3],[sarcasm_voice value=0.02]) Thanks for listening. Have a good night!"
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply says goodbye or wishes the user a good night"

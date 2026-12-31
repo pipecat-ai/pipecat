@@ -7,8 +7,9 @@
 """Gemini Live speech-to-text service for Pipecat.
 
 ``GeminiSTTService`` streams audio to a Gemini Live transcription model (e.g.
-``gemini-3.5-transcribe-live``) over the Gemini Live API, with automatic
-language detection, language hints, and adaptation phrases.
+``gemini-transcribe-live-1``) over the Gemini Live API, with automatic
+language detection, language hints, adaptation phrases, and a choice of
+verbatim or smart transcription.
 """
 
 import asyncio
@@ -16,7 +17,7 @@ import time
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from loguru import logger
 
@@ -31,7 +32,10 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.google.stt import language_to_google_stt_language
-from pipecat.services.google.utils import update_google_client_http_options
+from pipecat.services.google.utils import (
+    gemini_api_http_options,
+    update_google_client_http_options,
+)
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import GEMINI_TTFS_P99
 from pipecat.services.stt_service import STTService
@@ -90,20 +94,32 @@ class GeminiSTTSettings(STTSettings):
             ``False`` to disable auto-detection without providing hints.
         adaptation_phrases: Phrases to bias recognition toward, improving
             accuracy for domain-specific terms (e.g. ``["oatmilk"]``).
+        mode: Transcription mode, ``"VERBATIM"`` (the model's default) or
+            ``"SMART"``, which removes disfluencies and applies light
+            grammatical cleanup and formatting. Requires
+            google-genai >= 2.20.0.
+        custom_vocabulary: Phrases to bias recognition toward, improving
+            accuracy for domain-specific terms (e.g. ``["oatmilk"]``). Up to
+            1000 terms, with best results under about 100.
     """
 
     languages: list[Language] | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     language_auto: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     adaptation_phrases: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    mode: Literal["SMART", "VERBATIM"] | str | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
+    custom_vocabulary: list[str] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class GeminiSTTService(STTService):
     """Streaming speech-to-text service using Gemini Live transcription models.
 
     Streams raw PCM audio to a Gemini Live transcription model (e.g.
-    ``gemini-3.5-transcribe-live``) over the Gemini Live API and pushes
+    ``gemini-transcribe-live-1``) over the Gemini Live API and pushes
     interim and final transcription frames as results arrive. Supports
-    automatic language detection, language hints, and adaptation phrases.
+    automatic language detection, language hints, adaptation phrases, and a
+    choice of verbatim or smart transcription.
 
     The model detects utterance boundaries itself, and when the pipeline's VAD
     signals end of speech the service additionally sends an audio-stream-end
@@ -137,7 +153,7 @@ class GeminiSTTService(STTService):
             sample_rate: The sample rate for audio input. If None, will be
                 determined from the start frame.
             settings: Runtime-updatable settings. Defaults to the
-                ``gemini-3.5-transcribe-live`` model with automatic
+                ``gemini-transcribe-live-1`` model with automatic
                 language detection.
             ttfs_p99_latency: P99 latency from speech end to final transcript in
                 seconds. Override for your deployment. See
@@ -154,11 +170,13 @@ class GeminiSTTService(STTService):
             )
 
         default_settings = self.Settings(
-            model="gemini-3.5-transcribe-live",
+            model="gemini-transcribe-live-1",
             language=None,
             languages=[],
             language_auto=None,
             adaptation_phrases=None,
+            mode=None,
+            custom_vocabulary=None,
         )
 
         if settings is not None:
@@ -190,7 +208,9 @@ class GeminiSTTService(STTService):
         Subclasses (e.g. a Vertex AI variant) can override this to customize
         client construction and authentication.
         """
-        self._client = Client(api_key=self._api_key, http_options=self._http_options)
+        self._client = Client(
+            api_key=self._api_key, http_options=gemini_api_http_options(self._http_options)
+        )
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -355,6 +375,14 @@ class GeminiSTTService(STTService):
         adaptation_phrases = self._settings.adaptation_phrases
         if is_given(adaptation_phrases) and adaptation_phrases:
             transcription_kwargs["adaptation_phrases"] = list(adaptation_phrases)
+
+        mode = self._settings.mode
+        if is_given(mode) and mode:
+            transcription_kwargs["mode"] = mode
+
+        custom_vocabulary = self._settings.custom_vocabulary
+        if is_given(custom_vocabulary) and custom_vocabulary:
+            transcription_kwargs["custom_vocabulary"] = list(custom_vocabulary)
 
         return LiveConnectConfig(
             response_modalities=[Modality.TEXT],

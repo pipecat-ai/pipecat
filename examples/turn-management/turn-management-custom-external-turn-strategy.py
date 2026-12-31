@@ -23,10 +23,9 @@ import os
 from dotenv import load_dotenv
 from loguru import logger
 
-from pipecat.evals.transport import EvalTransportParams
 from pipecat.frames.frames import Frame, LLMRunFrame, ProposedUserStartedSpeakingFrame
 from pipecat.pipeline.pipeline import Pipeline
-from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
+from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
@@ -37,10 +36,7 @@ from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
 from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.transports.base_transport import BaseTransport, TransportParams
-from pipecat.transports.daily.transport import DailyParams
-from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
-from pipecat.turns.types import ProcessFrameResult
+from pipecat.transports.base_transport import BaseTransport
 from pipecat.turns.user_start import ExternalUserTurnStartStrategy
 from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
@@ -75,11 +71,11 @@ class GracePeriodUserTurnStopStrategy(ExternalUserTurnStopStrategy):
         self._grace_period = grace_period
         self._pending: asyncio.Task | None = None
 
-    async def process_frame(self, frame: Frame) -> ProcessFrameResult:
+    async def process_frame(self, frame: Frame):
         """Cancel any pending finalization when the user starts speaking again."""
         if isinstance(frame, ProposedUserStartedSpeakingFrame):
             await self._cancel_pending(resumed=True)
-        return await super().process_frame(frame)
+        await super().process_frame(frame)
 
     async def handle_user_turn_stopped(self):
         """Drop the pending finalization once the turn has ended."""
@@ -91,22 +87,30 @@ class GracePeriodUserTurnStopStrategy(ExternalUserTurnStopStrategy):
         await self._cancel_pending()
         await super().cleanup()
 
-    # The override point: the base strategy calls this to end the turn, so this
-    # is where this subclass adjusts the timing.
-    async def trigger_user_turn_stopped(self, *, enable_user_speaking_frames: bool | None = None):
+    # The override point: the base strategy calls this to report that the user
+    # is done, so this is where this subclass adjusts the timing.
+    async def report_user_turn_stopped(
+        self,
+        *,
+        enable_user_speaking_frames: bool | None = None,
+        confirms_speculation: bool = False,
+    ):
         """Schedule the finalization instead of running it now."""
         if self._pending:
             return
         self._pending = self.create_task(
-            self._finalize_after_grace_period(enable_user_speaking_frames)
+            self._finalize_after_grace_period(enable_user_speaking_frames, confirms_speculation)
         )
 
-    async def _finalize_after_grace_period(self, enable_user_speaking_frames: bool | None):
+    async def _finalize_after_grace_period(
+        self, enable_user_speaking_frames: bool | None, confirms_speculation: bool
+    ):
         await asyncio.sleep(self._grace_period)
         self._pending = None
         logger.debug("Grace period elapsed with no new speech; ending the user turn")
-        await super().trigger_user_turn_stopped(
-            enable_user_speaking_frames=enable_user_speaking_frames
+        await super().report_user_turn_stopped(
+            enable_user_speaking_frames=enable_user_speaking_frames,
+            confirms_speculation=confirms_speculation,
         )
 
     async def _cancel_pending(self, *, resumed: bool = False):
@@ -123,28 +127,6 @@ class GracePeriodUserTurnStopStrategy(ExternalUserTurnStopStrategy):
         await self.cancel_task(task)
         if resumed:
             logger.debug("User resumed speaking within the grace period; turn stays open")
-
-
-# We use lambdas to defer transport parameter creation until the transport
-# type is selected at runtime.
-transport_params = {
-    "eval": lambda: EvalTransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "daily": lambda: DailyParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "twilio": lambda: FastAPIWebsocketParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-    "webrtc": lambda: TransportParams(
-        audio_in_enabled=True,
-        audio_out_enabled=True,
-    ),
-}
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -200,10 +182,6 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     worker = PipelineWorker(
         pipeline,
-        params=PipelineParams(
-            enable_metrics=True,
-            enable_usage_metrics=True,
-        ),
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
@@ -231,7 +209,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
-    transport = await create_transport(runner_args, transport_params)
+    transport = await create_transport(runner_args)
     await run_bot(transport, runner_args)
 
 

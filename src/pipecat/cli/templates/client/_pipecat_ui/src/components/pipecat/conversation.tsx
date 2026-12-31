@@ -59,21 +59,32 @@ export function ConversationView({
     }
   }, [reverseOrder]);
 
+  const lastScrollTop = useRef(0);
+
+  // Only a scroll away from the edge detaches. Our own smooth scroll reports
+  // intermediate positions short of the edge while it moves toward it.
   const updateScrollState = useCallback(() => {
-    if (!scrollRef.current || noAutoscroll) return;
-    if (reverseOrder) {
-      isScrolledToEdge.current = scrollRef.current.scrollTop <= 1;
-    } else {
-      isScrolledToEdge.current =
-        Math.ceil(
-          scrollRef.current.scrollHeight - scrollRef.current.scrollTop,
-        ) <= Math.ceil(scrollRef.current.clientHeight);
-    }
+    if (!scrollRef.current) return;
+    const { clientHeight, scrollHeight, scrollTop } = scrollRef.current;
+    const movedAway = reverseOrder
+      ? scrollTop > lastScrollTop.current
+      : scrollTop < lastScrollTop.current;
+    // Tracked even while noAutoscroll is set, so re-enabling starts fresh.
+    lastScrollTop.current = scrollTop;
+    if (noAutoscroll) return;
+    const atEdge = reverseOrder
+      ? scrollTop <= 1
+      : Math.ceil(scrollHeight - scrollTop) <= Math.ceil(clientHeight);
+    if (atEdge) isScrolledToEdge.current = true;
+    else if (movedAway) isScrolledToEdge.current = false;
   }, [noAutoscroll, reverseOrder]);
 
   useEffect(() => {
     if (noAutoscroll) return;
-    if (messages.length === 0) isScrolledToEdge.current = true;
+    if (messages.length === 0) {
+      isScrolledToEdge.current = true;
+      lastScrollTop.current = 0;
+    }
     maybeScrollToEdge();
   }, [messages, maybeScrollToEdge, noAutoscroll]);
 
@@ -129,6 +140,17 @@ export interface ConversationProps extends Omit<
   noFunctionCalls?: boolean;
   /** Controls how bot message text is rendered. */
   textRenderMode?: TextRenderMode;
+  /**
+   * Give each speaker's run of a turn its own message, labelled with the
+   * speaker's name: diarized users, or the voices of a bot that speaks with
+   * several (RTVI 2.5.0+).
+   */
+  splitBySpeaker?: boolean;
+  /**
+   * Show backchannels, short reactions said while someone else talks, such as
+   * the user's "mhm" or one of the bot's voices saying "oh no".
+   */
+  includeBackchannel?: boolean;
 }
 
 /**
@@ -139,6 +161,8 @@ export function Conversation({
   noFunctionCalls = false,
   textRenderMode,
   aggregationMetadata,
+  splitBySpeaker,
+  includeBackchannel,
   ...props
 }: ConversationProps) {
   const transportState = usePipecatClientTransportState();
@@ -152,6 +176,8 @@ export function Conversation({
   const { messages: allMessages } = usePipecatConversation({
     aggregationMetadata,
     botOutputFilter,
+    splitBySpeaker,
+    includeBackchannel,
   });
   const { botOutputSupported } = useConversationContext();
 

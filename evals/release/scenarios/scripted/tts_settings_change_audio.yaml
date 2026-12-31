@@ -18,22 +18,26 @@ user: !include ../user_audio.yaml
 judge:
   modality: audio
   eval:
-    service: ollama
-    model: gemma4:12b
-    extra:
-      reasoning_effort: none
+    factory: evals.judges.typesafe_classifier
+    explainer:
+      service: ollama
+      model: gemma4:12b
+      extra:
+        reasoning_effort: none
   transcription:
     service: whisper
     model: tiny
     language: es
 
-turns:
-  # Wait for the bot's on-connect greeting before speaking (avoids barging into it).
-  - expect:
-      - event: tts_response
-        eval: "the bot opens the conversation in some way (a greeting, an introduction, an offer to help, or a question to get the user started)"
+scenarios:
+  - name: tts_settings_change_audio
+    turns:
+      # Wait for the bot's on-connect greeting before speaking (avoids barging into it).
+      - expect:
+          - event: tts_response
+            eval: "the bot opens the conversation in some way (a greeting, an introduction, an offer to help, or a question to get the user started)"
 
-  - user: "What is the capital of France?"
-    expect:
-      - event: response
-        eval: "the response is written in Spanish and says that the capital of France is Paris"
+      - user: "What is the capital of France?"
+        expect:
+          - event: response
+            eval: "the response is written in Spanish and says that the capital of France is Paris"

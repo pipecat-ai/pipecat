@@ -71,6 +71,18 @@ class FatalErroringProcessor(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
+class StopCountingWorker(PipelineWorker):
+    """Counts the stops it schedules: the END policy's action."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.stops = 0
+
+    async def stop_when_done(self):
+        self.stops += 1
+        await super().stop_when_done()
+
+
 class UnusableProcessorTestCase(unittest.IsolatedAsyncioTestCase):
     def collect_unusable(self, worker: PipelineWorker) -> list[ErrorFrame]:
         """Collect the errors that cost their processor its usefulness.
@@ -145,43 +157,53 @@ class TestProcessorUnusablePolicy(UnusableProcessorTestCase):
         self.assertTrue(any(isinstance(frame, CancelFrame) for frame in finished))
 
     async def test_default_policy_is_continue(self):
-        worker = PipelineWorker(Pipeline([]))
-        self.assertEqual(worker._processor_unusable_policy, ProcessorUnusablePolicy.CONTINUE)
+        worker = StopCountingWorker(Pipeline([ErroringProcessor()]))
+        unusable = self.collect_unusable(worker)
+        finished: list[Frame] = []
 
+        @worker.event_handler("on_pipeline_finished")
+        async def on_pipeline_finished(worker, frame):
+            finished.append(frame)
 
-class TestErrorsThePipelineActsOn(UnusableProcessorTestCase):
-    async def test_a_processor_is_acted_on_once(self):
-        processor = ErroringProcessor()
-        worker = PipelineWorker(
-            Pipeline([processor]), processor_unusable_policy=ProcessorUnusablePolicy.CONTINUE
-        )
-        self.collect_unusable(worker)
-
-        await worker.queue_frames(
-            [TextFrame("one"), TextFrame("two"), TextFrame("three"), EndFrame()]
-        )
-
-        async with asyncio.timeout(RUN_TIMEOUT_SECS):
-            await worker.run(WorkerParams(task_manager=TaskManager()))
-
-        # Every error is reported, but the policy is applied to the first.
-        self.assertEqual(worker._unusable_processors, {processor})
-
-    async def test_each_processor_is_acted_on_separately(self):
-        first = ErroringProcessor(name="first")
-        second = ErroringProcessor(name="second")
-        worker = PipelineWorker(
-            Pipeline([first, second]),
-            processor_unusable_policy=ProcessorUnusablePolicy.CONTINUE,
-        )
-
-        # The TextFrame reaches both processors, so both report an error.
         await worker.queue_frames([TextFrame("hello"), EndFrame()])
 
         async with asyncio.timeout(RUN_TIMEOUT_SECS):
             await worker.run(WorkerParams(task_manager=TaskManager()))
 
-        self.assertEqual(worker._unusable_processors, {first, second})
+        self.assertEqual(len(unusable), 1)
+        self.assertEqual(worker.stops, 0)
+        self.assertFalse(any(isinstance(frame, CancelFrame) for frame in finished))
+
+
+class TestErrorsThePipelineActsOn(UnusableProcessorTestCase):
+    async def test_a_processor_is_acted_on_once(self):
+        worker = StopCountingWorker(
+            Pipeline([ErroringProcessor()]), processor_unusable_policy=ProcessorUnusablePolicy.END
+        )
+        unusable = self.collect_unusable(worker)
+
+        await worker.queue_frames([TextFrame("one"), TextFrame("two"), TextFrame("three")])
+
+        async with asyncio.timeout(RUN_TIMEOUT_SECS):
+            await worker.run(WorkerParams(task_manager=TaskManager()))
+
+        # Every error is reported, but the policy is applied to the first.
+        self.assertEqual(len(unusable), 3)
+        self.assertEqual(worker.stops, 1)
+
+    async def test_each_processor_is_acted_on_separately(self):
+        worker = StopCountingWorker(
+            Pipeline([ErroringProcessor(name="first"), ErroringProcessor(name="second")]),
+            processor_unusable_policy=ProcessorUnusablePolicy.END,
+        )
+
+        # The TextFrame reaches both processors, so both report an error.
+        await worker.queue_frames([TextFrame("hello")])
+
+        async with asyncio.timeout(RUN_TIMEOUT_SECS):
+            await worker.run(WorkerParams(task_manager=TaskManager()))
+
+        self.assertEqual(worker.stops, 2)
 
     async def test_transient_errors_leave_the_pipeline_running(self):
         unusable, finished = await self.run_worker(

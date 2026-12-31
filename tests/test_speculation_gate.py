@@ -4,14 +4,9 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-import asyncio
 import unittest
-from unittest.mock import AsyncMock, patch
-
-from loguru import logger
 
 from pipecat.frames.frames import (
-    EagerEndOfTurnCancelFrame,
     EagerTranscriptionFrame,
     EndFrame,
     Frame,
@@ -23,9 +18,11 @@ from pipecat.frames.frames import (
     LLMTextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    StartFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     UserStoppedSpeakingFrame,
+    UserTurnResponseCancelFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -121,7 +118,7 @@ class TestSpeculationGate(unittest.IsolatedAsyncioTestCase):
         gate = SpeculationGate()
 
         assert speculate(gate, True, "Cancelling ", "your booking.", end=False) == []
-        assert types(emit(gate, EagerEndOfTurnCancelFrame())) == [EagerEndOfTurnCancelFrame]
+        assert types(emit(gate, UserTurnResponseCancelFrame())) == [UserTurnResponseCancelFrame]
 
         # Straggling frames of the withdrawn response, still queued behind the
         # cancellation, which overtook them.
@@ -137,7 +134,7 @@ class TestSpeculationGate(unittest.IsolatedAsyncioTestCase):
         # frames it withdraws.
         gate = SpeculationGate()
 
-        assert types(emit(gate, EagerEndOfTurnCancelFrame())) == [EagerEndOfTurnCancelFrame]
+        assert types(emit(gate, UserTurnResponseCancelFrame())) == [UserTurnResponseCancelFrame]
         assert speculate(gate, True, "Cancelling.") == []
         assert types(speculate(gate, False, "Rescheduling instead.")) == [
             LLMFullResponseStartFrame,
@@ -151,7 +148,7 @@ class TestSpeculationGate(unittest.IsolatedAsyncioTestCase):
         audio = TTSAudioRawFrame(audio=b"\x00\x00", sample_rate=16000, num_channels=1)
 
         assert speculate(gate, True, "Hi.", end=False, then=(audio,)) == []
-        assert types(emit(gate, EagerEndOfTurnCancelFrame())) == [EagerEndOfTurnCancelFrame]
+        assert types(emit(gate, UserTurnResponseCancelFrame())) == [UserTurnResponseCancelFrame]
 
     async def test_interruption_discards_the_speculation(self):
         gate = SpeculationGate()
@@ -231,7 +228,7 @@ class TestPendingSpeculation(unittest.IsolatedAsyncioTestCase):
         gate = SpeculationGate()
 
         speculate(gate, True, "Booking.", end=False)
-        emit(gate, EagerEndOfTurnCancelFrame())
+        emit(gate, UserTurnResponseCancelFrame())
 
         assert not gate.is_speculating
 
@@ -282,7 +279,7 @@ class TestSpeculationGateOrdering(unittest.IsolatedAsyncioTestCase):
         gate = SpeculationGate()
 
         speculate(gate, True, "Cancelling.", end=False)
-        assert types(emit(gate, EagerEndOfTurnCancelFrame())) == [EagerEndOfTurnCancelFrame]
+        assert types(emit(gate, UserTurnResponseCancelFrame())) == [UserTurnResponseCancelFrame]
         assert types(emit(gate, UserStoppedSpeakingFrame())) == [UserStoppedSpeakingFrame]
 
     async def test_confirmation_arriving_before_the_response(self):
@@ -303,7 +300,7 @@ class TestSupersededSpeculation(unittest.IsolatedAsyncioTestCase):
         # turn instead supersedes it.
         gate = SpeculationGate()
 
-        emit(gate, EagerEndOfTurnCancelFrame())
+        emit(gate, UserTurnResponseCancelFrame())
         assert speculate(gate, True, "Cancelling.", end=False) == []
         assert types(speculate(gate, False, "Rescheduling instead.")) == [
             LLMFullResponseStartFrame,
@@ -341,9 +338,9 @@ class TestUninterruptibleFrames(unittest.IsolatedAsyncioTestCase):
         gate = SpeculationGate()
 
         speculate(gate, True, "Booking.", end=False, then=(tool_result(),))
-        emitted = emit(gate, EagerEndOfTurnCancelFrame())
+        emitted = emit(gate, UserTurnResponseCancelFrame())
 
-        assert types(emitted) == [EagerEndOfTurnCancelFrame, FunctionCallResultFrame]
+        assert types(emitted) == [UserTurnResponseCancelFrame, FunctionCallResultFrame]
         assert [f.result for f in emitted if isinstance(f, FunctionCallResultFrame)] == ["booked"]
 
     async def test_a_tool_result_is_held_in_order_with_the_response(self):
@@ -365,7 +362,7 @@ class TestUninterruptibleFrames(unittest.IsolatedAsyncioTestCase):
         gate = SpeculationGate()
 
         speculate(gate, True, "Booking.", end=False)
-        assert types(emit(gate, EagerEndOfTurnCancelFrame())) == [EagerEndOfTurnCancelFrame]
+        assert types(emit(gate, UserTurnResponseCancelFrame())) == [UserTurnResponseCancelFrame]
         # Still queued behind the withdrawal, which overtook it.
         assert types(emit(gate, LLMTextFrame(" Done."), tool_result())) == [FunctionCallResultFrame]
 
@@ -387,6 +384,22 @@ class GatedLLM(LLMService):
         await self.push_frame(LLMFullResponseEndFrame())
 
 
+class RecordingTransport(BaseOutputTransport):
+    """Records every frame the transport writes."""
+
+    def __init__(self):
+        super().__init__(TransportParams())
+        self.written: list[Frame] = []
+
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        await self.set_transport_ready(frame)
+
+    async def write_frame(self, frame: Frame) -> bool:
+        self.written.append(frame)
+        return True
+
+
 class TestGatedPipeline(unittest.IsolatedAsyncioTestCase):
     async def test_the_transport_sees_a_response_only_once_it_is_confirmed(self):
         # The whole path: aggregator, gating LLM, output transport. Nothing the
@@ -397,8 +410,7 @@ class TestGatedPipeline(unittest.IsolatedAsyncioTestCase):
             context,
             params=LLMUserAggregatorParams(user_turn_strategies=EagerUserTurnStrategies()),
         )
-        transport = BaseOutputTransport(TransportParams())
-        transport._handle_frame = AsyncMock()
+        transport = RecordingTransport()
 
         await run_test(
             Pipeline([aggregator, GatedLLM(), transport]),
@@ -414,8 +426,10 @@ class TestGatedPipeline(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        spoken = [call.args[0] for call in transport._handle_frame.await_args_list]
-        assert [f.text for f in spoken if isinstance(f, LLMTextFrame)] == ["Booking your flight."]
+        written = [type(f) for f in transport.written]
+        assert written.index(UserStoppedSpeakingFrame) < written.index(LLMTextFrame)
+        texts = [f.text for f in transport.written if isinstance(f, LLMTextFrame)]
+        assert texts == ["Booking your flight."]
         assert context.messages == [{"role": "user", "content": "Book a flight."}]
 
 

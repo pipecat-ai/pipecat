@@ -20,30 +20,31 @@ from PIL import Image
 from typing_extensions import override
 from websockets.asyncio.client import connect as websocket_connect
 
-from pipecat.adapters.schemas.tools_schema import ToolsSchema
-from pipecat.adapters.services.open_ai_realtime_adapter import (
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.adapters.llm.services.open_ai_realtime_adapter import (
     OpenAIRealtimeLLMAdapter,
 )
+from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
-    AggregationType,
     BotStoppedSpeakingFrame,
     CancelFrame,
     EndFrame,
     Frame,
+    FunctionCallCancelFrame,
     InputAudioRawFrame,
     InputImageRawFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
-    LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
-    LLMMessagesAppendFrame,
+    LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
     LLMTextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     SpeechControlParamsFrame,
+    TextType,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
@@ -54,15 +55,19 @@ from pipecat.frames.frames import (
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators import async_tool_messages
-from pipecat.processors.aggregators.llm_context import LLMContext, LLMSpecificMessage
+from pipecat.processors.aggregators.llm_context import (
+    LLMContext,
+    LLMContextMessage,
+    LLMStandardMessage,
+)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.llm_service import FunctionCallFromLLM, LLMService
 from pipecat.services.openai._constants import OPENAI_REALTIME_WHISPER_MODEL, OPENAI_SAMPLE_RATE
+from pipecat.services.realtime_context_sync import RealtimeContextSync
 from pipecat.services.settings import LLMSettings
-from pipecat.transcriptions.language import Language
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
-from pipecat.utils.tracing.service_decorators import traced_openai_realtime, traced_stt
+from pipecat.utils.tracing.service_decorators import traced_openai_realtime, traced_realtime_llm
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given, is_given
 
 from . import events
@@ -201,6 +206,7 @@ class OpenAIRealtimeLLMSettings(LLMSettings):
         return instance
 
 
+@traced_realtime_llm
 class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
     """OpenAI Realtime LLM service providing real-time audio and text communication.
 
@@ -224,6 +230,13 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
     first (``turn_detection=False``); otherwise both sources broadcast
     duplicate user-turn frames. See
     ``examples/realtime/realtime-openai-locally-driven-turns.py``.
+
+    Context edits: the model answers from the provider's own conversation, so
+    this service applies an ``LLMMessagesAppendFrame``, an
+    ``LLMMessagesUpdateFrame`` or an ``LLMMessagesTransformFrame`` there as
+    well as to the ``LLMContext``.
+    ``docs/architecture/realtime-context-edits/README.md`` has the details for
+    every realtime service.
     """
 
     Settings = OpenAIRealtimeLLMSettings
@@ -346,7 +359,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         self._last_sent_time = 0
         self._websocket = None
         self._receive_task = None
-        self._context: LLMContext | None = None
 
         self._llm_needs_conversation_setup = True
 
@@ -356,6 +368,8 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
         self._current_assistant_response = None
         self._current_audio_response = None
+
+        self._resampler = create_stream_resampler()
 
         self._user_audio_preroll_buffer = bytearray()
         # When set, pins the pre-roll duration; otherwise auto-sized from the
@@ -369,7 +383,38 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
         self._messages_added_manually = {}
         self._pending_function_calls = {}  # Track function calls by call_id
-        self._completed_tool_calls = set()
+        # Calls the API is waiting on, by call_id: only these can be answered
+        # with a function_call_output. Cleared on disconnect, since the model
+        # made none of the calls a new session's conversation is set up with.
+        self._open_function_calls: set[str] = set()
+        # A response was asked for while one was already running, and is owed
+        # once that one is done.
+        self._response_create_owed = False
+        self._response_active = False
+        # Keeps the API's conversation in sync with appended messages and
+        # function call results as their frames pass, and says when the
+        # assistant aggregator wants a response. It asks this service to act
+        # through the `_on_context_sync_*` handlers.
+        self._context_sync = RealtimeContextSync(service_name=self.name)
+        self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
+        self._context_sync.add_event_handler(
+            "on_append_messages", self._on_context_sync_append_messages
+        )
+        self._context_sync.add_event_handler(
+            "on_send_function_call_result", self._on_context_sync_send_function_call_result
+        )
+        self._context_sync.add_event_handler(
+            "on_cancel_function_call", self._on_context_sync_cancel_function_call
+        )
+        self._context_sync.add_event_handler(
+            "on_request_response", self._on_context_sync_request_response
+        )
+        self._context_sync.add_event_handler(
+            "on_delete_provider_item", self._on_context_sync_delete_provider_item
+        )
+        self._context_sync.add_event_handler(
+            "on_insert_message", self._on_context_sync_insert_message
+        )
         # Whether we've already emitted the "stripping `reasoning`" warning
         # for this service instance. The Realtime API doesn't allow swapping
         # the model mid-session, so once is enough.
@@ -539,6 +584,24 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             and session_properties.audio.input.turn_detection is False
         )
 
+    @property
+    def accepts_intermediate_function_call_results(self) -> bool:
+        """Intermediate results reach the model as conversation items.
+
+        The API takes one output per function call, so an intermediate result
+        goes in beside the call instead of through it (see :meth:`push_frame`).
+        """
+        return True
+
+    @property
+    def _context(self) -> LLMContext | None:
+        """The ``LLMContext`` the pipeline records the conversation in.
+
+        Known once the first context frame arrives. To read the conversation,
+        use the context sync's ``current_context``.
+        """
+        return self._context_sync.recorded_context
+
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Realtime service; recommends external turn strategies when server-side VAD is active."""
         # When turn_detection is disabled the server doesn't emit VAD events,
@@ -547,7 +610,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         self._warn_if_realtime_service_emits_no_turn_frames(emits_turn_frames)
         return LLMServiceMetadataFrame(
             service_name=self.name,
-            is_realtime_service=True,
+            kind=LLMServiceKind.REALTIME,
             user_turn_strategies=ExternalUserTurnStrategies() if emits_turn_frames else None,
         )
 
@@ -560,6 +623,9 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             await self.send_client_event(events.ResponseCancelEvent())
         await self._truncate_current_audio_response()
         await self.stop_all_metrics()
+        # Whatever the interrupted response was going to say is moot, and so is
+        # a response owed behind it: the user's turn makes one of its own.
+        self._response_create_owed = False
         if self._current_assistant_response:
             await self.push_frame(LLMFullResponseEndFrame())
             # Only push TTSStoppedFrame if audio modality is enabled
@@ -642,11 +708,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             direction: The direction of frame flow in the pipeline.
         """
         await super().process_frame(frame, direction)
+        await self._context_sync.handle_frame(frame, direction)
 
         if isinstance(frame, TranscriptionFrame):
             pass
-        elif isinstance(frame, LLMContextFrame):
-            await self._handle_context(frame.context)
         elif isinstance(frame, InputAudioRawFrame):
             if not self._audio_input_paused:
                 await self._send_user_audio(frame)
@@ -663,8 +728,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             await self._handle_bot_stopped_speaking()
         elif isinstance(frame, SpeechControlParamsFrame):
             self._handle_speech_control_params(frame)
-        elif isinstance(frame, LLMMessagesAppendFrame):
-            await self._handle_messages_append(frame)
         elif isinstance(frame, LLMSetToolsFrame):
             # Continuous session: no fresh context frame per turn, so sync the
             # registered tool handlers to the new tool set here (the base service
@@ -674,24 +737,110 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
         await self.push_frame(frame, direction)
 
-    async def _handle_context(self, context: LLMContext):
-        if not self._context:
-            # We got our initial context
-            self._context = context
-            # Initialize our bookkeeping of already-completed tool calls in
-            # the context
-            await self._process_completed_function_calls(send_new_results=False)
-            # Run the LLM at next opportunity
-            await self._create_response()
-        else:
-            # We got an updated context.
-            # This may contain a new user message or tool call result.
-            self._context = context
-            # Send results for newly-completed function calls, if any.
-            await self._process_completed_function_calls(send_new_results=True)
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Push a frame, delivering function call outcomes to the API on the way.
 
-    async def _handle_messages_append(self, frame):
-        logger.error("!!! NEED TO IMPLEMENT MESSAGES APPEND")
+        Function call results and cancellations are broadcast by the base
+        service; the downstream copy is observed here and sent to the API as it
+        is produced, intermediate results included. The frames travel on to the
+        assistant aggregator, which records them in the context and decides when
+        inference should run.
+
+        Args:
+            frame: The frame to push.
+            direction: The direction of frame pushing.
+        """
+        if not self._keeps_from_context_sync(frame):
+            await self._context_sync.handle_pushed_frame(frame, direction)
+        await super().push_frame(frame, direction)
+
+    def _keeps_from_context_sync(self, frame: Frame) -> bool:
+        """Whether a function call's frame stays out of the API's conversation.
+
+        The API hears of a cancellation only for a call it is waiting on.
+        """
+        return (
+            isinstance(frame, FunctionCallCancelFrame)
+            and frame.tool_call_id not in self._open_function_calls
+        )
+
+    async def _on_context_sync_seed_session(self, context_sync: RealtimeContextSync):
+        """Start the session from its first context, as the context sync asks."""
+        # The response creates the conversation from the context on its way.
+        await self._create_response()
+
+    async def _on_context_sync_request_response(self, context_sync: RealtimeContextSync):
+        """Create the response the context sync asks for."""
+        await self._create_response()
+
+    async def _on_context_sync_append_messages(
+        self,
+        context_sync: RealtimeContextSync,
+        messages: list[LLMContextMessage],
+        run_llm: bool | None,
+    ):
+        """Put messages into the conversation as items, as the context sync asks.
+
+        Before the session's conversation is set up, nothing is sent: the setup
+        sends the context sync's current context, which holds the messages.
+        """
+        if not self._context_sync.conversation_is_set_up:
+            return
+        for message in messages:
+            await self._send_message(message)
+
+    async def _on_context_sync_delete_provider_item(
+        self, context_sync: RealtimeContextSync, item_id: str
+    ):
+        """Delete an item from the conversation, as the context sync asks."""
+        await self.send_client_event(events.ConversationItemDeleteEvent(item_id=item_id))
+
+    async def _on_context_sync_insert_message(
+        self,
+        context_sync: RealtimeContextSync,
+        message: LLMContextMessage,
+        previous_item_id: str | None,
+    ):
+        """Put a message into the conversation after an item, as the context sync asks."""
+        # The API's name for the start of the conversation is "root".
+        await self._send_message(message, previous_item_id=previous_item_id or "root")
+
+    async def _send_message(
+        self, message: LLMContextMessage, *, previous_item_id: str | None = None
+    ):
+        """Put a context message into the conversation as the items that carry it.
+
+        The items go after the one named, each after the one before it, or at
+        the end. The adapter decides the items: one for the message's text,
+        one for each function call it makes, one for a function call's result.
+        """
+        for item in self.get_llm_adapter().to_conversation_items(message):
+            await self._send_context_item(item, message, previous_item_id=previous_item_id)
+            if previous_item_id is not None:
+                previous_item_id = item.id
+
+    async def _send_context_item(
+        self,
+        item: events.ConversationItem,
+        message: LLMContextMessage,
+        *,
+        previous_item_id: str | None = None,
+    ):
+        """Put an item that carries a context message into the conversation.
+
+        The item goes after the one named, or at the end. The context sync is
+        told which message, or which function call, the item stands for.
+        """
+        # The API will report the item back as added. Make sure we don't
+        # treat that as the model starting a response or calling a function.
+        self._messages_added_manually[item.id] = True
+        await self.send_client_event(
+            events.ConversationItemCreateEvent(item=item, previous_item_id=previous_item_id)
+        )
+        if item.call_id:
+            self._context_sync.record_function_call_provider_item(item.id, item.call_id)
+        else:
+            self._context_sync.record_provider_item(item.id, message)
 
     #
     # websocket communication
@@ -705,6 +854,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         """
         await self._ws_send(event.model_dump(exclude_none=True))
 
+    async def _auth_headers(self) -> dict[str, str]:
+        """Return the headers that authenticate the WebSocket connection."""
+        return {"Authorization": f"Bearer {self.api_key}"}
+
     async def _connect(self):
         try:
             if self._websocket:
@@ -713,9 +866,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
                 return
             self._websocket = await websocket_connect(
                 uri=self.base_url,
-                additional_headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                },
+                additional_headers=await self._auth_headers(),
             )
             self._receive_task = self.create_task(self._receive_task_handler())
         except Exception as e:
@@ -733,7 +884,12 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             if self._receive_task:
                 await self.cancel_task(self._receive_task, timeout=1.0)
                 self._receive_task = None
-            self._completed_tool_calls = set()
+            self._context_sync.session_ended()
+            # A new session is waiting on none of the old calls, and no response
+            # is running in it.
+            self._open_function_calls = set()
+            self._response_active = False
+            self._response_create_owed = False
             self._disconnecting = False
         except Exception as e:
             await self.push_error(error_msg=f"Error disconnecting: {e}", exception=e)
@@ -800,25 +956,24 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         settings = assert_given(self._settings.session_properties).model_copy()
         adapter = self.get_llm_adapter()
 
-        if self._context:
-            llm_invocation_params = adapter.get_llm_invocation_params(
-                self._context,
+        context = self._context_sync.current_context
+        if context:
+            llm_invocation_params = await adapter.get_llm_invocation_params(
+                context,
                 system_instruction=assert_given(self._settings.system_instruction),
+                service_tools=settings.tools,
             )
-
-            # tools given in the context override the tools in the session properties
-            if llm_invocation_params["tools"]:
-                settings.tools = llm_invocation_params["tools"]
 
             # The adapter resolves conflicts between init-provided and
             # context-provided system instructions (preferring init-provided).
             if llm_invocation_params["system_instruction"]:
                 settings.instructions = llm_invocation_params["system_instruction"]
 
-        # If needed, map settings.tools from ToolsSchema to list of dicts,
-        # which remote server expects. It would only be a ToolsSchema if that's
-        # how it was provided in the constructor or via LLMUpdateSettingsFrame.
-        if settings.tools and isinstance(settings.tools, ToolsSchema):
+            # The adapter settles the tools too: the context's own when it has
+            # any, else the init-provided ones; built-in tools ride along either way.
+            settings.tools = cast(list[Any], llm_invocation_params["tools"])
+        else:
+            # No context yet: the init-provided tools; built-in tools ride along.
             settings.tools = cast(list[Any], adapter.from_standard_tools(settings.tools))
 
         outgoing = self._strip_unsupported_reasoning(settings)
@@ -835,10 +990,14 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
         async for message in self._websocket:
             evt = events.parse_server_event(message)
+            if evt is None:
+                continue
             if evt.type == "session.created":
                 await self._handle_evt_session_created(evt)
             elif evt.type == "session.updated":
                 await self._handle_evt_session_updated(evt)
+            elif evt.type == "response.created":
+                await self._handle_evt_response_created(evt)
             elif evt.type == "response.output_audio.delta":
                 await self._handle_evt_audio_delta(evt)
             elif evt.type == "conversation.item.added":
@@ -870,6 +1029,13 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
                         "conversation_already_has_active_response",
                     ):
                         logger.debug(f"{self} {evt.error.message}")
+                    elif evt.error.code in (
+                        "item_delete_invalid_item_id",
+                        "item_create_invalid_previous_item_id",
+                    ):
+                        # The API refused one change to the conversation, and
+                        # the session carries on.
+                        logger.warning(f"{self} {evt.error.message}")
                     else:
                         await self._handle_evt_error(evt)
                         # errors are fatal, so exit the receive loop
@@ -933,7 +1099,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
     async def _handle_evt_conversation_item_added(self, evt):
         """Handle conversation.item.added event - item is added but may still be processing."""
-        if evt.item.type == "function_call":
+        # A function call the model makes. One the service set the conversation
+        # up with is recorded there.
+        if evt.item.type == "function_call" and evt.item.id not in self._messages_added_manually:
+            self._context_sync.record_function_call_provider_item(evt.item.id, evt.item.call_id)
             # Track this function call for when arguments are completed
             # Only add if not already tracked (prevent duplicates)
             if evt.item.call_id not in self._pending_function_calls:
@@ -953,6 +1122,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         if evt.item.role == "assistant":
             self._current_assistant_response = evt.item
             await self.push_frame(LLMFullResponseStartFrame())
+        elif evt.item.role == "user":
+            # What the user said. An update that arrives before an aggregator
+            # writes the turn to the context deletes this item too.
+            self._context_sync.record_user_speech_provider_item(evt.item.id)
 
     async def _handle_evt_conversation_item_done(self, evt):
         """Handle conversation.item.done event - item is fully completed."""
@@ -967,13 +1140,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             direction=FrameDirection.UPSTREAM,
         )
 
-    @traced_stt
-    async def _handle_user_transcription(
-        self, transcript: str, is_final: bool, language: Language | None = None
-    ):
-        """Handle a transcription result with tracing."""
-        pass
-
     async def handle_evt_input_audio_transcription_completed(self, evt):
         """Handle completion of input audio transcription.
 
@@ -982,12 +1148,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         """
         await self._call_event_handler("on_conversation_item_updated", evt.item_id, None)
 
-        await self.push_frame(
-            # no way to get a language code?
-            TranscriptionFrame(evt.transcript, "", time_now_iso8601(), result=evt),
-            FrameDirection.UPSTREAM,
-        )
-        await self._handle_user_transcription(evt.transcript, True, Language.EN)
+        # no way to get a language code?
+        frame = TranscriptionFrame(evt.transcript, "", time_now_iso8601(), result=evt)
+        frame.llm_provider_item_id = evt.item_id
+        await self.push_frame(frame, FrameDirection.UPSTREAM)
 
     async def _handle_conversation_item_retrieved(self, evt: events.ConversationItemRetrieved):
         futures = self._retrieve_conversation_item_futures.pop(evt.item.id, None)
@@ -995,31 +1159,30 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             for future in futures:
                 future.set_result(evt.item)
 
-    @traced_openai_realtime(operation="llm_response")
+    async def _handle_evt_response_created(self, evt):
+        """Note the response, which takes in everything delivered before it."""
+        self._response_active = True
+        self._context_sync.response_started()
+
     async def _handle_evt_response_done(self, evt):
         # todo: figure out whether there's anything we need to do for "cancelled" events
         # usage metrics
-        input_details = (
-            evt.response.usage.input_token_details
-            if hasattr(evt.response.usage, "input_token_details")
-            else None
-        )
-        output_details = (
-            evt.response.usage.output_token_details
-            if hasattr(evt.response.usage, "output_token_details")
-            else None
-        )
-        cached_details = input_details.cached_tokens_details if input_details else None
-        tokens = LLMTokenUsage(
-            prompt_tokens=evt.response.usage.input_tokens,
-            completion_tokens=evt.response.usage.output_tokens,
-            total_tokens=evt.response.usage.total_tokens,
-            cache_read_input_tokens=input_details.cached_tokens if input_details else None,
-            input_audio_tokens=input_details.audio_tokens if input_details else None,
-            output_audio_tokens=output_details.audio_tokens if output_details else None,
-            cache_read_input_audio_tokens=cached_details.audio_tokens if cached_details else None,
-        )
-        await self.start_llm_usage_metrics(tokens)
+        usage = evt.response.usage
+        if usage is not None:
+            input_details = usage.input_token_details
+            output_details = usage.output_token_details
+            cached_details = input_details.cached_tokens_details if input_details else None
+            cached_audio_tokens = cached_details.audio_tokens if cached_details else None
+            tokens = LLMTokenUsage(
+                prompt_tokens=usage.input_tokens or 0,
+                completion_tokens=usage.output_tokens or 0,
+                total_tokens=usage.total_tokens or 0,
+                cache_read_input_tokens=input_details.cached_tokens if input_details else None,
+                input_audio_tokens=input_details.audio_tokens if input_details else None,
+                output_audio_tokens=output_details.audio_tokens if output_details else None,
+                cache_read_input_audio_tokens=cached_audio_tokens,
+            )
+            await self.start_llm_usage_metrics(tokens)
         await self.stop_processing_metrics()
         # Push TTSStoppedFrame here (rather than on each per-item
         # response.output_audio.done) so that a response containing multiple
@@ -1034,12 +1197,20 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             await self.push_frame(TTSStoppedFrame())
         await self.push_frame(LLMFullResponseEndFrame())
         self._current_assistant_response = None
+        self._response_active = False
+        # A response asked for while this one was running is owed now, unless
+        # this one took in what it was for.
+        if self._response_create_owed:
+            self._response_create_owed = False
+            if self._context_sync.has_unanswered_content:
+                await self._create_response()
         # error handling
         if evt.response.status == "failed":
-            await self.push_error(error_msg=evt.response.status_details["error"]["message"])
+            error = (evt.response.status_details or {}).get("error") or {}
+            await self.push_error(error_msg=error.get("message") or "Response failed")
             return
         # response content
-        for item in evt.response.output:
+        for item in evt.response.output or []:
             await self._call_event_handler("on_conversation_item_updated", item.id, item)
 
     async def _handle_evt_text_delta(self, evt):
@@ -1047,15 +1218,16 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # the output modality is "text"
         if evt.delta:
             frame = LLMTextFrame(evt.delta)
+            frame.llm_provider_item_id = evt.item_id
             await self.push_frame(frame)
 
     async def _handle_evt_audio_transcript_delta(self, evt):
         # We receive audio transcript deltas (as opposed to text deltas) when
         # the output modality is "audio" (the default)
         if evt.delta:
-            await self._push_output_transcript_text_frames(evt.delta)
+            await self._push_output_transcript_text_frames(evt.delta, evt.item_id)
 
-    async def _push_output_transcript_text_frames(self, text: str):
+    async def _push_output_transcript_text_frames(self, text: str, item_id: str):
         # In a typical "cascade" LLM + TTS setup, LLMTextFrames would not
         # proceed beyond the TTS service. Therefore, since a speech-to-speech
         # service like OpenAI Realtime combines both LLM and TTS functionality,
@@ -1067,11 +1239,13 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # Push LLMTextFrame
         llm_text_frame = LLMTextFrame(text)
         llm_text_frame.append_to_context = False
+        llm_text_frame.llm_provider_item_id = item_id
         await self.push_frame(llm_text_frame)
 
         # Push TTSTextFrame
-        tts_text_frame = TTSTextFrame(text, aggregated_by=AggregationType.SENTENCE)
+        tts_text_frame = TTSTextFrame(text, text_type=TextType.SENTENCE)
         tts_text_frame.includes_inter_frame_spaces = True
+        tts_text_frame.llm_provider_item_id = item_id
         await self.push_frame(tts_text_frame)
 
     async def _handle_evt_function_call_arguments_done(self, evt):
@@ -1091,6 +1265,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             if function_call_item:
                 # Remove from pending calls FIRST to prevent duplicate processing
                 del self._pending_function_calls[evt.call_id]
+
+                # The API is waiting on this call now, so its id can be answered
+                # with a function_call_output.
+                self._open_function_calls.add(evt.call_id)
 
                 # Create the function call and process it
                 function_calls = [
@@ -1117,6 +1295,7 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # Note: this event is not received when turn detection is disabled,
         # which is good: in that case, local turn detection is responsible for
         # this work.
+        self._response_create_owed = False
         await self._truncate_current_audio_response()
         await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
 
@@ -1168,33 +1347,39 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
         # Prepare to setup server-side conversation from local context again
         self._llm_needs_conversation_setup = True
-        await self._process_completed_function_calls(send_new_results=False)
 
         await self._connect()
 
-    @traced_openai_realtime(operation="llm_request")
+    async def _send_context_items(self, context: LLMContext):
+        """Set the conversation up with an item for each of a context's messages.
+
+        The context sync is told which message, or which function call, each
+        item stands for.
+        """
+        params = await self.get_llm_adapter().get_llm_invocation_params(context)
+        for item, message in zip(params["messages"], params["item_messages"]):
+            await self._send_context_item(item, message)
+        self._context_sync.conversation_set_up()
+
     async def _create_response(self):
         if not self._api_session_ready:
             self._run_llm_when_api_session_ready = True
             return
 
-        assert self._context is not None
-
-        adapter = self.get_llm_adapter()
+        if self._response_active:
+            # The API refuses a second response while one is running. Hold this
+            # one for response.done rather than losing it to that error.
+            logger.debug("Response already active — holding the next one until it is done")
+            self._response_create_owed = True
+            return
 
         # Configure the LLM for this session if needed
         if self._llm_needs_conversation_setup:
-            logger.debug(
-                f"Setting up conversation on OpenAI Realtime LLM service with initial messages: {adapter.get_messages_for_logging(self._context)}"
-            )
+            context = self._context_sync.current_context
+            assert context is not None
+            self._log_llm_conversation_setup(context)
 
-            # Send initial messages
-            llm_invocation_params = adapter.get_llm_invocation_params(self._context)
-            messages = llm_invocation_params["messages"]
-            for item in messages:
-                evt = events.ConversationItemCreateEvent(item=item)
-                self._messages_added_manually[evt.item.id] = True
-                await self.send_client_event(evt)
+            await self._send_context_items(context)
 
             # Send new settings if needed
             await self._send_session_update()
@@ -1203,6 +1388,9 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             self._llm_needs_conversation_setup = False
 
         logger.debug("Creating response")
+        # Active from the moment the create is sent, not from response.created: a
+        # second create in between would be refused by the API.
+        self._response_active = True
 
         await self.push_frame(LLMFullResponseStartFrame())
         await self.start_processing_metrics()
@@ -1212,72 +1400,6 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
                 response=events.ResponseProperties(output_modalities=self._get_enabled_modalities())
             )
         )
-
-    async def _process_completed_function_calls(self, send_new_results: bool):
-        assert self._context is not None
-
-        # Check for set of completed function calls in the context
-        sent_new_result = False
-        for message in self._context.get_messages():
-            # LLMSpecificMessages are opaque provider-specific payloads, not
-            # standard tool-result messages — skip them.
-            if isinstance(message, LLMSpecificMessage):
-                continue
-
-            # Async-tool messages live alongside regular tool messages in the
-            # context; detect and route them before the regular logic so we
-            # don't try to send the async-tool envelope JSON as a tool result.
-            async_payload = async_tool_messages.parse_message(message)
-            if async_payload is not None:
-                if async_payload.tool_call_id in self._completed_tool_calls:
-                    continue
-                if async_payload.kind == "started":
-                    # The provider already issued the tool call and natively
-                    # awaits a result; nothing to send for the started marker.
-                    continue
-                if async_payload.kind == "intermediate":
-                    logger.error(
-                        f"{self}: OpenAI Realtime does not support streamed async "
-                        f"tool results; dropping intermediate result for "
-                        f"tool_call_id={async_payload.tool_call_id}. Use a "
-                        f"non-realtime LLM service if your tool needs to "
-                        f"stream intermediate results."
-                    )
-                    await self.push_error(
-                        error_msg="OpenAI Realtime does not support streamed async tool results.",
-                    )
-                    continue
-                if async_payload.kind == "final":
-                    # Deliver via the formal tool-result channel — same path
-                    # as a synchronous tool result, just delayed.
-                    if send_new_results:
-                        sent_new_result = True
-                        await self._send_tool_result(
-                            async_payload.tool_call_id, async_payload.result
-                        )
-                    self._completed_tool_calls.add(async_payload.tool_call_id)
-                    continue
-                # Defensive: any async-tool message must not fall through
-                # to the regular tool-result block below, even if it
-                # carries a kind we don't recognize.
-                continue
-
-            # Look for newly-completed "regular" (as opposed to async-tool) results
-            if message.get("role") and message.get("content") != "IN_PROGRESS":
-                tool_call_id = message.get("tool_call_id")
-                if tool_call_id and tool_call_id not in self._completed_tool_calls:
-                    # Found a newly-completed function call - send the result to the service
-                    if send_new_results:
-                        sent_new_result = True
-                        await self._send_tool_result(
-                            tool_call_id, cast(str | None, message.get("content"))
-                        )
-                    self._completed_tool_calls.add(tool_call_id)
-
-        # If we reported any new tool call results to the service, trigger
-        # another response
-        if sent_new_result:
-            await self._create_response()
 
     def _handle_speech_control_params(self, frame: SpeechControlParamsFrame):
         """Auto-size the pre-roll from the upstream VAD's start_secs.
@@ -1303,8 +1425,14 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
                 frame.vad_params.start_secs + AUTOSIZED_USER_AUDIO_PREROLL_MARGIN_SECS
             )
 
-    async def _send_user_audio(self, frame):
-        payload = base64.b64encode(frame.audio).decode("utf-8")
+    async def _send_user_audio(self, frame: InputAudioRawFrame):
+        # The session's input format is PCM at a fixed 24 kHz.
+        audio = frame.audio
+        if frame.sample_rate != OPENAI_SAMPLE_RATE:
+            audio = await self._resampler.resample(audio, frame.sample_rate, OPENAI_SAMPLE_RATE)
+        if not audio:
+            return
+        payload = base64.b64encode(audio).decode("utf-8")
         await self.send_client_event(events.InputAudioBufferAppendEvent(audio=payload))
 
         # In manual turn-detection mode, keep a rolling pre-roll buffer of the
@@ -1312,9 +1440,9 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # after clearing the input buffer. (Server-side turn detection never
         # clears it, so no buffer is needed.)
         if self._is_turn_detection_disabled():
-            self._user_audio_preroll_buffer.extend(frame.audio)
+            self._user_audio_preroll_buffer.extend(audio)
             preroll_len = int(
-                frame.sample_rate * frame.num_channels * 2 * self._user_audio_preroll_secs
+                OPENAI_SAMPLE_RATE * frame.num_channels * 2 * self._user_audio_preroll_secs
             )
             self._user_audio_preroll_buffer = self._user_audio_preroll_buffer[-preroll_len:]
 
@@ -1369,6 +1497,10 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
             ],
         )
 
+        # The API will report the item back as added. Make sure we don't treat
+        # that as something the user said.
+        self._messages_added_manually[item.id] = True
+
         # Send the conversation item
         try:
             await self.send_client_event(events.ConversationItemCreateEvent(item=item))
@@ -1377,9 +1509,54 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
 
     async def _send_tool_result(self, tool_call_id: str, result: str | None):
         logger.debug(f"Sending tool result to OpenAI Realtime for tool_call_id={tool_call_id}")
+        self._open_function_calls.discard(tool_call_id)
         item = events.ConversationItem(
             type="function_call_output",
             call_id=tool_call_id,
             output=result,
         )
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+        self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
+
+    async def _on_context_sync_send_function_call_result(
+        self,
+        context_sync: RealtimeContextSync,
+        tool_call_id: str,
+        result: str,
+        is_final: bool,
+        run_llm: bool,
+    ):
+        """Send one function call result to the API, as the context sync asks.
+
+        An intermediate result can't go through the tool-result channel — the
+        API takes one output per call — so it goes in as a message carrying the
+        same envelope a text LLM would read from the context. A final result
+        answers the call, unless the API isn't waiting on it, as after a
+        reconnect, in which case it goes in as a message too.
+        """
+        if not is_final:
+            message = async_tool_messages.build_intermediate_result_message(tool_call_id, result)
+            await self._send_function_call_message(tool_call_id, message)
+        elif tool_call_id in self._open_function_calls:
+            await self._send_tool_result(tool_call_id, result)
+        else:
+            message = async_tool_messages.build_final_result_message(tool_call_id, result)
+            await self._send_function_call_message(tool_call_id, message)
+
+    async def _send_function_call_message(self, tool_call_id: str, message: LLMStandardMessage):
+        """Put a message about a function call into the conversation, as one of the call's items."""
+        item = self.get_llm_adapter().message_item(cast(str, message.get("content", "")), "system")
+        # The API will report the item back as added. Make sure we don't treat
+        # that as the model starting a response.
+        self._messages_added_manually[item.id] = True
+        await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+        self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
+
+    async def _on_context_sync_cancel_function_call(
+        self, context_sync: RealtimeContextSync, tool_call_id: str, run_llm: bool
+    ):
+        """Answer a cancelled call with ``"CANCELLED"``, as the context sync asks.
+
+        The answer closes the call, so the API isn't left waiting on it.
+        """
+        await self._send_tool_result(tool_call_id, "CANCELLED")

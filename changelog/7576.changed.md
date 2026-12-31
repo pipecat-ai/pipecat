@@ -1,0 +1,1 @@
+- `AWSPollyTTSService` now maps Basque, Galician, Hungarian and Slovak to Amazon Polly's language codes, so the generative voices Polly added for those languages speak with the right language setting.

@@ -12,7 +12,7 @@ from typing import Any
 
 from loguru import logger
 
-from pipecat.adapters.services.open_ai_adapter import OpenAILLMInvocationParams
+from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.llm_service import FunctionCallFromLLM
@@ -41,6 +41,7 @@ class SambaNovaLLMService(OpenAILLMService):
 
     Settings = SambaNovaLLMSettings
     _settings: Settings
+    _requires_api_key = True
 
     def __init__(
         self,
@@ -55,7 +56,7 @@ class SambaNovaLLMService(OpenAILLMService):
 
         Args:
             api_key: The API key for accessing SambaNova API.
-            model: The model identifier to use. Defaults to "Meta-Llama-3.3-70B-Instruct".
+            model: The model identifier to use. Defaults to "gemma-4-31B-it".
 
                 .. deprecated:: 0.0.105
                     Use ``settings=SambaNovaLLMService.Settings(model=...)`` instead.
@@ -67,7 +68,7 @@ class SambaNovaLLMService(OpenAILLMService):
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
         """
         # 1. Initialize default_settings with hardcoded defaults
-        default_settings = self.Settings(model="Meta-Llama-3.3-70B-Instruct")
+        default_settings = self.Settings(model="gemma-4-31B-it")
 
         # 2. Apply direct init arg overrides (deprecated)
         if model is not None:

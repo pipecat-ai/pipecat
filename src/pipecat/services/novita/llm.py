@@ -30,6 +30,7 @@ class NovitaLLMService(OpenAILLMService):
 
     Settings = NovitaLLMSettings
     _settings: Settings
+    _requires_api_key = True
 
     def __init__(
         self,
@@ -49,7 +50,7 @@ class NovitaLLMService(OpenAILLMService):
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
         """
         default_settings = self.Settings(
-            model="moonshotai/kimi-k2.5",
+            model="deepseek/deepseek-v4.1-flash",
         )
 
         if settings is not None:

@@ -104,7 +104,7 @@ _CANCELLED_DESCRIPTION = (
 
 # Standing guidance composed into the system instruction whenever an async tool is
 # registered. The per-result message says the same thing, but it arrives buried in a
-# context whose most recent turn is the user asking for something else; a model
+# context whose most recent turn may be the user asking for something else; a model
 # weighing the two follows the nearer, louder request. This states the policy before
 # any result exists, so it is in force when one arrives.
 ASYNC_TOOL_INSTRUCTIONS = """ASYNC TOOLS:
@@ -112,22 +112,24 @@ Some of your tools keep running after you have replied. Their results arrive lat
 messages in the conversation, on whatever turn happens to be in progress by then.
 
 A result that has arrived is owed to the user, whatever the conversation has moved on to. \
-Answer what the user just said first, then add the result at the end of that same reply — \
-never before your answer, and never as a reply of its own. State a short result outright; \
-for a long one, say what came back and offer the details. Say it once, and do not repeat \
-it in later replies."""
+If the user has said something you have not answered yet, answer that first, then add the \
+result at the end of that same reply — never before your answer. If you have already \
+answered everything the user said, deliver just the result — do not repeat or rephrase \
+your earlier reply. State a short result outright; for a long one, say what came back and \
+offer the details. Say it once, and do not repeat it in later replies."""
 
 # Description shipped on the final-result message.
 _FINAL_DESCRIPTION = (
     "This is the final result for the asynchronous task associated with this "
     "tool_call_id. The task has completed. No further results will arrive for "
     "this tool_call_id. You must convey this result to the user, even if the "
-    "conversation has moved on. Never leave it unsaid. First finish responding "
-    "to whatever the user is talking about now, then deliver the result at the "
-    "end of your response. How you deliver it depends on its size: if the "
-    "result is short, simply state it; if it is long or complex, name what has "
-    "come back and offer the details. Convey it once; do not repeat it in "
-    "later responses."
+    "conversation has moved on. Never leave it unsaid. If the user has said "
+    "something you have not answered yet, first finish responding to that, "
+    "then deliver the result at the end of your response; if you have already "
+    "answered, deliver just the result and do not repeat your earlier reply. "
+    "How you deliver it depends on its size: if the result is short, simply "
+    "state it; if it is long or complex, name what has come back and offer "
+    "the details. Convey it once; do not repeat it in later responses."
 )
 
 
@@ -171,7 +173,7 @@ def _payload_to_json(payload: AsyncToolMessagePayload) -> str:
     }
     if payload.result is not None:
         obj["result"] = payload.result
-    return json.dumps(obj)
+    return json.dumps(obj, ensure_ascii=False)
 
 
 def _payload_to_message(payload: AsyncToolMessagePayload) -> LLMStandardMessage:
@@ -303,6 +305,29 @@ def build_cancelled_message(tool_call_id: str) -> LLMStandardMessage:
 
 
 # --- Parsing -----------------------------------------------------------------
+
+
+def is_pending_tool_message(message: LLMStandardMessage) -> bool:
+    """Whether a tool message still awaits its function call's result.
+
+    A function call in progress holds one such message in the context: the
+    ``"IN_PROGRESS"`` placeholder of a synchronous call, or the ``started``
+    message of an async one. The call's result takes its place, or for an
+    async call that the conversation moved past, follows in a ``final``
+    message.
+
+    Args:
+        message: A standard message from the LLM context.
+
+    Returns:
+        True for a tool message holding either placeholder.
+    """
+    if message.get("role") != "tool":
+        return False
+    if message.get("content") == "IN_PROGRESS":
+        return True
+    payload = parse_message(message)
+    return payload is not None and payload.kind == "started"
 
 
 def parse_message(message: LLMStandardMessage) -> AsyncToolMessagePayload | None:

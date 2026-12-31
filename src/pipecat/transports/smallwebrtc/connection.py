@@ -9,6 +9,14 @@
 This module provides a WebRTC connection implementation using aiortc,
 with support for audio/video tracks, data channels, and signaling
 for real-time communication applications.
+
+Attributes:
+    SCREEN_VIDEO_JITTER_BUFFER_CAPACITY: Packets the screen share receiver's
+        jitter buffer held.
+
+        .. deprecated:: 1.19.0
+            No replacement. aiortc's video receivers hold 512 packets.
+            Will be removed in 2.0.0.
 """
 
 import asyncio
@@ -22,10 +30,12 @@ from loguru import logger
 from pydantic import BaseModel, TypeAdapter
 
 from pipecat.utils.base_object import BaseObject
+from pipecat.utils.deprecation import warn_deprecated
 
 try:
     import aiortc.rtcsctptransport as _sctp_transport
     from aiortc import (
+        RTCBundlePolicy,
         RTCConfiguration,
         RTCIceServer,
         RTCPeerConnection,
@@ -130,15 +140,27 @@ class SmallWebRTCTrack:
     enable/disable control and frame discarding for audio and video streams.
     """
 
-    def __init__(self, receiver):
+    def __init__(self, receiver, jitter_buffer_capacity: int | None = None):
         """Initialize the WebRTC track wrapper.
 
         Args:
             receiver: The RemoteStreamTrack receiver instance.
+            jitter_buffer_capacity: Has no effect: aiortc's video receivers
+                hold 512 packets.
+
+                .. deprecated:: 1.19.0
+                    No replacement. Will be removed in 2.0.0.
         """
         self._receiver = receiver
         # Configuring the receiver for not consuming the track by default to prevent memory grow
         self._receiver._enabled = False
+        if jitter_buffer_capacity is not None:
+            warn_deprecated(
+                "`SmallWebRTCTrack(jitter_buffer_capacity=...)` is deprecated since 1.19.0 and "
+                "will be removed in 2.0.0. No replacement. It has no effect: aiortc's video "
+                "receivers hold 512 packets.",
+                stacklevel=2,
+            )
         self._track = receiver.track
         self._enabled = True
         self._last_recv_time: float = 0.0
@@ -281,6 +303,7 @@ class SmallWebRTCConnection(BaseObject):
         self._register_event_handler("app-message")
         self._register_event_handler("track-started")
         self._register_event_handler("track-ended")
+        self._register_event_handler("track-status")
         # connection states
         self._register_event_handler("connecting")
         self._register_event_handler("connected")
@@ -310,7 +333,11 @@ class SmallWebRTCConnection(BaseObject):
     def _initialize(self):
         """Initialize the peer connection and associated components."""
         logger.debug("Initializing new peer connection")
-        rtc_config = RTCConfiguration(iceServers=self.ice_servers)
+        # With aiortc's default (balanced) policy, the screen share's transceiver is
+        # left off the bundled transport, so its packets never reach it.
+        rtc_config = RTCConfiguration(
+            iceServers=self.ice_servers, bundlePolicy=RTCBundlePolicy.MAX_BUNDLE
+        )
 
         self._answer: RTCSessionDescription | None = None
         self._pc = RTCPeerConnection(rtc_config)
@@ -354,7 +381,7 @@ class SmallWebRTCConnection(BaseObject):
                     else:
                         json_message = json.loads(message)
                         if json_message["type"] == SIGNALLING_TYPE and json_message.get("message"):
-                            self._handle_signalling_message(json_message["message"])
+                            await self._handle_signalling_message(json_message["message"])
                         else:
                             if self.is_connected():
                                 await self._call_event_handler("app-message", json_message)
@@ -806,7 +833,7 @@ class SmallWebRTCConnection(BaseObject):
             {"type": SIGNALLING_TYPE, "message": RenegotiateMessage().model_dump()}
         )
 
-    def _handle_signalling_message(self, message):
+    async def _handle_signalling_message(self, message):
         """Handle incoming signaling messages."""
         logger.debug(f"Signalling message received: {message}")
         inbound_adapter = TypeAdapter(SignallingMessage.Inbound)
@@ -818,8 +845,23 @@ class SmallWebRTCConnection(BaseObject):
                 )()
                 if track:
                     track.set_enabled(signalling_message.enabled)
+                await self._call_event_handler(
+                    "track-status", signalling_message.receiver_index, signalling_message.enabled
+                )
 
     async def add_ice_candidate(self, candidate):
         """Handle incoming ICE candidates."""
         logger.debug(f"Adding remote candidate: {candidate}")
         await self.pc.addIceCandidate(candidate)
+
+
+def __getattr__(name: str):
+    """Resolve the deprecated ``SCREEN_VIDEO_JITTER_BUFFER_CAPACITY`` constant."""
+    if name == "SCREEN_VIDEO_JITTER_BUFFER_CAPACITY":
+        warn_deprecated(
+            "`SCREEN_VIDEO_JITTER_BUFFER_CAPACITY` is deprecated since 1.19.0 and will be "
+            "removed in 2.0.0. No replacement.",
+            stacklevel=2,
+        )
+        return 512
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

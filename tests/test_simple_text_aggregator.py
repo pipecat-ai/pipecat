@@ -48,6 +48,42 @@ class TestSimpleTextAggregator(unittest.IsolatedAsyncioTestCase):
         result = await self.aggregator.flush()
         assert result.text == "How are you?"
 
+    async def test_numbered_list(self):
+        text = "1. The morning sun warmed the quiet street.\n2. Birds sang."
+        for chunk_size in (1, 3, len(text)):
+            aggregator = SimpleTextAggregator()
+            results = []
+            for i in range(0, len(text), chunk_size):
+                results += [a.text async for a in aggregator.aggregate(text[i : i + chunk_size])]
+            results.append((await aggregator.flush()).text)
+            assert results == ["1. The morning sun warmed the quiet street.", "\n2. Birds sang."]
+
+    async def test_emphasis_closer(self):
+        text = (
+            "**Great question!** Let me explain. **Note: _this matters!_** "
+            "I loved *Oklahoma!*. It was great. _Really?_"
+        )
+        for chunk_size in (1, 3, len(text)):
+            aggregator = SimpleTextAggregator()
+            results = []
+            for i in range(0, len(text), chunk_size):
+                results += [a.text async for a in aggregator.aggregate(text[i : i + chunk_size])]
+            assert results == [
+                "**Great question!**",
+                "Let me explain.",
+                "**Note: _this matters!_**",
+                "I loved *Oklahoma!*.",
+                "It was great.",
+            ]
+            assert (await aggregator.flush()).text == "_Really?_"
+        # A marker after a space, or with no opener before it, doesn't hold the sentence back.
+        for text, sentence in (
+            ("**Tip:** do it. **", "**Tip:** do it."),
+            ("Set my_var now!_", "Set my_var now!"),
+        ):
+            aggregator = SimpleTextAggregator()
+            assert [a.text async for a in aggregator.aggregate(text)] == [sentence]
+
     async def test_lookahead_decimal_number(self):
         """Test that $29.95 is not split at $29."""
         text = "Ask me for only $29.95/month."
@@ -124,6 +160,26 @@ class TestSimpleTextAggregator(unittest.IsolatedAsyncioTestCase):
         result = await self.aggregator.flush()
         assert result.text == "W"
 
+    async def test_marks_inside_words(self):
+        """Marks written inside a word stay with it while text streams in."""
+        cases = [
+            # Armenian question and exclamation marks sit over the stressed vowel.
+            ("Ո՞վ է նա։ Ի՜նչ գեղեցիկ է։", ["Ո՞վ է նա։", "Ի՜նչ գեղեցիկ է։"], "hy"),
+            # The Lao cancellation mark silences the consonant it sits on.
+            ("ໃຊ້ໄຟລ໌ນີ້", ["ໃຊ້ໄຟລ໌ນີ້"], "lo"),
+        ]
+        for text, expected, language in cases:
+            for lang in (None, language):
+                for chunk_size in (1, 3, len(text)):
+                    with self.subTest(text=text, language=lang, chunk_size=chunk_size):
+                        aggregator = SimpleTextAggregator(language=lang)
+                        results = []
+                        for i in range(0, len(text), chunk_size):
+                            chunk = text[i : i + chunk_size]
+                            results += [a.text async for a in aggregator.aggregate(chunk)]
+                        results.append((await aggregator.flush()).text)
+                        assert results == expected
+
     async def test_japanese_multiple_sentences(self):
         """Test that Japanese sentences are properly split during streaming."""
         text = "こんにちは。元気ですか？"
@@ -183,9 +239,9 @@ class TestSimpleTextAggregator(unittest.IsolatedAsyncioTestCase):
 
 class TestSimpleTextAggregatorTokenMode(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        from pipecat.utils.text.base_text_aggregator import AggregationType
+        from pipecat.utils.text.base_text_aggregator import TextType
 
-        self.aggregator = SimpleTextAggregator(aggregation_type=AggregationType.TOKEN)
+        self.aggregator = SimpleTextAggregator(aggregation_type=TextType.TOKEN)
 
     async def test_token_passthrough(self):
         """TOKEN mode yields text immediately without buffering."""

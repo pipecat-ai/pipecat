@@ -8,6 +8,16 @@ repos:
         entry: uv run ruff check --fix --extend-select F401
         language: system
         types: [python]
+      # Text file IO in the framework states its encoding: the locale default is the
+      # ANSI code page on Windows. PLW1514 is a preview rule, so until it is stable it
+      # runs on its own here rather than turning preview on for every rule in
+      # pyproject.toml.
+      - id: ruff-encoding
+        name: ruff-encoding
+        entry: uv run ruff check --preview --select PLW1514
+        language: system
+        types: [python]
+        files: ^src/pipecat/
       - id: ruff-format
         name: ruff-format
         entry: uv run ruff format
@@ -60,3 +70,12 @@ repos:
         language: system
         pass_filenames: false
         files: ^(src/pipecat/.*\.py|scripts/deprecations/.*|tests/test_deprecation_markers\.py)$
+      # Tests reach Pipecat only through its public API. Private accesses that
+      # predate the rule are in a baseline that can only shrink. Same check CI
+      # runs (format.yaml).
+      - id: pipecat-test-private-access
+        name: check tests use the public API
+        entry: uv run python scripts/check-test-private-access.py
+        language: system
+        pass_filenames: false
+        files: ^(tests/.*\.py|scripts/check-test-private-access\.py|scripts/test-private-access-baseline\.txt)$

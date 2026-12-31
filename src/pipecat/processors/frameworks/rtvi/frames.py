@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from pipecat.frames.frames import SystemFrame
-from pipecat.processors.frameworks.rtvi.models import UIJobGroupData
+from pipecat.processors.frameworks.rtvi.models import FlowNodeEnteredMessageData, UIJobGroupData
 
 if TYPE_CHECKING:
     # Imported for typing only: observer.py imports this module, so a runtime
@@ -47,6 +47,23 @@ class RTVIServerMessageFrame(SystemFrame):
     def __str__(self):
         """String representation of the RTVI server message frame."""
         return f"{self.name}(data: {self.data})"
+
+
+@dataclass
+class RTVIFlowNodeEnteredFrame(SystemFrame):
+    """A frame telling the client that the conversation flow entered a node.
+
+    Pipeline-side counterpart of the ``flow-node-entered`` RTVI message.
+
+    Parameters:
+        data: The node entered, and how the flow got there.
+    """
+
+    data: FlowNodeEnteredMessageData
+
+    def __str__(self):
+        """String representation of the flow node frame."""
+        return f"{self.name}(node: {self.data.node})"
 
 
 @dataclass
@@ -101,6 +118,29 @@ class RTVIConfigureObserverFrame(SystemFrame):
             f"vad_user_speaking_enabled: {self.vad_user_speaking_enabled}, "
             f"bot_llm_marker_enabled: {self.bot_llm_marker_enabled})"
         )
+
+
+@dataclass
+class RTVISendTextFrame(SystemFrame):
+    """Text the client sent in a ``send-text`` message.
+
+    Pushed downstream by ``RTVIProcessor`` right after the frame that appends
+    the text to the LLM context. ``RTVIObserver`` acknowledges it to the client
+    with a ``user-input`` message.
+
+    Parameters:
+        msg_id: The RTVI message id, as set by the client.
+        text: The text the client sent.
+        user_id: Identifier for the user who sent it, if the transport knows.
+    """
+
+    msg_id: str
+    text: str
+    user_id: str | None = None
+
+    def __str__(self):
+        """String representation of the send-text frame."""
+        return f"{self.name}(msg_id: {self.msg_id}, text: [{self.text}])"
 
 
 @dataclass

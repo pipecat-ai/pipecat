@@ -14,7 +14,6 @@ name each part of the timeline, including the parts no service measures.
 """
 
 import time
-import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
@@ -24,6 +23,7 @@ from pydantic import BaseModel, Field
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     ClientConnectedFrame,
+    FunctionCallCancelFrame,
     FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     InterruptionFrame,
@@ -43,7 +43,7 @@ from pipecat.metrics.metrics import (
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
 from pipecat.processors.frame_processor import FrameDirection
-from pipecat.utils.deprecation import deprecated
+from pipecat.utils.deprecation import deprecated, warn_deprecated
 
 
 class TTFBBreakdownMetrics(BaseModel):
@@ -82,7 +82,8 @@ class FunctionCallMetrics(BaseModel):
     Parameters:
         function_name: Name of the function that was called.
         start_time: Unix timestamp when execution started.
-        duration_secs: Time in seconds from execution start to result.
+        duration_secs: Time in seconds from execution start to the call's
+            result, or to its cancellation, such as by its own timeout.
     """
 
     function_name: str
@@ -571,10 +572,9 @@ class UserBotLatencyObserver(BaseObserver):
             **kwargs: Additional arguments passed to parent class.
         """
         if max_frames is not None:
-            warnings.warn(
-                "`max_frames` parameter of `UserBotLatencyObserver` is deprecated since 1.12.0 "
+            warn_deprecated(
+                "`UserBotLatencyObserver(max_frames=...)` is deprecated since 1.12.0 "
                 "and will be removed in 2.0.0. No replacement.",
-                DeprecationWarning,
                 stacklevel=2,
             )
         super().__init__(observe_every_push=False, **kwargs)
@@ -694,7 +694,8 @@ class UserBotLatencyObserver(BaseObserver):
                 data.frame.function_name,
                 self._now(),
             )
-        elif isinstance(data.frame, FunctionCallResultFrame):
+        elif isinstance(data.frame, (FunctionCallResultFrame, FunctionCallCancelFrame)):
+            # A call cut off by its timeout held up the reply for as long as it ran.
             start = self._function_call_starts.pop(data.frame.tool_call_id, None)
             if start is not None:
                 function_name, start_time = start

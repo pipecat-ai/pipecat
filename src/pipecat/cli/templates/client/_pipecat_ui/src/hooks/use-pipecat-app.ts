@@ -5,7 +5,7 @@ import type {
   PipecatClientOptions,
   TransportConnectionParams,
 } from "@pipecat-ai/client-js";
-import { PipecatClient } from "@pipecat-ai/client-js";
+import { PipecatClient, RTVIEvent } from "@pipecat-ai/client-js";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
@@ -37,7 +37,7 @@ export interface UsePipecatAppOptions {
   ) => TransportConnectionParams | Promise<TransportConnectionParams>;
   /** Connect automatically once the client is ready. Default false. */
   connectOnMount?: boolean;
-  /** Call client.initDevices() as soon as the client exists. Default false. */
+  /** Call client.initDevices() once the client exists and after each disconnect. Default false. */
   initDevicesOnMount?: boolean;
   /** Runs before device initialization or connection. */
   onClient?: (client: PipecatClient) => void;
@@ -103,17 +103,17 @@ export function usePipecatApp(
       optionsRef.current.transportType ?? "smallwebrtc";
     try {
       // SDK connect() does not reject device-init failures; handle them here.
-      if (activeClient.needsInit()) {
-        await activeClient.initDevices();
-        if (!isCurrent()) {
-          if (
-            activeClientRef.current !== activeClient ||
-            attemptRef.current === null
-          ) {
-            await activeClient.disconnect();
-          }
-          return;
+      // initDevices() is a no-op if devices were already set up (or toggled)
+      // since the last disconnect; otherwise it turns them on per the flags.
+      await activeClient.initDevices();
+      if (!isCurrent()) {
+        if (
+          activeClientRef.current !== activeClient ||
+          attemptRef.current === null
+        ) {
+          await activeClient.disconnect();
         }
+        return;
       }
       if (startBotParams) {
         const response = await activeClient.startBot({
@@ -196,6 +196,31 @@ export function usePipecatApp(
         });
         createdClient = pcClient;
         activeClientRef.current = pcClient;
+        // Disconnecting turns the devices off; bring them back as on first
+        // load. Unmount clears activeClientRef first, so cleanup skips this.
+        pcClient.on(RTVIEvent.Disconnected, () => {
+          if (
+            !optionsRef.current.initDevicesOnMount ||
+            activeClientRef.current !== pcClient
+          )
+            return;
+          pcClient.initDevices().then(
+            () => {
+              // Unmounted or replaced mid-init: release what init just started.
+              if (activeClientRef.current !== pcClient) {
+                void pcClient.disconnect().catch(() => {});
+              }
+            },
+            (err) => {
+              if (activeClientRef.current !== pcClient) return;
+              // Keep an earlier error, e.g. the failure that caused this disconnect.
+              setError(
+                (prev) =>
+                  prev ?? (err instanceof Error ? err.message : String(err)),
+              );
+            },
+          );
+        });
         const setupAttempt = {};
         attemptRef.current = setupAttempt;
         setClient(pcClient);

@@ -5,38 +5,74 @@
 #
 
 import asyncio
+import base64
+import io
 import json
 import os
-from collections.abc import Callable
+import ssl
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
+from PIL import Image, ImageDraw
 
 from pipecat.classifiers.base_classifier import (
     ChoiceQuestion,
     ClassifierError,
+    ClassifierImage,
     ScoreQuestion,
     YesNoQuestion,
     YesNoResult,
 )
-from pipecat.classifiers.jev.classifier import JEV_MAX_CHOICE_OPTIONS, JevClassifier
-from pipecat.classifiers.jev.client import JevClient
+from pipecat.classifiers.typesafe.jev.classifier import JEV_MAX_CHOICE_OPTIONS, JevClassifier
+from pipecat.classifiers.typesafe.jev.client import JevClient
 from pipecat.metrics.metrics import LLMUsageMetricsData, ProcessingMetricsData
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 USAGE = {"input_tokens": 12, "output_tokens": 3}
 
 
+@contextmanager
+def _http_clients(handler: Callable | None = None) -> Iterator[list[Any]]:
+    """Collect the httpx clients built inside, each keeping the arguments it was built with.
+
+    A ``handler`` answers their requests instead of the network.
+    """
+    built = []
+
+    class RecordedClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            self.arguments = kwargs
+            if handler:
+                kwargs = {**kwargs, "transport": httpx.MockTransport(handler)}
+            super().__init__(**kwargs)
+            built.append(self)
+
+    with patch.object(httpx, "AsyncClient", RecordedClient):
+        yield built
+
+
 def _client(handler: Callable[[httpx.Request], httpx.Response], **kwargs) -> JevClient:
     """A client whose requests ``handler`` answers instead of Jev."""
-    client = JevClient(api_key="key", **kwargs)
-    client._http._transport = httpx.MockTransport(handler)
-    return client
+    with _http_clients(handler):
+        return JevClient(api_key="key", **kwargs)
+
+
+def _circle(color: str) -> ClassifierImage:
+    """A camera-sized JPEG with a circle in the middle."""
+    image = Image.new("RGB", (640, 480), "white")
+    ImageDraw.Draw(image).ellipse((220, 140, 420, 340), fill=color)
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG")
+    return ClassifierImage(data=buffer.getvalue(), content_type="image/jpeg")
 
 
 def _reply(answer: dict) -> httpx.Response:
     return httpx.Response(
-        200, json={"model": "jev-1.13.0", "answers": {"answer": answer}, "usage": USAGE}
+        200, json={"model": "jev-1.16.0", "answers": {"answer": answer}, "usage": USAGE}
     )
 
 
@@ -62,7 +98,7 @@ class TestJevClient:
         assert seen["url"] == "https://api.typesafe.ai/v1/systemone"
         assert seen["auth"] == "Bearer key"
         assert seen["body"] == {
-            "model": "jev-1.13.0",
+            "model": "jev-1.16.0",
             "state": "hello",
             "questions": {"answer": {"type": "noul", "instructions": "a greeting?"}},
         }
@@ -86,7 +122,7 @@ class TestJevClient:
         async def no_sleep(seconds):
             waits.append(seconds)
 
-        monkeypatch.setattr("pipecat.classifiers.jev.client.asyncio.sleep", no_sleep)
+        monkeypatch.setattr("pipecat.classifiers.typesafe.jev.client.asyncio.sleep", no_sleep)
 
         def handler(request: httpx.Request) -> httpx.Response:
             status = next(statuses, None)
@@ -108,7 +144,7 @@ class TestJevClient:
         async def no_sleep(seconds):
             pass
 
-        monkeypatch.setattr("pipecat.classifiers.jev.client.asyncio.sleep", no_sleep)
+        monkeypatch.setattr("pipecat.classifiers.typesafe.jev.client.asyncio.sleep", no_sleep)
         client = _client(lambda request: httpx.Response(429), max_retries=2)
 
         with pytest.raises(ClassifierError, match="busy"):
@@ -116,10 +152,72 @@ class TestJevClient:
         await client.close()
 
     @pytest.mark.asyncio
+    async def test_sends_assets_with_the_images_header(self):
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["header"] = request.headers.get("TypeSafe-Danger-Zone-Images")
+            seen["body"] = json.loads(request.content)
+            return _reply({"type": "noul", "noul": 0.9})
+
+        client = _client(handler)
+        asset = {"type": "image", "format": "jpg", "data_base64": "anBlZw=="}
+        await client.ask(
+            {"images": ["ref-1"], "state": "a frame"},
+            {"answer": {"type": "noul", "instructions": "a person?"}},
+            {"ref-1": asset},
+        )
+
+        assert seen["header"] == "true"
+        assert seen["body"]["assets"] == {"ref-1": asset}
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_no_images_header_without_assets(self):
+        seen = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["header"] = request.headers.get("TypeSafe-Danger-Zone-Images")
+            seen["body"] = json.loads(request.content)
+            return _reply({"type": "noul", "noul": 0.9})
+
+        client = _client(handler)
+        await client.ask("a", {"answer": {"type": "noul", "instructions": "?"}}, {})
+
+        assert seen["header"] is None
+        assert "assets" not in seen["body"]
+        await client.close()
+
+    @pytest.mark.asyncio
     async def test_rejected_request_is_an_error(self):
         client = _client(lambda request: httpx.Response(401))
 
         with pytest.raises(ClassifierError, match="401"):
+            await client.ask("a", {"answer": {"type": "noul", "instructions": "?"}})
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_rejected_request_error_carries_jev_reason(self):
+        reply = {"detail": {"error_type": "api_usage_error", "message": "Invalid image request."}}
+        client = _client(lambda request: httpx.Response(400, json=reply))
+
+        with pytest.raises(ClassifierError, match=r"HTTP 400: Invalid image request\.$"):
+            await client.ask("a", {"answer": {"type": "noul", "instructions": "?"}})
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_rejected_request_error_carries_a_plain_reason(self):
+        client = _client(lambda request: httpx.Response(413, json={"detail": "Too large."}))
+
+        with pytest.raises(ClassifierError, match=r"HTTP 413: Too large\.$"):
+            await client.ask("a", {"answer": {"type": "noul", "instructions": "?"}})
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_rejected_request_without_a_reason_reports_the_status(self):
+        client = _client(lambda request: httpx.Response(422, json={"detail": [{"loc": ["x"]}]}))
+
+        with pytest.raises(ClassifierError, match=r"HTTP 422$"):
             await client.ask("a", {"answer": {"type": "noul", "instructions": "?"}})
         await client.close()
 
@@ -141,7 +239,7 @@ class TestJevClient:
 
     @pytest.mark.asyncio
     async def test_a_reply_without_answers_is_an_error(self):
-        client = _client(lambda request: httpx.Response(200, json={"model": "jev-1.13.0"}))
+        client = _client(lambda request: httpx.Response(200, json={"model": "jev-1.16.0"}))
 
         with pytest.raises(ClassifierError, match="no answers"):
             await client.ask("a", {"answer": {"type": "noul", "instructions": "?"}})
@@ -169,6 +267,28 @@ class TestJevClient:
 
         with pytest.raises(ClassifierError, match="failed"):
             await client.ask("a", {"answer": {"type": "noul", "instructions": "?"}})
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_a_broken_tls_connection_is_an_error(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise ssl.SSLError("bad record mac")
+
+        client = _client(handler)
+
+        with pytest.raises(ClassifierError, match="failed"):
+            await client.ask("a", {"answer": {"type": "noul", "instructions": "?"}})
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_a_broken_tls_connection_at_connect_is_an_error(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise ssl.SSLError("bad record mac")
+
+        client = _client(handler)
+
+        with pytest.raises(ClassifierError, match="could not connect"):
+            await client.connect()
         await client.close()
 
     def test_needs_an_api_key(self):
@@ -367,29 +487,88 @@ class TestJevClassifier:
             (await classifier.yes_no("a", {"answer": YesNoQuestion(instructions="?")}))["answer"]
         await classifier.client.close()
 
+    @pytest.mark.asyncio
+    async def test_images_are_referenced_ahead_of_the_state(self):
+        requests = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            return _reply({"type": "noul", "noul": 0.99})
+
+        classifier = JevClassifier(client=_client(handler))
+        png = ClassifierImage(data=b"png bytes", content_type="image/png")
+        jpeg = ClassifierImage(data=b"jpeg bytes", content_type="image/jpeg")
+        question = {"answer": YesNoQuestion(instructions="is there a red circle?")}
+        assert classifier.supports_images
+
+        await classifier.yes_no("a camera frame", question, inputs=[png, jpeg])
+        await classifier.yes_no("no frame", question)
+
+        body = json.loads(requests[0].content)
+        references = body["state"]["images"]
+        assert body["state"] == {"images": references, "state": "a camera frame"}
+        assert len(set(references)) == 2
+        assert body["assets"] == {
+            references[0]: {
+                "type": "image",
+                "format": "png",
+                "data_base64": base64.b64encode(b"png bytes").decode(),
+            },
+            references[1]: {
+                "type": "image",
+                "format": "jpg",
+                "data_base64": base64.b64encode(b"jpeg bytes").decode(),
+            },
+        }
+        assert requests[0].headers["TypeSafe-Danger-Zone-Images"] == "true"
+        body = json.loads(requests[1].content)
+        assert body["state"] == "no frame"
+        assert "assets" not in body
+        await classifier.client.close()
+
+    @pytest.mark.asyncio
+    async def test_an_image_jev_cannot_read_is_an_error_before_any_request(self):
+        sent = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return _reply({"type": "noul", "noul": 0.5})
+
+        classifier = JevClassifier(client=_client(handler))
+        webp = ClassifierImage(data=b"webp bytes", content_type="image/webp")
+
+        with pytest.raises(ClassifierError, match="PNG or JPEG images, got image/webp"):
+            await classifier.yes_no(
+                "a frame", {"answer": YesNoQuestion(instructions="?")}, inputs=[webp]
+            )
+        assert sent == []
+        await classifier.client.close()
+
     def test_needs_a_key_or_a_client(self):
         with pytest.raises(ValueError):
             JevClassifier()
 
     def test_a_client_of_its_own_takes_the_model_endpoint_and_timeout(self):
-        classifier = JevClassifier(
-            api_key="k", model="jev-x", base_url="https://jev.test", timeout=1.5
-        )
-        assert classifier._owns_client
+        with _http_clients() as built:
+            classifier = JevClassifier(
+                api_key="k", model="jev-x", base_url="https://jev.test", timeout=1.5
+            )
         assert classifier.client.model == "jev-x"
-        assert str(classifier.client._http.base_url) == "https://jev.test"
-        assert classifier.client._http.timeout.read == 1.5
+        assert str(built[0].base_url) == "https://jev.test"
+        assert built[0].timeout.read == 1.5
 
     @pytest.mark.asyncio
     async def test_cleanup_closes_only_an_owned_client(self):
-        owned = JevClassifier(api_key="key")
+        with _http_clients() as built:
+            owned = JevClassifier(api_key="key")
         await owned.cleanup()
-        assert owned.client._http.is_closed
+        assert built[0].is_closed
 
-        shared = JevClient(api_key="key")
+        with _http_clients() as built:
+            shared = JevClient(api_key="key")
         classifier = JevClassifier(client=shared)
         await classifier.cleanup()
-        assert not shared._http.is_closed
+        assert not built[0].is_closed
         await shared.close()
 
 
@@ -442,13 +621,25 @@ class TestJevLive:
         finally:
             await classifier.cleanup()
 
+    @pytest.mark.asyncio
+    async def test_a_question_about_an_image(self):
+        classifier = JevClassifier(api_key=os.environ["TYPESAFE_API_KEY"])
+        question = {"red": YesNoQuestion(instructions="Is there a red circle in the image?")}
+        try:
+            red = await classifier.yes_no("A camera frame.", question, inputs=[_circle("red")])
+            blue = await classifier.yes_no("A camera frame.", question, inputs=[_circle("blue")])
+            assert red["red"].is_yes
+            assert not blue["red"].is_yes
+        finally:
+            await classifier.cleanup()
+
 
 class TestJevClientConnection:
     @pytest.mark.asyncio
     async def test_keeps_idle_connections_open_between_questions(self):
-        client = JevClient(api_key="key")
-        transport = client._http._transport
-        assert transport._pool._keepalive_expiry == 240.0
+        with _http_clients() as built:
+            client = JevClient(api_key="key")
+        assert built[0].arguments["limits"].keepalive_expiry == 240.0
         await client.close()
 
     @pytest.mark.asyncio
@@ -546,7 +737,7 @@ class TestJevClassifierSeveralQuestions:
             return httpx.Response(
                 200,
                 json={
-                    "model": "jev-1.13.0",
+                    "model": "jev-1.16.0",
                     "answers": {
                         "greeting": {"type": "noul", "noul": 0.9},
                         "mood": {

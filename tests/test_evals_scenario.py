@@ -5,23 +5,25 @@
 #
 
 import tempfile
+import textwrap
 import unittest
+import warnings
 from pathlib import Path
 
 from loguru import logger
 
 from pipecat.evals.scenario import (
+    EvalClientFunction,
     EvalExpectation,
     EvalFunctionCall,
+    EvalRubric,
     EvalScenarioFile,
     EvalScriptScenario,
     EvalScriptTurn,
     EvalSendAfter,
     EvalSimulationScenario,
-    _load_mapping,
     load_scenario_file,
 )
-from pipecat.evals.script import _parse_script
 
 
 def _write(yaml_text: str) -> Path:
@@ -33,8 +35,18 @@ def _write(yaml_text: str) -> Path:
 
 
 def _script(path: Path) -> EvalScriptScenario:
-    """Parse a file holding one scripted scenario's own keys at its top level."""
-    return _parse_script(_load_mapping(path), path)
+    """Load a file holding one scripted scenario's own keys at its top level.
+
+    The keys become the one entry of a ``scenarios:`` list in a file named ``t``,
+    written beside the original so relative paths resolve the same.
+    """
+    lines = textwrap.dedent(path.read_text(encoding="utf-8")).strip("\n").splitlines()
+    entry = "\n".join([f"  - {lines[0]}", *(f"    {line}" for line in lines[1:])])
+    group = path.with_name(f"{path.stem}.group.yaml")
+    group.write_text(f"name: t\nscenarios:\n{entry}\n", encoding="utf-8")
+    scenario = EvalScenarioFile.load(group).scenarios[0]
+    assert isinstance(scenario, EvalScriptScenario)
+    return scenario
 
 
 GROUP = """
@@ -74,7 +86,7 @@ class TestScenarioGroups(unittest.TestCase):
         with self.assertWarns(DeprecationWarning) as cm:
             scenarios = EvalScenarioFile.load(_write("name: greet\nturns: [{user: hi}]\n"))
         self.assertEqual([s.name for s in scenarios], ["greet"])
-        self.assertIn("'scenarios:' list", str(cm.warning))
+        self.assertIn("`scenarios:` list", str(cm.warning))
 
     def test_entries_are_named_under_the_group(self):
         scenarios = EvalScenarioFile.load(_write(GROUP))
@@ -117,6 +129,74 @@ class TestScenarioGroups(unittest.TestCase):
         self.assertEqual([s.goal for s in scenarios], ["Book a table.", "Cancel a booking."])
         self.assertEqual(scenarios["diner/book"].persona, "An impatient diner.")
 
+    def test_an_entry_with_success_and_no_persona_or_turns_is_a_rubric(self):
+        scenarios = EvalScenarioFile.load(
+            _write(
+                """
+                name: diner
+                judge: {eval: {service: ollama, model: judge}}
+                metrics:
+                  - name: politeness
+                    criterion: "stays polite"
+                scenarios:
+                  - name: simulated
+                    persona: "An impatient diner."
+                    goal: "Book a table."
+                    success: "the bot booked a table"
+                  - name: production
+                    success: "the bot booked the table the caller asked for"
+                """
+            )
+        )
+        self.assertIsInstance(scenarios["diner/simulated"], EvalSimulationScenario)
+        rubric = scenarios["diner/production"]
+        assert isinstance(rubric, EvalRubric)
+        self.assertEqual(rubric.success, "the bot booked the table the caller asked for")
+        # The file's defaults are merged in, as for any entry.
+        self.assertEqual([m.name for m in rubric.metrics], ["politeness"])
+        self.assertEqual(rubric.judge, {"service": "ollama", "model": "judge"})
+
+    def test_a_rubric_leaves_out_the_measured_metrics_it_takes_from_the_file(self):
+        scenarios = EvalScenarioFile.load(
+            _write(
+                """
+                name: diner
+                metrics:
+                  - name: politeness
+                    criterion: "stays polite"
+                  - measure: words
+                    max_value: 40
+                scenarios:
+                  - name: simulated
+                    persona: "An impatient diner."
+                    goal: "Book a table."
+                    success: "the bot booked a table"
+                  - name: production
+                    success: "the bot booked the table the caller asked for"
+                """
+            )
+        )
+        simulated = scenarios["diner/simulated"]
+        assert isinstance(simulated, EvalSimulationScenario)
+        self.assertEqual([m.name for m in simulated.metrics], ["politeness", "words"])
+        production = scenarios["diner/production"]
+        self.assertEqual([m.name for m in production.metrics], ["politeness"])
+
+    def test_a_rubric_refuses_a_measured_metric_it_lists_itself(self):
+        path = _write(
+            """
+            name: diner
+            scenarios:
+              - name: production
+                success: "the bot booked a table"
+                metrics:
+                  - measure: words
+                    max_value: 40
+            """
+        )
+        with self.assertRaisesRegex(ValueError, "metric 'words' is measured"):
+            EvalScenarioFile.load(path)
+
     def test_a_file_knows_its_name_and_path_and_finds_a_scenario_by_name(self):
         path = _write(GROUP)
         file = EvalScenarioFile.load(path)
@@ -150,6 +230,10 @@ class TestScenarioGroups(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             EvalScenarioFile.load(_write("scenarios: [{name: a, turns: []}]\n"))
         self.assertIn("missing or invalid 'name:'", str(cm.exception))
+
+    def test_a_file_that_is_not_valid_yaml_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "not valid YAML"):
+            EvalScenarioFile.load(_write("name: broken\nscenarios: [\n"))
 
     def test_group_needs_entries(self):
         with self.assertRaises(ValueError) as cm:
@@ -214,7 +298,7 @@ class TestEvalsScenarioParser(unittest.TestCase):
                 """
             )
         )
-        self.assertEqual(s.name, "minimal")
+        self.assertEqual(s.name, "t/minimal")
         self.assertEqual(len(s.turns), 1)
         self.assertEqual(s.turns[0].user, "hello")
         self.assertEqual(s.turns[0].expect[0].event, "user_started_speaking")
@@ -267,6 +351,46 @@ class TestEvalsScenarioParser(unittest.TestCase):
         )
         self.assertTrue(s.user_audio)
         self.assertEqual(s.user_speech, {"service": "cartesia", "voice": "v1"})
+
+    def test_user_turn_with_pauses(self):
+        s = _script(
+            _write(
+                "name: a\n"
+                "user: {modality: audio, speech: {service: kokoro, voice: v1}}\n"
+                "turns:\n"
+                "  - user: ['So last week I went to', {pause_ms: 2000}, 'Spain.']\n"
+            )
+        )
+        turn = s.turns[0]
+        self.assertEqual(turn.user, "So last week I went to Spain.")
+        self.assertEqual(turn.parts, ["So last week I went to", 2000, "Spain."])
+
+    def test_a_turn_can_pause_up_to_the_limit(self):
+        s = _script(
+            _write(
+                "name: a\n"
+                "user: {modality: audio, speech: {service: kokoro, voice: v1}}\n"
+                "turns: [{user: ['Hi', {pause_ms: 30000}, 'so', {pause_ms: 30000}]}]\n"
+            )
+        )
+        self.assertEqual(s.turns[0].parts, ["Hi", 30000, "so", 30000])
+
+    def test_user_turn_pauses_are_validated(self):
+        audio = "user: {modality: audio, speech: {service: kokoro, voice: v1}}\n"
+        cases = {
+            "pauses but no text": audio + "turns: [{user: [{pause_ms: 500}]}]\n",
+            "items must be text": audio + "turns: [{user: ['Hi', {pause_ms: 0}]}]\n",
+            "text modality": "turns: [{user: ['Hi', {pause_ms: 500}, 'there']}]\n",
+            "60001 ms in total": audio + "turns: [{user: ['Hi', {pause_ms: 60001}]}]\n",
+            "60500 ms in total": (
+                audio + "turns: [{user: ['Hi', {pause_ms: 30000}, 'so', {pause_ms: 30500}]}]\n"
+            ),
+        }
+        for message, body in cases.items():
+            with self.subTest(message=message):
+                with self.assertRaises(ValueError) as cm:
+                    _script(_write("name: a\n" + body))
+                self.assertIn(message, str(cm.exception))
 
     def test_user_audio_requires_speech(self):
         with self.assertRaises(ValueError) as cm:
@@ -325,6 +449,78 @@ class TestEvalsScenarioParser(unittest.TestCase):
         self.assertIsNone(exp.calls)
         self.assertFalse(exp.absent)
 
+    def test_text_matches_parsed(self):
+        s = _script(
+            _write(
+                """
+                name: matches
+                turns:
+                  - user: "x"
+                    expect:
+                      - event: llm_response
+                        text_matches: "^Hi"
+                      - event: llm_response
+                        text_matches: ["^Hi", "!$"]
+                """
+            )
+        )
+        self.assertEqual(s.turns[0].expect[0].text_matches, ["^Hi"])
+        self.assertEqual(s.turns[0].expect[1].text_matches, ["^Hi", "!$"])
+
+    def test_text_matches_rejects_bad_patterns(self):
+        for value in ('"(unclosed"', "[1, 2]"):
+            with self.assertRaises(ValueError):
+                _script(
+                    _write(
+                        f"""
+                        name: bad_matches
+                        turns:
+                          - user: "x"
+                            expect:
+                              - event: llm_response
+                                text_matches: {value}
+                        """
+                    )
+                )
+
+    def test_allow_continue_false_parsed(self):
+        s = _script(
+            _write(
+                """
+                name: final
+                turns:
+                  - user: "x"
+                    expect:
+                      - event: llm_response
+                        eval: "says it is still working"
+                        allow_continue: false
+                      - event: llm_response
+                        eval: "gives the result"
+                """
+            )
+        )
+        self.assertIs(s.turns[0].expect[0].allow_continue, False)
+        self.assertIsNone(s.turns[0].expect[1].allow_continue)
+
+    def test_allow_continue_needs_eval_and_a_boolean(self):
+        for extra in (
+            "allow_continue: false",
+            'eval: "x"\n                                allow_continue: no way',
+        ):
+            with self.assertRaises(ValueError):
+                _script(
+                    _write(
+                        f"""
+                        name: bad_allow_continue
+                        turns:
+                          - user: "x"
+                            expect:
+                              - event: llm_response
+                                {extra}
+                        """
+                    )
+                )
+
     def test_absent_expectation_parsed(self):
         s = _script(
             _write(
@@ -346,7 +542,12 @@ class TestEvalsScenarioParser(unittest.TestCase):
         self.assertEqual(exp.within_ms, 5000)
 
     def test_absent_rejects_content_checks(self):
-        for extra in ('eval: "repeats itself"', 'text_contains: "again"', 'text_excludes: "x"'):
+        for extra in (
+            'eval: "repeats itself"',
+            'text_contains: "again"',
+            'text_excludes: "x"',
+            'text_matches: "x"',
+        ):
             with self.assertRaises(ValueError):
                 _script(
                     _write(
@@ -478,6 +679,48 @@ class TestEvalsScenarioParser(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad) as ctx:
                 EvalScriptScenario.load(_write(f'name: bad\nturns:\n  - user: "x"\n    {bad}\n'))
             self.assertIn(message, str(ctx.exception))
+
+    def test_metrics_expectation(self):
+        s = EvalScriptScenario.load(
+            _write(
+                """
+                name: metrics
+                turns:
+                  - user: "hello"
+                    expect:
+                      - event: metrics
+                      - event: metrics
+                        metric: ttfb
+                        processor: STT
+                        check_from: turn_start
+                """
+            )
+        )
+        bare, filtered = s.turns[0].expect
+        self.assertEqual((bare.metric, bare.processor), (None, None))
+        self.assertEqual((filtered.metric, filtered.processor), ("ttfb", "STT"))
+        for bad, message in (
+            ("expect: [{event: response, metric: ttfb}]", "only applies to the 'metrics' event"),
+            ("expect: [{event: response, processor: STT}]", "only applies to the 'metrics' event"),
+            ("expect: [{event: metrics, metric: 1}]", "'metric:' must be a non-empty string"),
+            ("expect: [{event: metrics, absent: true, metric: ttfb}]", "cannot be combined"),
+        ):
+            with self.assertRaises(ValueError, msg=bad) as ctx:
+                EvalScriptScenario.load(_write(f'name: bad\nturns:\n  - user: "x"\n    {bad}\n'))
+            self.assertIn(message, str(ctx.exception))
+
+    def test_llm_marker_silent_kind_parsed(self):
+        s = _script(
+            _write(
+                """
+                name: silent_marker
+                turns:
+                  - user: "x"
+                    expect: [{event: llm_marker, marker: silent}]
+                """
+            )
+        )
+        self.assertEqual(s.turns[0].expect[0].marker, "silent")
 
     def test_llm_marker_unknown_kind_rejected(self):
         with self.assertRaises(ValueError) as ctx:
@@ -973,5 +1216,136 @@ class TestTurnAudioFile(unittest.TestCase):
         self.assertIn("turn(s) [1]", str(cm.exception))
 
 
+class TestDeprecatedTriggerDisconnect(unittest.TestCase):
+    def test_the_field_is_deprecated_and_still_read(self):
+        path = _write("name: t\ntrigger_disconnect: true\nturns: [{user: hi}]\n")
+        with self.assertWarns(DeprecationWarning) as cm:
+            scenario = _script(path)
+        self.assertTrue(scenario.trigger_disconnect)
+        self.assertIn("`trigger_disconnect:`", str(cm.warning))
+
+    def test_a_scenario_without_it_does_not_warn(self):
+        path = _write("name: t\nturns: [{user: hi}]\n")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            scenario = _script(path)
+        self.assertFalse(scenario.trigger_disconnect)
+        self.assertEqual([w for w in caught if "trigger_disconnect" in str(w.message)], [])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCheckFrom(unittest.TestCase):
+    """The ``check_from:`` key on an expectation."""
+
+    def _turns(self, expectation: str):
+        return (
+            "name: g\nscenarios:\n  - name: a\n    turns:\n      - user: hi\n"
+            f"        expect:\n          - {expectation}\n"
+        )
+
+    def test_defaults_to_previous(self):
+        scenario = EvalScenarioFile.load(_write(self._turns("{event: response}"))).scenarios[0]
+        self.assertEqual(scenario.turns[0].expect[0].check_from, "previous")
+
+    def test_turn_start_is_accepted(self):
+        scenario = EvalScenarioFile.load(
+            _write(self._turns("{event: response, check_from: turn_start}"))
+        ).scenarios[0]
+        self.assertEqual(scenario.turns[0].expect[0].check_from, "turn_start")
+
+    def test_other_values_are_rejected(self):
+        with self.assertRaises(ValueError) as cm:
+            EvalScenarioFile.load(_write(self._turns("{event: response, check_from: later}")))
+        self.assertIn("'check_from:' must be one of previous, turn_start", str(cm.exception))
+
+    def test_not_combined_with_absent(self):
+        with self.assertRaises(ValueError) as cm:
+            EvalScenarioFile.load(
+                _write(self._turns("{event: response, absent: true, check_from: turn_start}"))
+            )
+        self.assertIn("cannot be combined with 'check_from'", str(cm.exception))
+
+
+CLIENT_FUNCTIONS = """
+name: client
+client_functions:
+  get_local_time:
+    result: {time: "4:17 PM"}
+    delay_ms: 500
+
+scenarios:
+  - name: scripted
+    turns:
+      - user: "What time is it?"
+  - name: simulated
+    persona: "A traveler."
+    goal: "Find out the local time."
+    success: "the bot said it is 4:17 PM"
+  - name: own_answer
+    client_functions:
+      get_location: {result: "Lisbon"}
+    turns:
+      - user: "Where am I?"
+"""
+
+
+class TestClientFunctions(unittest.TestCase):
+    """The ``client_functions:`` key, on either kind of scenario."""
+
+    def _load(self, client_functions: str) -> EvalScriptScenario:
+        scenario = EvalScenarioFile.load(
+            _write(
+                f"name: g\nclient_functions: {client_functions}\n"
+                "scenarios:\n  - name: a\n    turns: [{user: hi}]\n"
+            )
+        ).scenarios[0]
+        assert isinstance(scenario, EvalScriptScenario)
+        return scenario
+
+    def test_both_kinds_take_the_files_client_functions(self):
+        scenarios = EvalScenarioFile.load(_write(CLIENT_FUNCTIONS))
+        expected = {"get_local_time": EvalClientFunction(result={"time": "4:17 PM"}, delay_ms=500)}
+        script, simulation = scenarios["client/scripted"], scenarios["client/simulated"]
+        assert isinstance(script, EvalScriptScenario)
+        assert isinstance(simulation, EvalSimulationScenario)
+        self.assertEqual(script.client_functions, expected)
+        self.assertEqual(simulation.client_functions, expected)
+
+    def test_a_scenarios_own_client_functions_replace_the_files(self):
+        scenario = EvalScenarioFile.load(_write(CLIENT_FUNCTIONS))["client/own_answer"]
+        assert isinstance(scenario, EvalScriptScenario)
+        self.assertEqual(
+            scenario.client_functions, {"get_location": EvalClientFunction(result="Lisbon")}
+        )
+
+    def test_none_by_default(self):
+        self.assertEqual(self._load("null").client_functions, {})
+
+    def test_a_function_needs_a_result(self):
+        with self.assertRaises(ValueError) as cm:
+            self._load("{get_local_time: {delay_ms: 100}}")
+        self.assertIn("client function 'get_local_time' needs a 'result:'", str(cm.exception))
+
+    def test_a_result_is_a_mapping_or_a_string(self):
+        with self.assertRaises(ValueError) as cm:
+            self._load("{get_local_time: {result: [1, 2]}}")
+        self.assertIn("'result:' must be a mapping or a string", str(cm.exception))
+
+    def test_a_delay_is_a_non_negative_integer(self):
+        for delay in ("-1", "0.5", "true"):
+            with self.subTest(delay=delay), self.assertRaises(ValueError) as cm:
+                self._load(f"{{get_local_time: {{result: ok, delay_ms: {delay}}}}}")
+            self.assertIn("'delay_ms:' must be a non-negative integer", str(cm.exception))
+
+    def test_unknown_keys_are_rejected(self):
+        with self.assertRaises(ValueError) as cm:
+            self._load("{get_local_time: {result: ok, timeout: 5}}")
+        self.assertIn("unknown keys: timeout", str(cm.exception))
+
+    def test_client_functions_must_be_a_mapping(self):
+        with self.assertRaises(ValueError) as cm:
+            self._load("[get_local_time]")
+        self.assertIn("'client_functions:' must map each function's name", str(cm.exception))

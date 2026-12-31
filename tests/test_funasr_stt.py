@@ -2,9 +2,18 @@ import importlib
 import sys
 import types
 
+import numpy as np
 import pytest
 
-from pipecat.frames.frames import ErrorFrame, TranscriptionFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    InputAudioRawFrame,
+    TranscriptionFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
+)
+from pipecat.pipeline.worker import PipelineParams
+from pipecat.tests.utils import run_test
 from pipecat.transcriptions.language import Language
 
 
@@ -47,9 +56,9 @@ def test_funasr_stt_defaults_use_stt_settings(funasr_module):
 
     service = stt.FunASRSTTService()
 
-    assert service._settings.model == "iic/SenseVoiceSmall"
-    assert service._settings.language == "en"
-    assert service._settings.use_itn is True
+    assert service.settings.model == "iic/SenseVoiceSmall"
+    assert service.settings.language == "en"
+    assert service.settings.use_itn is True
     assert fake_auto_model.instances[-1].kwargs == {
         "model": "iic/SenseVoiceSmall",
         "device": "cpu",
@@ -69,9 +78,9 @@ def test_funasr_stt_applies_settings_overrides(funasr_module):
         ),
     )
 
-    assert service._settings.model == "custom/sensevoice"
-    assert service._settings.language == "zh"
-    assert service._settings.use_itn is False
+    assert service.settings.model == "custom/sensevoice"
+    assert service.settings.language == "zh"
+    assert service.settings.use_itn is False
     assert fake_auto_model.instances[-1].kwargs == {
         "model": "custom/sensevoice",
         "device": "cuda",
@@ -129,10 +138,49 @@ async def test_run_stt_uses_settings_for_generation(funasr_module):
 
 
 @pytest.mark.asyncio
-async def test_run_stt_returns_error_frame_when_model_is_missing(funasr_module):
+async def test_segment_reaches_the_model_as_raw_pcm(funasr_module):
+    stt, fake_auto_model = funasr_module
+    service = stt.FunASRSTTService(trailing_silence_secs=0)
+    samples = np.arange(1, 161, dtype=np.int16)
+
+    await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(),
+            InputAudioRawFrame(audio=samples.tobytes(), sample_rate=16000, num_channels=1),
+            VADUserStoppedSpeakingFrame(),
+        ],
+        pipeline_params=PipelineParams(audio_in_sample_rate=16000),
+    )
+
+    received = fake_auto_model.instances[-1].generate_calls[-1]["input"]
+    assert (received * 32768.0).astype(np.int16).tolist() == samples.tolist()
+
+
+@pytest.mark.asyncio
+async def test_8khz_input_reaches_the_model_at_16khz(funasr_module):
+    stt, fake_auto_model = funasr_module
+    service = stt.FunASRSTTService(trailing_silence_secs=0)
+    one_second = b"\x00\x00" * 8000
+
+    await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(),
+            InputAudioRawFrame(audio=one_second, sample_rate=8000, num_channels=1),
+            VADUserStoppedSpeakingFrame(),
+        ],
+        pipeline_params=PipelineParams(audio_in_sample_rate=8000),
+    )
+
+    assert len(fake_auto_model.instances[-1].generate_calls[-1]["input"]) == 16000
+
+
+@pytest.mark.asyncio
+async def test_run_stt_returns_error_frame_when_model_is_missing(funasr_module, monkeypatch):
     stt, _ = funasr_module
+    monkeypatch.setattr(stt, "AutoModel", lambda **kwargs: None)
     service = stt.FunASRSTTService()
-    service._model = None
 
     frames = [frame async for frame in service.run_stt(b"\x00\x00" * 160)]
 
