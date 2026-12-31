@@ -374,20 +374,6 @@ class AnthropicLLMAdapter(BaseLLMAdapter[AnthropicLLMInvocationParams]):
                     ],
                 },
             )
-        if msg.get("tool_calls"):
-            tc = msg["tool_calls"]
-            ret = {"role": "assistant", "content": []}
-            for tool_call in tc:
-                function = tool_call["function"]
-                arguments = json.loads(function["arguments"])
-                new_tool_use = {
-                    "type": "tool_use",
-                    "id": tool_call["id"],
-                    "name": function["name"],
-                    "input": arguments,
-                }
-                ret["content"].append(new_tool_use)
-            return cast(MessageParam, ret)
         content = msg.get("content")
         if isinstance(content, str):
             # fix empty text
@@ -487,6 +473,25 @@ class AnthropicLLMAdapter(BaseLLMAdapter[AnthropicLLMInvocationParams]):
                     # Move the image/document before the first text
                     media_item = content.pop(media_idx)
                     content.insert(first_txt_idx, media_item)
+
+        if msg.get("tool_calls"):
+            tc = msg["tool_calls"]
+            ret = {"role": "assistant", "content": []}
+            if isinstance(content, str) and msg.get("content"):
+                ret["content"].append({"type": "text", "text": content})
+            elif isinstance(content, list):
+                ret["content"].extend(content)
+            for tool_call in tc:
+                function = tool_call["function"]
+                arguments = json.loads(function["arguments"])
+                new_tool_use = {
+                    "type": "tool_use",
+                    "id": tool_call["id"],
+                    "name": function["name"],
+                    "input": arguments,
+                }
+                ret["content"].append(new_tool_use)
+            return cast(MessageParam, ret)
 
         return cast(MessageParam, msg)
 
