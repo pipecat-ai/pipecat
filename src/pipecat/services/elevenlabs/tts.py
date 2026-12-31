@@ -582,6 +582,13 @@ class ElevenLabsTTSService(ElevenLabsTTSBase):
             except Exception as e:
                 await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
 
+    async def _close_contexts_for_disconnect(self, websocket):
+        # The context-less keepalive opens the default context, which has no id
+        # and isn't tracked as an audio context, so it's closed explicitly.
+        await websocket.send(json.dumps({"close_context": True}))
+        for context_id in self.get_audio_contexts():
+            await websocket.send(json.dumps({"context_id": context_id, "close_context": True}))
+
     def _reset_alignment_state(self, context_id: str):
         super()._reset_alignment_state(context_id)
         self._alignment_started_context_ids.discard(context_id)

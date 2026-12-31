@@ -544,6 +544,46 @@ async def test_disconnect_does_not_push_error_when_server_closed_first(monkeypat
     assert not [f for f in up if isinstance(f, ErrorFrame)]
 
 
+class _DisconnectWebSocket(_FakeWebSocket):
+    """Fake websocket that records sends and closes once it is told to."""
+
+    async def wait_closed(self):
+        pass
+
+    async def close(self):
+        self.state = State.CLOSED
+
+
+@pytest.mark.asyncio
+async def test_disconnect_closes_every_context_before_close_socket():
+    """ElevenLabs ignores close_socket while a context is open, the default one included."""
+    service = _make_service()
+    websocket = _DisconnectWebSocket()
+    service._websocket = websocket
+    service.get_audio_contexts = lambda: ["ctx-1", "ctx-2"]
+
+    await service._disconnect_websocket()
+
+    assert websocket.sent == [
+        {"close_context": True},
+        {"context_id": "ctx-1", "close_context": True},
+        {"context_id": "ctx-2", "close_context": True},
+        {"close_socket": True},
+    ]
+    assert service._websocket is None
+
+
+@pytest.mark.asyncio
+async def test_disconnect_closes_default_context_when_no_audio_context_is_open():
+    service = _make_service()
+    websocket = _DisconnectWebSocket()
+    service._websocket = websocket
+
+    await service._disconnect_websocket()
+
+    assert websocket.sent == [{"close_context": True}, {"close_socket": True}]
+
+
 if __name__ == "__main__":
     unittest.main()
 
