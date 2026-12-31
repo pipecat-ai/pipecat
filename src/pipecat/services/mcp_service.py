@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from typing import Any, TypeAlias
+from urllib.parse import unquote
 
 from loguru import logger
 
@@ -151,50 +152,112 @@ def _connect_failure_cause(*candidates: BaseException | None) -> Exception | Non
 _MAX_INLINED_SCHEMA_NODES = 100_000
 
 
-def _inline_defs(schema: Any, defs: dict[str, Any], recursive: set[str]) -> Any:
-    """Replace each ``#/$defs/<name>`` reference in a tool schema with its definition.
+def _parse_local_pointer(ref: str) -> tuple[str, ...] | None:
+    """Parse a local JSON Pointer fragment (``#`` or ``#/...``) per RFC 6901."""
+    if ref == "#":
+        return ()
+    if not ref.startswith("#/"):
+        return None
+    decoded = unquote(ref[2:])
+    return tuple(token.replace("~1", "/").replace("~0", "~") for token in decoded.split("/"))
+
+
+def _resolve_local_pointer(root: dict[str, Any], tokens: tuple[str, ...]) -> Any:
+    """Follow decoded JSON Pointer tokens inside ``root``, or return ``None``."""
+    current: Any = root
+    for token in tokens:
+        if isinstance(current, dict) and token in current:
+            current = current[token]
+        elif isinstance(current, list):
+            if token == "0" or (token.isascii() and token.isdigit() and not token.startswith("0")):
+                index = int(token)
+                if index < len(current):
+                    current = current[index]
+                    continue
+            return None
+        else:
+            return None
+    return current
+
+
+def _has_local_ref(node: Any) -> bool:
+    """Return whether ``node`` contains any local JSON Pointer ``$ref``."""
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and (ref == "#" or ref.startswith("#/")):
+            return True
+        return any(_has_local_ref(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_has_local_ref(item) for item in node)
+    return False
+
+
+def _inline_refs(
+    properties: dict[str, Any], root: dict[str, Any], recursive: set[str]
+) -> dict[str, Any]:
+    """Replace local JSON Pointer ``$ref`` entries in ``properties`` with their targets.
 
     Only the ``properties`` and ``required`` of a tool's input schema reach the LLM,
-    so its ``$defs`` are dropped and a reference into them would point at nothing.
-    A reference back into a definition being expanded (a recursive model) keeps
-    only the keywords beside it, so it accepts any value.
+    so ``$defs`` and Draft-07 ``definitions`` are dropped, and reused parameter
+    references such as ``#/properties/<name>`` (emitted by ``zod-to-json-schema``)
+    can point to sibling or hidden properties. A reference back into an ancestor
+    already being expanded (a recursive schema) keeps only the keywords beside it,
+    so it accepts any value.
 
     Args:
-        schema: The schema to process.
-        defs: The ``$defs`` of the tool's input schema.
+        properties: The advertised ``properties`` mapping to process.
+        root: The full tool ``input_schema`` used to resolve local pointers.
         recursive: Collects the references that recursed.
 
     Returns:
-        A copy of the schema with its references inlined.
+        A copy of ``properties`` with resolvable local references inlined.
 
     Raises:
         ValueError: If the copy would exceed ``_MAX_INLINED_SCHEMA_NODES`` dicts and
-            lists, as each reference gets its own copy of its definition.
+            lists, as each reference gets its own copy of its target.
     """
-    nodes = 0
+    nodes = 1
 
-    def inline(node: Any, expanding: tuple[str, ...]) -> Any:
+    def inline(
+        node: Any,
+        expanding: frozenset[tuple[str, ...]],
+        path: tuple[str, ...],
+    ) -> Any:
         nonlocal nodes
         if isinstance(node, (dict, list)):
             nodes += 1
             if nodes > _MAX_INLINED_SCHEMA_NODES:
                 raise ValueError(f"inlining exceeds {_MAX_INLINED_SCHEMA_NODES} schema nodes")
         if isinstance(node, list):
-            return [inline(item, expanding) for item in node]
+            return [
+                inline(item, expanding | {(*path, str(i))}, (*path, str(i)))
+                for i, item in enumerate(node)
+            ]
         if not isinstance(node, dict):
             return node
         ref = node.get("$ref")
-        if isinstance(ref, str) and ref.startswith("#/$defs/"):
-            siblings = {k: inline(v, expanding) for k, v in node.items() if k != "$ref"}
-            if ref in expanding:
-                recursive.add(ref)
-                return siblings
-            target = defs.get(ref.removeprefix("#/$defs/"))
-            if isinstance(target, dict):
-                return {**inline(target, expanding + (ref,)), **siblings}
-        return {k: inline(v, expanding) for k, v in node.items()}
+        if isinstance(ref, str):
+            tokens = _parse_local_pointer(ref)
+            if tokens is not None:
+                siblings = {
+                    k: inline(v, expanding | {(*path, k)}, (*path, k))
+                    for k, v in node.items()
+                    if k != "$ref"
+                }
+                if tokens in expanding:
+                    recursive.add(ref)
+                    return siblings
+                target = _resolve_local_pointer(root, tokens)
+                if isinstance(target, dict):
+                    return {**inline(target, expanding | {tokens}, tokens), **siblings}
+                return {"$ref": ref, **siblings}
+        return {k: inline(v, expanding | {(*path, k)}, (*path, k)) for k, v in node.items()}
 
-    return inline(schema, ())
+    result: dict[str, Any] = {}
+    for prop_name, prop_schema in properties.items():
+        prop_path = ("properties", prop_name)
+        result[prop_name] = inline(prop_schema, frozenset({(), prop_path}), prop_path)
+    return result
 
 
 class _ToolWrapperWithCleanup:
@@ -572,8 +635,9 @@ class MCPClient(BaseObject):
         logger.debug(f"Converting schema for tool '{tool_name}'")
         logger.trace(f"Original schema: {json.dumps(tool_schema, indent=2)}")
 
-        properties = tool_schema["input_schema"].get("properties", {})
-        required = tool_schema["input_schema"].get("required", [])
+        input_schema = tool_schema["input_schema"]
+        properties = input_schema.get("properties", {})
+        required = input_schema.get("required", [])
 
         fixed = self._tools_arguments.get(tool_name)
         if fixed:
@@ -581,10 +645,9 @@ class MCPClient(BaseObject):
             properties = {k: v for k, v in properties.items() if k not in fixed}
             required = [r for r in required if r not in fixed]
 
-        defs = tool_schema["input_schema"].get("$defs")
-        if defs:
+        if _has_local_ref(properties):
             recursive: set[str] = set()
-            properties = _inline_defs(properties, defs, recursive)
+            properties = _inline_refs(properties, input_schema, recursive)
             if recursive:
                 logger.warning(
                     f"{self} tool '{tool_name}' has a recursive schema"
