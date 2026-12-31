@@ -88,8 +88,11 @@ class ExpectationMatcher:
 
         Args:
             expectation: The expectation to match.
-            anchor: Monotonic time the turn's budget is measured from.
-            budget_ms: The expectation's latency budget.
+            anchor: Monotonic time the turn's budget is measured from. An
+                ``absent:`` expectation measures its own from when it starts
+                waiting instead.
+            budget_ms: The expectation's latency budget, or the length of an
+                ``absent:`` expectation's quiet window.
             turn_idx: Index of the turn, for the failure record.
             exp_idx: Index of the expectation within the turn, for the record.
 
@@ -104,11 +107,14 @@ class ExpectationMatcher:
                 is met. An ``absent:`` expectation is met instead, since the
                 event can no longer arrive.
         """
-        deadline = anchor + (budget_ms / 1000.0)
         self.last_match_text = ""
 
         if expectation.absent:
-            return await self._match_absent(expectation, deadline, budget_ms, turn_idx, exp_idx)
+            # The quiet window starts here, not at the send: after another
+            # expectation, the turn's budget may be mostly or wholly spent.
+            quiet_until = time.monotonic() + (budget_ms / 1000.0)
+            return await self._match_absent(expectation, quiet_until, budget_ms, turn_idx, exp_idx)
+        deadline = anchor + (budget_ms / 1000.0)
         # Where in the turn the expectation looks for its event from: only what
         # arrives from here on, or back from the start of the turn.
         since = 0 if expectation.check_from == "turn_start" else self._stream.turn_position
