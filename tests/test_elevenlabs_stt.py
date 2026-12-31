@@ -17,6 +17,7 @@ from websockets.protocol import State
 
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
+    ErrorFrame,
     Frame,
     InputAudioRawFrame,
     InterruptionFrame,
@@ -55,18 +56,28 @@ TIMESTAMPED_COMMITTED_MESSAGE = {
 class FakeWebsocket:
     """An ElevenLabs Realtime connection that records what is sent.
 
-    The server messages it was given are delivered once the first audio chunk
-    arrives, and the iterator then parks until ``close()``, so the receive loop
-    never reconnects on its own.
+    The server messages it was given are delivered on the next message sent, or
+    not before the first audio chunk with ``holds_replies_until_audio``, and the
+    iterator then parks until ``close()``, so the receive loop never reconnects
+    on its own.
     """
 
-    def __init__(self, url: str, headers: dict, replies: list[dict]):
+    def __init__(
+        self,
+        url: str,
+        headers: dict,
+        replies: list[dict],
+        keyterm_replies: list[dict],
+        holds_replies_until_audio: bool,
+    ):
         self.url = urlparse(url)
         self.query = parse_qs(self.url.query)
         self.headers = headers
         self.state = State.OPEN
         self.sent: list[dict] = []
         self._replies = replies
+        self._keyterm_replies = keyterm_replies
+        self._holds_replies = holds_replies_until_audio
         self._incoming: asyncio.Queue[str | None] = asyncio.Queue()
         self._waiting = False
 
@@ -75,8 +86,22 @@ class FakeWebsocket:
         """Whether the service has handled every reply and waits for the next message."""
         return not self._replies and self._incoming.empty() and self._waiting
 
+    @property
+    def keyterm_updates(self) -> list[list[str]]:
+        return [m["keyterms"] for m in self.sent if m["message_type"] == "update_keyterms"]
+
     async def send(self, message: str):
-        self.sent.append(json.loads(message))
+        data = json.loads(message)
+        self.sent.append(data)
+        if data["message_type"] == "input_audio_chunk":
+            self._holds_replies = False
+        if data["message_type"] == "update_keyterms" and self._keyterm_replies:
+            reply = self._keyterm_replies[0]
+            if len(self._keyterm_replies) > 1:
+                self._keyterm_replies.pop(0)
+            self._replies.append(reply)
+        if self._holds_replies:
+            return
         for reply in self._replies:
             self._incoming.put_nowait(json.dumps(reply))
         self._replies = []
@@ -100,12 +125,30 @@ class FakeWebsocket:
         return message
 
 
-def _patch_server(monkeypatch, replies: list[dict] | None = None) -> list[FakeWebsocket]:
-    """Answer each Realtime connection with a fake socket, returning the sockets opened."""
+def _patch_server(
+    monkeypatch,
+    replies: list[dict] | None = None,
+    *,
+    keyterm_replies: list[dict] | None = None,
+    holds_replies_until_audio: bool = False,
+) -> list[FakeWebsocket]:
+    """Answer each Realtime connection with a fake socket, returning the sockets opened.
+
+    Each ``update_keyterms`` is answered with the next of ``keyterm_replies``, the last
+    one repeating.
+    """
     connections: list[FakeWebsocket] = []
 
     async def fake_websocket_connect(url, *, additional_headers, **kwargs):
-        connections.append(FakeWebsocket(url, additional_headers, list(replies or [])))
+        connections.append(
+            FakeWebsocket(
+                url,
+                additional_headers,
+                list(replies or []),
+                list(keyterm_replies or []),
+                holds_replies_until_audio,
+            )
+        )
         return connections[-1]
 
     monkeypatch.setattr(
@@ -579,3 +622,162 @@ async def test_realtime_audio_at_a_rate_elevenlabs_does_not_take_is_sent_at_16_k
     assert base64.b64decode(message["audio_base_64"]) == (
         await create_stream_resampler().resample(audio, 32000, 16000)
     )
+
+
+KEYTERMS_UPDATED = {"message_type": "keyterms_updated", "keyterm_count": 1}
+KEYTERMS_REJECTED = {
+    "message_type": "keyterms_update_rejected",
+    "reason": "invalid_keyterm",
+    "detail": "Keyterm 'New' cannot be used.",
+}
+
+
+def _keyterms_update(keyterms: list[str] | None, **fields) -> STTUpdateSettingsFrame:
+    return STTUpdateSettingsFrame(
+        delta=ElevenLabsRealtimeSTTService.Settings(keyterms=keyterms, **fields)
+    )
+
+
+def _audio() -> UserAudioRawFrame:
+    return UserAudioRawFrame(audio=b"\x00" * 320, sample_rate=16000, num_channels=1)
+
+
+@pytest.mark.asyncio
+async def test_realtime_keyterms_update_is_sent_without_reconnecting(monkeypatch):
+    connections = _patch_server(monkeypatch, keyterm_replies=[KEYTERMS_UPDATED])
+    service = ElevenLabsRealtimeSTTService(api_key="test-key")
+
+    await _run_realtime(
+        service,
+        [
+            _keyterms_update(["Pipecat"]),
+            WaitUntilFrame(
+                condition=lambda: (
+                    connections[0].keyterm_updates == [["Pipecat"]] and connections[0].answered
+                )
+            ),
+            _keyterms_update(None),
+            WaitUntilFrame(
+                condition=lambda: (
+                    len(connections[0].keyterm_updates) == 2 and connections[0].answered
+                )
+            ),
+        ],
+    )
+
+    assert len(connections) == 1
+    assert connections[0].keyterm_updates == [["Pipecat"], []]
+
+
+@pytest.mark.asyncio
+async def test_realtime_rejected_keyterms_update_restores_the_previous_keyterms(monkeypatch):
+    connections = _patch_server(monkeypatch, keyterm_replies=[KEYTERMS_REJECTED])
+    service = ElevenLabsRealtimeSTTService(
+        api_key="test-key", settings=ElevenLabsRealtimeSTTService.Settings(keyterms=["Old"])
+    )
+
+    _, up = await _run_realtime(
+        service,
+        [
+            _keyterms_update(["New"]),
+            WaitUntilFrame(
+                condition=lambda: (
+                    connections[0].keyterm_updates == [["New"]] and connections[0].answered
+                )
+            ),
+            STTUpdateSettingsFrame(delta=ElevenLabsRealtimeSTTService.Settings(no_verbatim=True)),
+        ],
+    )
+
+    errors = [f.error for f in up if isinstance(f, ErrorFrame)]
+    assert len(errors) == 1
+    assert "invalid_keyterm" in errors[0]
+    assert "New" not in errors[0]
+    assert connections[1].query["keyterms"] == ["Old"]
+
+
+@pytest.mark.asyncio
+async def test_realtime_keyterms_updates_during_one_in_flight_send_only_the_latest(monkeypatch):
+    connections = _patch_server(
+        monkeypatch, keyterm_replies=[KEYTERMS_UPDATED], holds_replies_until_audio=True
+    )
+    service = ElevenLabsRealtimeSTTService(api_key="test-key")
+
+    await _run_realtime(
+        service,
+        [
+            _keyterms_update(["A"]),
+            _keyterms_update(["B"]),
+            _keyterms_update(["C"]),
+            _audio(),
+            WaitUntilFrame(
+                condition=lambda: (
+                    len(connections[0].keyterm_updates) == 2 and connections[0].answered
+                )
+            ),
+        ],
+    )
+
+    assert len(connections) == 1
+    assert connections[0].keyterm_updates == [["A"], ["C"]]
+
+
+@pytest.mark.asyncio
+async def test_realtime_rejected_keyterms_update_keeps_the_newer_keyterms(monkeypatch):
+    connections = _patch_server(
+        monkeypatch,
+        keyterm_replies=[KEYTERMS_REJECTED, KEYTERMS_UPDATED],
+        holds_replies_until_audio=True,
+    )
+    service = ElevenLabsRealtimeSTTService(api_key="test-key")
+
+    await _run_realtime(
+        service,
+        [
+            _keyterms_update(["A"]),
+            _keyterms_update(["B"]),
+            _audio(),
+            WaitUntilFrame(
+                condition=lambda: (
+                    len(connections[0].keyterm_updates) == 2 and connections[0].answered
+                )
+            ),
+        ],
+    )
+
+    assert connections[0].keyterm_updates == [["A"], ["B"]]
+    assert service.settings.keyterms == ["B"]
+
+
+@pytest.mark.asyncio
+async def test_realtime_keyterms_with_another_change_reconnects(monkeypatch):
+    connections = _patch_server(monkeypatch, keyterm_replies=[KEYTERMS_UPDATED])
+    service = ElevenLabsRealtimeSTTService(api_key="test-key")
+
+    await _run_realtime(service, [_keyterms_update(["Pipecat"], no_verbatim=True)])
+
+    assert len(connections) == 2
+    assert connections[0].keyterm_updates == []
+    assert connections[1].query["keyterms"] == ["Pipecat"]
+    assert connections[1].query["no_verbatim"] == ["true"]
+
+
+@pytest.mark.asyncio
+async def test_realtime_keyterms_update_after_a_reconnect_is_sent(monkeypatch):
+    connections = _patch_server(
+        monkeypatch, keyterm_replies=[KEYTERMS_UPDATED], holds_replies_until_audio=True
+    )
+    service = ElevenLabsRealtimeSTTService(api_key="test-key")
+
+    await _run_realtime(
+        service,
+        [
+            _keyterms_update(["A"]),
+            STTUpdateSettingsFrame(delta=ElevenLabsRealtimeSTTService.Settings(no_verbatim=True)),
+            _keyterms_update(["B"]),
+            WaitUntilFrame(condition=lambda: len(connections) == 2 and connections[1].sent),
+        ],
+    )
+
+    assert connections[0].keyterm_updates == [["A"]]
+    assert connections[1].keyterm_updates == [["B"]]

@@ -229,6 +229,8 @@ class ElevenLabsRealtimeSTTSettings(STTSettings):
 
     Parameters:
         keyterms: List of key terms or phrases to bias transcription towards.
+            Changed alone on an open session, the new list replaces the old one
+            from the next commit, without reconnecting.
         no_verbatim: Whether to drop filler words, false starts and non-speech
             sounds from the transcript.
         vad_silence_threshold_secs: Seconds of silence before VAD commits (0.192-3.0).
@@ -669,6 +671,11 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         self._enable_logging = enable_logging
         self._include_language_detection = include_language_detection
 
+        self._accepted_keyterms: list[str] | None | NotGiven = NOT_GIVEN
+        self._sent_keyterms: list[str] | None | NotGiven = NOT_GIVEN
+        self._is_keyterms_update_in_flight = False
+        self._has_pending_keyterms_update = False
+
     def can_generate_metrics(self) -> bool:
         """Check if the service can generate processing metrics.
 
@@ -700,7 +707,9 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         return 16000
 
     async def _update_settings(self, delta: STTSettings) -> dict[str, Any]:
-        """Apply a settings delta and reconnect if anything changed.
+        """Apply a settings delta.
+
+        A keyterms-only change is sent to the open session; any other change reconnects.
 
         Args:
             delta: A :class:`STTSettings` (or ``ElevenLabsRealtimeSTTService.Settings``) delta.
@@ -713,11 +722,50 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
         if not changed:
             return changed
 
-        if self._websocket:
+        if changed.keys() == {"keyterms"} and self._is_websocket_open():
+            await self._send_keyterms_update()
+        elif self._websocket:
             await self._disconnect()
             await self._connect()
 
         return changed
+
+    def _is_websocket_open(self) -> bool:
+        return self._websocket is not None and self._websocket.state is State.OPEN
+
+    async def _send_keyterms_update(self):
+        if self._is_keyterms_update_in_flight:
+            self._has_pending_keyterms_update = True
+            return
+        assert self._websocket is not None
+        self._has_pending_keyterms_update = False
+        keyterms = self._settings.keyterms
+        self._sent_keyterms = keyterms
+        self._is_keyterms_update_in_flight = True
+        message = {
+            "message_type": "update_keyterms",
+            "keyterms": keyterms if is_given(keyterms) and keyterms is not None else [],
+        }
+        try:
+            await self._websocket.send(json.dumps(message))
+        except Exception as e:
+            logger.warning(f"{self}: keyterms update send failed: {e}")
+
+    async def _on_keyterms_updated(self):
+        self._accepted_keyterms = self._sent_keyterms
+        await self._finish_keyterms_update()
+
+    async def _on_keyterms_update_rejected(self, data: dict):
+        reason = data.get("reason", "unknown")
+        await self.push_error(error_msg=f"{self} keyterms update rejected: {reason}")
+        if self._settings.keyterms == self._sent_keyterms:
+            self._settings.keyterms = self._accepted_keyterms
+        await self._finish_keyterms_update()
+
+    async def _finish_keyterms_update(self):
+        self._is_keyterms_update_in_flight = False
+        if self._has_pending_keyterms_update and self._is_websocket_open():
+            await self._send_keyterms_update()
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the service and connect.
@@ -894,6 +942,9 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
             headers = {"xi-api-key": self._api_key}
 
             self._websocket = await self._websocket_connect(ws_url, additional_headers=headers)
+            self._accepted_keyterms = keyterms
+            self._is_keyterms_update_in_flight = False
+            self._has_pending_keyterms_update = False
             await self._call_event_handler("on_connected")
             logger.debug("Connected to ElevenLabs Realtime STT")
         except Exception as e:
@@ -958,6 +1009,12 @@ class ElevenLabsRealtimeSTTService(WebsocketSTTService):
 
         elif message_type == "committed_transcript_with_timestamps":
             await self._on_committed_transcript_with_timestamps(data)
+
+        elif message_type == "keyterms_updated":
+            await self._on_keyterms_updated()
+
+        elif message_type == "keyterms_update_rejected":
+            await self._on_keyterms_update_rejected(data)
 
         elif message_type in (
             "error",
