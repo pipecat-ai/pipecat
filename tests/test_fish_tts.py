@@ -8,6 +8,8 @@
 
 import asyncio
 import contextlib
+import gc
+import weakref
 
 import ormsgpack
 import pytest
@@ -26,6 +28,7 @@ from pipecat.frames.frames import (
     TTSSpeakFrame,
     TTSUpdateSettingsFrame,
 )
+from pipecat.services import websocket_service
 from pipecat.services.fish.tts import FishAudioTTSService
 from pipecat.tests.utils import run_test
 from pipecat.utils.types import NOT_GIVEN
@@ -254,22 +257,22 @@ async def test_interruption_during_a_reconnect_keeps_waiting_uninterruptible_tex
 
 @contextlib.asynccontextmanager
 async def _recording_server(monkeypatch):
-    """A server that speaks each text, and records each connection's events and then its close code.
+    """A server that records each connection's events, without flushes, and then its close code.
 
-    Flushes are left out.
+    It answers each text with audio made of the connection's number.
     """
     connections: list[list[str | int | None]] = []
 
     async def handle(websocket):
         record: list[str | int | None] = []
         connections.append(record)
+        audio = {"event": "audio", "audio": bytes([len(connections), 0]) * 160}
         try:
             async for data in websocket:
                 event = ormsgpack.unpackb(data)["event"]
                 if event != "flush":
                     record.append(event)
                 if event == "text":
-                    audio = {"event": "audio", "audio": b"\x01\x00" * 160}
                     await websocket.send(ormsgpack.packb(audio))
         except ConnectionClosedError:
             pass
@@ -314,25 +317,187 @@ async def test_only_an_interruption_skips_the_closing_handshake(frame, ending, m
 
     said = ["start", "text"]
     assert connections == [said + ending, said + ["stop", 1000]]
+    assert [frame.audio[0] for frame in run.downstream.of_type(TTSAudioRawFrame)] == [1, 2]
+    assert run.error_messages == []
 
 
 @pytest.mark.asyncio
-async def test_settings_change_during_an_idle_interruption_closes_cleanly(monkeypatch):
-    """An interruption with nothing to cut needs no new connection, and leaves that one alone."""
+async def test_an_interruption_disconnects_through_overridden_hooks(monkeypatch):
+    """A subclass can wrap the disconnect hooks, and one that waits causes no other reconnect."""
+
+    class WrappingFishTTSService(FishAudioTTSService):
+        disconnects = 0
+
+        async def _disconnect(self):
+            await asyncio.sleep(0.02)
+            await super()._disconnect()
+
+        async def _disconnect_websocket(self):
+            self.disconnects += 1
+            await super()._disconnect_websocket()
+
     async with _recording_server(monkeypatch) as connections:
-        async with ServiceRun(FishAudioTTSService(api_key="key")).running() as run:
+        async with ServiceRun(WrappingFishTTSService(api_key="key")).running() as run:
+            await run.worker.queue_frame(TTSSpeakFrame("One."))
+            await run.worker.queue_frame(BotStartedSpeakingFrame())
+            await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "audio")
 
-            @run.service.event_handler("on_before_process_frame")
-            async def on_before_process_frame(service, frame):
-                if isinstance(frame, TTSUpdateSettingsFrame):
-                    await service.queue_frame(InterruptionFrame())
-
-            delta = FishAudioTTSService.Settings(voice="two")
-            await run.worker.queue_frame(TTSUpdateSettingsFrame(delta=delta))
+            await run.worker.queue_frame(InterruptionFrame())
             await wait_until(lambda: run.downstream.of_type(InterruptionFrame), "the interruption")
-            await wait_until(lambda: len(connections) == 2 and connections[1], "the new voice")
+            assert run.service.disconnects == 1
 
-    assert connections == [["start", "stop", 1000], ["start", "stop", 1000]]
+    assert connections == [["start", "text", 1006], ["start", "stop", 1000]]
+
+
+@pytest.mark.asyncio
+async def test_a_settings_change_during_an_interruption_closes_cleanly(monkeypatch):
+    """Only the interruption's own disconnect skips the closing handshake."""
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    class HeldFishTTSService(FishAudioTTSService):
+        async def _disconnect_websocket(self):
+            if not waiting.is_set():
+                waiting.set()
+                await release.wait()
+            await super()._disconnect_websocket()
+
+    async with _recording_server(monkeypatch) as connections:
+        service = HeldFishTTSService(api_key="key", enable_direct_mode=True)
+        async with ServiceRun(service).running() as run:
+            await service.queue_frame(TTSSpeakFrame("One."))
+            await service.queue_frame(BotStartedSpeakingFrame())
+            await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "audio")
+
+            interruption = asyncio.create_task(service.queue_frame(InterruptionFrame()))
+            await asyncio.wait_for(waiting.wait(), 5)
+            await service.queue_frame(
+                TTSUpdateSettingsFrame(delta=FishAudioTTSService.Settings(voice="two"))
+            )
+            await wait_until(lambda: len(connections) == 2, "the new voice's connection")
+            release.set()
+            await interruption
+
+    assert connections[0] == ["start", "text", "stop", 1000]
+    assert connections[-1] == ["start", "stop", 1000]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_interruption_leaves_the_next_one_fast(monkeypatch):
+    """An interruption that is cancelled as it disconnects doesn't make another one wait."""
+    first, second, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class HeldFishTTSService(FishAudioTTSService):
+        async def _disconnect(self):
+            if not release.is_set():
+                (second if first.is_set() else first).set()
+                await release.wait()
+            await super()._disconnect()
+
+    async with _recording_server(monkeypatch) as connections:
+        service = HeldFishTTSService(api_key="key", enable_direct_mode=True)
+        async with ServiceRun(service).running() as run:
+            interruptions = []
+            for text, held in (("One.", first), ("Two.", second)):
+                run.downstream.frames.clear()
+                await service.queue_frame(TTSSpeakFrame(text))
+                await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "audio")
+                await service.queue_frame(BotStartedSpeakingFrame())
+                interruptions.append(asyncio.create_task(service.queue_frame(InterruptionFrame())))
+                await asyncio.wait_for(held.wait(), 5)
+
+            interruptions[0].cancel()
+            await asyncio.gather(interruptions[0], return_exceptions=True)
+            release.set()
+            await interruptions[1]
+
+    assert connections == [["start", "text", "text", 1006], ["start", "stop", 1000]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled, ending", [(False, [1006]), (True, ["stop", 1000])])
+async def test_an_interruption_drops_only_its_own_connection(cancelled, ending, monkeypatch):
+    """A service that disconnects another one as it is interrupted closes that one cleanly."""
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    class PeerFishTTSService(FishAudioTTSService):
+        async def disconnect_when_released(self):
+            await release.wait()
+            await self._disconnect_websocket()
+
+    peer = PeerFishTTSService(api_key="key")
+
+    class PairedFishTTSService(FishAudioTTSService):
+        disconnecting_peer: asyncio.Task | None = None
+
+        async def _disconnect_websocket(self):
+            if not self.disconnecting_peer:
+                self.disconnecting_peer = asyncio.create_task(peer.disconnect_when_released())
+                waiting.set()
+                await asyncio.wait([self.disconnecting_peer])
+            await super()._disconnect_websocket()
+
+    async with _recording_server(monkeypatch) as connections:
+        service = PairedFishTTSService(api_key="key", enable_direct_mode=True)
+        async with ServiceRun(peer).running():
+            await wait_until(lambda: connections == [["start"]], "the other service's connection")
+            async with ServiceRun(service).running() as run:
+                await service.queue_frame(TTSSpeakFrame("One."))
+                await service.queue_frame(BotStartedSpeakingFrame())
+                await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "audio")
+
+                interruption = asyncio.create_task(service.queue_frame(InterruptionFrame()))
+                await asyncio.wait_for(waiting.wait(), 5)
+                if cancelled:
+                    interruption.cancel()
+                release.set()
+                await asyncio.gather(interruption, return_exceptions=True)
+                await wait_until(lambda: isinstance(connections[0][-1], int), "that one to close")
+
+    assert connections[0] == ["start", "stop", 1000]
+    assert connections[1] == ["start", "text"] + ending
+
+
+@pytest.mark.asyncio
+async def test_a_timer_started_on_disconnect_does_not_keep_the_dropped_connection(monkeypatch):
+    """A timer keeps the context it was started in, and unread audio stays with its connection."""
+    clients: list[weakref.ref] = []
+    timers: list[asyncio.TimerHandle] = []
+
+    async with _recording_server(monkeypatch) as connections:
+        connect = websocket_service.websocket_connect
+
+        async def tracked_connect(uri, **kwargs):
+            client = await connect(uri, **kwargs)
+            clients.append(weakref.ref(client))
+            return client
+
+        monkeypatch.setattr(websocket_service, "websocket_connect", tracked_connect)
+
+        service = FishAudioTTSService(api_key="key")
+
+        @service.event_handler("on_disconnected")
+        async def on_disconnected(service):
+            timers.append(asyncio.get_running_loop().call_later(60, lambda: None))
+
+        async with ServiceRun(service).running() as run:
+            await run.worker.queue_frame(TTSSpeakFrame("One."))
+            await run.worker.queue_frame(BotStartedSpeakingFrame())
+            await wait_until(lambda: run.downstream.of_type(TTSAudioRawFrame), "audio")
+            await run.worker.queue_frame(InterruptionFrame())
+            await wait_until(lambda: run.downstream.of_type(InterruptionFrame), "the interruption")
+            await wait_until(lambda: timers, "the timer")
+
+    def released():
+        gc.collect()
+        return clients[0]() is None
+
+    try:
+        await wait_until(released, "the dropped connection to be released")
+    finally:
+        for timer in timers:
+            timer.cancel()
+
+    assert connections == [["start", "text", 1006], ["start", "stop", 1000]]
 
 
 class TestS2ExpressionAdapter:
