@@ -12,11 +12,12 @@ the main pipeline execution.
 """
 
 import asyncio
+from dataclasses import dataclass
 import traceback
 import weakref
+from dataclasses import dataclass
 from typing import Any
 
-from attr import dataclass
 from loguru import logger
 
 from pipecat.frames.frames import Frame
