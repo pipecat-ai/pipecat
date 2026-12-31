@@ -62,7 +62,7 @@ from pipecat.pipeline.job_context import (
 from pipecat.pipeline.job_decorator import _collect_job_handlers
 from pipecat.pipeline.worker_ready_decorator import _collect_worker_ready_handlers
 from pipecat.registry import WorkerRegistry
-from pipecat.registry.types import WorkerErrorData, WorkerReadyData
+from pipecat.registry.types import WorkerErrorData, WorkerFinishedData, WorkerReadyData
 from pipecat.utils.asyncio.task_manager import BaseTaskManager
 from pipecat.utils.base_object import BaseObject
 
@@ -136,6 +136,8 @@ class BaseWorker(BaseObject, BusSubscriber):
       to receive messages. For local root workers, fires automatically.
       For children, fires only on the parent. For remote workers, fires
       only for workers watched via ``watch_workers()``.
+    - ``on_worker_failed(data)``: Called when a child worker reports an error.
+    - ``on_worker_finished(data)``: Called when a child worker finishes.
     - ``on_job_request(message)``: Called when a job request is received.
     - ``on_job_response(message)``: Called when a worker sends a response.
     - ``on_job_update(message)``: Called when a worker sends a progress
@@ -165,6 +167,7 @@ class BaseWorker(BaseObject, BusSubscriber):
     - on_deactivated: Worker was deactivated.
     - on_worker_ready: Another worker is ready.
     - on_worker_failed: A child worker reported an error.
+    - on_worker_finished: A child worker finished.
     - on_job_request: Received a job request.
     - on_job_response: A worker sent a response.
     - on_job_update: A worker sent a progress update.
@@ -267,6 +270,7 @@ class BaseWorker(BaseObject, BusSubscriber):
         # Other workers
         self._register_event_handler("on_worker_ready")
         self._register_event_handler("on_worker_failed")
+        self._register_event_handler("on_worker_finished")
 
     @property
     def bus(self) -> WorkerBus:
@@ -503,6 +507,18 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         Args:
             data: Information about the error.
+        """
+        pass
+
+    async def on_worker_finished(self, data: WorkerFinishedData) -> None:
+        """Called when a child worker finishes.
+
+        Fires after any error the child reported before finishing, and once
+        the child is no longer in :attr:`children`. It fires even while this
+        worker is inactive.
+
+        Args:
+            data: Information about the finished worker.
         """
         pass
 
@@ -1344,9 +1360,13 @@ class BaseWorker(BaseObject, BusSubscriber):
             await self._call_event_handler("on_worker_failed", error_info)
 
     async def _handle_worker_finished(self, message: BusWorkerFinishedMessage) -> None:
-        """Drop a finished child from this worker's children."""
-        if message.worker in self._children:
-            self._children.remove(message.worker)
+        """Drop a finished child from this worker's children and report it."""
+        if message.worker not in self._children:
+            return
+        self._children.remove(message.worker)
+        data = WorkerFinishedData(worker_name=message.worker.name)
+        await self.on_worker_finished(data)
+        await self._call_event_handler("on_worker_finished", data)
 
     async def _handle_worker_activate(self, message: BusActivateWorkerMessage) -> None:
         """Handle an activation message.

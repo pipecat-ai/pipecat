@@ -345,6 +345,32 @@ class TestFinishedWorkers(unittest.IsolatedAsyncioTestCase):
         await self.run_app(drive)
         self.assertEqual([(d.worker_name, d.error) for d in failed], [("child", "boom")])
 
+    async def test_parent_hears_child_finished_after_its_error(self):
+        """on_worker_finished fires after on_worker_failed, with the child gone."""
+        events = []
+        finished = asyncio.Event()
+
+        async def drive(app):
+            @app.event_handler("on_worker_failed")
+            async def on_worker_failed(worker, data):
+                events.append(("failed", data.worker_name))
+
+            @app.event_handler("on_worker_finished")
+            async def on_worker_finished(worker, data):
+                names = [child.name for child in worker.children]
+                events.append(("finished", data.worker_name, names))
+                finished.set()
+
+            child = BaseWorker("child")
+            await app.add_workers(child)
+            await self.ready(app, "child")
+            await child.send_bus_error_message("boom")
+            await self.end_and_wait(app, child)
+            await asyncio.wait_for(finished.wait(), timeout=2.0)
+
+        await self.run_app(drive)
+        self.assertEqual(events, [("failed", "child"), ("finished", "child", [])])
+
     async def test_running_worker_name_is_still_taken(self):
         """While a worker runs, a second worker with its name is still skipped."""
         seen = {}
