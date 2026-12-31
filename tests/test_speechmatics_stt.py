@@ -459,6 +459,27 @@ async def test_unsupported_regional_variant_constructs_and_falls_back(clients):
     assert config.output_locale is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "language, sm_language, output_locale",
+    [
+        (Language.ZH, "cmn", None),
+        (Language.ZH_CN, "cmn", "cmn-Hans"),
+        (Language.ZH_TW, "cmn", "cmn-Hant"),
+        (Language.CMN_CN, "cmn", "cmn-Hans"),
+        (Language.NB, "no", None),
+        (Language.NB_NO, "no", None),
+    ],
+)
+async def test_languages_with_another_code_map_to_speechmatics_packs(
+    clients, language, sm_language, output_locale
+):
+    """Chinese and Norwegian Bokmål map onto the cmn and no packs Speechmatics offers."""
+    config = await config_for(clients, settings=SpeechmaticsSTTService.Settings(language=language))
+    assert config.language == sm_language
+    assert config.output_locale == output_locale
+
+
 # ---------------------------------------------------------------------------
 # Turn-mode gating
 # ---------------------------------------------------------------------------
