@@ -154,7 +154,7 @@ def expand_numbers(
         # Reading the fraction one digit at a time keeps trailing zeros audible,
         # which also keeps a decimal agreeing with the plural unit expand_units
         # picks for it ("1.0 kilometers").
-        return spoken.spell_decimal(whole, frac_str or "")
+        return spoken.for_grouping(match.group(1)).spell_decimal(whole, frac_str or "")
 
     def _range(match: re.Match, spoken: SpokenLanguage) -> str:
         # A range the language is sure of has its dash read as the range word; each

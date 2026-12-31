@@ -567,6 +567,21 @@ class SpokenLanguage:
 
     # Numbers
 
+    def for_grouping(self, whole: str) -> "SpokenLanguage":
+        """The language as it says a whole number grouped the way *whole* is.
+
+        A language that says a number differently by its grouping overrides this
+        ("1,00,000" is "one lakh" in English, and "100,000" is "one hundred
+        thousand"). ``expand_numbers`` and ``expand_currency`` ask for it.
+
+        Args:
+            whole: The number's whole part as written, with its separators.
+
+        Returns:
+            The language that says it, by default this one.
+        """
+        return self
+
     def cardinal(self, n: int) -> str:
         """Spell a whole number ("forty-two").
 

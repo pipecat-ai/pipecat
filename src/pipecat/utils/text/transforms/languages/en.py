@@ -6,6 +6,7 @@
 
 """English, for the transforms that write words."""
 
+import copy
 import re
 from datetime import datetime
 
@@ -25,6 +26,10 @@ from pipecat.utils.text.transforms.languages.base import (
 )
 
 _ORDINAL_SUFFIXES = {1: "st", 2: "nd", 3: "rd"}
+
+# A whole number written with lakh/crore grouping: two-digit groups before the last
+# three digits ("12,50,000").
+_LAKH_GROUPED = re.compile(r"\d{1,2}(?:,\d{2})+,\d{3}")
 
 # Indexed by month - 1. Hardcoded rather than derived from strftime("%B"), which
 # renders the month in the process's LC_TIME locale and would produce a
@@ -188,6 +193,25 @@ class English(SpokenLanguage):
         """
         super().__init__(region)
         self.day_first = region in _DAY_FIRST_REGIONS
+        self._says_lakh = False
+
+    def for_grouping(self, whole: str) -> SpokenLanguage:
+        """English that says lakh and crore, for a number grouped in them ("1,00,000")."""
+        if not _LAKH_GROUPED.fullmatch(whole):
+            return self
+        says_lakh = copy.copy(self)
+        says_lakh._says_lakh = True
+        return says_lakh
+
+    def cardinal(self, n: int) -> str:
+        """Spell a whole number ("forty-two"), in lakh and crore if it is grouped in them."""
+        if self._says_lakh:
+            try:
+                return num2words(n, lang="en_IN")
+            except OverflowError:
+                # num2words' Indian English stops below 10^10 (a thousand crore).
+                pass
+        return super().cardinal(n)
 
     def is_sure(self, category: TransformCategory, context: Context) -> bool:
         """Whether English is sure enough to say what was found.
