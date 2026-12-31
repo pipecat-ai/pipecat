@@ -27,6 +27,7 @@ each connect, and ``LogRecorder`` records what is logged.
 
 import asyncio
 import contextlib
+import threading
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
@@ -407,12 +408,17 @@ class WebsocketServer:
             self.handle, "127.0.0.1", 0, process_request=self.process_request
         ) as server:
             self.port = server.sockets[0].getsockname()[1]
+            self._listener = server.server
             try:
                 yield self
             finally:
                 for connection in self.connections:
                     if connection.open:
                         connection.drop()
+
+    def stop_listening(self):
+        """Refuse new connections, and keep the open ones."""
+        self._listener.close()
 
     def process_request(self, websocket: ServerConnection, request: Request) -> Response | None:
         refusal = self.refusals.popleft() if self.refusals else self.refuse_every
@@ -447,6 +453,38 @@ class WebsocketServer:
             await websocket.wait_closed()
             connection.close_code = websocket.close_code
             connection.ended.set()
+
+
+@contextlib.contextmanager
+def serving_in_a_thread() -> Iterator[str]:
+    """Run a quiet server on an event loop of its own, and yield its URI.
+
+    It keeps answering pings while the test's event loop is blocked.
+    """
+
+    async def read(websocket: ServerConnection):
+        async for _ in websocket:
+            pass
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever)
+    thread.start()
+
+    async def start():
+        return await serve(read, "127.0.0.1", 0)
+
+    async def stop(server):
+        server.close()
+        await server.wait_closed()
+
+    try:
+        server = asyncio.run_coroutine_threadsafe(start(), loop).result(WAIT_TIMEOUT_SECS)
+        yield f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        asyncio.run_coroutine_threadsafe(stop(server), loop).result(WAIT_TIMEOUT_SECS)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
 
 
 class ConnectRecorder:

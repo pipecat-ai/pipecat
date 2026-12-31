@@ -45,7 +45,7 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSet
 from pipecat.services.ai_service import AIService
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_latency import DEFAULT_TTFS_P99
-from pipecat.services.websocket_service import WebsocketService
+from pipecat.services.websocket_service import WS_LIVENESS_TIMEOUT, WebsocketService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.deprecation import deprecated, warn_deprecated
 from pipecat.utils.text.transforms.text_transform import TextTransform, apply_text_transform
@@ -1432,17 +1432,27 @@ class WebsocketSTTService(STTService, WebsocketService):
         self,
         *,
         reconnect_on_error: bool = True,
+        ws_liveness_timeout: float | None = WS_LIVENESS_TIMEOUT,
         **kwargs,
     ):
         """Initialize the Websocket STT service.
 
         Args:
             reconnect_on_error: Whether to automatically reconnect on websocket errors.
+            ws_liveness_timeout: Time, in seconds, to hear nothing from the
+                server, not even an answer to a ping, before reconnecting. Pass
+                ``None`` to leave it to the ``websockets`` keepalive, which takes 20
+                to 40 seconds.
             **kwargs: Additional arguments passed to parent classes (including
                 keepalive_timeout and keepalive_interval for STTService).
         """
         STTService.__init__(self, **kwargs)
-        WebsocketService.__init__(self, reconnect_on_error=reconnect_on_error, **kwargs)
+        WebsocketService.__init__(
+            self,
+            reconnect_on_error=reconnect_on_error,
+            ws_liveness_timeout=ws_liveness_timeout,
+            **kwargs,
+        )
 
     async def stop(self, frame: EndFrame):
         """Stop the websocket STT service on a graceful end.
