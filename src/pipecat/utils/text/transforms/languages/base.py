@@ -14,6 +14,7 @@ differs. A language that reads a category with its own code or library overrides
 :meth:`SpokenLanguage.rewrite` instead.
 """
 
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -330,6 +331,9 @@ class SpokenLanguage:
 
     lakh_grouping: bool = False
     """Whether a number may also be grouped in lakhs and crores ("1,00,000")."""
+
+    identifier_patterns: tuple[re.Pattern[str], ...] = ()
+    """Patterns capturing a label and the digits to read one at a time, including zeros."""
 
     point: str
     """The word read between a number's whole part and its fraction."""

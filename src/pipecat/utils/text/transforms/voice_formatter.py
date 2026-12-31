@@ -72,8 +72,9 @@ class VoiceFormatter:
             expand_currency: Expand currency amounts to spoken form (e.g. ``"$42.50"``
                 → ``"forty two dollars and fifty cents"``). Requires ``num2words``.
             expand_numbers: Expand numeric digits to spoken words. Disabled by default
-                since it can affect numbers that are better read as digits. Requires
-                ``num2words``.
+                since it can affect numbers that are better read as digits. In English,
+                labeled OTPs, PINs and Aadhaar numbers are spoken one digit at a time.
+                Requires ``num2words``.
             number_digit_cutoff: Numbers above this value are read digit-by-digit
                 instead of as a quantity, unless written with thousand separators
                 (``"5,000"``). Defaults to ``None`` (expand all numbers

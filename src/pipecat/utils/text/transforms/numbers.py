@@ -96,7 +96,11 @@ def expand_numbers(
     (e.g. ``"2026"`` → ``"2 0 2 6"``). Numbers at or below the cutoff, and
     numbers written with thousand separators (``"5,000"``), are expanded as
     quantities (e.g. ``"42"`` → ``"forty-two"``). Pass ``None`` to expand all
-    numbers as words regardless of magnitude.
+    quantities as words regardless of magnitude.
+
+    In English a labeled OTP or PIN (4–8 digits) or Aadhaar number (12 digits,
+    optionally in groups of four) is read one digit at a time regardless of the
+    cutoff. For example, ``"PIN: 0123"`` becomes ``"PIN: zero one two three"``.
 
     The transform writes English, Spanish, Turkish and any language registered with
     :func:`~pipecat.utils.text.transforms.languages.register_language`, each read
@@ -123,7 +127,7 @@ def expand_numbers(
     Args:
         digit_cutoff: Numbers larger than this value are read digit-by-digit,
             unless written with thousand separators. ``None`` disables the
-            cutoff so every number is expanded as a word.
+            cutoff for quantities.
 
     Returns:
         An async transform callable compatible with ``text_transforms``.
@@ -174,6 +178,13 @@ def expand_numbers(
         return await write_in_language(TransformCategory.NUMBERS, text, language, _write)
 
     def _write(spoken: SpokenLanguage, text: str) -> str:
+        def _identifier(match: re.Match) -> str:
+            label, digits = match.groups()
+            return label + " ".join(spoken.cardinal(int(d)) for d in digits if d.isdigit())
+
+        for pattern in spoken.identifier_patterns:
+            text = pattern.sub(_identifier, text)
+
         patterns = _patterns(spoken)
         text = patterns.missing_zero.sub("0", text)
         text = patterns.range.sub(lambda m: _range(m, spoken), text)

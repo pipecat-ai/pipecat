@@ -921,6 +921,24 @@ class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
         result = await formatter(text, "*")
         self.assertEqual(result, text)
 
+    async def test_labeled_identifiers(self):
+        formatter = VoiceFormatter(expand_numbers=True)
+        cases = {
+            "Your OTP is 483920.": "Your O T P is four eight three nine two zero.",
+            "The PIN code is 827003.": "The P I N code is eight two seven zero zero three.",
+            "Aadhaar 1234 5678 9012 was given.": (
+                "Aadhaar one two three four five six seven eight nine zero one two was given."
+            ),
+            "OTP: 0123, PIN: 0000.": "O T P: zero one two three, P I N: zero zero zero zero.",
+            "PIN 1234 for 1,00,000.": "P I N one two three four for one hundred thousand.",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await formatter(text, "*", "en-IN"), expected)
+
+    async def test_labeled_identifiers_with_number_expansion_disabled(self):
+        self.assertEqual(await VoiceFormatter()("PIN 1234", "*"), "P I N 1234")
+
     async def test_expand_numbers_enabled(self):
         formatter = VoiceFormatter(expand_numbers=True, number_digit_cutoff=2025)
         self.assertIn("forty-two", await formatter("Room 42", "*"))
@@ -1355,6 +1373,51 @@ class TestNormalizeDates(unittest.IsolatedAsyncioTestCase):
 
 
 class TestExpandNumbers(unittest.IsolatedAsyncioTestCase):
+    async def test_labeled_identifiers_ignore_the_quantity_cutoff(self):
+        for cutoff in (None, 2025):
+            transform = expand_numbers(digit_cutoff=cutoff)
+            with self.subTest(cutoff=cutoff):
+                self.assertEqual(
+                    await transform("OTP 00004839", "*"),
+                    "OTP zero zero zero zero four eight three nine",
+                )
+                self.assertEqual(
+                    await transform("Aadhaar number: 123456789012", "*", "en"),
+                    "Aadhaar number: one two three four five six seven eight nine zero one two",
+                )
+                self.assertEqual(
+                    await transform("PIN is 4839", "*"), "PIN is four eight three nine"
+                )
+
+    async def test_labeled_identifiers_require_a_complete_code(self):
+        transform = expand_numbers(digit_cutoff=None)
+        for value in (
+            "123",
+            "123456789",
+            "1234.50",
+            "1234:56",
+            "1234-5678",
+            "1234 – 5678",
+            "1234 5678",
+            "1234A",
+            "2026-01-02",
+            "1,00,000",
+            "1234%",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    await transform("OTP " + value, "*"), "OTP " + await transform(value, "*")
+                )
+        for label in ("SPIN", "pin", "Aadhaar", "Amount"):
+            with self.subTest(label=label):
+                self.assertEqual(
+                    await transform(label + " 1234", "*"),
+                    label + " " + await transform("1234", "*"),
+                )
+        self.assertEqual(
+            await transform("PIN 1234", "*", "es"), "PIN " + await transform("1234", "*", "es")
+        )
+
     async def test_leading_minus_is_read_as_minus(self):
         transform = expand_numbers(digit_cutoff=2025)
         self.assertEqual(await transform("-5", "*"), "minus five")
