@@ -6,7 +6,9 @@
 
 """OpenAI Realtime LLM service implementation with WebSocket support."""
 
+import asyncio
 import base64
+import hashlib
 import io
 import json
 import time
@@ -1468,18 +1470,39 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         if self._video_input_paused or self._disconnecting or not self._websocket:
             return
 
+        if not frame.image:
+            return
+
         now = time.time()
         if now - self._last_sent_time < 1:
             return  # Ignore if less than 1 second has passed
 
+        # Skip exact-duplicate consecutive frames (keeping a 10 s keyframe heartbeat)
+        frame_key = (
+            hashlib.blake2b(frame.image, digest_size=8).digest(),
+            frame.size,
+            frame.format,
+        )
+        last_key = getattr(self, "_last_video_frame_key", None)
+        last_keyframe = getattr(self, "_last_video_keyframe_time", 0.0)
+        if frame_key == last_key and (now - last_keyframe) < 10.0:
+            return
+
         self._last_sent_time = now  # Update last sent time
         logger.trace(f"Sending video frame to OpenAI Realtime: {frame}")
 
-        # Convert video frame to JPEG format and encode as base64
-        buffer = io.BytesIO()
+        # Convert video frame to JPEG format and encode as base64 without blocking event loop
         assert frame.format is not None
-        Image.frombytes(frame.format, frame.size, frame.image).save(buffer, format="JPEG")
-        data = base64.b64encode(buffer.getvalue()).decode("utf-8")
+
+        def _encode_jpeg() -> str:
+            img = Image.frombytes(frame.format, frame.size, frame.image)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG")
+            return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+        data = await asyncio.to_thread(_encode_jpeg)
 
         # Create data URI for the video frame
         data_uri = f"data:image/jpeg;base64,{data}"
@@ -1504,6 +1527,8 @@ class OpenAIRealtimeLLMService(LLMService[OpenAIRealtimeLLMAdapter]):
         # Send the conversation item
         try:
             await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+            self._last_video_frame_key = frame_key
+            self._last_video_keyframe_time = now
         except Exception as e:
             await self.push_error(error_msg=f"Send error: {e}")
 
