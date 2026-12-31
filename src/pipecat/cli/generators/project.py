@@ -53,7 +53,9 @@ class ProjectGenerator:
         name = unicodedata.normalize("NFKD", self.config.project_name)
         name = name.encode("ascii", "ignore").decode().lower()
         name = re.sub(r"[^a-z0-9]+", "-", name).strip("-")
-        return name[:54].rstrip("-") or "pipecat-app"
+        name = name[:54].rstrip("-") or "pipecat-app"
+        # The project depends on pipecat-ai, and a package can't depend on itself.
+        return "pipecat-ai-app" if name == "pipecat-ai" else name
 
     def _prompt_for_new_name(self, output_dir: Path) -> str:
         """Prompt user for a new project name if the current one already exists.

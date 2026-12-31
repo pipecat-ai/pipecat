@@ -74,6 +74,7 @@ def test_init_in_place_derives_name_from_dir(tmp_path):
         ("Anna's bot (copy)", "anna-s-bot-copy"),
         ("café", "cafe"),
         ("测试", "pipecat-app"),
+        ("Pipecat AI", "pipecat-ai-app"),
         ("a" * 53 + " bot", "a" * 53),
     ],
 )
