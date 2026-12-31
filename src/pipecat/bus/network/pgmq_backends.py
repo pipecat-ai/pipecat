@@ -140,7 +140,7 @@ class DirectPgmqBackend:
     """Backend that calls :class:`pgmq.async_queue.PGMQueue` directly.
 
     - Queue names are constructed client-side as ``{safe_channel}_{uuid12}``.
-    - Peer discovery uses ``pgmq.list_queues()`` filtered by channel prefix,
+    - Peer discovery uses ``pgmq.list_queues()`` filtered to the names above,
       cached for :data:`_PEER_LIST_TTL_S` seconds.
     - Per-peer ``send`` failures are caught; the cache is invalidated and the
       fanout continues. The publish does not raise.
@@ -215,8 +215,10 @@ class DirectPgmqBackend:
         if cached and now - cached[0] < _PEER_LIST_TTL_S:
             return cached[1]
         names = await self._pgmq.list_queues()
-        prefix = f"{_sanitize_channel(channel)}_"
-        peers = [n for n in names if n.startswith(prefix)]
+        # Match the whole name join() builds: a prefix alone also matches the
+        # queues of a longer channel, such as "pipecat_staging" for "pipecat".
+        pattern = re.compile(rf"{_sanitize_channel(channel)}_[0-9a-f]{{12}}")
+        peers = [n for n in names if pattern.fullmatch(n)]
         self._peer_cache[channel] = (now, peers)
         return peers
 

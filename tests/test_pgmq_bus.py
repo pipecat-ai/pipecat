@@ -306,6 +306,33 @@ class TestPgmqBusBroadcast(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(received_a[0], BusEndMessage)
         self.assertIsInstance(received_b[0], BusEndMessage)
 
+    async def test_channel_that_starts_with_another_channels_name_is_separate(self):
+        """A message on "test_bus" doesn't reach "test_bus_staging" on the same database."""
+        staging = PgmqBus(
+            pgmq=self.pgmq,
+            serializer=self.serializer,
+            channel="test_bus_staging",
+            poll_interval_ms=10,
+            max_poll_seconds=1,
+        )
+        await staging.setup(self.tm)
+        await self.bus_a.start()
+        await self.bus_b.start()
+        await staging.start()
+        self.addAsyncCleanup(staging.stop)
+
+        received_b = []
+        received_staging = []
+        await self.bus_b.subscribe(_make_sub(received_b))
+        await staging.subscribe(_make_sub(received_staging))
+
+        await self.bus_a.send(BusEndMessage(source="task_a"))
+
+        await asyncio.sleep(0.3)
+
+        self.assertEqual(len(received_b), 1)
+        self.assertEqual(received_staging, [])
+
     async def test_publish_skips_dropped_queue(self):
         """If a peer queue disappears mid-publish the broadcast keeps going."""
         await self.bus_a.start()
