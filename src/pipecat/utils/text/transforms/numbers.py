@@ -58,15 +58,19 @@ class _NumberPatterns:
 @cache
 def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
     """Build the patterns for numbers written the way *spoken* writes them."""
-    d = re.escape(spoken.decimal)
+    d, g = re.escape(spoken.decimal), re.escape(spoken.group)
     # A dotted sequence such as a version ("1.2.3") or an IP address is not a decimal,
     # and neither is a number written with the other convention's separators ("3.5" in
     # Spain). A clock time ("9:05") or ratio ("3:1") is not two numbers. No part of any
     # of them matches.
     joined = re.escape(number_separators(spoken)) + ":"
+    # A grouped number glued to letters ("10,000th", "10,000sqft") is left whole rather
+    # than read up to its first separator. Checked once, before the number, and without
+    # backtracking, so a very long one costs no more than reading it.
+    not_glued = rf"(?!\d++(?:{g}\d{{2,3}}+)++(?<={g}\d{{3}})(?:{d}\d++)?+[^\W\d])"
     # A number grouped with spaces ("10 000") is left whole rather than read as two.
     number = (
-        rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?\b"
+        rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b{not_glued}({spoken.grouped_digits})(?:{d}(\d+))?\b"
         rf"(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
     )
     marks = alternation(m for m in spoken.ordinal_marks if not m.endswith("."))
@@ -117,7 +121,8 @@ def expand_numbers(
     (``"15/07/2026"``, which ``normalize_dates`` reads), a number written as an ordinal
     with a period (``"3. kerta"``, which ``expand_ordinals`` reads), an amount of money
     ``expand_currency`` left in a language that mixes separators (``"$1,500"`` in
-    Spanish), and a number with a leading zero (``"004512"``), a code rather than a quantity, unless it is above
+    Spanish), a number with thousand separators joined to letters (``"10,000th"``),
+    and a number with a leading zero (``"004512"``), a code rather than a quantity, unless it is above
     *digit_cutoff* and read digit-by-digit.
 
     Args:
