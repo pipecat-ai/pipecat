@@ -829,7 +829,8 @@ class FrameProcessor(BaseObject):
             logger.warning(
                 f"{self}: still not ready after {timeout}s, resuming frame processing anyway"
             )
-        await self.__resume_processing_all_frames()
+        finally:
+            await self.__resume_processing_all_frames()
 
     async def __cancel_pause_watcher(self):
         """Stop watching, and lift the pause the watcher was going to lift."""
