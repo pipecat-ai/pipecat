@@ -2613,6 +2613,45 @@ class TestAWSBedrockGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["messages"][-1]["role"], "user")
         self.assertIn("toolResult", params["messages"][-1]["content"][0])
 
+    async def _tool_result_content(self, content):
+        """Convert a tool message and return the Bedrock toolResult content blocks."""
+        context = LLMContext(
+            messages=[
+                {"role": "tool", "tool_call_id": "t1", "content": content},
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(context)
+        return params["messages"][0]["content"][0]["toolResult"]["content"]
+
+    async def test_tool_result_list_content_single_text_part(self):
+        """A tool result whose content is a single text part becomes a text block."""
+        tool_result_content = await self._tool_result_content(
+            [{"type": "text", "text": "Sunny, 22°C"}]
+        )
+        self.assertEqual(tool_result_content, [{"text": "Sunny, 22°C"}])
+
+    async def test_tool_result_list_content_multiple_text_parts(self):
+        """A tool result with several text parts joins them into one text block."""
+        tool_result_content = await self._tool_result_content(
+            [
+                {"type": "text", "text": "Hello"},
+                {"type": "text", "text": "world"},
+            ]
+        )
+        self.assertEqual(tool_result_content, [{"text": "Hello world"}])
+
+    async def test_tool_result_list_content_empty_list(self):
+        """An empty tool-result content list becomes an empty text block."""
+        tool_result_content = await self._tool_result_content([])
+        self.assertEqual(tool_result_content, [{"text": ""}])
+
+    async def test_tool_result_list_content_json_text(self):
+        """JSON text in a list tool result is parsed the same way as a JSON string."""
+        tool_result_content = await self._tool_result_content(
+            [{"type": "text", "text": '{"temperature": 72}'}]
+        )
+        self.assertEqual(tool_result_content, [{"json": {"temperature": 72}}])
+
     async def test_image_before_text_does_not_raise_unbound_local_error(self):
         """Regression test for issue #4724: image placed before text must not raise UnboundLocalError.
 
@@ -3358,6 +3397,45 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase
         self.assertEqual(fco["type"], "function_call_output")
         self.assertEqual(fco["call_id"], "call_123")
         self.assertEqual(fco["output"], '{"temperature": "72"}')
+
+    async def _function_call_output(self, content):
+        """Convert a tool message and return the Responses function_call_output item."""
+        context = LLMContext(
+            messages=[
+                {"role": "tool", "tool_call_id": "call_123", "content": content},
+            ]
+        )
+        params = await self.adapter.get_llm_invocation_params(context)
+        self.assertEqual(len(params["input"]), 1)
+        fco = params["input"][0]
+        self.assertEqual(fco["type"], "function_call_output")
+        self.assertEqual(fco["call_id"], "call_123")
+        return fco
+
+    async def test_tool_result_list_content_single_text_part(self):
+        """A tool result whose content is a single text part becomes that text as output."""
+        fco = await self._function_call_output([{"type": "text", "text": "Sunny, 22°C"}])
+        self.assertEqual(fco["output"], "Sunny, 22°C")
+
+    async def test_tool_result_list_content_multiple_text_parts(self):
+        """A tool result with several text parts joins them into one output string."""
+        fco = await self._function_call_output(
+            [
+                {"type": "text", "text": "Hello"},
+                {"type": "text", "text": "world"},
+            ]
+        )
+        self.assertEqual(fco["output"], "Hello world")
+
+    async def test_tool_result_list_content_empty_list(self):
+        """An empty tool-result content list becomes an empty output string."""
+        fco = await self._function_call_output([])
+        self.assertEqual(fco["output"], "")
+
+    async def test_tool_result_list_content_json_text(self):
+        """JSON text in a list tool result is the JSON string, not a Python repr of the list."""
+        fco = await self._function_call_output([{"type": "text", "text": '{"temperature": 72}'}])
+        self.assertEqual(fco["output"], '{"temperature": 72}')
 
     async def test_mixed_conversation(self):
         """Mixed conversation with text + function calls converts correctly."""
