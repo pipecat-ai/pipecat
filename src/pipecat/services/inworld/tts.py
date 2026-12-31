@@ -434,6 +434,7 @@ class InworldHttpTTSService(TTSService):
             An asynchronous generator of frames.
         """
         self._current_run_had_timestamps = False
+        text_metadata = self._synthesized_text_metadata
 
         audio_config = {
             "audioEncoding": self._audio_encoding,
@@ -507,6 +508,7 @@ class InworldHttpTTSService(TTSService):
                     )
                     ctx = self._tts_contexts.get(context_id)
                     fallback.append_to_context = ctx.append_to_context if ctx else True
+                    fallback.metadata.update(text_metadata)
                     await self.push_frame(fallback)
 
         except Exception as e:
@@ -845,8 +847,9 @@ class InworldTTSService(WebsocketTTSService):
 
         # Fallback tracking for when timestamps are not received. Without
         # timestamps, interruptions commit the full text rather than only the
-        # portion that was spoken.
-        self._context_texts: dict[str, str] = {}
+        # portion that was spoken. Each context's text is kept as runs of text
+        # with the same text_metadata_keys entries, reported a frame per run.
+        self._context_texts: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._contexts_with_timestamps: set[str] = set()
 
         # Init-only config (not runtime-updatable).
@@ -1016,16 +1019,23 @@ class InworldTTSService(WebsocketTTSService):
         if not context_id:
             return
         had_timestamps = context_id in self._contexts_with_timestamps
-        text = self._context_texts.pop(context_id, "").strip()
+        runs = self._context_texts.pop(context_id, [])
         self._contexts_with_timestamps.discard(context_id)
-        if had_timestamps or not text:
+        if had_timestamps:
             return
-        logger.debug(f"{self}: No timestamps for context {context_id}, pushing fallback: [{text}]")
-        fallback = TTSTextFrame(text, text_type=TextType.SENTENCE)
-        fallback.context_id = context_id
-        ctx = self._tts_contexts.get(context_id)
-        fallback.append_to_context = ctx.append_to_context if ctx else True
-        await self.push_frame(fallback)
+        for text, metadata in runs:
+            text = text.strip()
+            if not text:
+                continue
+            logger.debug(
+                f"{self}: No timestamps for context {context_id}, pushing fallback: [{text}]"
+            )
+            fallback = TTSTextFrame(text, text_type=TextType.SENTENCE)
+            fallback.context_id = context_id
+            ctx = self._tts_contexts.get(context_id)
+            fallback.append_to_context = ctx.append_to_context if ctx else True
+            fallback.metadata.update(metadata)
+            await self.push_frame(fallback)
 
     def _get_websocket(self):
         """Get the websocket for the Inworld WebSocket TTS service.
@@ -1345,7 +1355,12 @@ class InworldTTSService(WebsocketTTSService):
                     yield TTSStartedFrame(context_id=context_id)
                     await self._send_context(context_id)
 
-                self._context_texts[context_id] = self._context_texts.get(context_id, "") + text
+                runs = self._context_texts.setdefault(context_id, [])
+                metadata = self._synthesized_text_metadata
+                if runs and runs[-1][1] == metadata:
+                    runs[-1] = (runs[-1][0] + text, metadata)
+                else:
+                    runs.append((text, metadata))
 
                 await self._send_text(context_id, text)
                 await self.start_tts_usage_metrics(text)
