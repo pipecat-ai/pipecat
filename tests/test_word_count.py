@@ -22,6 +22,11 @@ class TestCountSpokenWords(unittest.TestCase):
         self.assertEqual(count_spoken_words("Hello 你好"), 3)
         self.assertEqual(count_spoken_words("100元"), 2)
 
+    def test_kana_voicing_marks_do_not_add_words(self):
+        for text in ("ガ", "カ\u3099", "ｶﾞ", "パ", "ハ\u309a", "ﾊﾟ"):
+            with self.subTest(text=text):
+                self.assertEqual(count_spoken_words(text), 1)
+
     def test_supplementary_cjk_characters_count_individually(self):
         for codepoint in (
             0x20000,  # Extension B

@@ -164,6 +164,11 @@ class TestMinWordsInterruptionStrategy(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(should_start)
 
         await strategy.process_frame(
+            TranscriptionFrame(text="ハ\u309aン", user_id="cat", timestamp="")
+        )
+        self.assertFalse(should_start)
+
+        await strategy.process_frame(
             TranscriptionFrame(text="等一下，这辆车的价格是多少？", user_id="cat", timestamp="")
         )
         self.assertTrue(should_start)

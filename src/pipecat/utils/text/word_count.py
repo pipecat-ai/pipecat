@@ -8,6 +8,9 @@
 
 import unicodedata
 
+# Combining and halfwidth forms of dakuten and handakuten.
+_KANA_VOICING_MARKS = "\u3099\u309a\uff9e\uff9f"
+
 # Chinese and Japanese letters, including supplementary ideographs. Hangul is
 # omitted: Korean separates words with spaces, so a Hangul token stays one word.
 _CJK_RANGES = (
@@ -35,7 +38,7 @@ def _is_cjk_word_char(char: str) -> bool:
     code = ord(char)
     if not any(start <= code <= end for start, end in _CJK_RANGES):
         return False
-    return not unicodedata.category(char).startswith("P")
+    return char not in _KANA_VOICING_MARKS and not unicodedata.category(char).startswith("P")
 
 
 def count_spoken_words(text: str) -> int:
@@ -44,8 +47,9 @@ def count_spoken_words(text: str) -> int:
     Whitespace-separated tokens count as one word, the same as ``str.split``.
     Chinese and Japanese are written without spaces between words, so each
     ideograph, hiragana, or katakana character inside a token counts as one
-    word. Punctuation in that token does not. A run of other characters in the
-    same token, such as a Latin word or a number, still counts as one word.
+    word. Punctuation and kana voicing marks in that token add no words.
+    A run of other characters, such as a Latin word or a number, still counts
+    as one word.
 
     Args:
         text: Transcript or reply text.
@@ -60,6 +64,8 @@ def count_spoken_words(text: str) -> int:
             continue
         in_run = False
         for char in token:
+            if char in _KANA_VOICING_MARKS:
+                continue
             if _is_cjk_word_char(char):
                 total += 1
                 in_run = False
