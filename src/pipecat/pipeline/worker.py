@@ -1531,13 +1531,10 @@ class PipelineWorker(BaseWorker):
 
         A pipeline that ends on its own (an ``EndFrame`` it queued itself, an
         idle timeout, a fatal error) is never told to end over the bus, so
-        nothing has passed the end on to its children. A child that has
-        already finished takes no notice.
+        nothing has passed the end on to its children.
         """
-        # Children that finish meanwhile leave the list, so loop over a copy.
-        for child in list(self._children):
-            if self._is_replaced(child):
-                continue
+        # A finished child's name may already belong to another worker.
+        for child in self.children:
             await self.send_bus_message(
                 BusCancelWorkerMessage(
                     source=self.name, target=child.name, reason=f"{self.name} finished"

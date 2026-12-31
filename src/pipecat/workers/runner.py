@@ -521,7 +521,9 @@ class WorkerRunner(BaseObject, BusSubscriber):
         await self._bus.unsubscribe(worker)
         if worker.parent:
             await self._bus.send(
-                BusWorkerFinishedMessage(source=self.name, target=worker.parent, worker=worker)
+                BusWorkerFinishedMessage(
+                    source=self.name, target=worker.parent, worker_name=worker.name
+                )
             )
         logger.debug(f"WorkerRunner '{self}': removed finished worker '{worker.name}'")
 

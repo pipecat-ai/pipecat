@@ -107,9 +107,9 @@ class WorkerActivationArgs:
 
 
 #: Messages an inactive worker still receives: the ones that change whether it
-#: is active, the ones that stop it, and the ones that drop its finished
-#: children. Gating these would leave it with no way to be woken or shut down,
-#: or holding on to children that are gone.
+#: is active, the ones that stop it, and the ones that tell it a child has
+#: finished. Gating these would leave it with no way to be woken or shut down,
+#: or never hearing that its children are gone.
 _ALWAYS_DELIVERED = (
     BusActivateWorkerMessage,
     BusDeactivateWorkerMessage,
@@ -353,7 +353,7 @@ class BaseWorker(BaseObject, BusSubscriber):
     @property
     def children(self) -> list["BaseWorker"]:
         """The child workers added via ``add_workers()`` that haven't finished."""
-        return self._children
+        return [child for child in self._children if not child.has_finished()]
 
     @property
     def active_jobs(self) -> dict[str, BusJobRequestMessage]:
@@ -678,14 +678,16 @@ class BaseWorker(BaseObject, BusSubscriber):
     async def send_bus_error_message(self, error: str) -> None:
         """Report an error on the bus.
 
-        Child workers send a local-only message to the parent.
+        Child workers send a local-only message to their parent.
         Root workers broadcast over the network.
 
         Args:
             error: Description of the error.
         """
         if self._parent:
-            await self.send_bus_message(BusWorkerLocalErrorMessage(source=self.name, error=error))
+            await self.send_bus_message(
+                BusWorkerLocalErrorMessage(source=self.name, target=self._parent, error=error)
+            )
         else:
             await self.send_bus_message(BusWorkerErrorMessage(source=self.name, error=error))
 
@@ -705,6 +707,9 @@ class BaseWorker(BaseObject, BusSubscriber):
                 Workers that were skipped (already parented elsewhere)
                 are not watched.
         """
+        # Forget children that have finished, so a long-lived parent doesn't
+        # hold on to every child it ever added.
+        self._children = self.children
         added_names: list[str] = []
         for worker in workers:
             if worker._parent is not None:
@@ -1356,19 +1361,22 @@ class BaseWorker(BaseObject, BusSubscriber):
     async def _handle_worker_error(
         self, message: BusWorkerErrorMessage | BusWorkerLocalErrorMessage
     ) -> None:
-        """Handle an error reported by a child or remote worker."""
-        child_names = {child.name for child in self._children}
-        if message.source in child_names:
-            error_info = WorkerErrorData(worker_name=message.source, error=message.error)
-            await self.on_worker_failed(error_info)
-            await self._call_event_handler("on_worker_failed", error_info)
+        """Handle an error reported by a child or remote worker.
+
+        A child's error is addressed to its parent. A root worker's error is
+        broadcast, so it counts only if it comes from one of this worker's
+        children.
+        """
+        if isinstance(message, BusWorkerErrorMessage):
+            if message.source not in {child.name for child in self._children}:
+                return
+        error_info = WorkerErrorData(worker_name=message.source, error=message.error)
+        await self.on_worker_failed(error_info)
+        await self._call_event_handler("on_worker_failed", error_info)
 
     async def _handle_worker_finished(self, message: BusWorkerFinishedMessage) -> None:
-        """Drop a finished child from this worker's children and report it."""
-        if message.worker not in self._children:
-            return
-        self._children.remove(message.worker)
-        data = WorkerFinishedData(worker_name=message.worker.name)
+        """Report a child that has finished."""
+        data = WorkerFinishedData(worker_name=message.worker_name)
         await self.on_worker_finished(data)
         await self._call_event_handler("on_worker_finished", data)
 
@@ -1425,23 +1433,10 @@ class BaseWorker(BaseObject, BusSubscriber):
         await self._propagate_cancel_to_children(message)
         await self.stop()
 
-    def _is_replaced(self, child: "BaseWorker") -> bool:
-        """Whether a finished child's name now belongs to another worker.
-
-        Messages are addressed by name, so one meant for the finished child
-        would reach the new worker instead.
-        """
-        if self._worker_runner is None:
-            return False
-        current = self._worker_runner.get_worker(child.name)
-        return current is not None and current is not child
-
     async def _propagate_end_to_children(self, message: BusEndWorkerMessage) -> None:
         """Forward a ``BusEndWorkerMessage`` to each child and wait for them."""
-        # Children that finish meanwhile leave the list, so loop over a copy.
-        for child in list(self._children):
-            if self._is_replaced(child):
-                continue
+        # A finished child's name may already belong to another worker.
+        for child in self.children:
             await self.send_bus_message(
                 BusEndWorkerMessage(source=self.name, target=child.name, reason=message.reason)
             )
@@ -1449,10 +1444,8 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     async def _propagate_cancel_to_children(self, message: BusCancelWorkerMessage) -> None:
         """Forward a ``BusCancelWorkerMessage`` to each child."""
-        # Children that finish meanwhile leave the list, so loop over a copy.
-        for child in list(self._children):
-            if self._is_replaced(child):
-                continue
+        # A finished child's name may already belong to another worker.
+        for child in self.children:
             await self.send_bus_message(
                 BusCancelWorkerMessage(source=self.name, target=child.name, reason=message.reason)
             )
