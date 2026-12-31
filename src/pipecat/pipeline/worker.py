@@ -815,13 +815,13 @@ class PipelineWorker(BaseWorker):
     def has_finished(self) -> bool:
         """Check if the pipeline worker has finished execution.
 
-        This indicates whether the worker has finished, meaning all processors
-        have stopped.
+        The worker has finished once its pipeline has ended, so :meth:`wait`
+        returns at once, even while it is still cleaning up.
 
         Returns:
-            True if all processors have stopped and the worker is complete.
+            True if the worker has finished.
         """
-        return self._finished
+        return self._finished or super().has_finished()
 
     async def stop_when_done(self):
         """Schedule the pipeline to stop after processing all queued frames.
@@ -1536,6 +1536,8 @@ class PipelineWorker(BaseWorker):
         """
         # Children that finish meanwhile leave the list, so loop over a copy.
         for child in list(self._children):
+            if self._is_replaced(child):
+                continue
             await self.send_bus_message(
                 BusCancelWorkerMessage(
                     source=self.name, target=child.name, reason=f"{self.name} finished"

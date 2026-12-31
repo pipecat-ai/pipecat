@@ -471,6 +471,10 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Wait for this worker to finish."""
         await self._finished_event.wait()
 
+    def has_finished(self) -> bool:
+        """Whether this worker has finished, so :meth:`wait` returns at once."""
+        return self._finished_event.is_set()
+
     async def on_activated(self, args: dict | None) -> None:
         """Called when this worker is activated.
 
@@ -1421,10 +1425,23 @@ class BaseWorker(BaseObject, BusSubscriber):
         await self._propagate_cancel_to_children(message)
         await self.stop()
 
+    def _is_replaced(self, child: "BaseWorker") -> bool:
+        """Whether a finished child's name now belongs to another worker.
+
+        Messages are addressed by name, so one meant for the finished child
+        would reach the new worker instead.
+        """
+        if self._worker_runner is None:
+            return False
+        current = self._worker_runner.get_worker(child.name)
+        return current is not None and current is not child
+
     async def _propagate_end_to_children(self, message: BusEndWorkerMessage) -> None:
         """Forward a ``BusEndWorkerMessage`` to each child and wait for them."""
         # Children that finish meanwhile leave the list, so loop over a copy.
         for child in list(self._children):
+            if self._is_replaced(child):
+                continue
             await self.send_bus_message(
                 BusEndWorkerMessage(source=self.name, target=child.name, reason=message.reason)
             )
@@ -1434,6 +1451,8 @@ class BaseWorker(BaseObject, BusSubscriber):
         """Forward a ``BusCancelWorkerMessage`` to each child."""
         # Children that finish meanwhile leave the list, so loop over a copy.
         for child in list(self._children):
+            if self._is_replaced(child):
+                continue
             await self.send_bus_message(
                 BusCancelWorkerMessage(source=self.name, target=child.name, reason=message.reason)
             )

@@ -194,7 +194,9 @@ class WorkerRunner(BaseObject, BusSubscriber):
             A worker that has finished is no longer on the runner.
         """
         entry = self._entries.get(name)
-        return entry.worker if entry else None
+        if entry is None or entry.worker.has_finished():
+            return None
+        return entry.worker
 
     async def add_workers(self, *workers: BaseWorker) -> None:
         """Add one or more workers to the runner.
@@ -209,16 +211,22 @@ class WorkerRunner(BaseObject, BusSubscriber):
         They run concurrently, and whichever are still running when the
         runner ends are cancelled. A worker's name is taken while it runs:
         adding another worker with the same name is skipped. Once a worker
-        finishes, the runner and its registry forget it, so a new worker
-        can use that name. With ``auto_end=True`` the runner ends
-        once every root worker has finished, so a worker that never
-        finishes on its own, such as a bus-only one waiting for messages,
-        keeps it up until :meth:`end` or :meth:`cancel` is called.
+        has finished (its :meth:`~BaseWorker.wait` has returned), the runner
+        and its registry forget it, so a new worker can use that name. With
+        ``auto_end=True`` the runner ends once every root worker has
+        finished, so a worker that never finishes on its own, such as a
+        bus-only one waiting for messages, keeps it up until :meth:`end` or
+        :meth:`cancel` is called.
 
         Args:
             *workers: One or more workers to add.
         """
         for worker in workers:
+            # A finished worker may still be cleaning up; it gives up its name
+            # now rather than when its task returns.
+            existing = self._entries.get(worker.name)
+            if existing and existing.worker.has_finished():
+                await self._forget_worker(existing.worker)
             if worker.name in self._entries:
                 logger.error(
                     f"WorkerRunner '{self}': worker '{worker.name}' already exists, skipping"
@@ -504,11 +512,13 @@ class WorkerRunner(BaseObject, BusSubscriber):
         entry = self._entries.get(worker.name)
         if entry is None or entry.worker is not worker:
             return
+        # Free the name in the registry before the first await, so a worker
+        # added under it meanwhile isn't refused by the registry.
         del self._entries[worker.name]
-        await self._bus.unsubscribe(worker)
         self._registry.unregister(
             WorkerReadyData(worker_name=worker.name, runner=self._registry.runner_name)
         )
+        await self._bus.unsubscribe(worker)
         if worker.parent:
             await self._bus.send(
                 BusWorkerFinishedMessage(source=self.name, target=worker.parent, worker=worker)
