@@ -287,7 +287,7 @@ class Urdu(SpokenLanguage):
         if category is TransformCategory.CURRENCY:
             starts_with_name = written[0].isalpha() and not written[0].isascii()
             return (
-                not starts_with_name and re.fullmatch(r"[1۱](?:\.[0۰]+)?\s*روپے", written) is None
+                not starts_with_name and re.fullmatch(r"[1۱١](?:\.[0۰٠]+)?\s*روپے", written) is None
             )
         if category is TransformCategory.ORDINALS:
             digits = re.match(r"\d+", written)
