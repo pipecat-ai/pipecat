@@ -39,6 +39,8 @@ class TestCambExpressionAdapter:
         assert capabilities.sound_name("sigh") == "sighing"
         assert capabilities.delivery_name("warm") == "warm"
         assert capabilities.delivery_name("sympathetic") == "empathetic"
+        assert capabilities.delivery_name("flirty") == "flirty"
+        assert capabilities.delivery_name("flirtatious") == "flirty"
         # A name the adapter doesn't declare isn't performed.
         assert capabilities.sound_name("beatbox") is None
         assert capabilities.delivery_name("british accent") is None
@@ -105,6 +107,17 @@ async def test_sympathetic_is_written_as_the_tag_camb_performs():
 
     # Camb performs the delivery as "[empathetic]", the name its guide lists.
     assert formatted.text == "[empathetic] I'm sorry about the wait."
+
+
+@pytest.mark.asyncio
+async def test_flirtatious_is_written_as_the_tag_camb_performs():
+    expression = formatter()
+    segments = expression.parse("<<flirtatious>> Well, aren't you forward.", whole=True)
+
+    formatted = await expression.format(segments, TextType.SENTENCE, same, lambda w: w)
+
+    # Camb's Flirtation ladder names the delivery "[flirty]".
+    assert formatted.text == "[flirty] Well, aren't you forward."
 
 
 @pytest.mark.asyncio
