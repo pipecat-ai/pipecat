@@ -234,6 +234,42 @@ class TestGenesysAudioHookSerializer:
         assert result.message["parameters"]["startPaused"] is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "channel,expected",
+        [
+            (AudioHookChannel.EXTERNAL, ["external"]),
+            (AudioHookChannel.INTERNAL, ["internal"]),
+            (AudioHookChannel.BOTH, ["external", "internal"]),
+        ],
+    )
+    async def test_open_picks_configured_channel_from_offers(
+        self, sample_open_message, channel, expected
+    ):
+        """Genesys offers every layout, stereo first, and we answer with ours."""
+        sample_open_message["parameters"]["media"] = [
+            {"type": "audio", "format": "PCMU", "channels": channels, "rate": 8000}
+            for channels in (["external", "internal"], ["external"], ["internal"])
+        ]
+        serializer = GenesysAudioHookSerializer(
+            params=GenesysAudioHookSerializer.InputParams(channel=channel)
+        )
+
+        result = await serializer.deserialize(json.dumps(sample_open_message))
+
+        assert result.message["parameters"]["media"][0]["channels"] == expected
+
+    @pytest.mark.asyncio
+    async def test_open_falls_back_when_channel_not_offered(self, sample_open_message):
+        """Only an offered layout can be answered with."""
+        serializer = GenesysAudioHookSerializer(
+            params=GenesysAudioHookSerializer.InputParams(channel=AudioHookChannel.INTERNAL)
+        )
+
+        result = await serializer.deserialize(json.dumps(sample_open_message))
+
+        assert result.message["parameters"]["media"][0]["channels"] == ["external"]
+
+    @pytest.mark.asyncio
     async def test_handle_open_message_extracts_input_variables(
         self, sample_open_message_with_input_variables
     ):
