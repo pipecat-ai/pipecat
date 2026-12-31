@@ -163,10 +163,16 @@ def language_to_whisper_language(language: Language) -> str:
         Language.IT: "it",
         # Japanese
         Language.JA: "ja",
+        # Javanese
+        Language.JV: "jw",
         # Korean
         Language.KO: "ko",
+        # Burmese
+        Language.MY_MR: "my",
         # Dutch
         Language.NL: "nl",
+        # Norwegian Bokmål
+        Language.NB: "no",
         # Polish
         Language.PL: "pl",
         # Portuguese
@@ -181,6 +187,8 @@ def language_to_whisper_language(language: Language) -> str:
         Language.SV: "sv",
         # Thai
         Language.TH: "th",
+        # Filipino maps to Tagalog
+        Language.FIL: "tl",
         # Turkish
         Language.TR: "tr",
         # Ukrainian
@@ -191,6 +199,8 @@ def language_to_whisper_language(language: Language) -> str:
         Language.VI: "vi",
         # Chinese
         Language.ZH: "zh",
+        # Mandarin Chinese
+        Language.CMN: "zh",
     }
 
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)

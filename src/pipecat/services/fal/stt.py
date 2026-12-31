@@ -82,6 +82,7 @@ def language_to_fal_language(language: Language) -> str:
         Language.IS: "is",
         Language.IT: "it",
         Language.JA: "ja",
+        Language.JV: "jw",
         Language.JW: "jw",
         Language.KA: "ka",
         Language.KK: "kk",
@@ -103,8 +104,10 @@ def language_to_fal_language(language: Language) -> str:
         Language.MS: "ms",
         Language.MT: "mt",
         Language.MY: "my",
+        Language.MY_MR: "my",
         Language.NE: "ne",
         Language.NL: "nl",
+        Language.NB: "no",  # Norwegian Bokmål
         Language.NN: "nn",
         Language.NO: "no",
         Language.OC: "oc",
@@ -131,6 +134,7 @@ def language_to_fal_language(language: Language) -> str:
         Language.TG: "tg",
         Language.TH: "th",
         Language.TK: "tk",
+        Language.FIL: "tl",  # Filipino maps to Tagalog
         Language.TL: "tl",
         Language.TR: "tr",
         Language.TT: "tt",
@@ -140,6 +144,7 @@ def language_to_fal_language(language: Language) -> str:
         Language.VI: "vi",
         Language.YI: "yi",
         Language.YO: "yo",
+        Language.CMN: "zh",  # Mandarin Chinese
         Language.ZH: "zh",
     }
 
