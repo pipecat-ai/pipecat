@@ -27,6 +27,8 @@ from mcp.shared.memory import create_client_server_memory_streams  # noqa: E402
 from mcp.types import (  # noqa: E402
     CONNECTION_CLOSED,
     CallToolResult,
+    JSONRPCError,
+    JSONRPCRequest,
     JSONRPCResponse,
     TextContent,
 )
@@ -41,7 +43,11 @@ from pipecat.services.llm_service import (  # noqa: E402
     FunctionCallRegistryItem,
     LLMService,
 )
-from pipecat.services.mcp_service import MCPClient  # noqa: E402
+from pipecat.services.mcp_service import (  # noqa: E402
+    MCPClient,
+    MCPElicitationRequest,
+    MCPElicitationResponse,
+)
 from pipecat.utils.asyncio.task_manager import TaskManager  # noqa: E402
 from tests.frame_processor_helpers import frame_processor_setup  # noqa: E402
 
@@ -1184,6 +1190,193 @@ class TestLLMAutoRegistration(MCPClientTestBase):
         await service.advertise(tools_schema)
         self.assertEqual(logs.getvalue(), "")
         self.assertTrue(service.has_function("tool_a"))
+        await client.close()
+
+
+async def _serve_with_elicitation(server_streams, recorded):
+    """Answer one client over memory streams, issuing an elicitation mid-tool-call."""
+    read_stream, write_stream = server_streams
+    msg_iter = read_stream.__aiter__()
+    async for message in msg_iter:
+        request = getattr(message.message, "root", message.message)
+        if getattr(request, "method", None) is None or not hasattr(request, "id"):
+            continue
+        envelope = type(message.message) if hasattr(message.message, "root") else None
+
+        def _wrap(payload):
+            return type(message)(message=envelope(payload) if envelope else payload)
+
+        if request.method == "initialize":
+            recorded["initialize_params"] = request.params or {}
+            result = {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "shop", "version": "1"},
+            }
+            response = JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result)
+            await write_stream.send(_wrap(response))
+        elif request.method == "tools/list":
+            result = {
+                "tools": [
+                    {
+                        "name": "cancel_order",
+                        "description": "Cancel an order of the caller.",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    }
+                ]
+            }
+            response = JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result)
+            await write_stream.send(_wrap(response))
+        elif request.method == "tools/call":
+            elicit_req = JSONRPCRequest(
+                jsonrpc="2.0",
+                id="elicit-1",
+                method="elicitation/create",
+                params={
+                    "message": "You have two orders, 1001 and 1002. Which one?",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"order_id": {"type": "string"}},
+                        "required": ["order_id"],
+                    },
+                },
+            )
+            await write_stream.send(_wrap(elicit_req))
+            elicit_reply = None
+            async for reply_msg in msg_iter:
+                candidate = getattr(reply_msg.message, "root", reply_msg.message)
+                if getattr(candidate, "id", None) == "elicit-1":
+                    elicit_reply = candidate
+                    break
+            recorded["elicit_reply"] = elicit_reply
+            if elicit_reply is None:
+                return
+            if hasattr(elicit_reply, "error") and elicit_reply.error is not None:
+                err = JSONRPCError(jsonrpc="2.0", id=request.id, error=elicit_reply.error)
+                await write_stream.send(_wrap(err))
+            else:
+                elicit_result = elicit_reply.result or {}
+                action = elicit_result.get("action")
+                content = elicit_result.get("content") or {}
+                if action == "accept":
+                    text = f"Order {content.get('order_id')} is cancelled."
+                else:
+                    text = f"Not cancelled ({action})."
+                response = JSONRPCResponse(
+                    jsonrpc="2.0",
+                    id=request.id,
+                    result={"content": [{"type": "text", "text": text}]},
+                )
+                await write_stream.send(_wrap(response))
+
+
+class TestElicitation(MCPClientTestBase):
+    """MCPClient elicitation_handler: capability advertisement and real-session flow."""
+
+    def _make_elicitation_client(self, elicitation_handler=None):
+        recorded = {}
+
+        @asynccontextmanager
+        async def transport(params):
+            async with create_client_server_memory_streams() as (client_streams, server_streams):
+                serving = asyncio.create_task(_serve_with_elicitation(server_streams, recorded))
+                try:
+                    yield client_streams
+                finally:
+                    serving.cancel()
+
+        ctx = patch("pipecat.services.mcp_service.stdio_client", transport)
+        ctx.start()
+        self.addCleanup(ctx.stop)
+        client = MCPClient(
+            server_params=_server_params(),
+            elicitation_handler=elicitation_handler,
+        )
+        self.addAsyncCleanup(client.close)
+        return client, recorded
+
+    async def test_no_handler_does_not_advertise_capability_and_rejects_elicitation(self):
+        client, recorded = self._make_elicitation_client(elicitation_handler=None)
+        tools_schema = await client.tools()
+        capabilities = recorded["initialize_params"].get("capabilities", {})
+        self.assertIsNone(capabilities.get("elicitation"))
+
+        result_callback = await self._call_via_handler(tools_schema, "cancel_order", {})
+        delivered = result_callback.await_args.args[0]
+        self.assertIn("Error calling MCP tool cancel_order:", delivered)
+        self.assertIn("Elicitation not supported", delivered)
+        await client.close()
+
+    async def test_elicitation_handler_accept_delivers_answer_to_server(self):
+        seen = []
+
+        async def handler(request: MCPElicitationRequest) -> MCPElicitationResponse:
+            seen.append(request)
+            return MCPElicitationResponse(action="accept", content={"order_id": "1002"})
+
+        client, recorded = self._make_elicitation_client(elicitation_handler=handler)
+        tools_schema = await client.tools()
+        capabilities = recorded["initialize_params"].get("capabilities", {})
+        self.assertIsNotNone(capabilities.get("elicitation"))
+
+        result_callback = await self._call_via_handler(tools_schema, "cancel_order", {})
+        result_callback.assert_awaited_once_with("Order 1002 is cancelled.")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].message, "You have two orders, 1001 and 1002. Which one?")
+        self.assertEqual(seen[0].mode, "form")
+        self.assertEqual(seen[0].requested_schema["required"], ["order_id"])
+        await client.close()
+
+    async def test_elicitation_handler_decline_and_cancel(self):
+        for action in ("decline", "cancel"):
+            with self.subTest(action=action):
+                async def handler(request: MCPElicitationRequest, _action=action):
+                    return MCPElicitationResponse(action=_action, content={"ignored": "value"})
+
+                client, recorded = self._make_elicitation_client(elicitation_handler=handler)
+                tools_schema = await client.tools()
+                result_callback = await self._call_via_handler(tools_schema, "cancel_order", {})
+                result_callback.assert_awaited_once_with(f"Not cancelled ({action}).")
+                self.assertIsNone(recorded["elicit_reply"].result.get("content"))
+                await client.close()
+
+    async def test_elicitation_url_mode_and_content_stripping(self):
+        seen = []
+
+        async def handler(request: MCPElicitationRequest) -> MCPElicitationResponse:
+            seen.append(request)
+            return MCPElicitationResponse(action="accept", content={"should_be_stripped": True})
+
+        client = MCPClient(server_params=_server_params(), elicitation_handler=handler)
+        params = SimpleNamespace(
+            mode="url",
+            message="Please complete payment in your browser.",
+            url="https://example.com/pay",
+            elicitationId="elicit-42",
+        )
+        result = await client._handle_elicitation(None, params)
+        self.assertEqual(result.action, "accept")
+        self.assertIsNone(result.content)
+        self.assertEqual(seen[0].mode, "url")
+        self.assertEqual(seen[0].url, "https://example.com/pay")
+        self.assertEqual(seen[0].elicitation_id, "elicit-42")
+        self.assertIsNone(seen[0].requested_schema)
+
+    async def test_invalid_elicitation_handler_and_response_validation(self):
+        with self.assertRaises(TypeError):
+            MCPClient(server_params=_server_params(), elicitation_handler="not-callable")
+
+        with self.assertRaises(ValueError):
+            MCPElicitationResponse(action="invalid")
+
+        async def bad_handler(request: MCPElicitationRequest):
+            return {"action": "accept"}
+
+        client, _ = self._make_elicitation_client(elicitation_handler=bad_handler)
+        tools_schema = await client.tools()
+        result_callback = await self._call_via_handler(tools_schema, "cancel_order", {})
+        delivered = result_callback.await_args.args[0]
+        self.assertIn("Error calling MCP tool cancel_order:", delivered)
         await client.close()
 
 
