@@ -72,8 +72,9 @@ class VoiceFormatter:
             expand_currency: Expand currency amounts to spoken form (e.g. ``"$42.50"``
                 → ``"forty two dollars and fifty cents"``). Requires ``num2words``.
             expand_numbers: Expand numeric digits to spoken words. Disabled by default
-                since it can affect numbers that are better read as digits. Requires
-                ``num2words``.
+                since it can affect numbers that are better read as digits. In English,
+                labeled OTPs, PINs and Aadhaar numbers are spoken one digit at a time.
+                Requires ``num2words``.
             number_digit_cutoff: Numbers above this value are read digit-by-digit
                 instead of as a quantity, unless written with thousand separators
                 (``"5,000"``). Defaults to ``None`` (expand all numbers
@@ -171,17 +172,19 @@ class VoiceFormatter:
 
             self._transforms.append(_expand_abbreviations)
 
+        # Recognize identifier labels before spacing acronyms. Otherwise "SPIN"
+        # and "S PIN" both become "S P I N" and the label boundary is lost.
+        if expand_numbers:
+            from pipecat.utils.text.transforms.numbers import expand_numbers as _expand_numbers
+
+            self._transforms.append(_expand_numbers(digit_cutoff=number_digit_cutoff))
+
         if normalize_acronyms:
             from pipecat.utils.text.transforms.acronyms import (
                 normalize_acronyms as _normalize_acronyms,
             )
 
             self._transforms.append(_normalize_acronyms)
-
-        if expand_numbers:
-            from pipecat.utils.text.transforms.numbers import expand_numbers as _expand_numbers
-
-            self._transforms.append(_expand_numbers(digit_cutoff=number_digit_cutoff))
 
         if custom_replacements:
             from pipecat.utils.text.transforms.replacements import replace_text

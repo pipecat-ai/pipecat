@@ -85,6 +85,14 @@ _AFTER_TIME = frozenset({"am", "pm", "a", "p", "to", "until", "till"})
 _AFTER_NOT_TIME = frozenset({"ratio", "aspect", "long", "hours", "minutes", "seconds"})
 
 
+def _identifier(label: str, digits: str) -> re.Pattern[str]:
+    """Match a labeled code without taking just the first part of a date, range or amount."""
+    return re.compile(
+        rf"\b({label}(?:[ \t]+is)?(?:[ \t]*:[ \t]*|[ \t]+))({digits})\b"
+        r"(?![.,:/]\d|[ \t]*[-–—][ \t]*\d|[ \t]+\d|[ \t]*%)"
+    )
+
+
 class English(SpokenLanguage):
     """English, which writes every category but abbreviations."""
 
@@ -94,6 +102,14 @@ class English(SpokenLanguage):
     decimal = "."
     group = ","
     lakh_grouping = True
+
+    # A spaced label must not be the tail of a longer sequence of initials.
+    # Lowercase "pin" can be a verb.
+    identifier_patterns = (
+        _identifier(r"(?:OTP|PIN|(?<!\b[A-Z] )(?:O T P|P I N))(?:[ \t]+code)?", r"[0-9]{4,8}"),
+        _identifier(r"Aadhaar(?:[ \t]+number)?", r"[0-9]{12}|[0-9]{4} [0-9]{4} [0-9]{4}"),
+    )
+
     point = "point"
     minus = "minus"
     to = "to"
