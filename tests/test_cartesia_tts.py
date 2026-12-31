@@ -19,11 +19,14 @@ from pipecat.expressive.expression import DeliveryScope
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     AggregatedTextProgressFrame,
+    ErrorFrame,
     Frame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSStoppedFrame,
     TTSTextFrame,
     TTSUpdateSettingsFrame,
 )
@@ -61,10 +64,20 @@ class FakeCartesiaWebsocket:
     in ``flushes``, then ``done``.
     """
 
-    def __init__(self, requests: list[dict], flushes: list[list[dict]]):
+    def __init__(
+        self,
+        requests: list[dict],
+        flushes: list[list[dict]],
+        connection_error: dict | None = None,
+        stale_error: dict | None = None,
+        current_context_error: bool = False,
+    ):
         self.state = State.OPEN
         self._requests = requests
         self._flushes = flushes
+        self._connection_error = connection_error
+        self._stale_error = stale_error
+        self._current_context_error = current_context_error
         self._incoming: asyncio.Queue[str] = asyncio.Queue()
 
     def _feed(self, message: dict):
@@ -75,6 +88,14 @@ class FakeCartesiaWebsocket:
         self._requests.append(message)
         context_id = message["context_id"]
         if message.get("transcript"):
+            if self._connection_error is not None:
+                self._feed(self._connection_error)
+                return
+            if self._current_context_error:
+                self._feed({"type": "error", "context_id": context_id, "error": "context failed"})
+                return
+            if self._stale_error is not None:
+                self._feed(self._stale_error)
             audio = base64.b64encode(AUDIO).decode()
             self._feed({"type": "chunk", "context_id": context_id, "data": audio})
         elif message.get("continue") is False:
@@ -95,13 +116,29 @@ class FakeCartesiaWebsocket:
 class FakeCartesia:
     """Stands in for Cartesia's websocket API and records the requests."""
 
-    def __init__(self, monkeypatch, flushes: list[list[dict]] | None = None):
+    def __init__(
+        self,
+        monkeypatch,
+        flushes: list[list[dict]] | None = None,
+        connection_error: dict | None = None,
+        stale_error: dict | None = None,
+        current_context_error: bool = False,
+    ):
         self.requests: list[dict] = []
         self._flushes = list(flushes or [])
+        self._connection_error = connection_error
+        self._stale_error = stale_error
+        self._current_context_error = current_context_error
         monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", self.connect)
 
     async def connect(self, uri: str, **kwargs):
-        return FakeCartesiaWebsocket(self.requests, self._flushes)
+        return FakeCartesiaWebsocket(
+            self.requests,
+            self._flushes,
+            self._connection_error,
+            stale_error=self._stale_error,
+            current_context_error=self._current_context_error,
+        )
 
     @property
     def transcripts(self) -> list[dict]:
@@ -198,6 +235,59 @@ async def _request_payload(
 )
 def test_language_to_cartesia_language_keeps_supported_locales(language, expected):
     assert language_to_cartesia_language(language) == expected
+
+
+@pytest.mark.asyncio
+async def test_connection_error_without_context_id_pushes_an_error_frame(monkeypatch):
+    FakeCartesia(
+        monkeypatch,
+        connection_error={"type": "error", "status_code": 401, "error": "Invalid API key"},
+    )
+    service = CartesiaTTSService(
+        api_key="test",
+        sample_rate=24000,
+        settings=CartesiaTTSService.Settings(voice="voice", language="en"),
+    )
+    _, up = await _run(service, [*_reply("Hello"), SleepFrame(sleep=0.3)])
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert any("Invalid API key" in e.error for e in errors)
+
+
+@pytest.mark.asyncio
+async def test_error_for_the_live_context_stops_it_and_pushes_an_error_frame(monkeypatch):
+    FakeCartesia(monkeypatch, current_context_error=True)
+    service = CartesiaTTSService(
+        api_key="test",
+        sample_rate=24000,
+        settings=CartesiaTTSService.Settings(voice="voice", language="en"),
+    )
+    down, up = await _run(service, [*_reply("Hello"), SleepFrame(sleep=0.3)])
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert any("context failed" in e.error for e in errors)
+    assert any(isinstance(f, TTSStoppedFrame) for f in down)
+
+
+@pytest.mark.asyncio
+async def test_error_for_an_ended_context_is_dropped_and_playback_continues(monkeypatch):
+    """A stale-context error must not surface or disturb the live turn.
+
+    Reporting it would push an ErrorFrame (which upstream first-turn
+    handling takes as this turn failing) and clear the playing context's
+    ownership. The live turn's audio still arrives and plays.
+    """
+    FakeCartesia(
+        monkeypatch,
+        stale_error={"type": "error", "context_id": "expired-context", "error": "stale boom"},
+    )
+    service = CartesiaTTSService(
+        api_key="test",
+        sample_rate=24000,
+        settings=CartesiaTTSService.Settings(voice="voice", language="en"),
+    )
+    down, up = await _run(service, [*_reply("Hello"), SleepFrame(sleep=0.3)])
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert not any("stale boom" in e.error for e in errors)
+    assert any(isinstance(f, TTSAudioRawFrame) for f in down)
 
 
 @pytest.mark.asyncio
