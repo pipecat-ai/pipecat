@@ -3313,10 +3313,14 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase
         self.assertEqual(fc["arguments"], '{"location": "SF"}')
 
     async def test_multiple_tool_calls(self):
-        """Multiple tool calls in one assistant message produce multiple function_call items."""
+        """An assistant's text parts precede its parallel function calls once."""
         messages = [
             {
                 "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "I'll check the weather"},
+                    {"type": "text", "text": "and find a restaurant."},
+                ],
                 "tool_calls": [
                     {
                         "id": "call_1",
@@ -3337,9 +3341,13 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase
         context = LLMContext(messages=messages)
         params = await self.adapter.get_llm_invocation_params(context)
 
-        self.assertEqual(len(params["input"]), 2)
-        self.assertEqual(params["input"][0]["name"], "get_weather")
-        self.assertEqual(params["input"][1]["name"], "get_restaurant")
+        self.assertEqual(len(params["input"]), 3)
+        self.assertEqual(
+            params["input"][0],
+            {"role": "assistant", "content": "I'll check the weather and find a restaurant."},
+        )
+        self.assertEqual(params["input"][1]["name"], "get_weather")
+        self.assertEqual(params["input"][2]["name"], "get_restaurant")
 
     async def test_tool_message_to_function_call_output(self):
         """Tool role messages produce function_call_output input items."""
@@ -3365,6 +3373,7 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase
             {"role": "user", "content": "What's the weather in SF?"},
             {
                 "role": "assistant",
+                "content": "I'll check.",
                 "tool_calls": [
                     {
                         "id": "call_abc",
@@ -3383,11 +3392,12 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase
         context = LLMContext(messages=messages)
         params = await self.adapter.get_llm_invocation_params(context)
 
-        self.assertEqual(len(params["input"]), 4)
+        self.assertEqual(len(params["input"]), 5)
         self.assertEqual(params["input"][0]["role"], "user")
-        self.assertEqual(params["input"][1]["type"], "function_call")
-        self.assertEqual(params["input"][2]["type"], "function_call_output")
-        self.assertEqual(params["input"][3]["role"], "assistant")
+        self.assertEqual(params["input"][1], {"role": "assistant", "content": "I'll check."})
+        self.assertEqual(params["input"][2]["type"], "function_call")
+        self.assertEqual(params["input"][3]["type"], "function_call_output")
+        self.assertEqual(params["input"][4]["role"], "assistant")
 
     async def test_multimodal_text_conversion(self):
         """Multimodal text content parts are converted to input_text."""
