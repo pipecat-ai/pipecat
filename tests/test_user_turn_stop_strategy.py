@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import time
 import unittest
 import warnings
 from unittest.mock import patch
@@ -31,6 +32,7 @@ from pipecat.turns.user_stop import (
     ExternalUserTurnStopStrategy,
     SpeechTimeoutUserTurnStopStrategy,
 )
+from pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy import LATE_TURN_START_SECS
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -761,6 +763,95 @@ class TestSpeechTimeoutUserTurnStopStrategy(unittest.IsolatedAsyncioTestCase):
         # Wait for timeout — should get turn 2 stop with the real transcription
         await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
         self.assertEqual(stop_count, 2)
+
+    async def test_late_turn_start_keeps_the_vad_stop(self):
+        """A transcript that starts the turn after the VAD stop is timed from that stop.
+
+        A start strategy that starts the turn from a transcript can do so after
+        VAD has stopped. user_speech_timeout already ran from the VAD stop, so
+        the turn ends on the transcript.
+        """
+        strategy = await self._create_strategy()
+
+        stop_count = 0
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal stop_count
+            stop_count += 1
+
+        vad_stop = VADUserStoppedSpeakingFrame()
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(vad_stop)
+
+        # user_speech_timeout elapses before the transcript arrives.
+        await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
+        self.assertEqual(stop_count, 0)
+
+        # The transcript starts the turn within the window (pinned, so a slow
+        # runner can't age the VAD stop out), then reaches the strategy.
+        with patch(
+            "pipecat.turns.user_stop.speech_timeout_user_turn_stop_strategy.time.time",
+            return_value=vad_stop.timestamp + LATE_TURN_START_SECS / 2,
+        ):
+            await strategy.handle_user_turn_started()
+        await strategy.process_frame(TranscriptionFrame(text="Yes.", user_id="cat", timestamp=""))
+        self.assertEqual(stop_count, 1)
+
+    async def test_late_turn_start_after_an_old_vad_stop_falls_back(self):
+        """A VAD stop older than LATE_TURN_START_SECS doesn't time the turn.
+
+        It belongs to speech that started no turn, so the turn is timed from
+        its transcript, as in the no-VAD fallback.
+        """
+        strategy = await self._create_strategy()
+
+        stop_count = 0
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal stop_count
+            stop_count += 1
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(
+            VADUserStoppedSpeakingFrame(timestamp=time.time() - 2 * LATE_TURN_START_SECS)
+        )
+        await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
+
+        await strategy.handle_user_turn_started()
+        await strategy.process_frame(TranscriptionFrame(text="Okay.", user_id="cat", timestamp=""))
+        self.assertEqual(stop_count, 0)
+
+        await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
+        self.assertEqual(stop_count, 1)
+
+    async def test_cleanup_drops_a_pending_vad_stop(self):
+        """An instance set up again doesn't keep a VAD stop whose timers were cancelled.
+
+        Re-applying strategies cleans them up and sets them up again. A turn a
+        transcript then starts is timed from the transcript.
+        """
+        strategy = await self._create_strategy()
+
+        stop_count = 0
+
+        @strategy.event_handler("on_user_turn_stopped")
+        async def on_user_turn_stopped(strategy, params):
+            nonlocal stop_count
+            stop_count += 1
+
+        await strategy.process_frame(VADUserStartedSpeakingFrame())
+        await strategy.process_frame(VADUserStoppedSpeakingFrame())
+
+        # The strategies are re-applied while user_speech_timeout is running.
+        await strategy.cleanup()
+        await strategy.setup(frame_processor_setup(self.task_manager))
+
+        await strategy.handle_user_turn_started()
+        await strategy.process_frame(TranscriptionFrame(text="Yes.", user_id="cat", timestamp=""))
+        await asyncio.sleep(AGGREGATION_TIMEOUT + 0.1)
+        self.assertEqual(stop_count, 1)
 
 
 class TestSpeechTimeoutStopSecsWarnings(unittest.IsolatedAsyncioTestCase):
