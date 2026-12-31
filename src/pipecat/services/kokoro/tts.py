@@ -6,6 +6,7 @@
 
 """Kokoro TTS service implementation using kokoro-onnx."""
 
+import asyncio
 import os
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
@@ -20,6 +21,7 @@ from pipecat.frames.frames import (
     Frame,
     TTSAudioRawFrame,
 )
+from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language, resolve_language
@@ -40,6 +42,10 @@ KOKORO_MODEL_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/downloa
 KOKORO_VOICES_URL = (
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
 )
+
+# Digit "1" phonemizes natively across every espeak-ng locale in LANGUAGE_MAP
+# without triggering English fallback.
+_WARMUP_TEXT = "1"
 
 
 def _download_file(url: str, dest: Path):
@@ -156,6 +162,8 @@ class KokoroTTSService(TTSService):
         voice_id: str | None = None,
         model_path: str | None = None,
         voices_path: str | None = None,
+        kokoro: Kokoro | None = None,
+        warmup: bool = False,
         params: InputParams | None = None,
         settings: Settings | None = None,
         **kwargs,
@@ -171,6 +179,13 @@ class KokoroTTSService(TTSService):
 
             model_path: Path to the kokoro ONNX model file. Defaults to auto-downloaded file.
             voices_path: Path to the voices binary file. Defaults to auto-downloaded file.
+            kokoro: Pre-loaded ``Kokoro`` instance to reuse across service instances (for
+                example, created via ``KokoroTTSService.load_model``). Cannot be specified
+                together with ``model_path`` or ``voices_path``. Safe to share across
+                concurrent pipelines on a single asyncio event loop; warm up a shared
+                instance once at startup and leave ``warmup=False`` on per-session services.
+            warmup: Whether to warm up the phonemizer and ONNX runtime during ``setup()``
+                off the event loop before the first synthesis request. Defaults to False.
             params: Configuration parameters for synthesis.
 
                 .. deprecated:: 0.0.105
@@ -181,6 +196,10 @@ class KokoroTTSService(TTSService):
                 parameters, ``settings`` values take precedence.
             **kwargs: Additional arguments passed to parent `TTSService`.
 
+        Raises:
+            ValueError: If ``kokoro`` is combined with ``model_path`` or ``voices_path``,
+                if no voice is configured, or if the configured voice is not present in
+                the voices file.
         """
         # 1. Initialize default_settings with hardcoded defaults
         default_settings = self.Settings(
@@ -212,16 +231,84 @@ class KokoroTTSService(TTSService):
             **kwargs,
         )
 
+        if kokoro is not None and (model_path is not None or voices_path is not None):
+            raise ValueError("Cannot specify `kokoro` together with `model_path` or `voices_path`")
+
+        voice = require_given(self._settings.voice, "Kokoro TTS voice")
+
+        self._kokoro = (
+            kokoro
+            if kokoro is not None
+            else self.load_model(model_path=model_path, voices_path=voices_path)
+        )
+
+        if voice not in self._kokoro.voices:
+            raise ValueError(f"Kokoro TTS voice '{voice}' is not in the voices file")
+
+        self._warmup = warmup
+
+    @staticmethod
+    def load_model(
+        model_path: str | None = None,
+        voices_path: str | None = None,
+    ) -> Kokoro:
+        """Load a Kokoro ONNX model instance, downloading model files if missing.
+
+        Use this helper to load a shared ``Kokoro`` instance once at startup and
+        pass it to multiple ``KokoroTTSService`` instances via the ``kokoro``
+        parameter.
+
+        Args:
+            model_path: Path to the kokoro ONNX model file. Defaults to the
+                auto-downloaded model in ``KOKORO_CACHE_DIR``.
+            voices_path: Path to the voices binary file. Defaults to the
+                auto-downloaded voices file in ``KOKORO_CACHE_DIR``.
+
+        Returns:
+            An initialized ``Kokoro`` instance.
+        """
         model_file = Path(model_path) if model_path else KOKORO_CACHE_DIR / "kokoro-v1.0.onnx"
         voices = Path(voices_path) if voices_path else KOKORO_CACHE_DIR / "voices-v1.0.bin"
 
         _ensure_model_files(model_file, voices)
 
-        self._kokoro = Kokoro(str(model_file), str(voices))
+        return Kokoro(str(model_file), str(voices))
 
-        voice = require_given(self._settings.voice, "Kokoro TTS voice")
-        if voice not in self._kokoro.voices:
-            raise ValueError(f"Kokoro TTS voice '{voice}' is not in the voices file")
+    async def setup(self, setup: FrameProcessorSetup):
+        """Set up the Kokoro TTS service and run optional model warmup.
+
+        Args:
+            setup: Configuration object containing setup parameters.
+        """
+        await super().setup(setup)
+        if self._warmup:
+            await self.warmup()
+
+    async def warmup(self) -> None:
+        """Warm up the Kokoro phonemizer and ONNX runtime off the event loop.
+
+        Runs a short synthesis call on a worker thread and discards the audio,
+        initializing the espeak-ng backend and ONNX session without emitting
+        frames or metrics. Exceptions are logged and suppressed so warmup does
+        not block pipeline startup.
+
+        When sharing a single ``Kokoro`` instance across sessions on one event
+        loop, warm it up once at startup and leave ``warmup=False`` on
+        per-session services.
+        """
+        try:
+            voice = require_given(self._settings.voice, "Kokoro TTS voice")
+            lang = require_given(self._settings.language, "Kokoro TTS language")
+            speed = assert_given(self._settings.speed)
+            await asyncio.to_thread(
+                self._kokoro.create,
+                _WARMUP_TEXT,
+                voice=voice,
+                lang=lang,
+                speed=speed,
+            )
+        except Exception as e:
+            logger.warning(f"{self} warmup failed: {e}")
 
     def can_generate_metrics(self) -> bool:
         """Indicate that this service supports TTFB and usage metrics."""
