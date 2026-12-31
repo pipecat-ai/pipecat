@@ -277,6 +277,22 @@ class TestSkipTagsAggregatorTokenMode(unittest.IsolatedAsyncioTestCase):
         texts = [r.text for r in results]
         self.assertEqual(texts, ["<spell>abc</spell>", "<spell>def</spell>", " done"])
 
+    async def test_token_same_start_and_end_tag_closes_whole(self):
+        """A tag whose end is the same as its start, such as ``^^``, is yielded
+        with its whole end tag, not held back at the last character of it.
+        """
+        from pipecat.utils.text.base_text_aggregator import TextType
+
+        aggregator = SkipTagsAggregator([("^^", "^^")], aggregation_type=TextType.TOKEN)
+
+        results = []
+        for token in ["It's ", "^^back^^", " up. ", "^^a^^", "^^b^^", " done"]:
+            async for agg in aggregator.aggregate(token):
+                results.append(agg)
+
+        texts = [r.text for r in results]
+        self.assertEqual(texts, ["It's ", "^^back^^", " up. ", "^^a^^", "^^b^^", " done"])
+
 
 if __name__ == "__main__":
     unittest.main()
