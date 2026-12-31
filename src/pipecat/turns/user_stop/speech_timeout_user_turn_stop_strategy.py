@@ -39,6 +39,9 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
       transcript (TranscriptionFrame.finalized=True), since finalization
       means STT has nothing more to send.
 
+    A pending interim after VAD stop can delay turn-end by up to one extra
+    STT window. An arriving transcript or finalization releases that hold.
+
     Fallback: when a transcript arrives without a VAD stop event, the
     user_speech_timeout timer measures inactivity since the last transcript
     (rearmed on each transcript). stt_timeout has no meaning here since it
@@ -81,6 +84,8 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
         self._text = ""
         self._vad_user_speaking = False
         self._transcript_finalized = False
+        self._interim_pending = False
+        self._interim_deadline: float | None = None
         self._vad_stopped: bool = False  # Whether VAD reported a stop this turn
 
         self._user_speech_timeout_task: asyncio.Task | None = None
@@ -131,6 +136,8 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
         again — which makes earlier progress stale mid-turn.
         """
         self._transcript_finalized = False
+        self._interim_pending = False
+        self._interim_deadline = None
         self._vad_stopped = False
         self._user_speech_wait_done = False
         self._stt_wait_done = False
@@ -186,6 +193,7 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
             # on silences shorter than the VAD stop_secs — e.g. an aggressive
             # STT endpoint or a manually raised stop_secs.
             self._transcript_finalized = False
+            self._interim_pending = True
 
     async def _handle_vad_user_started_speaking(self, _: VADUserStartedSpeakingFrame):
         """Handle when the VAD indicates the user is speaking."""
@@ -218,17 +226,24 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
                     f"user_turn_stop_timeout parameter in the LLMUserAggregatorParams."
                 )
 
+        self._stt_wait_done = False
+        await self._cancel_stt_timer()
+
         # user_speech_timeout is the policy floor and always runs. A prior
         # fallback-mode run of the same timer is superseded here.
         await self._restart_user_speech_timer()
 
         # stt_timeout is a safety net. Short-circuit it if the transcript is
         # already finalized, or if the VAD stop_secs already covered it.
-        self._stt_wait_done = False
         effective_stt_wait = max(0.0, self._stt_timeout - self._stop_secs)
-        if self._transcript_finalized or effective_stt_wait <= 0:
-            self._stt_wait_done = True
-        else:
+        self._stt_wait_done = self._transcript_finalized or effective_stt_wait == 0
+        initial_stt_wait = 0.0 if self._stt_wait_done else effective_stt_wait
+        # Anchor the grace period to the STT wait, even if the speech timer
+        # finishes later or more interim frames arrive.
+        self._interim_deadline = asyncio.get_running_loop().time() + (
+            initial_stt_wait + effective_stt_wait
+        )
+        if not self._stt_wait_done:
             self._stt_timeout_task = self.task_manager.create_task(
                 self._stt_timeout_handler(effective_stt_wait),
                 f"{self}::_stt_timeout_handler",
@@ -237,6 +252,8 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
     async def _handle_transcription(self, frame: TranscriptionFrame):
         """Handle user transcription."""
         self._text += frame.text
+        if frame.text:
+            self._interim_pending = False
 
         if frame.finalized:
             await self._handle_transcription_finalized()
@@ -262,13 +279,12 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
         before it, as a ``TranscriptionFinalizedFrame`` of its own.
         """
         self._transcript_finalized = True
+        self._interim_pending = False
         # Short-circuit the stt_timeout safety net: STT has told us
         # there's nothing more coming.
         if not self._stt_wait_done:
             self._stt_wait_done = True
-            if self._stt_timeout_task:
-                await self.task_manager.cancel_task(self._stt_timeout_task)
-                self._stt_timeout_task = None
+            await self._cancel_stt_timer()
 
     async def _restart_user_speech_timer(self):
         """Cancel any running user_speech timer and start a fresh one."""
@@ -307,9 +323,8 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
             await asyncio.sleep(timeout)
         except asyncio.CancelledError:
             return
-        finally:
-            self._stt_timeout_task = None
 
+        self._stt_timeout_task = None
         self._stt_wait_done = True
         await self._maybe_report_user_turn_stopped()
 
@@ -328,14 +343,33 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
         if self._wait_for_transcript and not self._text:
             return
 
-        if self._user_speech_wait_done and self._stt_wait_done:
-            await self.report_user_turn_stopped()
+        if not (self._user_speech_wait_done and self._stt_wait_done):
+            return
+
+        if (
+            self._wait_for_transcript
+            and self._interim_pending
+            and self._interim_deadline is not None
+        ):
+            remaining = self._interim_deadline - asyncio.get_running_loop().time()
+            if remaining > 0:
+                if self._stt_timeout_task is None:
+                    self._stt_timeout_task = self.task_manager.create_task(
+                        self._stt_timeout_handler(remaining), f"{self}::_stt_interim_grace"
+                    )
+                return
+
+        await self._cancel_stt_timer()
+        await self.report_user_turn_stopped()
 
     async def _cancel_all_tasks(self):
         """Cancel any running timer tasks and clear the handles."""
         if self._user_speech_timeout_task:
             await self.task_manager.cancel_task(self._user_speech_timeout_task)
             self._user_speech_timeout_task = None
-        if self._stt_timeout_task:
-            await self.task_manager.cancel_task(self._stt_timeout_task)
-            self._stt_timeout_task = None
+        await self._cancel_stt_timer()
+
+    async def _cancel_stt_timer(self):
+        task, self._stt_timeout_task = self._stt_timeout_task, None
+        if task:
+            await self.task_manager.cancel_task(task)
