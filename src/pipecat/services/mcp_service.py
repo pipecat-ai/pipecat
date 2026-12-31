@@ -664,7 +664,10 @@ class MCPClient(BaseObject):
                         logger.debug(
                             f"Tool response chunk {i} carries no text: {type(content).__name__}"
                         )
-            else:
+            if not text and results.structured_content is not None:
+                # A server may send its result only as structuredContent.
+                text = json.dumps(results.structured_content)
+            elif not results.content:
                 logger.error(f"Error getting content from {function_name} results.")
         return text
 
