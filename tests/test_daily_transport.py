@@ -7,6 +7,7 @@
 """Tests for the Daily transport."""
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -25,7 +26,7 @@ from pipecat.processors.frame_processor import FrameProcessor
 from pipecat.services.stt_latency import DEEPGRAM_TTFS_P99
 from pipecat.transports.daily.transport import DailyOutputDTMFFrame
 from pipecat.utils.asyncio.task_manager import TaskManager
-from tests.daily_transport_helpers import ROOM_URL, DailyCall, wait_until
+from tests.daily_transport_helpers import ROOM_URL, WAIT_TIMEOUT_SECS, DailyCall, wait_until
 
 DISCONNECTED = f"Disconnected from {ROOM_URL}; app messages will not be sent"
 
@@ -313,6 +314,32 @@ async def test_dtmf_event_ignores_tone_outside_keypad(tone):
     assert f"Ignoring unsupported DTMF tone: {tone!r}" in log.warning.call_args.args[0]
     assert len(daily.recorded("on_dtmf_event")) == 2
     assert [f.button for f in daily.downstream.of_type(InputDTMFFrame)] == [KeypadEntry.FIVE]
+
+
+@pytest.mark.asyncio
+async def test_daily_callbacks_return_while_event_loop_is_busy():
+    daily = DailyCall()
+    daily.record("on_app_message")
+
+    def send_messages():
+        handler = daily.call_client.event_handler
+        handler.on_app_message("first", "sender")
+        handler.on_app_message("second", "sender")
+
+    async with daily.running():
+        # Daily's release waits for callback threads while the event loop is occupied.
+        thread = threading.Thread(target=send_messages)
+        thread.start()
+        thread.join(timeout=WAIT_TIMEOUT_SECS)
+        returned_while_busy = not thread.is_alive()
+        assert daily.recorded("on_app_message") == []
+
+        # Let a blocked callback complete before tearing down the pipeline.
+        await asyncio.to_thread(thread.join, timeout=WAIT_TIMEOUT_SECS)
+        assert returned_while_busy
+        await daily.settle()
+
+    assert daily.recorded("on_app_message") == [("first", "sender"), ("second", "sender")]
 
 
 @pytest.mark.asyncio
