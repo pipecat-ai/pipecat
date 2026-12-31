@@ -24,6 +24,7 @@ from pipecat.frames.frames import TextFrame
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.workers.base_worker import BaseWorker
+from pipecat.workers.runner import WorkerRunner
 
 try:
     from pipecat.bus.network.pgmq import PgmqBus
@@ -326,6 +327,73 @@ class TestPgmqBusBroadcast(unittest.IsolatedAsyncioTestCase):
 
         # bus_b still received the message
         self.assertEqual(len(received_b), 1)
+
+
+class TestPgmqBusPeerDiscovery(unittest.IsolatedAsyncioTestCase):
+    async def test_runner_joining_during_traffic_discovers_workers(self):
+        """A runner that joins while another one is publishing learns its workers."""
+        pgmq = FakePgmq()
+
+        def create_runner(name: str) -> WorkerRunner:
+            bus = PgmqBus(pgmq=pgmq, channel="discovery", poll_interval_ms=10, max_poll_seconds=1)
+            return WorkerRunner(name=name, bus=bus, handle_sigint=False)
+
+        async def wait_for_worker(runner: WorkerRunner, worker_name: str):
+            ready = asyncio.Event()
+
+            async def on_ready(data):
+                ready.set()
+
+            await runner.registry.watch(worker_name, on_ready)
+            await asyncio.wait_for(ready.wait(), timeout=2)
+
+        runner_a = create_runner("runner_a")
+        runner_b = create_runner("runner_b")
+        await runner_a.add_workers(BaseWorker("worker_a"))
+        await runner_b.add_workers(BaseWorker("worker_b"))
+
+        tasks = [asyncio.create_task(runner_a.run(auto_end=False))]
+        try:
+            await wait_for_worker(runner_a, "worker_a")
+            # Runner A caches the peer list just before runner B creates its queue.
+            await runner_a.bus.send(BusDataMessage(source="worker_a"))
+
+            tasks.append(asyncio.create_task(runner_b.run(auto_end=False)))
+            await wait_for_worker(runner_a, "worker_b")
+            await wait_for_worker(runner_b, "worker_a")
+        finally:
+            await runner_a.cancel()
+            await runner_b.cancel()
+            await asyncio.gather(*tasks)
+
+    async def test_lookup_started_before_invalidation_is_not_cached(self):
+        """A queue lookup that ends after ``invalidate_peers`` doesn't bring back old peers."""
+        pgmq = FakePgmq()
+        backend = DirectPgmqBackend(pgmq)
+        queue_a = await backend.join("discovery")
+
+        listed = asyncio.Event()
+        release = asyncio.Event()
+        list_queues = pgmq.list_queues
+
+        async def slow_list_queues() -> list[str]:
+            names = await list_queues()
+            listed.set()
+            await release.wait()
+            return names
+
+        pgmq.list_queues = slow_list_queues
+        publish = asyncio.create_task(backend.publish("discovery", queue_a, {"n": 1}))
+        await listed.wait()
+
+        # The lookup already has its result when another runner joins.
+        queue_b = await DirectPgmqBackend(pgmq).join("discovery")
+        backend.invalidate_peers("discovery")
+        release.set()
+        await publish
+
+        await backend.publish("discovery", queue_a, {"n": 2})
+        self.assertIn((queue_b, {"n": 2}), pgmq.sent)
 
 
 async def only_queue(pgmq: FakePgmq) -> str:
