@@ -1078,10 +1078,12 @@ class NvidiaSegmentedSTTService(SegmentedSTTService):
                     f"{self}: No transcription results found in NVIDIA Nemotron Speech response"
                 )
         except AttributeError as ae:
+            await self.stop_processing_metrics()
             logger.error(f"{self}: Unexpected response structure from NVIDIA Nemotron Speech: {ae}")
             yield ErrorFrame(
                 error=f"{self}: Unexpected NVIDIA Nemotron Speech response format: {str(ae)}"
             )
         except Exception as e:
+            await self.stop_processing_metrics()
             logger.error(f"{self} exception: {e}")
             yield ErrorFrame(error=f"{self} error: {e}")

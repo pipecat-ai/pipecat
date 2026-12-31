@@ -21,7 +21,7 @@ from typing import Any
 import numpy as np
 from loguru import logger
 
-from pipecat.frames.frames import Frame, TranscriptionFrame
+from pipecat.frames.frames import ErrorFrame, Frame, TranscriptionFrame
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_service import SegmentedSTTService, STTService
 from pipecat.transcriptions.language import Language, resolve_language
@@ -270,24 +270,32 @@ class MoonshineSTTService(SegmentedSTTService):
             audio: Raw 16-bit signed PCM mono audio at 16 kHz.
 
         Yields:
-            Frame: A ``TranscriptionFrame`` with the transcribed text.
+            Frame: A ``TranscriptionFrame`` with the transcribed text, or an
+            ``ErrorFrame`` on failure.
         """
-        await self.start_processing_metrics()
+        try:
+            await self.start_processing_metrics()
 
-        # Divide by 32768 because we have signed 16-bit data; Moonshine wants a list
-        # of floats in [-1, 1].
-        audio_float = (np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0).tolist()
+            # Divide by 32768 because we have signed 16-bit data; Moonshine wants a list
+            # of floats in [-1, 1].
+            audio_float = (
+                np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
+            ).tolist()
 
-        transcript = await asyncio.to_thread(
-            self._transcriber.transcribe_without_streaming, audio_float, MOONSHINE_SAMPLE_RATE
-        )
-        text = " ".join(line.text for line in transcript.lines).strip()
+            transcript = await asyncio.to_thread(
+                self._transcriber.transcribe_without_streaming, audio_float, MOONSHINE_SAMPLE_RATE
+            )
+            text = " ".join(line.text for line in transcript.lines).strip()
 
-        await self.stop_processing_metrics()
+            await self.stop_processing_metrics()
 
-        lang_code = assert_given(self._settings.language)
-        language = moonshine_language_to_frame_language(str(lang_code) if lang_code else None)
-        if text:
-            await self._handle_transcription(text, True, language)
-            logger.debug(f"Transcription: [{text}]")
-            yield TranscriptionFrame(text, self._user_id, time_now_iso8601(), language)
+            lang_code = assert_given(self._settings.language)
+            language = moonshine_language_to_frame_language(str(lang_code) if lang_code else None)
+            if text:
+                await self._handle_transcription(text, True, language)
+                logger.debug(f"Transcription: [{text}]")
+                yield TranscriptionFrame(text, self._user_id, time_now_iso8601(), language)
+        except Exception as e:
+            logger.error(f"{self} error running Moonshine: {e}")
+            await self.stop_processing_metrics()
+            yield ErrorFrame(error=f"Moonshine transcription error: {e}", exception=e)

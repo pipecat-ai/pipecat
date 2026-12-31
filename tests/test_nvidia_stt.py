@@ -19,6 +19,7 @@ from loguru import logger
 pytest.importorskip("riva.client")
 
 from pipecat.frames.frames import (
+    ErrorFrame,
     InterimTranscriptionFrame,
     MetricsFrame,
     StartFrame,
@@ -30,9 +31,11 @@ from pipecat.frames.frames import (
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.metrics.metrics import STTUsageMetricsData
+from pipecat.metrics.metrics import ProcessingMetricsData, STTUsageMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.nvidia.stt import NvidiaSegmentedSTTService, NvidiaSTTService
+from pipecat.tests.utils import run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.string import TextPartForConcatenation, concatenate_aggregated_text
@@ -76,6 +79,7 @@ class FakeASRService:
         self.loop: asyncio.AbstractEventLoop | None = None
         self.offline_configs = []
         self.offline_response = None
+        self.offline_error: Exception | None = None
 
     def create(self, auth):
         self.clients += 1
@@ -90,6 +94,8 @@ class FakeASRService:
 
     def offline_recognize(self, audio, config, future=False):
         self.offline_configs.append(config)
+        if self.offline_error is not None:
+            raise self.offline_error
         return self.offline_response
 
 
@@ -770,6 +776,38 @@ async def test_segmented_result_without_words_is_not_split(riva):
 
     assert [(f.speaker, f.text) for f in frames] == [(None, "Hi there")]
     assert "could not split" not in sink.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("riva failed"), AttributeError("bad response")],
+    ids=["runtime", "attribute"],
+)
+async def test_segmented_stops_processing_metrics_on_failure(riva, error):
+    riva.offline_error = error
+    service = NvidiaSegmentedSTTService(api_key="test-key", trailing_silence_secs=0)
+
+    received_down, received_up = await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(),
+            UserAudioRawFrame(AUDIO, 16000, 1, user_id="session-user"),
+            VADUserStoppedSpeakingFrame(),
+        ],
+        pipeline_params=PipelineParams(enable_metrics=True),
+    )
+
+    assert any(isinstance(f, ErrorFrame) and str(error) in f.error for f in received_up)
+    assert not any(isinstance(f, TranscriptionFrame) for f in received_down)
+    processing_metrics = [
+        f.data[0]
+        for f in received_down
+        if isinstance(f, MetricsFrame)
+        and len(f.data) == 1
+        and isinstance(f.data[0], ProcessingMetricsData)
+    ]
+    assert len(processing_metrics) == 1
 
 
 if __name__ == "__main__":
