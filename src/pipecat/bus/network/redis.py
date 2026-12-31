@@ -64,26 +64,46 @@ class RedisBus(WorkerBus):
         self._channel = channel
         self._pubsub: PubSub | None = None
         self._reader_task: asyncio.Task | None = None
+        self._start_lock = asyncio.Lock()
 
     async def start(self):
         """Subscribe to Redis channel and start the reader task."""
-        await super().start()
-        pubsub = self._redis.pubsub()
-        await pubsub.subscribe(self._channel)
-        self._pubsub = pubsub
-        self._reader_task = self.create_task(self._reader_loop())
-        await asyncio.sleep(0)
+        async with self._start_lock:
+            if self._running:
+                return
+            try:
+                await super().start()
+                self._pubsub = self._redis.pubsub()
+                await self._pubsub.subscribe(self._channel)
+                self._reader_task = self.create_task(self._reader_loop())
+                await asyncio.sleep(0)
+            except BaseException:
+                try:
+                    await self._cleanup_connection(unsubscribe=False)
+                except Exception:
+                    logger.exception(f"{self}: failed to clean up Redis connection")
+                finally:
+                    await super().stop()
+                raise
 
     async def stop(self):
         """Stop the reader task and unsubscribe from Redis."""
         await super().stop()
+        await self._cleanup_connection(unsubscribe=True)
+
+    async def _cleanup_connection(self, *, unsubscribe: bool) -> None:
         if self._reader_task:
             await self.cancel_task(self._reader_task)
             self._reader_task = None
         if self._pubsub:
-            await self._pubsub.unsubscribe(self._channel)
-            await self._pubsub.close()
-            self._pubsub = None
+            try:
+                if unsubscribe:
+                    await self._pubsub.unsubscribe(self._channel)
+            finally:
+                try:
+                    await self._pubsub.close()
+                finally:
+                    self._pubsub = None
 
     async def publish(self, message: BusMessage) -> None:
         """Publish a message to the Redis channel.
