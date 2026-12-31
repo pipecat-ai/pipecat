@@ -17,15 +17,21 @@ from aiohttp import web
 
 from pipecat.frames.frames import (
     ErrorFrame,
+    InputAudioRawFrame,
     LLMContextAssistantTurnFrame,
+    MetricsFrame,
     StartFrame,
     STTUpdateSettingsFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
+from pipecat.metrics.metrics import ProcessingMetricsData
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.assemblyai.stt import AssemblyAISyncSTTService
 from pipecat.services.stt_latency import ASSEMBLYAI_SYNC_TTFS_P99
+from pipecat.tests.utils import run_test
 from pipecat.transcriptions.language import Language
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.errors import ErrorCategory
@@ -706,3 +712,47 @@ async def test_a_new_run_starts_on_an_empty_conversation_context(aiohttp_client)
             context = await _context_sent(service, captured)
 
     assert context is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, body, expect_transcript, expect_error",
+    [
+        (200, {"text": "Hello there", "words": []}, True, False),
+        (200, {"text": "   ", "words": []}, False, False),
+        (500, {"error": "server error"}, False, True),
+    ],
+)
+async def test_stops_processing_metrics_across_outcomes(
+    aiohttp_client, status, body, expect_transcript, expect_error
+):
+    captured = {}
+    app = _transcribe_app(captured, status=status, body=body)
+    async with aiohttp.ClientSession() as session:
+        service = await _service(
+            aiohttp_client,
+            app,
+            session,
+            enable_prewarming=False,
+            trailing_silence_secs=0,
+        )
+        down, up = await run_test(
+            service,
+            frames_to_send=[
+                VADUserStartedSpeakingFrame(),
+                InputAudioRawFrame(audio=bytes(3200), sample_rate=16000, num_channels=1),
+                VADUserStoppedSpeakingFrame(),
+            ],
+            pipeline_params=PipelineParams(enable_metrics=True),
+        )
+
+    assert any(isinstance(f, TranscriptionFrame) for f in down) is expect_transcript
+    assert any(isinstance(f, ErrorFrame) for f in up) is expect_error
+    metrics = [
+        f.data[0]
+        for f in down
+        if isinstance(f, MetricsFrame)
+        and len(f.data) == 1
+        and isinstance(f.data[0], ProcessingMetricsData)
+    ]
+    assert len(metrics) == 1
