@@ -354,8 +354,30 @@ class ExpectationMatcher:
                 "no_judge",
             )
 
-        matched: list[str] = []
-        for spec in expectation.calls or []:
+        calls = expectation.calls or []
+        matched: dict[int, dict] = {}
+
+        def assign(event: dict, index: int, seen: set[int]) -> bool:
+            # A previous entry may have claimed the only call that fits this
+            # one. Move it here if the new event can fill the gap, directly
+            # or through another swap. Only commit swaps on a successful path.
+            spec = calls[index]
+            if _call_matches(event, spec.name, spec.args):
+                matched[index] = event
+                return True
+            seen.add(index)
+            for other, previous in matched.items():
+                if other in seen or not _call_matches(previous, spec.name, spec.args):
+                    continue
+                if assign(event, other, seen):
+                    matched[index] = previous
+                    return True
+            return False
+
+        def matched_names() -> str:
+            return ", ".join(str(event.get("name")) for event in matched.values())
+
+        for index, spec in enumerate(calls):
             want = spec.args or None
             self._trace.log(f"match: waiting for {expectation.event!r} ({spec.signature})")
             try:
@@ -363,7 +385,7 @@ class ExpectationMatcher:
                     expectation.event,
                     deadline,
                     since=since,
-                    accept=lambda ev, name=spec.name, args=want: _call_matches(ev, name, args),
+                    accept=lambda ev, i=index: assign(ev, i, set()),
                 )
             except TimeoutError:
                 # A call of the right name with the wrong arguments is a different
@@ -384,7 +406,7 @@ class ExpectationMatcher:
                         "function_args_mismatch",
                     )
                 missing = spec.name or "any function"
-                seen = ", ".join(matched) if matched else "none"
+                seen = matched_names() or "none"
                 return self._failure(
                     expectation,
                     turn_idx,
@@ -395,9 +417,8 @@ class ExpectationMatcher:
             judge_failure = await self._check_call_judge(event, expectation, turn_idx, exp_idx)
             if judge_failure:
                 return judge_failure
-            matched.append(str(event.get("name")))
 
-        self.last_match_text = ", ".join(matched) or "function call"
+        self.last_match_text = matched_names() or "function call"
         self._last_match_at = time.monotonic()
         return None
 
