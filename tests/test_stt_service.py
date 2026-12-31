@@ -159,6 +159,33 @@ async def test_input_audio_is_resampled_to_the_send_sample_rate():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("next_rate", [24000, SAMPLE_RATE])
+async def test_input_rate_changes_preserve_the_order_of_resampled_audio(next_rate):
+    service = _make_capturing_service(send_sample_rate=SAMPLE_RATE)
+    first, second = _tone(48000, 0.02), _tone(48000, 0.02)
+    middle, last = _tone(next_rate, 0.1), _tone(48000, 0.02)
+    frames = [first, second, middle, last]
+
+    down, _ = await run_test(
+        service,
+        frames_to_send=frames,
+        pipeline_params=PipelineParams(audio_in_sample_rate=48000),
+    )
+    assert [f for f in down if isinstance(f, InputAudioRawFrame)] == frames
+
+    # Consecutive chunks at the same rate share a filter. Its delayed samples
+    # belong before the first sample at the next rate, even for native audio.
+    resampler = create_stream_resampler()
+    expected = await resampler.resample(first.audio + second.audio, 48000, SAMPLE_RATE)
+    expected += await resampler.flush()
+    resampler = create_stream_resampler()
+    expected += await resampler.resample(middle.audio, next_rate, SAMPLE_RATE)
+    expected += await resampler.flush()
+    expected += await _resampled(last, SAMPLE_RATE)
+    assert b"".join(service.captured) == expected
+
+
+@pytest.mark.asyncio
 async def test_usage_is_counted_at_the_send_sample_rate():
     service = _make_capturing_service(send_sample_rate=8000, generates_metrics=True)
 
@@ -180,9 +207,10 @@ async def test_usage_is_counted_at_the_send_sample_rate():
 
 
 @pytest.mark.asyncio
-async def test_muting_starts_the_resampled_audio_afresh():
+@pytest.mark.parametrize("after_rate", [24000, 48000])
+async def test_muting_starts_the_resampled_audio_afresh(after_rate):
     service = _make_capturing_service()
-    before, after = _tone(24000, 0.1), _tone(24000, 0.1)
+    before, after = _tone(24000, 0.1), _tone(after_rate, 0.1)
 
     await run_test(
         service,
