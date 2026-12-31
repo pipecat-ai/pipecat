@@ -369,19 +369,16 @@ class TestPatternPairAggregator(unittest.IsolatedAsyncioTestCase):
         nested inside its span) is skipped, and the cut happens at the
         genuinely unmatched occurrence that follows it.
         """
-        # aggregate() strips a closed REMOVE pair as soon as it completes,
-        # except one completed by the character right after another pair was
-        # removed: "[note]" is removed, then ">" closes "<test>closed</test>",
-        # which stays in the buffer.
-        self.aggregator.add_pattern(type="note", start_pattern="[", end_pattern="]")
-        text = "Start <test>closed</test[note]> middle <test>unclosed"
-        results = [result async for result in self.aggregator.aggregate(text)]
+        # Register the pattern after buffering so flush() sees both the
+        # completed pair and the unmatched start, even with eager removal.
+        aggregator = PatternPairAggregator()
+        text = "Start <test>closed</test> middle <test>unclosed"
+        results = [result async for result in aggregator.aggregate(text)]
         self.assertEqual(results, [])
-        self.assertEqual(
-            self.aggregator.text.text, "Start <test>closed</test> middle <test>unclosed"
-        )
+        aggregator.add_pattern(type="test_pattern", start_pattern="<test>", end_pattern="</test>")
+        self.assertEqual(aggregator.text.text, text)
 
-        result = await self.aggregator.flush()
+        result = await aggregator.flush()
         self.assertIsNotNone(result)
         self.assertEqual(result.text, "Start <test>closed</test> middle")
         self.assertNotIn("unclosed", result.text)
@@ -397,6 +394,39 @@ class TestPatternPairAggregator(unittest.IsolatedAsyncioTestCase):
         result = await self.aggregator.flush()
         self.assertIsNotNone(result)
         self.assertEqual(result.text, "Hello")
+
+    async def test_pattern_closing_right_after_a_removed_pattern(self):
+        """A pattern whose one-character end delimiter directly follows a removed
+        pattern is still matched: its handler runs and it is removed.
+        """
+        note_handler = AsyncMock()
+        self.aggregator.add_pattern(type="note", start_pattern="[", end_pattern="]")
+        self.aggregator.on_pattern_match("note", note_handler)
+
+        text = "Hello [aside <test>x</test>] there."
+        results = [result async for result in self.aggregator.aggregate(text)]
+        self.assertEqual(len(results), 0)
+
+        note_handler.assert_called_once()
+        self.assertEqual(note_handler.call_args[0][0].text, "aside")
+
+        result = await self.aggregator.flush()
+        self.assertEqual(result.text, "Hello  there.")
+
+    async def test_keep_pattern_closing_right_after_a_removed_pattern(self):
+        note_handler = AsyncMock()
+        self.aggregator.add_pattern(
+            type="note", start_pattern="[", end_pattern="]", action=MatchAction.KEEP
+        )
+        self.aggregator.on_pattern_match("note", note_handler)
+
+        text = "Hello [aside <test>x</test>] there."
+        results = [result async for result in self.aggregator.aggregate(text)]
+        self.assertEqual(results, [])
+        result = await self.aggregator.flush()
+        self.assertEqual(result.text, "Hello [aside ] there.")
+        note_handler.assert_awaited_once()
+        self.assertEqual(note_handler.await_args[0][0].text, "aside")
 
 
 class TestPatternPairAggregatorTokenMode(unittest.IsolatedAsyncioTestCase):
