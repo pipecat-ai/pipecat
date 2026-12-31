@@ -577,21 +577,7 @@ class GeminiLLMAdapter(BaseLLMAdapter[GeminiLLMInvocationParams]):
         parts = []
         tool_call_id_to_name_mapping = {}
 
-        if msg.get("tool_calls"):
-            for tc in msg["tool_calls"]:
-                id = tc["id"]
-                name = tc["function"]["name"]
-                tool_call_id_to_name_mapping[id] = name
-                parts.append(
-                    Part(
-                        function_call=FunctionCall(
-                            id=id,
-                            name=name,
-                            args=json.loads(tc["function"]["arguments"]),
-                        )
-                    )
-                )
-        elif role == "tool":
+        if role == "tool":
             role = "user"
             response_dict = self.to_function_response_dict(msg["content"])
 
@@ -610,68 +596,89 @@ class GeminiLLMAdapter(BaseLLMAdapter[GeminiLLMInvocationParams]):
                     )
                 )
             )
-        elif isinstance(content, str):
-            parts.append(Part(text=content))
-        elif isinstance(content, list):
-            for c in content:
-                if c["type"] == "text":
-                    parts.append(Part(text=c["text"]))
-                elif c["type"] == "image_url" and c["image_url"]["url"].startswith("data:"):
-                    # Extract MIME type from data URL (format: "data:image/jpeg;base64,...")
-                    url = c["image_url"]["url"]
-                    mime_type = url.split(":")[1].split(";")[0]
-                    parts.append(
-                        Part(
-                            inline_data=Blob(
-                                mime_type=mime_type,
-                                data=base64.b64decode(url.split(",")[1]),
-                            )
-                        )
-                    )
-                elif c["type"] == "image_url":
-                    url = c["image_url"]["url"]
-                    parts.append(Part.from_uri(file_uri=url))
-                elif c["type"] == "input_audio":
-                    input_audio = c["input_audio"]
-                    audio_bytes = base64.b64decode(input_audio["data"])
-                    parts.append(Part(inline_data=Blob(mime_type="audio/wav", data=audio_bytes)))
-                elif c["type"] == "file_base64":
-                    f_data = c["file"]
-                    parts.append(
-                        Part(
-                            inline_data=Blob(
-                                mime_type=f_data["mime_type"],
-                                data=self.decoded_file_bytes(f_data),
-                            )
-                        )
-                    )
-                elif c["type"] == "file_url":
-                    f_data = c["file"]
-                    # Raises for a URL the provider can't consume with nothing
-                    # resolved (wrapped as LLMContextConversionError by the
-                    # caller in _from_universal_context_messages).
-                    resolved = self.inlined_file_content(f_data)
-                    if resolved is None:
+        else:
+            has_tool_calls = bool(msg.get("tool_calls"))
+            if isinstance(content, str):
+                if content or not has_tool_calls:
+                    parts.append(Part(text=content))
+            elif isinstance(content, list):
+                for c in content:
+                    if c["type"] == "text":
+                        if c["text"] or not has_tool_calls:
+                            parts.append(Part(text=c["text"]))
+                    elif c["type"] == "image_url" and c["image_url"]["url"].startswith("data:"):
+                        # Extract MIME type from data URL (format: "data:image/jpeg;base64,...")
+                        url = c["image_url"]["url"]
+                        mime_type = url.split(":")[1].split(";")[0]
                         parts.append(
-                            Part.from_uri(file_uri=f_data["url"], mime_type=f_data["mime_type"])
+                            Part(
+                                inline_data=Blob(
+                                    mime_type=mime_type,
+                                    data=base64.b64decode(url.split(",")[1]),
+                                )
+                            )
                         )
-                    else:
-                        # Raw-bytes adapters always cache the decoded form.
+                    elif c["type"] == "image_url":
+                        url = c["image_url"]["url"]
+                        parts.append(Part.from_uri(file_uri=url))
+                    elif c["type"] == "input_audio":
+                        input_audio = c["input_audio"]
+                        audio_bytes = base64.b64decode(input_audio["data"])
+                        parts.append(
+                            Part(inline_data=Blob(mime_type="audio/wav", data=audio_bytes))
+                        )
+                    elif c["type"] == "file_base64":
+                        f_data = c["file"]
                         parts.append(
                             Part(
                                 inline_data=Blob(
                                     mime_type=f_data["mime_type"],
-                                    data=cast(bytes, resolved),
+                                    data=self.decoded_file_bytes(f_data),
                                 )
                             )
                         )
-                elif c["type"] == "file_data":
-                    file_data = c["file_data"]
+                    elif c["type"] == "file_url":
+                        f_data = c["file"]
+                        # Raises for a URL the provider can't consume with nothing
+                        # resolved (wrapped as LLMContextConversionError by the
+                        # caller in _from_universal_context_messages).
+                        resolved = self.inlined_file_content(f_data)
+                        if resolved is None:
+                            parts.append(
+                                Part.from_uri(file_uri=f_data["url"], mime_type=f_data["mime_type"])
+                            )
+                        else:
+                            # Raw-bytes adapters always cache the decoded form.
+                            parts.append(
+                                Part(
+                                    inline_data=Blob(
+                                        mime_type=f_data["mime_type"],
+                                        data=cast(bytes, resolved),
+                                    )
+                                )
+                            )
+                    elif c["type"] == "file_data":
+                        file_data = c["file_data"]
+                        parts.append(
+                            Part(
+                                file_data=FileData(
+                                    mime_type=file_data.get("mime_type"),
+                                    file_uri=file_data.get("file_uri"),
+                                )
+                            )
+                        )
+
+            if has_tool_calls:
+                for tc in msg["tool_calls"]:
+                    id = tc["id"]
+                    name = tc["function"]["name"]
+                    tool_call_id_to_name_mapping[id] = name
                     parts.append(
                         Part(
-                            file_data=FileData(
-                                mime_type=file_data.get("mime_type"),
-                                file_uri=file_data.get("file_uri"),
+                            function_call=FunctionCall(
+                                id=id,
+                                name=name,
+                                args=json.loads(tc["function"]["arguments"]),
                             )
                         )
                     )
@@ -740,11 +747,11 @@ class GeminiLLMAdapter(BaseLLMAdapter[GeminiLLMInvocationParams]):
             return messages
 
         def is_tool_call_message(msg: Content) -> bool:
-            """Check if message contains only function_call parts."""
+            """Check if message is a model turn containing any function_call part."""
             return bool(
                 msg.role == "model"
                 and msg.parts
-                and all(getattr(part, "function_call", None) for part in msg.parts)
+                and any(getattr(part, "function_call", None) for part in msg.parts)
             )
 
         def is_tool_response_message(msg: Content) -> bool:

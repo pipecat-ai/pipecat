@@ -440,36 +440,27 @@ class AWSBedrockLLMAdapter(BaseLLMAdapter[AWSBedrockLLMInvocationParams]):
                 ],
             }
 
-        if msg.get("tool_calls"):
-            tc = msg["tool_calls"]
-            ret: dict[str, Any] = {"role": "assistant", "content": []}
-            for tool_call in tc:
-                function = tool_call["function"]
-                arguments = json.loads(function["arguments"])
-                new_tool_use = {
-                    "toolUse": {
-                        "toolUseId": tool_call["id"],
-                        "name": function["name"],
-                        "input": arguments,
-                    }
-                }
-                ret["content"].append(new_tool_use)
-            return ret
+        # Convert content (text/media) and/or tool calls
+        has_tool_calls = bool(msg.get("tool_calls"))
+        role = "assistant" if has_tool_calls else msg["role"]
+        new_content: list[dict[str, Any]] | None = None
 
-        # Handle text content
         content = msg.get("content")
         if isinstance(content, str):
-            if content == "":
-                return {"role": msg["role"], "content": [{"text": "(empty)"}]}
+            if content != "":
+                new_content = [{"text": content}]
+            elif not has_tool_calls:
+                new_content = [{"text": "(empty)"}]
             else:
-                return {"role": msg["role"], "content": [{"text": content}]}
+                new_content = []
         elif isinstance(content, list):
             new_content = []
             for item in content:
                 # fix empty text
                 if item.get("type", "") == "text":
-                    text_content = item["text"] if item["text"] != "" else "(empty)"
-                    new_content.append({"text": text_content})
+                    if item["text"] != "" or not has_tool_calls:
+                        text_content = item["text"] if item["text"] != "" else "(empty)"
+                        new_content.append({"text": text_content})
                 # handle image_url -> image conversion
                 if item["type"] == "image_url":
                     if item["image_url"]["url"].startswith("data:"):
@@ -532,7 +523,24 @@ class AWSBedrockLLMAdapter(BaseLLMAdapter[AWSBedrockLLMInvocationParams]):
                         # Move the media item before the first text
                         media_item = new_content.pop(media_idx)
                         new_content.insert(first_txt_idx, media_item)
-            return {"role": msg["role"], "content": new_content}
+        if has_tool_calls:
+            if new_content is None:
+                new_content = []
+            for tool_call in msg["tool_calls"]:
+                function = tool_call["function"]
+                arguments = json.loads(function["arguments"])
+                new_tool_use = {
+                    "toolUse": {
+                        "toolUseId": tool_call["id"],
+                        "name": function["name"],
+                        "input": arguments,
+                    }
+                }
+                new_content.append(new_tool_use)
+            return {"role": role, "content": new_content}
+
+        if new_content is not None:
+            return {"role": role, "content": new_content}
 
         return msg
 
