@@ -102,6 +102,10 @@ from Daily:
   call is refused. Under heavy packet loss or jitter a connected call
   loses more audio than a single call does, since each party's audio
   crosses two calls.
+- A recorder in the pipeline, such as ``AudioBufferProcessor``, holds
+  the bot's part of the call only. The connected call, and the hold
+  music or ring tone the caller hears before the target answers, never
+  pass through the pipeline.
 
 Which transfer fits which far end:
 
