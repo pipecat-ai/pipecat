@@ -140,7 +140,9 @@ async def _run_inference(text, stop_reason, category=None):
     """
     details = SimpleNamespace(type="refusal", category=category) if category else None
     content = [SimpleNamespace(type="text", text=text)] if text is not None else []
-    message = SimpleNamespace(content=content, stop_reason=stop_reason, stop_details=details)
+    message = SimpleNamespace(
+        content=content, stop_reason=stop_reason, stop_details=details, usage=None
+    )
     service = AnthropicLLMService(
         api_key="test-key",
         settings=AnthropicLLMService.Settings(model="claude-sonnet-5-5"),

@@ -69,6 +69,7 @@ from pipecat.frames.frames import (
     TTSMetadataFrame,
     UserTurnResponseCancelFrame,
 )
+from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import (
     NOT_GIVEN,
     LLMContext,
@@ -305,6 +306,13 @@ class LLMService(AIService, Generic[TAdapter]):
       are excluded from this event.
     - on_function_calls_cancelled: Called after one or more async tool calls are
       cancelled.
+    - on_inference_usage: Called with the token usage of each
+      :meth:`run_inference` call, whether or not the service is in a running
+      pipeline. Runs before ``run_inference`` returns, so keep handlers fast
+      (record the usage, hand slow work to a task): the caller, and any timeout
+      around the call, waits for them. When the service is in a pipeline with
+      usage metrics enabled, the usage is also pushed as an
+      ``LLMUsageMetricsData`` metric.
 
     Example::
 
@@ -319,6 +327,10 @@ class LLMService(AIService, Generic[TAdapter]):
         @task.event_handler("on_function_calls_cancelled")
         async def on_function_calls_cancelled(service, function_calls: List[FunctionCallFromLLM]):
             logger.info(f"Cancelled {len(function_calls)} function calls")
+
+        @llm.event_handler("on_inference_usage")
+        async def on_inference_usage(service, usage: LLMTokenUsage):
+            logger.info(f"run_inference used {usage.total_tokens} tokens")
     """
 
     _settings: LLMSettings
@@ -527,6 +539,7 @@ class LLMService(AIService, Generic[TAdapter]):
         self._register_event_handler("on_function_calls_started")
         self._register_event_handler("on_function_calls_cancelled")
         self._register_event_handler("on_completion_timeout")
+        self._register_event_handler("on_inference_usage", sync=True)
 
     @classmethod
     def _resolve_adapter_class(cls) -> type[BaseLLMAdapter]:
@@ -621,6 +634,30 @@ class LLMService(AIService, Generic[TAdapter]):
             The LLM's response as a string, or None if no response is generated.
         """
         raise NotImplementedError(f"run_inference() not supported by {self.__class__.__name__}")
+
+    async def _report_inference_usage(self, token_usage: Callable[[], LLMTokenUsage | None]):
+        """Report the token usage of one :meth:`run_inference` call.
+
+        Subclasses call this from ``run_inference`` once the response arrives.
+        The usage goes to the ``on_inference_usage`` event and, when the
+        service is in a pipeline with usage metrics enabled, out as an
+        ``LLMUsageMetricsData`` metric. Reporting is best effort: if the
+        provider's usage can't be read, a warning is logged and the inference
+        result is still returned.
+
+        Args:
+            token_usage: Builds the usage from the provider's response, or
+                returns None when the response carries no usage.
+        """
+        try:
+            usage = token_usage()
+        except Exception as e:
+            logger.warning(f"{self}: could not read run_inference token usage: {e}")
+            return
+        if usage is None:
+            return
+        await self.start_llm_usage_metrics(usage)
+        await self._call_event_handler("on_inference_usage", usage)
 
     def _check_response_schema(
         self, response_schema: dict[str, Any] | None

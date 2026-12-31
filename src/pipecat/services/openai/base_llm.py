@@ -509,6 +509,9 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
 
         # LLM completion
         response = await self._client.chat.completions.create(**params)
+        await self._report_inference_usage(
+            lambda: self._token_usage(response.usage) if response.usage else None
+        )
 
         return response.choices[0].message.content
 

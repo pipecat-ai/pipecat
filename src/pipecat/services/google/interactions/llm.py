@@ -262,6 +262,8 @@ class GoogleInteractionsLLMService(LLMService[GeminiInteractionsLLMAdapter]):
 
         assert self._client is not None
         interaction = await self._client.aio.interactions.create(**request)
+        usage = getattr(interaction, "usage", None)
+        await self._report_inference_usage(lambda: _token_usage(usage) if usage else None)
 
         status = getattr(interaction, "status", None)
         if status not in ("completed", "requires_action"):

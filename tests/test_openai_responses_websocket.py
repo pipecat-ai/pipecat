@@ -831,7 +831,7 @@ class TestReasoningConfig:
 
 async def _requests(settings=None, count=1) -> list[dict]:
     """The requests of ``count`` out-of-band inferences run with the given settings."""
-    with fake_responses_client(*[SimpleNamespace(output_text="ok")] * count) as client:
+    with fake_responses_client(*[SimpleNamespace(output_text="ok", usage=None)] * count) as client:
         service = _service(settings=settings)
     for _ in range(count):
         await service.run_inference(LLMContext(messages=[_user("hi")]))
