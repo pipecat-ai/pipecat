@@ -147,12 +147,16 @@ class SoundfileMixer(BaseAudioMixer):
         """Load an audio file into memory for mixing."""
         try:
             logger.debug(f"Loading mixer sound from {file_name}")
-            sound, sample_rate = sf.read(file_name, dtype="int16")
+            sound, sample_rate = sf.read(file_name, dtype="int16", always_2d=True)
 
             if sample_rate == self._sample_rate:
-                audio = sound.tobytes()
-                # Convert from np to bytes again.
-                self._sounds[sound_name] = np.frombuffer(audio, dtype=np.int16)
+                if sound.shape[1] > 1:
+                    logger.warning(
+                        f"Sound file {file_name} has {sound.shape[1]} channels; "
+                        "mixing it down to mono"
+                    )
+                    sound = sound.mean(axis=1).astype(np.int16)
+                self._sounds[sound_name] = sound.reshape(-1)
             else:
                 logger.warning(
                     f"Sound file {file_name} has incorrect sample rate {sample_rate} (should be {self._sample_rate})"
