@@ -123,7 +123,7 @@ class OpenAIRealtimeLLMAdapter(BaseLLMAdapter):
             if isinstance(content, str):
                 system_instruction = content
             elif isinstance(content, list):
-                system_instruction = content[0].get("text")
+                system_instruction = standard_message_text(first)
 
         items: list[events.ConversationItem] = []
         item_messages: list[LLMContextMessage] = []
