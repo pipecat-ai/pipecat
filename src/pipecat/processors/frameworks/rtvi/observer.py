@@ -388,6 +388,11 @@ class RTVIObserver(BaseObserver):
         return self._client_is_at_least([2, 5, 0])
 
     @property
+    def _client_supports_client_functions(self) -> bool:
+        """Return True when the connected client supports client_function in function calls (2.6.0+)."""
+        return self._client_is_at_least([2, 6, 0])
+
+    @property
     def _client_supports_raw_text(self) -> bool:
         """Return True when the connected client supports the raw text messages (2.2.0+)."""
         return self._client_is_at_least([2, 2, 0])
@@ -661,6 +666,11 @@ class RTVIObserver(BaseObserver):
                     tool_call_id=tool_call_id,
                     function_name=function_name if named else None,
                     arguments=arguments if with_arguments else None,
+                    client_function=(
+                        True
+                        if client_function and self._client_supports_client_functions
+                        else None
+                    ),
                 )
             )
         else:

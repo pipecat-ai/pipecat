@@ -331,7 +331,9 @@ MESSAGES: tuple[RTVIMessageSpec, ...] = (
             "result": {"temperature": 21},
         },
         details="The bot accepts it only for a call to a function it registered as a client"
-        " function, while that call is running; it ignores any other result.",
+        " function, while that call is running; it ignores any other result. When the call"
+        " fails on the client, send `error` instead of `result` so the bot settles the call"
+        " as failed.",
     ),
     _client(
         "raw-audio",
@@ -654,9 +656,9 @@ MESSAGES: tuple[RTVIMessageSpec, ...] = (
             "arguments": {"city": "Lisbon"},
         },
         details=_FUNCTION_CALL_REPORT_LEVELS
-        + " A call to a function the client runs always carries its name and arguments,"
-        " whatever those settings say, and the client answers it with"
-        " llm-function-call-result.",
+        + " A call to a function the client runs always carries its name, arguments, and"
+        " `client_function: true`, whatever those settings say (omitted for server-side"
+        " calls), and the client answers it with llm-function-call-result.",
     ),
     _server(
         RTVI.LLMFunctionCallStoppedMessage,

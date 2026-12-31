@@ -240,6 +240,37 @@ class TestRTVIFrameBasedAudio(_ClientTestCase):
         self.assertIsInstance(pushed[0], ClientFunctionCallResultFrame)
         self.assertEqual(pushed[0].tool_call_id, "call_1")
         self.assertEqual(pushed[0].result, {"city": "Lisbon"})
+        self.assertIsNone(pushed[0].error)
+
+    async def test_function_call_result_with_error_pushes_client_function_call_result_frame(self):
+        await self.client.receive(
+            "llm-function-call-result",
+            {
+                "function_name": "get_location",
+                "tool_call_id": "call_1",
+                "arguments": {},
+                "error": "Permission denied",
+            },
+        )
+        self.assertEqual(self.client.errors(), [])
+        pushed = self.client.pushed
+        self.assertEqual(len(pushed), 1)
+        self.assertIsInstance(pushed[0], ClientFunctionCallResultFrame)
+        self.assertEqual(pushed[0].tool_call_id, "call_1")
+        self.assertIsNone(pushed[0].result)
+        self.assertEqual(pushed[0].error, "Permission denied")
+
+    async def test_function_call_result_without_result_or_error_gets_error_response(self):
+        await self.client.receive(
+            "llm-function-call-result",
+            {
+                "function_name": "get_location",
+                "tool_call_id": "call_1",
+                "arguments": {},
+            },
+        )
+        self.assertEqual(len(self.client.errors()), 1)
+        self.assertEqual(self.client.pushed, [])
 
     async def test_raw_audio_without_sample_rate_gets_error_response(self):
         await self.client.receive("raw-audio", {"base64Audio": "AAAA", "numChannels": 1})

@@ -48,7 +48,7 @@ as inline base64 bytes or as a URL, and both flow through to a
 """
 
 # -- Constants --
-PROTOCOL_VERSION = "2.5.0"
+PROTOCOL_VERSION = "2.6.0"
 
 # -- Version compatibility --
 # Any 1.x client is deprecated but still supported with the old bot-output format.
@@ -474,19 +474,28 @@ class LLMFunctionCallStartMessage(BaseModel):
 class LLMFunctionCallResultData(BaseModel):
     """Data for LLM function call result.
 
-    Contains function call details and result.
+    Contains function call details and either the function's result or an
+    error describing why execution failed on the client.
 
     Parameters:
         function_name: Name of the function called.
         tool_call_id: Unique identifier of the call, as the server reported it.
         arguments: Arguments the function was called with.
-        result: What the function returned.
+        result: What the function returned, when execution succeeded.
+        error: Error message describing why execution failed on the client.
     """
 
     function_name: str
     tool_call_id: str
     arguments: dict
-    result: dict | str
+    result: dict | str | None = None
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _require_result_or_error(self) -> "LLMFunctionCallResultData":
+        if self.result is None and self.error is None:
+            raise ValueError("Either 'result' or 'error' must be provided")
+        return self
 
 
 class LLMFunctionCallInProgressMessageData(BaseModel):
@@ -499,11 +508,15 @@ class LLMFunctionCallInProgressMessageData(BaseModel):
         tool_call_id: Unique identifier of the call.
         function_name: Name of the function called.
         arguments: Arguments passed to the function.
+        client_function: True when the client is expected to execute the
+            function and answer with ``llm-function-call-result``. Omitted for
+            server-side calls.
     """
 
     tool_call_id: str
     function_name: str | None = None
     arguments: Mapping[str, Any] | None = None
+    client_function: bool | None = None
 
 
 class LLMFunctionCallInProgressMessage(BaseModel):

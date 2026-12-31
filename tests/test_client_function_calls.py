@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from pipecat.frames.frames import (
     ClientFunctionCallResultFrame,
+    ErrorFrame,
     FunctionCallCancelFrame,
     FunctionCallFromLLM,
     FunctionCallInProgressFrame,
@@ -22,6 +23,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.utils.errors import ErrorCategory
 from tests.frame_processor_helpers import frame_processor_setup
 from tests.test_llm_service import MockLLMService
 
@@ -79,9 +81,11 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
             # Let the call's task start.
             await asyncio.sleep(0.01)
 
-    async def _answer(self, service: MockLLMService, result, tool_call_id="call_1"):
+    async def _answer(
+        self, service: MockLLMService, result=None, *, error=None, tool_call_id="call_1"
+    ):
         await service.process_frame(
-            ClientFunctionCallResultFrame(tool_call_id=tool_call_id, result=result),
+            ClientFunctionCallResultFrame(tool_call_id=tool_call_id, result=result, error=error),
             FrameDirection.DOWNSTREAM,
         )
         await asyncio.sleep(0.01)
@@ -322,6 +326,158 @@ class TestClientFunctionCalls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self._results(broadcast), [])
         self.assertIsInstance(broadcast[-1], FunctionCallCancelFrame)
         mock_logger.warning.assert_called_once()
+
+    async def test_client_error_settles_the_call_as_failed(self):
+        service, broadcast, pushed = await self._service()
+        service.register_client_function("build")
+
+        await self._run_call(service, "build")
+        await self._answer(service, error="Permission denied")
+
+        errors = [frame for frame in pushed if isinstance(frame, ErrorFrame)]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].category, ErrorCategory.APPLICATION)
+        self.assertIn("Permission denied", errors[0].error)
+
+        results = self._results(broadcast)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].error, "Permission denied")
+        self.assertEqual(
+            results[0].result,
+            service.FUNCTION_CALL_ERROR_MESSAGE_TEMPLATE.format(function_name="build"),
+        )
+
+    async def test_error_aware_result_handler_receives_client_error(self):
+        service, broadcast, pushed = await self._service()
+        received = []
+
+        async def check(params, result, error=None):
+            received.append((result, error))
+            await params.result_callback({"handled_error": error})
+
+        service.register_client_function("build", result_handler=check)
+
+        await self._run_call(service, "build")
+        await self._answer(service, error="Permission denied")
+
+        self.assertEqual(received, [(None, "Permission denied")])
+        self.assertEqual([f for f in pushed if isinstance(f, ErrorFrame)], [])
+        results = self._results(broadcast)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].result, {"handled_error": "Permission denied"})
+        self.assertIsNone(results[0].error)
+
+    async def test_error_aware_result_handler_receives_none_error_on_success(self):
+        service, broadcast, _ = await self._service()
+        received = []
+
+        async def check(params, result, error=None):
+            received.append((result, error))
+            await params.result_callback({"checked": result})
+
+        service.register_client_function("build", result_handler=check)
+
+        await self._run_call(service, "build")
+        await self._answer(service, "built")
+
+        self.assertEqual(received, [("built", None)])
+        results = self._results(broadcast)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].result, {"checked": "built"})
+
+    async def test_legacy_result_handler_is_skipped_on_client_error(self):
+        service, broadcast, pushed = await self._service()
+        called = []
+
+        async def check(params, result):
+            called.append(result)
+            await params.result_callback(result)
+
+        service.register_client_function("build", result_handler=check)
+
+        await self._run_call(service, "build")
+        await self._answer(service, error="Permission denied")
+
+        self.assertEqual(called, [])
+        errors = [frame for frame in pushed if isinstance(frame, ErrorFrame)]
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].category, ErrorCategory.APPLICATION)
+        results = self._results(broadcast)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].error, "Permission denied")
+
+    async def test_client_error_preserves_run_llm_false(self):
+        service, broadcast, _ = await self._service()
+        service.register_client_function("build", run_llm=False)
+
+        await self._run_call(service, "build")
+        await self._answer(service, error="Permission denied")
+
+        results = self._results(broadcast)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].error, "Permission denied")
+        self.assertIsNotNone(results[0].properties)
+        self.assertFalse(results[0].properties.run_llm)
+
+    async def test_legacy_two_arg_handler_named_error_is_skipped_on_client_error(self):
+        service, broadcast, pushed = await self._service()
+        called = []
+
+        async def check(params, error):
+            called.append(error)
+            await params.result_callback({"checked": error})
+
+        service.register_client_function("build", result_handler=check)
+
+        await self._run_call(service, "build", tool_call_id="call_err")
+        await self._answer(service, error="Permission denied", tool_call_id="call_err")
+
+        self.assertEqual(called, [])
+        self.assertEqual(len([f for f in pushed if isinstance(f, ErrorFrame)]), 1)
+        self.assertEqual(self._results(broadcast)[-1].error, "Permission denied")
+
+        await self._run_call(service, "build", tool_call_id="call_ok")
+        await self._answer(service, "built", tool_call_id="call_ok")
+        self.assertEqual(called, ["built"])
+        self.assertEqual(self._results(broadcast)[-1].result, {"checked": "built"})
+
+    async def test_positional_third_arg_with_kwargs_receives_error_positionally(self):
+        service, broadcast, _ = await self._service()
+        received = []
+
+        async def check(params, result, client_error, **kwargs):
+            received.append((result, client_error, kwargs))
+            await params.result_callback({"result": result, "error": client_error})
+
+        service.register_client_function("build", result_handler=check)
+
+        await self._run_call(service, "build", tool_call_id="call_err")
+        await self._answer(service, error="Permission denied", tool_call_id="call_err")
+        await self._run_call(service, "build", tool_call_id="call_ok")
+        await self._answer(service, "built", tool_call_id="call_ok")
+
+        self.assertEqual(
+            received,
+            [(None, "Permission denied", {}), ("built", None, {})],
+        )
+
+    async def test_handler_with_optional_third_default_preserves_default_on_success(self):
+        service, broadcast, _ = await self._service()
+        received = []
+
+        async def check(params, result, source="client"):
+            received.append((result, source))
+            await params.result_callback({"result": result, "source": source})
+
+        service.register_client_function("build", result_handler=check)
+
+        await self._run_call(service, "build")
+        await self._answer(service, "built")
+
+        self.assertEqual(received, [("built", "client")])
+        self.assertEqual(
+            self._results(broadcast)[0].result, {"result": "built", "source": "client"}
+        )
 
 
 if __name__ == "__main__":
