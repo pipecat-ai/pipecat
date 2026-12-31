@@ -122,6 +122,8 @@ CASES = {
         (TR, "10-15 TL", "on ila on beş Türk lirası"),
     ],
     "expand_units": [
+        # The number after a currency symbol is a price, not a quantity.
+        (Language.TR, "Fiyat ₺5kg", "Fiyat ₺5kg"),
         (TR, "5 km yürüyün.", "beş kilometre yürüyün."),
         (TR, "5kg", "beş kilogram"),
         (TR, "5 kg'lık", "beş kilogramlık"),

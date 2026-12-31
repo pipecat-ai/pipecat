@@ -7,6 +7,7 @@
 """Expand unit abbreviations into their spoken form for TTS."""
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 
@@ -19,7 +20,7 @@ from pipecat.utils.text.transforms._amount import (
     say_minus,
     word_after,
 )
-from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
+from pipecat.utils.text.transforms._matches import is_sure_at, prices_before, say_matches
 from pipecat.utils.text.transforms.languages import (
     Noun,
     PluralCategory,
@@ -313,7 +314,28 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
         word = spoken.range_word(word_after(match.string, match.end(4)))
         return f"{first_minus}{first} {word} {second_minus}"
 
+    def _price_check(text: str) -> Callable[[re.Match], bool]:
+        # The number of "$5cm" is an amount of money, not a quantity of the unit.
+        prices = prices_before(spoken, text)
+        return lambda match: any(start <= match.start() < end for start, end in prices)
+
+    def _say(
+        pattern: re.Pattern[str],
+        say: Callable[[re.Match], tuple[str, Noun | None]],
+        text: str,
+    ) -> str:
+        is_price = _price_check(text)
+        return say_matches(
+            pattern,
+            lambda m: m.group(0) if is_price(m) else say(m),
+            text,
+            spoken,
+            TransformCategory.UNITS,
+        )
+
     def _replace_duration(match: re.Match) -> str:
+        if is_price(match):
+            return match.group(0)
         hours, minutes, seconds = match.group(1, 2, 3)
         if not (hours or seconds or match["spelled"] is not None) or patterns.rate.match(
             match.string, match.start(2)
@@ -328,14 +350,16 @@ def _write_units(spoken: SpokenLanguage, text: str) -> str:
 
     # Durations are read only by a language that names hours, minutes and seconds.
     if RATE_UNITS <= set(names):
+        is_price = _price_check(text)
         text = patterns.duration.sub(_replace_duration, text)
     text = patterns.missing_zero.sub("0", text)
-    text = patterns.range.sub(_replace_range, text)
+    is_price = _price_check(text)
+    text = patterns.range.sub(lambda m: m.group(0) if is_price(m) else _replace_range(m), text)
     text = say_minus(patterns.negative, text, spoken.minus)
-    text = say_matches(patterns.degree, _replace_degrees, text, spoken, TransformCategory.UNITS)
-    text = say_matches(patterns.rate, _replace_rate, text, spoken, TransformCategory.UNITS)
-    text = say_matches(patterns.unit, _replace, text, spoken, TransformCategory.UNITS)
-    return say_matches(patterns.ambiguous_unit, _replace, text, spoken, TransformCategory.UNITS)
+    text = _say(patterns.degree, _replace_degrees, text)
+    text = _say(patterns.rate, _replace_rate, text)
+    text = _say(patterns.unit, _replace, text)
+    return _say(patterns.ambiguous_unit, _replace, text)
 
 
 async def expand_units(
