@@ -391,8 +391,11 @@ class PatternPairAggregator(SimpleTextAggregator):
         # retained in the buffer to be completed by the next chunk.
         if self._aggregation_type == TextType.TOKEN and self._text:
             if self._match_start_of_pattern(self._text) is None:
+                # Only text after the last closed pattern can hold a partial
+                # start: the end of "^^word^^" also reads as a partial "^^".
                 held_back = longest_trailing_partial_match(
-                    self._text, [pattern["start"] for pattern in self._patterns.values()]
+                    self._text[self._closed_patterns_end(self._text) :],
+                    [pattern["start"] for pattern in self._patterns.values()],
                 )
                 yield_length = len(self._text) - held_back
                 if yield_length > 0:
@@ -404,6 +407,21 @@ class PatternPairAggregator(SimpleTextAggregator):
                         type=TextType.TOKEN,
                         full_match=content,
                     )
+
+    def _closed_patterns_end(self, text: str) -> int:
+        """Return the offset just past the last complete pattern pair in text, or 0."""
+        return max(
+            (
+                match.end()
+                for pattern in self._patterns.values()
+                for match in re.finditer(
+                    f"{re.escape(pattern['start'])}.*?{re.escape(pattern['end'])}",
+                    text,
+                    re.DOTALL,
+                )
+            ),
+            default=0,
+        )
 
     def _kept_patterns_offset(self) -> int:
         """Return the buffer offset just past the last closed KEEP pattern, or 0 if none."""
