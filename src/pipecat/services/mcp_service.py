@@ -666,6 +666,12 @@ class MCPClient(BaseObject):
                         )
             else:
                 logger.error(f"Error getting content from {function_name} results.")
+            if not text:
+                structured = getattr(results, "structuredContent", None)
+                if structured is None:
+                    structured = getattr(results, "structured_content", None)
+                if structured is not None:
+                    text = json.dumps(structured)
         return text
 
     def _tool_output(self, function_name, text, error_msg):

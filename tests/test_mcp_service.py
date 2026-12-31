@@ -79,6 +79,7 @@ class _FakeServer:
         self.call_errors = []
         self.empty_results = False
         self.non_text_results = False
+        self.structured_results = False
         self.on_connect = None
         self.on_call_once = None
         self.on_exit_once = None
@@ -141,6 +142,8 @@ class _FakeSession:
             # response must still leave alone. No SDK block carries text outside
             # TextContent, so the result stands in for a future one that does.
             return SimpleNamespace(content=[SimpleNamespace(text=f"{name}-IMAGE")])
+        if server.structured_results:
+            return SimpleNamespace(content=[], structuredContent={"temperature": 21})
         return CallToolResult(content=[TextContent(type="text", text=f"{name}-RESULT")])
 
 
@@ -299,6 +302,18 @@ class MCPClientTestBase(unittest.IsolatedAsyncioTestCase):
         )
         await schema.handler(params)
         return params.result_callback
+
+
+class TestStructuredContent(MCPClientTestBase):
+    """A tool result that only carries structured content."""
+
+    async def test_structured_only_result_is_serialized(self):
+        client, server = self._make_client([_tool("tool_a")])
+        tools_schema = await client.tools()
+        server.structured_results = True
+        result_callback = await self._call_via_handler(tools_schema, "tool_a")
+        result_callback.assert_awaited_once_with('{"temperature": 21}')
+        await client.close()
 
 
 class TestTools(MCPClientTestBase):
