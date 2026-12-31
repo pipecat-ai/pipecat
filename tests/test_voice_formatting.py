@@ -306,6 +306,19 @@ class TestExpandPhoneNumbers(unittest.IsolatedAsyncioTestCase):
         result = await expand_phone_numbers("Call 1.800.555.1234 or 800.555.1234", "*")
         self.assertEqual(result, "Call 1 8 0 0 5 5 5 1 2 3 4 or 8 0 0 5 5 5 1 2 3 4")
 
+    async def test_no_match_in_identifiers_decimals_or_unbalanced_parens(self):
+        for text in (
+            "Balance is 1234567890.50",
+            "Order ID1234567890 confirmed",
+            "Timeout 1234567890ms exceeded",
+            "item 123) 456-7890",
+        ):
+            self.assertEqual(await expand_phone_numbers(text, "*"), text, text)
+        self.assertEqual(
+            await expand_phone_numbers("Call (123) 456-7890.", "*"),
+            "Call 1 2 3 4 5 6 7 8 9 0.",
+        )
+
 
 class TestNormalizeAcronyms(unittest.IsolatedAsyncioTestCase):
     async def test_nasa(self):
