@@ -36,15 +36,16 @@ class SincStreamAudioResampler(BaseAudioResampler):
     resampling itself runs in the pipecat-resampler C extension.
 
     Notes:
-        - Only supports mono audio (1 channel).
+        - Multi-channel audio is interleaved and each channel is filtered independently.
         - Input must be 16-bit signed PCM audio as raw bytes.
         - A resampler converts between one pair of rates.
     """
 
-    def __init__(self, *, clear_after_secs: float | None = None, **kwargs):
+    def __init__(self, *, channels: int = 1, clear_after_secs: float | None = None, **kwargs):
         """Initialize the resampler.
 
         Args:
+            channels: Number of interleaved input and output channels.
             clear_after_secs: Seconds of inactivity after which the audio held in
                 the filter is discarded. Defaults to ``None``, which never
                 discards it.
@@ -62,6 +63,7 @@ class SincStreamAudioResampler(BaseAudioResampler):
                 "stream instead.",
                 stacklevel=2,
             )
+        self._channels = channels
         self._clear_after_secs = clear_after_secs
         self._resampler: StreamResampler | None = None
         self._last_resample_time = 0.0
@@ -105,7 +107,7 @@ class SincStreamAudioResampler(BaseAudioResampler):
     def _use_rates(self, in_rate: int, out_rate: int) -> StreamResampler:
         """Create the resampler on first use, and refuse another pair of rates after."""
         if not self._resampler:
-            self._resampler = StreamResampler(in_rate, out_rate)
+            self._resampler = StreamResampler(in_rate, out_rate, channels=self._channels)
         elif (in_rate, out_rate) != (self._resampler.in_rate, self._resampler.out_rate):
             raise ValueError(
                 f"SincStreamAudioResampler cannot be reused with different sample rates: "
