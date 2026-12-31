@@ -215,5 +215,89 @@ class TestWorkerRunner(unittest.IsolatedAsyncioTestCase):
         await runner.add_workers(StubTask("task_b"))
 
 
+class TestFinishedWorkers(unittest.IsolatedAsyncioTestCase):
+    """A finished worker is forgotten, so its name can be used again."""
+
+    async def run_app(self, drive):
+        class App(BaseWorker):
+            async def start(self):
+                await super().start()
+                self.create_task(self.drive(), "drive")
+
+            async def drive(self):
+                await drive(self)
+                await self.end()
+
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(App("app"))
+        await asyncio.wait_for(runner.run(), timeout=5.0)
+        return runner
+
+    async def ready(self, app, name):
+        async def poll():
+            while name not in app.worker_runner.registry:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(poll(), timeout=2.0)
+
+    async def end_and_wait(self, app, worker):
+        await app.send_bus_message(BusEndWorkerMessage(source=app.name, target=worker.name))
+        await asyncio.wait_for(worker.wait(), timeout=2.0)
+
+        # The runner forgets the worker once its task has finished.
+        async def forgotten():
+            while worker.name in app.worker_runner.registry:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(forgotten(), timeout=2.0)
+
+    async def test_finished_child_is_removed_from_runner_and_registry(self):
+        """Once a child finishes, the runner and the registry no longer know it."""
+        seen = {}
+
+        async def drive(app):
+            child = BaseWorker("child")
+            await app.add_workers(child)
+            await self.ready(app, "child")
+            await self.end_and_wait(app, child)
+            seen["worker"] = app.worker_runner.get_worker("child")
+            seen["registered"] = "child" in app.worker_runner.registry
+
+        await self.run_app(drive)
+        self.assertIsNone(seen["worker"])
+        self.assertFalse(seen["registered"])
+
+    async def test_new_worker_can_reuse_a_finished_workers_name(self):
+        """A new child with a finished child's name is added, starts and becomes ready."""
+        ready = []
+
+        async def drive(app):
+            for _ in range(2):
+                child = BaseWorker("child")
+                await app.add_workers(child)
+                await self.ready(app, "child")
+                ready.append(app.worker_runner.get_worker("child") is child)
+                await self.end_and_wait(app, child)
+
+        await self.run_app(drive)
+        self.assertEqual(ready, [True, True])
+
+    async def test_running_worker_name_is_still_taken(self):
+        """While a worker runs, a second worker with its name is still skipped."""
+        seen = {}
+
+        async def drive(app):
+            first = BaseWorker("child")
+            await app.add_workers(first)
+            await self.ready(app, "child")
+            await app.worker_runner.add_workers(BaseWorker("child"))
+            seen["worker"] = app.worker_runner.get_worker("child")
+            seen["first"] = first
+            await self.end_and_wait(app, first)
+
+        await self.run_app(drive)
+        self.assertIs(seen["worker"], seen["first"])
+
+
 if __name__ == "__main__":
     unittest.main()

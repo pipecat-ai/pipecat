@@ -180,6 +180,47 @@ class TestTaskRegistry(unittest.IsolatedAsyncioTestCase):
         self.assertIn("task_c", remote)
         self.assertEqual(len(remote), 2)
 
+    async def test_unregister_local_worker(self):
+        """An unregistered local worker is forgotten."""
+        data = WorkerReadyData(worker_name="greeter", runner="runner_a")
+        await self.registry.register(data)
+
+        self.assertTrue(self.registry.unregister(data))
+        self.assertNotIn("greeter", self.registry)
+        self.assertNotIn("greeter", self.registry.local_workers)
+
+    async def test_unregister_remote_worker(self):
+        """An unregistered remote worker is forgotten; its runner's other workers stay."""
+        await self.registry.register(WorkerReadyData(worker_name="a", runner="runner_b"))
+        await self.registry.register(WorkerReadyData(worker_name="b", runner="runner_b"))
+
+        self.assertTrue(
+            self.registry.unregister(WorkerReadyData(worker_name="a", runner="runner_b"))
+        )
+        self.assertEqual(self.registry.remote_workers, ["b"])
+
+    async def test_unregister_unknown_worker_returns_false(self):
+        """Unregistering a worker that isn't registered returns False."""
+        self.assertFalse(self.registry.unregister(WorkerReadyData("nobody", "runner_a")))
+        self.assertFalse(self.registry.unregister(WorkerReadyData("nobody", "runner_b")))
+
+    async def test_name_can_be_registered_again_after_unregister(self):
+        """A new worker can take a freed name, and watchers hear about it."""
+        seen = []
+
+        async def handler(data):
+            seen.append(data)
+
+        await self.registry.watch("greeter", handler)
+        first = WorkerReadyData(worker_name="greeter", runner="runner_a")
+        await self.registry.register(first)
+        self.registry.unregister(first)
+
+        second = WorkerReadyData(worker_name="greeter", runner="runner_a")
+        self.assertTrue(await self.registry.register(second))
+        self.assertIs(self.registry.get("greeter"), second)
+        self.assertEqual(seen, [first, second])
+
 
 if __name__ == "__main__":
     unittest.main()
