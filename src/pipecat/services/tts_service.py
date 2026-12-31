@@ -463,8 +463,11 @@ class TTSService(AIService):
         self._register_event_handler("on_connection_error")
         self._register_event_handler("on_tts_request")
 
-        # Whether the TTS process is currently yielding audio frames synchronously.
-        self._is_yielding_frames_synchronously = False
+        # Contexts a run_tts generator yielded audio into synchronously (HTTP
+        # services). Tracked per context rather than per request: a request
+        # that yields no audio (punctuation only, an error) doesn't make its
+        # context any less synchronous.
+        self._synchronous_audio_context_ids: set[str] = set()
         # Contexts with a run_tts generator still running. A context isn't idle
         # while its audio is still being synthesized, however long that takes.
         self._synthesizing_context_ids: set[str] = set()
@@ -965,20 +968,17 @@ class TTSService(AIService):
             generator: An async generator yielding Frame objects or None.
 
         """
-        is_yielding_frames = False
         self._synthesizing_context_ids.add(context_id)
         try:
             async for frame in generator:
                 if frame:
                     await self.append_to_audio_context(context_id, frame)
                     if isinstance(frame, TTSAudioRawFrame):
-                        is_yielding_frames = True
+                        self._synchronous_audio_context_ids.add(context_id)
         finally:
             self._synthesizing_context_ids.discard(context_id)
             # The context's idle timeout starts once its request ends.
             self._refresh_audio_context(context_id)
-
-        self._is_yielding_frames_synchronously = is_yielding_frames
 
     async def on_turn_context_created(self, context_id: str):
         """Called when a new turn context ID has been created.
@@ -997,8 +997,7 @@ class TTSService(AIService):
         # HTTP services yield their audio inline, so their audio context is closed
         # here, once all the turn's frames (including TTSTextFrame) are queued.
         if (
-            self._is_yielding_frames_synchronously
-            and self._turn_context_id is not None
+            self._turn_context_id in self._synchronous_audio_context_ids
             and self.audio_context_available(self._turn_context_id)
         ):
             if self._push_stop_frames:
@@ -1016,6 +1015,8 @@ class TTSService(AIService):
             await self.flush_audio(context_id=self._turn_context_id)
 
         # Reset the turn context ID
+        if self._turn_context_id:
+            self._synchronous_audio_context_ids.discard(self._turn_context_id)
         self._turn_context_id = None
 
     async def on_audio_context_interrupted(self, context_id: str):
@@ -1693,6 +1694,7 @@ class TTSService(AIService):
                 logger.warning(f"{self} on_audio_context_interrupted failed for {context_id}: {e}")
             self._audio_context_manager.remove(context_id)
             self._tts_contexts.pop(context_id, None)
+            self._synchronous_audio_context_ids.discard(context_id)
 
         if interrupt_playing:
             self.reset_active_audio_context()
