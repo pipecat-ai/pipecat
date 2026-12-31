@@ -1,5 +1,5 @@
-agent_name = "{{ project_name }}"
-secret_set = "{{ project_name }}-secrets"
+agent_name = "{{ package_name }}"
+secret_set = "{{ package_name }}-secrets"
 {% if video_input and video_output %}
 agent_profile = "agent-3x"
 {% elif video_output %}

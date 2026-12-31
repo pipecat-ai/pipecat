@@ -8,10 +8,12 @@
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 import questionary
@@ -41,6 +43,19 @@ class ProjectGenerator:
             trim_blocks=True,
             lstrip_blocks=True,
         )
+
+    def _package_name(self) -> str:
+        """Return the project name as a valid package and Pipecat Cloud agent name.
+
+        Pipecat Cloud has the strictest rule: lowercase ASCII letters, digits and
+        hyphens, with a letter or digit at each end, and at most 54 characters.
+        """
+        name = unicodedata.normalize("NFKD", self.config.project_name)
+        name = name.encode("ascii", "ignore").decode().lower()
+        name = re.sub(r"[^a-z0-9]+", "-", name).strip("-")
+        name = name[:54].rstrip("-") or "pipecat-app"
+        # The project depends on pipecat-ai, and a package can't depend on itself.
+        return "pipecat-ai-app" if name == "pipecat-ai" else name
 
     def _prompt_for_new_name(self, output_dir: Path) -> str:
         """Prompt user for a new project name if the current one already exists.
@@ -338,7 +353,7 @@ class ProjectGenerator:
         pipecat_dependency = f"pipecat-ai[{pipecat_extras}]{pipecat_floor}"
 
         context = {
-            "project_name": self.config.project_name,
+            "package_name": self._package_name(),
             "pipecat_dependency": pipecat_dependency,
             "evals_dependency": f"pipecat-ai[evals]{pipecat_floor}",
             # Every bot can be tested locally over SmallWebRTC; it is a runtime
@@ -361,6 +376,7 @@ class ProjectGenerator:
 
         context = {
             "project_name": self.config.project_name,
+            "package_name": self._package_name(),
             "transports": self.config.transports,
             "stt_service": self.config.stt_service,
             "llm_service": self.config.llm_service,
@@ -518,7 +534,7 @@ class ProjectGenerator:
         template = self.env.get_template("server/pcc-deploy.toml.jinja2")
 
         context = {
-            "project_name": self.config.project_name,
+            "package_name": self._package_name(),
             "enable_krisp": self.config.enable_krisp,
             "video_input": self.config.video_input,
             "video_output": self.config.video_output,
@@ -537,6 +553,9 @@ class ProjectGenerator:
         """
         console.print("\n[bold green]✨ Project created successfully![/bold green]")
         console.print(f"   [cyan]{project_path}[/cyan]\n")
+        package_name = self._package_name()
+        if package_name != self.config.project_name:
+            console.print(f"   Package and agent name: [cyan]{package_name}[/cyan]\n")
 
         console.print("[bold]Next steps:[/bold]\n")
         if project_path.resolve() != Path.cwd():
@@ -728,7 +747,9 @@ class ProjectGenerator:
         transport_objects = [{"value": t} for t in self.config.transports]
 
         context = {
-            "project_name": self.config.project_name,
+            "package_name": self._package_name(),
+            # A JSON string is also a JavaScript string, with any quotes escaped.
+            "project_title": json.dumps(self.config.project_name, ensure_ascii=False),
             "transports": transport_objects,
             "transport_packages": self._client_transport_packages(),
             "ui_dependencies": self._pipecat_ui_dependencies(),
