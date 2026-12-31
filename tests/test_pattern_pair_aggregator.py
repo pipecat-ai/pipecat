@@ -97,6 +97,26 @@ class TestPatternPairAggregator(unittest.IsolatedAsyncioTestCase):
         # Buffer should be empty after returning a complete sentence
         self.assertEqual(self.aggregator.text.text, "")
 
+    async def test_empty_aggregate_pattern_after_plain_text(self):
+        handler = AsyncMock()
+        self.aggregator.add_pattern(
+            type="bracket",
+            start_pattern="[",
+            end_pattern="]",
+            action=MatchAction.AGGREGATE,
+        )
+        self.aggregator.on_pattern_match("bracket", handler)
+
+        results = [result async for result in self.aggregator.aggregate("ab [")]
+        handler.assert_not_awaited()
+        results.extend([result async for result in self.aggregator.aggregate("]cd")])
+
+        self.assertEqual([result.text for result in results], ["ab", ""])
+        self.assertEqual(results[1].type, "bracket")
+        self.assertEqual(results[1].full_match, "[]")
+        handler.assert_awaited_once_with(results[1])
+        self.assertEqual((await self.aggregator.flush()).text, "cd")
+
     async def test_incomplete_pattern(self):
         text = "Hello <test>pattern content"
         results = [result async for result in self.aggregator.aggregate(text)]
