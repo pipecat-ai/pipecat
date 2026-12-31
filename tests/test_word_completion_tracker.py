@@ -8,7 +8,7 @@ import re
 import unittest
 
 from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
-from pipecat.utils.text.alnum_utils import alnum_only
+from pipecat.utils.text.alnum_utils import alnum_only, fold_for_matching
 
 
 class TestWordCompletionTrackerBasic(unittest.TestCase):
@@ -130,6 +130,14 @@ class TestWordCompletionTrackerNormalization(unittest.TestCase):
         tracker = WordCompletionTracker("HELLO WORLD")
         tracker.add_word_and_check_complete("hello")
         tracker.add_word_and_check_complete("world")
+        self.assertTrue(tracker.is_complete)
+
+    def test_greek_final_sigma_case_variants(self):
+        self.assertEqual(fold_for_matching("ΟΔΟΣ"), fold_for_matching("οδος"))
+        tracker = WordCompletionTracker("ΟΔΟΣ είναι εδώ")
+        tracker.add_word_and_check_complete("οδος")
+        tracker.add_word_and_check_complete("είναι")
+        tracker.add_word_and_check_complete("εδώ")
         self.assertTrue(tracker.is_complete)
 
     def test_spaces_ignored(self):
