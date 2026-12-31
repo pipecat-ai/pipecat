@@ -171,3 +171,29 @@ async def test_transcription_language_is_the_one_in_its_request():
 
     assert session.payloads[0]["language"] == "fr"
     assert transcription.language == Language.FR
+
+
+@pytest.mark.parametrize(
+    ("language", "code"),
+    [
+        (Language.NB, "no"),
+        (Language.NB_NO, "no"),
+        (Language.FIL, "tl"),
+        (Language.JV, "jw"),
+        (Language.CMN, "zh"),
+        (Language.MY_MR, "my"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_language_that_wizper_names_differently_is_sent_as_its_code(language, code):
+    session = FakeSession()
+    service = FalSTTService(
+        api_key="test-key",
+        aiohttp_session=session,
+        settings=FalSTTService.Settings(language=language),
+    )
+
+    await transcribe(service)
+
+    [payload] = session.payloads
+    assert payload["language"] == code

@@ -45,6 +45,24 @@ def test_multilingual_model_accepts_the_language():
     assert service.settings.language == "es"
 
 
+@pytest.mark.parametrize(
+    ("language", "code"),
+    [
+        (Language.NB, "no"),
+        (Language.NB_NO, "no"),
+        (Language.FIL, "tl"),
+        (Language.JV, "jw"),
+        (Language.CMN, "zh"),
+        (Language.MY_MR, "my"),
+    ],
+)
+def test_language_that_whisper_names_differently_is_accepted(language, code):
+    service = _build(
+        ["en", "jw", "my", "no", "tl", "zh"], model="large-v3-turbo", language=language
+    )
+    assert service.settings.language == code
+
+
 def test_english_only_model_without_a_language_is_fine():
     """The default pairing — an English-only model left at its English default."""
     service = _build(["en"], model="distil-medium.en")
