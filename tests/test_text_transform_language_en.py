@@ -57,12 +57,18 @@ CASES = {
         (Language.EN, "Up 12,5%", "Up 12,5%"),
         (Language.EN, "In 2023 100% renewed", "In 2023 one hundred percent renewed"),
         (Language.EN, "Up 10 000%", "Up 10 000%"),
+        (Language.EN, "Up 1,00,000%", "Up one hundred thousand percent"),
+        (Language.EN, "Up 1,00,000 %", "Up one hundred thousand percent"),
+        (Language.EN_IN, "Up 12,34,567%", "Up one million, two hundred and thirty-four thousand, five hundred and sixty-seven percent"),
     ],
     "expand_percentages(read_trailing_zeros=True)": [
         (Language.EN, "Up 1.10%", "Up one point one zero percent"),
     ],
     "expand_currency": [
         (Language.EN, "Pay $10 000 now", "Pay $10 000 now"),
+        (Language.EN, "Code $1,000x", "Code $1,000x"),
+        (Language.EN, "Code $1,000,000x", "Code $1,000,000x"),
+        (Language.EN_IN, "\u20b91,00,000\u0915\u093e \u092c\u093f\u0932", "\u20b91,00,000\u0915\u093e \u092c\u093f\u0932"),
         (Language.EN, "It costs $42.50", "It costs forty-two dollars and fifty cents"),
         (Language.EN, "It raised $2.5bn", "It raised two point five billion dollars"),
         (Language.EN, "Only ₹5 lakhs", "Only five lakh rupees"),
