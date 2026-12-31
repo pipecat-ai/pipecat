@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    CancelFrame,
     DataFrame,
     EndFrame,
     ErrorFrame,
@@ -204,6 +205,24 @@ async def _run_user_turns(
         pipeline or Pipeline([user_aggregator]), frames_to_send=[*frames, SleepFrame(sleep=0.1)]
     )
     return started, stopped
+
+
+class ContextFrameRecorder(FrameProcessor):
+    """Records ``LLMContextFrame`` instances by direction between user and assistant halves."""
+
+    def __init__(self):
+        super().__init__()
+        self.downstream_contexts: list[LLMContextFrame] = []
+        self.upstream_contexts: list[LLMContextFrame] = []
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMContextFrame):
+            if direction == FrameDirection.DOWNSTREAM:
+                self.downstream_contexts.append(frame)
+            else:
+                self.upstream_contexts.append(frame)
+        await self.push_frame(frame, direction)
 
 
 class TestLLMUserAggregator(unittest.IsolatedAsyncioTestCase):
@@ -2876,6 +2895,709 @@ class TestLLMAssistantAggregator(unittest.IsolatedAsyncioTestCase):
                 _, up_frames = await run_test(aggregator, frames_to_send=frames_to_send)
 
                 self.assertEqual(len([f for f in up_frames if isinstance(f, LLMContextFrame)]), 1)
+
+    async def test_function_call_cancel_run_llm_while_user_speaking_pushes_after_stop(self):
+        """A cancelled call requesting inference pushes once the user stops speaking."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Los Angeles"},
+                cancel_on_interruption=False,
+            ),
+            UserStartedSpeakingFrame(),
+            SleepFrame(),
+            FunctionCallCancelFrame(function_name="get_weather", tool_call_id="1", run_llm=True),
+            SleepFrame(),
+            UserStoppedSpeakingFrame(),
+            SleepFrame(),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[UserStartedSpeakingFrame, UserStoppedSpeakingFrame],
+            expected_up_frames=[LLMContextFrame],
+        )
+
+    async def test_function_call_result_while_user_speaking_pushes_on_user_stopped_speaking(self):
+        """Tool results arriving while the user speaks push context once speaking stops."""
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Los Angeles"},
+                cancel_on_interruption=False,
+            ),
+            UserStartedSpeakingFrame(),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Los Angeles"},
+                result={"conditions": "Sunny"},
+            ),
+            SleepFrame(),
+            UserStoppedSpeakingFrame(),
+            SleepFrame(),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[UserStartedSpeakingFrame, UserStoppedSpeakingFrame],
+            expected_up_frames=[LLMContextFrame],
+        )
+        assert json.loads(context.messages[-1]["content"]) == {"conditions": "Sunny"}
+
+        # Multiple results arriving in the same user-speaking window bundle into one push.
+        context = LLMContext()
+        aggregator = LLMAssistantAggregator(context)
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                cancel_on_interruption=False,
+            ),
+            FunctionCallInProgressFrame(
+                function_name="get_time",
+                tool_call_id="2",
+                arguments={},
+                cancel_on_interruption=False,
+            ),
+            UserStartedSpeakingFrame(),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={},
+                result={"conditions": "Sunny"},
+            ),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="get_time",
+                tool_call_id="2",
+                arguments={},
+                result={"time": "12:00"},
+                properties=FunctionCallResultProperties(run_llm=False),
+            ),
+            SleepFrame(),
+            UserStoppedSpeakingFrame(),
+            SleepFrame(),
+        ]
+        await run_test(
+            aggregator,
+            frames_to_send=frames_to_send,
+            expected_down_frames=[UserStartedSpeakingFrame, UserStoppedSpeakingFrame],
+            expected_up_frames=[LLMContextFrame],
+        )
+
+    async def test_function_call_result_while_user_speaking_no_double_push_with_user_turn(self):
+        """A paired user turn that runs the LLM settles the deferred tool-result push."""
+        context = LLMContext()
+        user, assistant = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy(enable_interruptions=False)],
+                    stop=[
+                        SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+                    ],
+                ),
+            ),
+        )
+        recorder = ContextFrameRecorder()
+
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Los Angeles"},
+                cancel_on_interruption=False,
+            ),
+            SleepFrame(),
+            VADUserStartedSpeakingFrame(),
+            SleepFrame(),
+            TranscriptionFrame(text="And what about tomorrow?", user_id="", timestamp="now"),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Los Angeles"},
+                result={"conditions": "Sunny"},
+            ),
+            SleepFrame(),
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.15),
+        ]
+        await run_test(Pipeline([user, recorder, assistant]), frames_to_send=frames_to_send)
+
+        self.assertEqual(len(recorder.downstream_contexts), 1)
+        self.assertEqual(len(recorder.upstream_contexts), 0)
+        self.assertEqual(
+            context.messages[-1], {"role": "user", "content": "And what about tomorrow?"}
+        )
+        tool_messages = [m for m in context.messages if m.get("role") == "tool"]
+        self.assertEqual(json.loads(tool_messages[-1]["content"]), {"conditions": "Sunny"})
+
+    async def test_function_call_result_while_user_speaking_pushes_after_empty_user_turn(self):
+        """An empty paired user turn leaves inference to the deferred tool-result push."""
+        context = LLMContext()
+        user, assistant = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy(enable_interruptions=False)],
+                    stop=[
+                        SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+                    ],
+                ),
+                user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT,
+            ),
+        )
+        recorder = ContextFrameRecorder()
+
+        frames_to_send = [
+            FunctionCallInProgressFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Los Angeles"},
+                cancel_on_interruption=False,
+            ),
+            SleepFrame(),
+            VADUserStartedSpeakingFrame(),
+            SleepFrame(),
+            FunctionCallResultFrame(
+                function_name="get_weather",
+                tool_call_id="1",
+                arguments={"location": "Los Angeles"},
+                result={"conditions": "Sunny"},
+            ),
+            SleepFrame(),
+            VADUserStoppedSpeakingFrame(),
+            SleepFrame(sleep=USER_TURN_STOP_TIMEOUT + 0.2),
+        ]
+        await run_test(Pipeline([user, recorder, assistant]), frames_to_send=frames_to_send)
+
+        self.assertEqual(len(recorder.downstream_contexts), 0)
+        self.assertEqual(len(recorder.upstream_contexts), 1)
+        self.assertEqual(
+            [m for m in context.messages if m.get("role") == "developer"],
+            [],
+        )
+
+    async def test_function_call_result_while_user_speaking_external_turn_stop(self):
+        """With external turn strategies, the deferred push waits for the turn stop decision."""
+        # Late transcript arrives after UserStoppedSpeakingFrame -> user turn pushes once.
+        context = LLMContext()
+        user, assistant = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=ExternalUserTurnStrategies(
+                    enable_interruptions=False,
+                    stop=[ExternalUserTurnStopStrategy(timeout=0.1)],
+                ),
+            ),
+        )
+        recorder = ContextFrameRecorder()
+        await run_test(
+            Pipeline([user, recorder, assistant]),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                SleepFrame(),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(sleep=0.05),
+                TranscriptionFrame(text="Check Boston too", user_id="", timestamp="now"),
+                SleepFrame(sleep=0.25),
+            ],
+        )
+        self.assertEqual(len(recorder.downstream_contexts), 1)
+        self.assertEqual(len(recorder.upstream_contexts), 0)
+
+        # No transcript arrives before the turn stop timeout -> assistant pushes once.
+        context = LLMContext()
+        user, assistant = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=ExternalUserTurnStrategies(
+                    enable_interruptions=False,
+                    stop=[ExternalUserTurnStopStrategy(timeout=0.1)],
+                ),
+                user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT,
+            ),
+        )
+        recorder = ContextFrameRecorder()
+        await run_test(
+            Pipeline([user, recorder, assistant]),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                SleepFrame(),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(sleep=USER_TURN_STOP_TIMEOUT + 0.2),
+            ],
+        )
+        self.assertEqual(len(recorder.downstream_contexts), 0)
+        self.assertEqual(len(recorder.upstream_contexts), 1)
+
+    async def test_function_call_result_while_user_speaking_no_push_when_run_llm_false(self):
+        """UserStoppedSpeakingFrame does not push when the tool result opted out of inference."""
+        cases = [
+            (
+                "frame_run_llm_false",
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                    run_llm=False,
+                ),
+            ),
+            (
+                "properties_run_llm_false",
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                    properties=FunctionCallResultProperties(run_llm=False),
+                ),
+            ),
+            (
+                "none_result",
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result=None,
+                ),
+            ),
+        ]
+        for label, result_frame in cases:
+            with self.subTest(case=label):
+                context = LLMContext()
+                aggregator = LLMAssistantAggregator(context)
+                await run_test(
+                    aggregator,
+                    frames_to_send=[
+                        FunctionCallInProgressFrame(
+                            function_name="get_weather",
+                            tool_call_id="1",
+                            arguments={},
+                            cancel_on_interruption=False,
+                        ),
+                        UserStartedSpeakingFrame(),
+                        SleepFrame(),
+                        result_frame,
+                        SleepFrame(),
+                        UserStoppedSpeakingFrame(),
+                        SleepFrame(),
+                    ],
+                    expected_down_frames=[UserStartedSpeakingFrame, UserStoppedSpeakingFrame],
+                    expected_up_frames=[],
+                )
+
+    async def test_function_call_result_while_user_speaking_no_push_on_interrupt_or_cancel(self):
+        """An interruption, cancellation, or already-started run drops the deferred push."""
+        # Interruption clears the deferred push before UserStoppedSpeakingFrame.
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                InterruptionFrame(),
+                SleepFrame(),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(),
+            ],
+            expected_down_frames=[
+                UserStartedSpeakingFrame,
+                InterruptionFrame,
+                UserStoppedSpeakingFrame,
+            ],
+            expected_up_frames=[],
+        )
+
+        # CancelFrame clears the deferred push and stops the pipeline without pushing.
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                CancelFrame(),
+            ],
+            send_end_frame=False,
+            expected_up_frames=[],
+        )
+        self.assertFalse(aggregator._push_context_on_user_stopped_speaking)
+
+        # A response starting meanwhile settles the deferred push.
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                LLMFullResponseStartFrame(),
+                LLMFullResponseEndFrame(),
+                SleepFrame(),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(),
+            ],
+            expected_down_frames=[UserStartedSpeakingFrame, UserStoppedSpeakingFrame],
+            expected_up_frames=[],
+        )
+
+    async def test_function_call_result_while_user_speaking_waits_for_pending_tool_calls(self):
+        """UserStoppedSpeakingFrame does not push while another tool call is still pending."""
+        # Grouped calls: sibling in the same group is still running.
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                    group_id="group-1",
+                ),
+                FunctionCallInProgressFrame(
+                    function_name="get_restaurant",
+                    tool_call_id="2",
+                    arguments={},
+                    cancel_on_interruption=False,
+                    group_id="group-1",
+                ),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(),
+            ],
+            expected_down_frames=[UserStartedSpeakingFrame, UserStoppedSpeakingFrame],
+            expected_up_frames=[],
+        )
+        self.assertTrue(aggregator.has_function_calls_in_progress)
+
+        # Ungrouped synchronous calls: call 2 is still synchronous and in progress.
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=True,
+                ),
+                FunctionCallInProgressFrame(
+                    function_name="get_restaurant",
+                    tool_call_id="2",
+                    arguments={},
+                    cancel_on_interruption=True,
+                ),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(),
+            ],
+            expected_down_frames=[UserStartedSpeakingFrame, UserStoppedSpeakingFrame],
+            expected_up_frames=[],
+        )
+        self.assertTrue(aggregator.has_synchronous_function_calls_in_progress)
+
+        # Once the remaining synchronous call settles, inference runs once for both.
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            aggregator,
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=True,
+                ),
+                FunctionCallInProgressFrame(
+                    function_name="get_restaurant",
+                    tool_call_id="2",
+                    arguments={},
+                    cancel_on_interruption=True,
+                ),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_restaurant",
+                    tool_call_id="2",
+                    arguments={},
+                    result={"name": "Pasta Place"},
+                    properties=FunctionCallResultProperties(run_llm=False),
+                ),
+                SleepFrame(),
+            ],
+            expected_down_frames=[UserStartedSpeakingFrame, UserStoppedSpeakingFrame],
+            expected_up_frames=[LLMContextFrame],
+        )
+
+    async def test_function_call_result_while_user_and_bot_speaking(self):
+        """A tool result arriving while both user and bot speak waits for both to stop."""
+
+        class _OrderRecorder(FrameProcessor):
+            def __init__(self):
+                super().__init__()
+                self.events: list[str] = []
+
+            async def process_frame(self, frame: Frame, direction: FrameDirection):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, UserStoppedSpeakingFrame):
+                    self.events.append("user_stopped")
+                elif isinstance(frame, BotStoppedSpeakingFrame):
+                    self.events.append("bot_stopped")
+                elif isinstance(frame, LLMContextFrame) and direction == FrameDirection.UPSTREAM:
+                    self.events.append("context_up")
+                await self.push_frame(frame, direction)
+
+        # Case 1: Both speaking -> user stops first, then bot stops.
+        recorder = _OrderRecorder()
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            Pipeline([recorder, aggregator]),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                BotStartedSpeakingFrame(),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(),
+            ],
+            expected_up_frames=[LLMContextFrame],
+        )
+        self.assertEqual(recorder.events, ["user_stopped", "bot_stopped", "context_up"])
+
+        # Case 2: Both speaking -> bot stops first, then user stops.
+        recorder = _OrderRecorder()
+        aggregator = LLMAssistantAggregator(LLMContext())
+        await run_test(
+            Pipeline([recorder, aggregator]),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                BotStartedSpeakingFrame(),
+                UserStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(),
+                UserStoppedSpeakingFrame(),
+                SleepFrame(),
+            ],
+            expected_up_frames=[LLMContextFrame],
+        )
+        self.assertEqual(recorder.events, ["bot_stopped", "user_stopped", "context_up"])
+
+        # Case 3: Result while bot speaks -> paired empty user turn starts (non-interrupting)
+        # -> bot stops -> user stops -> deferred push fires once both stop.
+        context = LLMContext()
+        user, assistant = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy(enable_interruptions=False)],
+                    stop=[
+                        SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+                    ],
+                ),
+                user_turn_stop_timeout=USER_TURN_STOP_TIMEOUT,
+            ),
+        )
+        recorder = _OrderRecorder()
+        await run_test(
+            Pipeline([user, recorder, assistant]),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                BotStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                VADUserStartedSpeakingFrame(),
+                SleepFrame(),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=USER_TURN_STOP_TIMEOUT + 0.2),
+            ],
+        )
+        self.assertEqual(recorder.events, ["bot_stopped", "user_stopped", "context_up"])
+
+        # Case 4: Same sequence, but the paired user speaks -> user turn settles the push.
+        context = LLMContext()
+        user, assistant = LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                user_turn_strategies=UserTurnStrategies(
+                    start=[VADUserTurnStartStrategy(enable_interruptions=False)],
+                    stop=[
+                        SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=TRANSCRIPTION_TIMEOUT)
+                    ],
+                ),
+            ),
+        )
+        context_recorder = ContextFrameRecorder()
+        await run_test(
+            Pipeline([user, context_recorder, assistant]),
+            frames_to_send=[
+                FunctionCallInProgressFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    cancel_on_interruption=False,
+                ),
+                BotStartedSpeakingFrame(),
+                SleepFrame(),
+                FunctionCallResultFrame(
+                    function_name="get_weather",
+                    tool_call_id="1",
+                    arguments={},
+                    result={"conditions": "Sunny"},
+                ),
+                SleepFrame(),
+                VADUserStartedSpeakingFrame(),
+                SleepFrame(),
+                TranscriptionFrame(text="Thanks!", user_id="", timestamp="now"),
+                BotStoppedSpeakingFrame(),
+                SleepFrame(),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=TRANSCRIPTION_TIMEOUT + 0.15),
+            ],
+        )
+        self.assertEqual(len(context_recorder.downstream_contexts), 1)
+        self.assertEqual(len(context_recorder.upstream_contexts), 0)
 
     async def test_function_call_cancel_run_llm_waits_for_group(self):
         """Inference runs once, on whichever call in the group settles last."""

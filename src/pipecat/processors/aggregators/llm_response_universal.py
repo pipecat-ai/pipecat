@@ -940,6 +940,12 @@ class LLMUserAggregator(LLMContextAggregator):
         # like an empty user turn that interrupted the bot.
         self._user_turn_answer_voided = False
 
+        # Back-reference to the paired assistant aggregator (wired by
+        # LLMContextAggregatorPair) and whether a user turn is still resolving,
+        # so deferred function-call context pushes coordinate with turn end.
+        self._paired_assistant_aggregator: LLMAssistantAggregator | None = None
+        self._user_turn_active: bool = False
+
         self._user_turn_controller = UserTurnController(
             user_turn_strategies=user_turn_strategies,
             user_turn_strategies_params=self._params.user_turn_strategies_params,
@@ -1171,6 +1177,22 @@ class LLMUserAggregator(LLMContextAggregator):
 
         return aggregation
 
+    async def push_context_frame(
+        self, direction: FrameDirection = FrameDirection.DOWNSTREAM
+    ) -> LLMContextFrame:
+        """Push a context frame and settle any deferred push on the paired assistant aggregator.
+
+        Args:
+            direction: The direction to push the frame (upstream or downstream).
+
+        Returns:
+            The frame pushed.
+        """
+        frame = await super().push_context_frame(direction)
+        if direction == FrameDirection.DOWNSTREAM and self._paired_assistant_aggregator is not None:
+            self._paired_assistant_aggregator._on_paired_user_pushed_context()
+        return frame
+
     async def _run_llm(self):
         self._user_turn_answer_voided = False
         frame = await self.push_context_frame()
@@ -1182,6 +1204,7 @@ class LLMUserAggregator(LLMContextAggregator):
         await self._start_controllers()
 
     async def _stop(self, frame: EndFrame):
+        self._user_turn_active = False
         if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             # Realtime mode: cancel any pending deferred handoff flush
             # and commit trailing user content directly. The
@@ -1195,6 +1218,7 @@ class LLMUserAggregator(LLMContextAggregator):
 
     async def _cancel(self, frame: CancelFrame):
         # See _stop — same realtime-mode vs cascade dispatch.
+        self._user_turn_active = False
         if self._llm_kind.user_transcript_can_arrive_after_turn_end:
             await self._cancel_realtime_handoff_flush_task()
             await self.push_aggregation()
@@ -1730,6 +1754,7 @@ class LLMUserAggregator(LLMContextAggregator):
     ):
         logger.debug(f"{self}: User started speaking (strategy: {strategy})")
 
+        self._user_turn_active = True
         self._user_turn_start_timestamp = time_now_iso8601()
         self._full_user_turn_aggregation = None
         self._user_turn_answer_voided = False
@@ -1858,6 +1883,7 @@ class LLMUserAggregator(LLMContextAggregator):
         await self._user_idle_controller.process_frame(UserStoppedSpeakingFrame())
 
         if self._llm_kind.user_transcript_can_arrive_after_turn_end:
+            self._user_turn_active = False
             # Realtime mode: the user message isn't finalized at
             # turn-stop time — the assistant response start is the
             # effective end-of-turn signal, and the user message is
@@ -1939,11 +1965,23 @@ class LLMUserAggregator(LLMContextAggregator):
 
         if content:
             self._consecutive_empty_user_turn_recoveries = 0
+            if not on_session_end:
+                self._user_turn_active = False
+                if self._paired_assistant_aggregator is not None:
+                    await self._paired_assistant_aggregator._on_paired_user_turn_stopped()
         elif not on_session_end:
             # An empty turn doesn't run the LLM, so the bot stays silent unless
-            # a recovery runs it. Without one, restart the idle timer, which
-            # this turn's start cancelled.
-            if not await self._maybe_recover_empty_user_turn(interrupted_bot):
+            # a recovery runs it or a deferred assistant push is pending.
+            # Without either, restart the idle timer, which this turn's start
+            # cancelled.
+            recovered = await self._maybe_recover_empty_user_turn(interrupted_bot)
+            self._user_turn_active = False
+            assistant_handled = (
+                not recovered
+                and self._paired_assistant_aggregator is not None
+                and await self._paired_assistant_aggregator._on_paired_user_turn_stopped()
+            )
+            if not recovered and not assistant_handled:
                 await self._user_idle_controller.wait_for_user()
 
     async def _maybe_recover_empty_user_turn(
@@ -1975,9 +2013,16 @@ class LLMUserAggregator(LLMContextAggregator):
             logger.debug(f"{self}: Empty user turn left unanswered (too many in a row)")
             return False
 
-        # A pending function call result runs the LLM itself, and a muted user
-        # shouldn't be prompted to speak.
-        if self._user_is_muted or self._user_idle_controller.function_calls_in_progress:
+        # A pending function call (or deferred result push) runs the LLM itself,
+        # and a muted user shouldn't be prompted to speak.
+        if (
+            self._user_is_muted
+            or self._user_idle_controller.function_calls_in_progress
+            or (
+                self._paired_assistant_aggregator is not None
+                and self._paired_assistant_aggregator._push_context_on_user_stopped_speaking
+            )
+        ):
             return False
 
         logger.debug(
@@ -2113,6 +2158,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # starts meanwhile settles it, as it does an owed push.
         self._push_context_on_bot_stopped_speaking: bool = False
 
+        # When a function call result (or cancellation requesting inference) arrives while
+        # the user is speaking, defer the context push until the user stops speaking so
+        # inference still runs if the user turn ends without pushing context itself.
+        self._push_context_on_user_stopped_speaking: bool = False
+
         # A function call result or a context edit asked to run the LLM and the push hasn't
         # happened yet: it was held for results or edits still queued, or for a user who is
         # speaking. Whichever result or edit is handled once the way is clear makes the push,
@@ -2239,6 +2289,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         elif isinstance(frame, LLMFullResponseStartFrame):
             self._context_push_owed = False
             self._push_context_on_bot_stopped_speaking = False
+            self._push_context_on_user_stopped_speaking = False
             await self._handle_llm_start(frame)
         elif isinstance(frame, LLMFullResponseEndFrame):
             await self._handle_llm_end(frame)
@@ -2295,15 +2346,24 @@ class LLMAssistantAggregator(LLMContextAggregator):
         elif isinstance(frame, UserStoppedSpeakingFrame):
             self._user_speaking = False
             await self.push_frame(frame, direction)
+            if (
+                self._push_context_on_user_stopped_speaking
+                and not self._is_paired_user_turn_active()
+            ):
+                await self._maybe_push_deferred_context_after_user_stopped()
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
             await self.push_frame(frame, direction)
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._bot_speaking = False
             await self.push_frame(frame, direction)
-            if self._push_context_on_bot_stopped_speaking and not self._user_speaking:
-                logger.debug(f"{self}: Bot stopped speaking — pushing deferred context frame!")
-                await self.push_context_frame(FrameDirection.UPSTREAM)
+            if self._push_context_on_bot_stopped_speaking:
+                if not self._user_speaking:
+                    logger.debug(f"{self}: Bot stopped speaking — pushing deferred context frame!")
+                    await self.push_context_frame(FrameDirection.UPSTREAM)
+                elif self._is_paired_user_turn_active():
+                    self._push_context_on_bot_stopped_speaking = False
+                    self._push_context_on_user_stopped_speaking = True
         elif isinstance(frame, LLMServiceMetadataFrame):
             # Auto-configure the assistant half too — the broadcast reaches
             # both halves. The assistant needs the kind for its trailing flush
@@ -2429,6 +2489,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # finished assistant turn, leaves a held or owed run in place.
         if direction == FrameDirection.UPSTREAM:
             self._push_context_on_bot_stopped_speaking = False
+            self._push_context_on_user_stopped_speaking = False
             self._context_push_owed = False
         return frame
 
@@ -2512,10 +2573,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
     async def _handle_interruptions(self, frame: InterruptionFrame):
         # The output transport sends a BotStoppedSpeakingFrame right after the
-        # interruption, and it is handled before the turn closes. Drop the
-        # context push waiting for it: it belongs to the cancelled response.
+        # interruption, and it is handled before the turn closes. Drop any
+        # deferred context push: it belongs to the cancelled response.
         # An owed push goes with it: the user's new turn brings a run of its own.
         self._push_context_on_bot_stopped_speaking = False
+        self._push_context_on_user_stopped_speaking = False
         self._context_push_owed = False
 
         if not self._assistant_turn_start_timestamp:
@@ -2539,6 +2601,10 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
     async def _handle_end_or_cancel(self, frame: Frame):
         await self._trigger_assistant_turn_stopped(interrupted=isinstance(frame, CancelFrame))
+        if isinstance(frame, CancelFrame):
+            self._push_context_on_bot_stopped_speaking = False
+            self._push_context_on_user_stopped_speaking = False
+            self._context_push_owed = False
         await self._cleanup()
 
     async def _cleanup(self):
@@ -2688,6 +2754,11 @@ class LLMAssistantAggregator(LLMContextAggregator):
 
         if self._context_push_owed and not self._user_speaking:
             await self._maybe_push_context()
+        elif self._context_push_owed:
+            logger.debug(
+                f"{self}: User is speaking — deferring context frame push until user stops speaking."
+            )
+            self._push_context_on_user_stopped_speaking = True
 
         # Call the `on_context_updated` callback once the function call result
         # is added to the context. Also, run this in a separate task to make
@@ -2709,6 +2780,43 @@ class LLMAssistantAggregator(LLMContextAggregator):
                 LLMMessagesTransformFrame,
             )
         )
+
+    def _is_paired_user_turn_active(self) -> bool:
+        """Whether a paired user aggregator is still resolving the user's turn in cascade mode."""
+        return (
+            self._paired_user_aggregator is not None
+            and not self._llm_kind.user_transcript_can_arrive_after_turn_end
+            and self._paired_user_aggregator._user_turn_active
+        )
+
+    def _on_paired_user_pushed_context(self) -> None:
+        """Settle deferred pushes when the paired user aggregator runs the LLM."""
+        self._push_context_on_bot_stopped_speaking = False
+        self._push_context_on_user_stopped_speaking = False
+        self._context_push_owed = False
+
+    async def _on_paired_user_turn_stopped(self) -> bool:
+        """Handle the paired user aggregator finishing a turn without running inference."""
+        if not self._push_context_on_user_stopped_speaking:
+            return False
+        if self._user_speaking:
+            # UserStoppedSpeakingFrame is still in flight; it will trigger the
+            # push once it arrives.
+            return True
+        return await self._maybe_push_deferred_context_after_user_stopped()
+
+    async def _maybe_push_deferred_context_after_user_stopped(self) -> bool:
+        """Attempt a deferred context push after the user finishes speaking."""
+        self._push_context_on_user_stopped_speaking = False
+        if self.has_synchronous_function_calls_in_progress:
+            logger.debug(
+                f"{self}: User stopped speaking, but synchronous function calls are still "
+                "in progress — keeping context push owed."
+            )
+            return False
+        logger.debug(f"{self}: User stopped speaking — checking deferred context frame push.")
+        await self._maybe_push_context()
+        return True
 
     async def _maybe_push_context(self) -> None:
         """Push the context frame a function call result or a context edit asked for, or hold it.
@@ -2815,7 +2923,7 @@ class LLMAssistantAggregator(LLMContextAggregator):
         group_id = function_call.group_id
         del self._function_calls_in_progress[frame.tool_call_id]
 
-        if not frame.run_llm or self._user_speaking:
+        if not frame.run_llm:
             return
 
         # Hold off while siblings from the same LLM response are still running:
@@ -2829,6 +2937,12 @@ class LLMAssistantAggregator(LLMContextAggregator):
         # asks for no run itself, such as an LLMMessagesUpdateFrame with
         # run_llm=False, then makes the push this cancellation is owed.
         self._context_push_owed = True
+        if self._user_speaking:
+            logger.debug(
+                f"{self}: User is speaking — deferring context frame push until user stops speaking."
+            )
+            self._push_context_on_user_stopped_speaking = True
+            return
         await self._maybe_push_context()
 
     async def _handle_user_image_frame(self, frame: UserImageRawFrame):
@@ -3324,20 +3438,16 @@ class LLMContextAggregatorPair:
             params=user_params,
             _realtime_service_mode=realtime_service_mode,
         )
-        # Wire the assistant→user back-reference unconditionally: realtime mode
-        # may be auto-configured later (realtime_service_mode=None), so the
-        # reference must already exist when it flips on. Realtime mode treats the
-        # assistant response start as the user turn's end signal — the assistant
-        # half triggers a (possibly deferred) flush of the user half so the user
-        # message lands in context before the assistant turn starts. The user
-        # side has nothing to flush back, and the behavior stays gated on the
-        # resolved realtime flag, so this reference is inert in cascade mode.
+        # Wire both halves together unconditionally: realtime mode may be
+        # auto-configured later (realtime_service_mode=None), and cascade mode
+        # coordinates deferred function-call context pushes with user turn end.
         self._assistant = LLMAssistantAggregator(
             context,
             params=assistant_params,
             _realtime_service_mode=realtime_service_mode,
             _paired_user_aggregator=self._user,
         )
+        self._user._paired_assistant_aggregator = self._assistant
 
     def user(self) -> LLMUserAggregator:
         """Get the user context aggregator.
