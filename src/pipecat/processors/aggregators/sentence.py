@@ -59,9 +59,18 @@ class SentenceAggregator(FrameProcessor):
 
         if isinstance(frame, TextFrame):
             self._aggregation += frame.text
-            if match_endofsentence(self._aggregation):
-                await self.push_frame(TextFrame(self._aggregation))
-                self._aggregation = ""
+            # A frame can hold the end of one sentence and the start of the
+            # next; push each finished sentence on its own and keep the rest.
+            end = match_endofsentence(self._aggregation)
+            while end:
+                # Keep the whitespace that follows the sentence with it, so the
+                # next one does not start with a space.
+                split = end
+                while split < len(self._aggregation) and self._aggregation[split].isspace():
+                    split += 1
+                await self.push_frame(TextFrame(self._aggregation[:split]))
+                self._aggregation = self._aggregation[split:]
+                end = match_endofsentence(self._aggregation)
         elif isinstance(frame, InterruptionFrame):
             self._aggregation = ""
             await self.push_frame(frame, direction)

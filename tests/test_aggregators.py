@@ -42,6 +42,30 @@ class TestSentenceAggregator(unittest.IsolatedAsyncioTestCase):
         assert received_down[-2].text == "How are you? "
         assert received_down[-1].text == "I am fine! "
 
+    async def test_sentence_boundary_inside_a_frame_starts_the_next_sentence(self):
+        aggregator = SentenceAggregator()
+
+        (received_down, _) = await run_test(
+            aggregator,
+            frames_to_send=[TextFrame(text="Hello. How are"), TextFrame(text=" you?")],
+            expected_down_frames=None,
+        )
+        assert [frame.text for frame in received_down] == ["Hello. ", "How are you?"]
+
+    async def test_sentence_boundary_inside_a_frame_keeps_an_abbreviation(self):
+        aggregator = SentenceAggregator()
+
+        (received_down, _) = await run_test(
+            aggregator,
+            frames_to_send=[
+                TextFrame(text="Hi there. I"),
+                TextFrame(text=" am Dr"),
+                TextFrame(text=". Smith."),
+            ],
+            expected_down_frames=None,
+        )
+        assert [frame.text for frame in received_down] == ["Hi there. ", "I am Dr. Smith."]
+
     async def test_interruption_drops_partial_sentence(self):
         aggregator = SentenceAggregator()
 
