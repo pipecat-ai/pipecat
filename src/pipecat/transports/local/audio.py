@@ -11,11 +11,18 @@ audio input and output through the system's default audio devices.
 """
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 
 from loguru import logger
 
-from pipecat.frames.frames import Frame, InputAudioRawFrame, OutputAudioRawFrame, StartFrame
+from pipecat.frames.frames import (
+    ClientConnectedFrame,
+    Frame,
+    InputAudioRawFrame,
+    OutputAudioRawFrame,
+    StartFrame,
+)
 from pipecat.processors.frame_processor import FrameProcessor, FrameProcessorSetup
 from pipecat.transports.base_input import BaseInputTransport
 from pipecat.transports.base_output import BaseOutputTransport
@@ -52,15 +59,23 @@ class LocalAudioInputTransport(BaseInputTransport):
 
     _params: LocalAudioTransportParams
 
-    def __init__(self, py_audio: pyaudio.PyAudio, params: LocalAudioTransportParams):
+    def __init__(
+        self,
+        py_audio: pyaudio.PyAudio,
+        params: LocalAudioTransportParams,
+        on_client_connected: Callable[[], Awaitable[None]] | None = None,
+    ):
         """Initialize the local audio input transport.
 
         Args:
             py_audio: PyAudio instance for audio device management.
             params: Transport configuration parameters.
+            on_client_connected: Called when the input starts, the moment the
+                local user counts as connected.
         """
         super().__init__(params)
         self._py_audio = py_audio
+        self._on_client_connected = on_client_connected
 
         self._in_stream = None
         self._sample_rate = 0
@@ -104,6 +119,11 @@ class LocalAudioInputTransport(BaseInputTransport):
         if self._in_stream:
             self._in_stream.start_stream()
             await self.set_transport_ready(frame)
+
+        # The local user is present from the start.
+        if self._on_client_connected:
+            await self._on_client_connected()
+        await self.push_frame(ClientConnectedFrame())
 
     def _audio_in_callback(self, in_data, frame_count, time_info, status):
         """Callback function for PyAudio input stream."""
@@ -219,6 +239,11 @@ class LocalAudioTransport(BaseTransport):
 
     Provides a unified interface for local audio I/O using PyAudio, supporting
     both audio capture and playback through the system's audio devices.
+
+    Event handlers available:
+
+    - on_client_connected(transport, client): The input started. The local
+      user is present from the start, so ``client`` is ``None``.
     """
 
     def __init__(self, params: LocalAudioTransportParams):
@@ -234,6 +259,8 @@ class LocalAudioTransport(BaseTransport):
         self._input: LocalAudioInputTransport | None = None
         self._output: LocalAudioOutputTransport | None = None
 
+        self._register_event_handler("on_client_connected")
+
     #
     # BaseTransport
     #
@@ -245,7 +272,9 @@ class LocalAudioTransport(BaseTransport):
             The audio input transport processor.
         """
         if not self._input:
-            self._input = LocalAudioInputTransport(self._pyaudio, self._params)
+            self._input = LocalAudioInputTransport(
+                self._pyaudio, self._params, on_client_connected=self._on_client_connected
+            )
         return self._input
 
     def output(self) -> FrameProcessor:
@@ -257,3 +286,7 @@ class LocalAudioTransport(BaseTransport):
         if not self._output:
             self._output = LocalAudioOutputTransport(self._pyaudio, self._params)
         return self._output
+
+    async def _on_client_connected(self):
+        """Handle the local user connecting."""
+        await self._call_event_handler("on_client_connected", None)

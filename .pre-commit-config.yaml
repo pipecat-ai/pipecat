@@ -70,3 +70,12 @@ repos:
         language: system
         pass_filenames: false
         files: ^(src/pipecat/.*\.py|scripts/deprecations/.*|tests/test_deprecation_markers\.py)$
+      # Tests reach Pipecat only through its public API. Private accesses that
+      # predate the rule are in a baseline that can only shrink. Same check CI
+      # runs (format.yaml).
+      - id: pipecat-test-private-access
+        name: check tests use the public API
+        entry: uv run python scripts/check-test-private-access.py
+        language: system
+        pass_filenames: false
+        files: ^(tests/.*\.py|scripts/check-test-private-access\.py|scripts/test-private-access-baseline\.txt)$

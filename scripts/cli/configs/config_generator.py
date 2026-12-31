@@ -14,6 +14,7 @@ Options:
 
 import ast
 import inspect
+import json
 import re
 import sys
 import textwrap
@@ -451,10 +452,10 @@ def generate_param_code(
     # Include this parameter - generate env var code
     env_var = get_env_var_name(service_value, param_name)
 
-    # Special case: some services have empty string defaults that should be preserved
-    # e.g., gladia_stt, asyncai_tts, inworld_tts, minimax_tts
-    if has_default and param.default == "":
-        return f'{param_name}=os.getenv("{env_var}", "")'
+    # A string default stays the fallback, so an unset variable keeps the service's
+    # default instead of passing None, e.g. gladia_stt's url, asyncai_tts's ""
+    if has_default and isinstance(param.default, str):
+        return f"{param_name}=os.getenv({json.dumps(env_var)}, {json.dumps(param.default)})"
 
     return f'{param_name}=os.getenv("{env_var}")'
 

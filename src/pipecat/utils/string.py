@@ -26,6 +26,18 @@ _QUOTED_WORD_END = re.compile(r"(?<!\w)([\"'“‘«‹„‟「『]+)[\w.]+\.$"
 _LIST_MARKER = re.compile(r"(?m)^[ \t]*\d+\.(?=[ \t])")
 
 
+def is_automatic_language(language: str) -> bool:
+    """Whether a language setting names no language: empty, or ``"auto"``.
+
+    Args:
+        language: The language setting.
+
+    Returns:
+        True when the provider picks the language itself.
+    """
+    return language.strip().lower() in ("", "auto")
+
+
 def resolve_sentence_tokenizer_language(language: str | None) -> str:
     """Normalize a language code for sentencex's language fallback map.
 
@@ -39,7 +51,7 @@ def resolve_sentence_tokenizer_language(language: str | None) -> str:
     if not isinstance(language, str):
         return "en"
     normalized = language.strip().lower().replace("_", "-").split("-")[0]
-    return "en" if normalized in ("", "auto") else normalized
+    return "en" if is_automatic_language(normalized) else normalized
 
 
 @cache
@@ -392,7 +404,7 @@ def concatenate_aggregated_text(text_parts: list[TextPartForConcatenation]) -> s
 # Japanese kana, Thai). A word boundary can't be required next to them: in
 # "你好小助手今天天气怎么样" there is no boundary between "手" and "今", because both
 # are word characters.
-_UNSPACED_SCRIPT_CHAR_RE = re.compile(
+UNSPACED_SCRIPT_CHAR_RE = re.compile(
     r"[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f]"
 )
 
@@ -413,6 +425,6 @@ def compile_phrase_pattern(phrase: str) -> re.Pattern:
     """
     words = phrase.split()
     body = r"\s*".join(re.escape(word) for word in words)
-    start = "" if words and _UNSPACED_SCRIPT_CHAR_RE.match(words[0][0]) else r"\b"
-    end = "" if words and _UNSPACED_SCRIPT_CHAR_RE.match(words[-1][-1]) else r"\b"
+    start = "" if words and UNSPACED_SCRIPT_CHAR_RE.match(words[0][0]) else r"\b"
+    end = "" if words and UNSPACED_SCRIPT_CHAR_RE.match(words[-1][-1]) else r"\b"
     return re.compile(start + body + end, re.IGNORECASE)

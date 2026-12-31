@@ -7,6 +7,8 @@
 """Tests for the WebsocketTTSService keepalive."""
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,6 +17,7 @@ from websockets.protocol import State
 
 from pipecat.services.tts_service import WebsocketTTSService
 from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 KEEPALIVE_INTERVAL = 0.01
 
@@ -26,6 +29,14 @@ class KeepaliveTTSService(WebsocketTTSService):
         super().__init__(**kwargs)
         self.keepalives = 0
         self.failures_left = 0
+        self.connection = MagicMock(state=State.OPEN)
+        self._websocket = self.connection
+
+    async def start_keepalive(self):
+        self._create_keepalive_task(KEEPALIVE_INTERVAL)
+
+    async def stop_keepalive(self):
+        await self._cancel_keepalive_task()
 
     async def run_tts(self, text: str, context_id: str):
         yield None
@@ -46,11 +57,20 @@ class KeepaliveTTSService(WebsocketTTSService):
         self.keepalives += 1
 
 
-def _service() -> KeepaliveTTSService:
+@asynccontextmanager
+async def _running_service() -> AsyncIterator[tuple[KeepaliveTTSService, TaskManager]]:
+    task_manager = TaskManager()
     service = KeepaliveTTSService()
-    service._task_manager = TaskManager()
-    service._websocket = MagicMock(state=State.OPEN)
-    return service
+    await service.setup(frame_processor_setup(task_manager))
+    try:
+        yield service, task_manager
+    finally:
+        await service.stop_keepalive()
+        await service.cleanup()
+
+
+def _keepalive_tasks(task_manager: TaskManager) -> list[asyncio.Task]:
+    return [t for t in task_manager.current_tasks() if t.get_name().endswith("::keepalive")]
 
 
 async def _wait_for_keepalives(service: KeepaliveTTSService, count: int):
@@ -61,71 +81,61 @@ async def _wait_for_keepalives(service: KeepaliveTTSService, count: int):
 
 @pytest.mark.asyncio
 async def test_keepalive_sent_periodically():
-    """Keepalives are sent every interval while the websocket is open."""
-    service = _service()
-    service._create_keepalive_task(KEEPALIVE_INTERVAL)
-    try:
+    """Keepalives are sent every interval while the websocket is open, until stopped."""
+    async with _running_service() as (service, task_manager):
+        await service.start_keepalive()
         await _wait_for_keepalives(service, 3)
-    finally:
-        await service._cancel_keepalive_task()
-    assert service._keepalive_task is None
+
+        await service.stop_keepalive()
+        assert _keepalive_tasks(task_manager) == []
+        sent = service.keepalives
+        await asyncio.sleep(KEEPALIVE_INTERVAL * 5)
+        assert service.keepalives == sent
 
 
 @pytest.mark.asyncio
 async def test_keepalive_survives_failed_send():
     """A failed send is logged and later keepalives still go out."""
-    service = _service()
-    service.failures_left = 2
-    service._create_keepalive_task(KEEPALIVE_INTERVAL)
-    try:
+    async with _running_service() as (service, task_manager):
+        service.failures_left = 2
+        await service.start_keepalive()
         await _wait_for_keepalives(service, 2)
         assert service.failures_left == 0
-        assert not service._keepalive_task.done()
-    finally:
-        await service._cancel_keepalive_task()
+        assert len(_keepalive_tasks(task_manager)) == 1
 
 
 @pytest.mark.asyncio
 async def test_keepalive_skipped_while_websocket_not_open():
     """No keepalive is sent while the websocket is closed, and sending resumes once it reopens."""
-    service = _service()
-    service._websocket.state = State.CLOSED
-    service._create_keepalive_task(KEEPALIVE_INTERVAL)
-    try:
+    async with _running_service() as (service, _):
+        service.connection.state = State.CLOSED
+        await service.start_keepalive()
         await asyncio.sleep(KEEPALIVE_INTERVAL * 5)
         assert service.keepalives == 0
-        service._websocket.state = State.OPEN
+        service.connection.state = State.OPEN
         await _wait_for_keepalives(service, 1)
-    finally:
-        await service._cancel_keepalive_task()
 
 
 @pytest.mark.asyncio
-async def test_create_keepalive_task_keeps_running_task():
-    """Creating the task while one is running leaves the running task in place."""
-    service = _service()
-    service._create_keepalive_task(KEEPALIVE_INTERVAL)
-    task = service._keepalive_task
-    try:
-        service._create_keepalive_task(KEEPALIVE_INTERVAL)
-        assert service._keepalive_task is task
-    finally:
-        await service._cancel_keepalive_task()
+async def test_starting_keepalive_keeps_running_task():
+    """Starting the keepalive while it is running leaves the running task in place."""
+    async with _running_service() as (service, task_manager):
+        await service.start_keepalive()
+        task = _keepalive_tasks(task_manager)
+        await service.start_keepalive()
+        assert _keepalive_tasks(task_manager) == task
 
 
 @pytest.mark.asyncio
-async def test_create_keepalive_task_replaces_finished_task():
-    """A finished keepalive task is replaced by a new one."""
-    service = _service()
+async def test_starting_keepalive_replaces_finished_task():
+    """A keepalive task that has finished is replaced by a new one."""
+    async with _running_service() as (service, task_manager):
+        await service.start_keepalive()
+        [finished] = _keepalive_tasks(task_manager)
+        await task_manager.cancel_task(finished)
+        assert finished.done()
 
-    async def finished():
-        pass
-
-    service._keepalive_task = service.create_task(finished(), name="finished")
-    await service._keepalive_task
-    service._create_keepalive_task(KEEPALIVE_INTERVAL)
-    try:
-        assert not service._keepalive_task.done()
+        await service.start_keepalive()
+        [task] = _keepalive_tasks(task_manager)
+        assert task is not finished
         await _wait_for_keepalives(service, 1)
-    finally:
-        await service._cancel_keepalive_task()

@@ -7,65 +7,82 @@
 """Tests for the lowest-thinking default and effort setting in AnthropicLLMService."""
 
 import io
-from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
 
 import pytest
 from loguru import logger
 
+from pipecat.frames.frames import LLMContextFrame, LLMUpdateSettingsFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.anthropic.llm import AnthropicLLMService
+from pipecat.tests.utils import run_test
+from tests.anthropic_llm_helpers import FakeAnthropicClient
 
 
-def _applied_default(model: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Return the request params after the service applies its default for a model."""
+def _context() -> LLMContext:
+    return LLMContext(messages=[{"role": "user", "content": "hi"}])
+
+
+async def _request(settings: AnthropicLLMService.Settings, **kwargs) -> dict[str, Any]:
+    """Return the request params run_inference sends for a service with these settings."""
+    client = FakeAnthropicClient()
+    service = AnthropicLLMService(api_key="test-key", settings=settings, client=client)
+
+    await service.run_inference(_context(), **kwargs)
+
+    return client.requests[0]
+
+
+def _reasoning(request: dict[str, Any]) -> dict[str, Any]:
+    """Return the request fields that decide how much the model thinks."""
+    return {name: request[name] for name in ("thinking", "output_config") if name in request}
+
+
+async def _applied_default(model: str, **kwargs) -> dict[str, Any]:
+    """Return the reasoning fields the service sends for a model with nothing configured."""
+    return _reasoning(await _request(AnthropicLLMService.Settings(model=model), **kwargs))
+
+
+async def _stream(
+    *models: str, level: str = "INFO", **settings: Any
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Stream two responses per model in turn, switching models with a settings update.
+
+    Returns:
+        The streaming requests sent, and the thinking-default log lines at
+        ``level`` and above.
+    """
+    client = FakeAnthropicClient()
     service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model=model)
+        api_key="test-key",
+        settings=AnthropicLLMService.Settings(model=models[0], **settings),
+        client=client,
     )
-    params = params if params is not None else {}
-
-    service._maybe_apply_thinking_default(params)
-
-    return params
-
-
-def _applied_thinking(model: str) -> dict[str, Any] | None:
-    """Return the thinking config the service applies for a model, if any."""
-    return _applied_default(model).get("thinking")
-
-
-def _log_lines(*models: str) -> list[str]:
-    """Return what applying the default logs, at INFO and above, for each model in turn."""
+    frames = []
+    for model in models:
+        frames += [
+            LLMUpdateSettingsFrame(delta=AnthropicLLMService.Settings(model=model)),
+            LLMContextFrame(_context()),
+            LLMContextFrame(_context()),
+        ]
     sink = io.StringIO()
-    handler_id = logger.add(sink, level="INFO", format="{level} {message}")
+    handler_id = logger.add(
+        sink,
+        level=level,
+        format="{level} {message}",
+        filter=lambda record: "thinking" in record["message"],
+    )
     try:
-        service = AnthropicLLMService(
-            api_key="test-key",
-            settings=AnthropicLLMService.Settings(model=models[0]),
-        )
-        for model in models:
-            service._settings.model = model
-            service._maybe_apply_thinking_default({})
-            service._maybe_apply_thinking_default({})
+        await run_test(service, frames_to_send=frames)
     finally:
         logger.remove(handler_id)
-    return sink.getvalue().splitlines()
-
-
-async def _request(service: AnthropicLLMService, **kwargs) -> dict[str, Any]:
-    """Return the request params run_inference sends for a service."""
-    service._client = AsyncMock()
-    service._client.beta.messages.create.return_value = SimpleNamespace(content=[])
-
-    await service.run_inference(LLMContext(messages=[{"role": "user", "content": "hi"}]), **kwargs)
-
-    return service._client.beta.messages.create.call_args.kwargs
+    return client.requests, sink.getvalue().splitlines()
 
 
 # --- default thinking config per model --------------------------------------
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model",
     [
@@ -76,38 +93,45 @@ async def _request(service: AnthropicLLMService, **kwargs) -> dict[str, Any]:
         "claude-haiku-4-5",
     ],
 )
-def test_models_that_allow_it_get_thinking_disabled(model):
+async def test_models_that_allow_it_get_thinking_disabled(model):
     """Turning thinking off is the lowest setting wherever a model allows it."""
-    assert _applied_default(model) == {"thinking": {"type": "disabled"}}
+    assert await _applied_default(model) == {"thinking": {"type": "disabled"}}
 
 
-def test_sonnet_5_5_gets_between_tools():
+@pytest.mark.asyncio
+async def test_sonnet_5_5_gets_between_tools():
     """Sonnet 5.5 rejects "disabled"; "between_tools" is its lowest setting."""
-    assert _applied_default("claude-sonnet-5-5") == {"thinking": {"type": "between_tools"}}
+    assert await _applied_default("claude-sonnet-5-5") == {"thinking": {"type": "between_tools"}}
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("model", ["claude-opus-5-5", "claude-fable-5-1", "claude-fable-5"])
-def test_models_that_always_think_get_low_effort(model):
+async def test_models_that_always_think_get_low_effort(model):
     """Models whose thinking can't be turned off get the lowest effort instead."""
-    assert _applied_default(model) == {"output_config": {"effort": "low"}}
+    assert await _applied_default(model) == {"output_config": {"effort": "low"}}
 
 
-def test_haiku_5_5_gets_low_effort():
+@pytest.mark.asyncio
+async def test_haiku_5_5_gets_low_effort():
     """Haiku 5.5 speaks its reasoning with thinking disabled, so it gets low effort."""
-    assert _applied_default("claude-haiku-5-5") == {"output_config": {"effort": "low"}}
+    assert await _applied_default("claude-haiku-5-5") == {"output_config": {"effort": "low"}}
 
 
-def test_low_effort_joins_a_response_schema_in_output_config():
+@pytest.mark.asyncio
+async def test_low_effort_joins_a_response_schema_in_output_config():
     """The effort default doesn't displace a response schema already in output_config."""
-    output_format = {"type": "json_schema", "schema": {"type": "object"}}
-    params = {"output_config": {"format": output_format}}
+    schema = {"type": "object"}
 
-    _applied_default("claude-opus-5-5", params)
+    reasoning = await _applied_default("claude-opus-5-5", response_schema=schema)
 
-    assert params["output_config"] == {"format": output_format, "effort": "low"}
+    assert reasoning["output_config"] == {
+        "format": {"type": "json_schema", "schema": schema},
+        "effort": "low",
+    }
 
 
-def test_every_id_form_of_a_model_is_recognized():
+@pytest.mark.asyncio
+async def test_every_id_form_of_a_model_is_recognized():
     """Bedrock prefixes, Vertex versions and dated snapshots name the same model."""
     for model in (
         "anthropic.claude-sonnet-5",
@@ -117,13 +141,14 @@ def test_every_id_form_of_a_model_is_recognized():
         "claude-haiku-4-5-20251001",
         "anthropic.claude-haiku-4-5-20251001-v1:0",
     ):
-        assert _applied_thinking(model) == {"type": "disabled"}, model
+        assert await _applied_default(model) == {"thinking": {"type": "disabled"}}, model
 
 
-def test_unlisted_models_run_at_anthropics_default():
+@pytest.mark.asyncio
+async def test_unlisted_models_run_at_anthropics_default():
     """Only listed models get a thinking default, so a new model is never guessed at."""
     for model in ("claude-sonnet-6", "claude-mythos-5", "claude-3-5-sonnet-20241022"):
-        assert _applied_default(model) == {}, model
+        assert await _applied_default(model) == {}, model
 
 
 # --- explicit configuration wins --------------------------------------------
@@ -132,15 +157,12 @@ def test_unlisted_models_run_at_anthropics_default():
 @pytest.mark.asyncio
 async def test_a_configured_thinking_config_is_left_alone():
     """An explicit thinking config wins over the low-latency default."""
-    service = AnthropicLLMService(
-        api_key="test-key",
-        settings=AnthropicLLMService.Settings(
+    request = await _request(
+        AnthropicLLMService.Settings(
             model="claude-sonnet-5",
             thinking=AnthropicLLMService.ThinkingConfig(type="adaptive", display="summarized"),
-        ),
+        )
     )
-
-    request = await _request(service)
 
     assert request["thinking"] == {"type": "adaptive", "display": "summarized"}
 
@@ -148,14 +170,11 @@ async def test_a_configured_thinking_config_is_left_alone():
 @pytest.mark.asyncio
 async def test_thinking_passed_through_extra_is_left_alone():
     """A thinking config in extra wins too."""
-    service = AnthropicLLMService(
-        api_key="test-key",
-        settings=AnthropicLLMService.Settings(
+    request = await _request(
+        AnthropicLLMService.Settings(
             model="claude-sonnet-5", extra={"thinking": {"type": "adaptive"}}
-        ),
+        )
     )
-
-    request = await _request(service)
 
     assert request["thinking"] == {"type": "adaptive"}
 
@@ -163,12 +182,7 @@ async def test_thinking_passed_through_extra_is_left_alone():
 @pytest.mark.asyncio
 async def test_a_configured_effort_replaces_the_thinking_default():
     """Effort and thinking together decide how much the model thinks, so either one wins."""
-    service = AnthropicLLMService(
-        api_key="test-key",
-        settings=AnthropicLLMService.Settings(model="claude-sonnet-5", effort="low"),
-    )
-
-    request = await _request(service)
+    request = await _request(AnthropicLLMService.Settings(model="claude-sonnet-5", effort="low"))
 
     assert "thinking" not in request
     assert request["output_config"] == {"effort": "low"}
@@ -177,14 +191,11 @@ async def test_a_configured_effort_replaces_the_thinking_default():
 @pytest.mark.asyncio
 async def test_effort_passed_through_extra_replaces_the_thinking_default():
     """An effort in extra wins too."""
-    service = AnthropicLLMService(
-        api_key="test-key",
-        settings=AnthropicLLMService.Settings(
+    request = await _request(
+        AnthropicLLMService.Settings(
             model="claude-sonnet-5", extra={"output_config": {"effort": "low"}}
-        ),
+        )
     )
-
-    request = await _request(service)
 
     assert "thinking" not in request
     assert request["output_config"] == {"effort": "low"}
@@ -196,11 +207,7 @@ async def test_effort_passed_through_extra_replaces_the_thinking_default():
 @pytest.mark.asyncio
 async def test_effort_is_omitted_when_unset():
     """Without an effort setting, only a default can add one."""
-    service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-sonnet-5")
-    )
-
-    request = await _request(service)
+    request = await _request(AnthropicLLMService.Settings(model="claude-sonnet-5"))
 
     assert "output_config" not in request
 
@@ -209,12 +216,11 @@ async def test_effort_is_omitted_when_unset():
 async def test_effort_and_response_schema_share_output_config():
     """A response schema doesn't displace the effort setting, nor the reverse."""
     schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
-    service = AnthropicLLMService(
-        api_key="test-key",
-        settings=AnthropicLLMService.Settings(model="claude-opus-5-5", effort="medium"),
-    )
 
-    request = await _request(service, response_schema=schema)
+    request = await _request(
+        AnthropicLLMService.Settings(model="claude-opus-5-5", effort="medium"),
+        response_schema=schema,
+    )
 
     assert request["output_config"] == {
         "effort": "medium",
@@ -225,9 +231,10 @@ async def test_effort_and_response_schema_share_output_config():
 # --- logging -------------------------------------------------------------------
 
 
-def test_the_applied_default_is_logged_once_per_model():
+@pytest.mark.asyncio
+async def test_the_applied_default_is_logged_once_per_model():
     """The developer learns what Pipecat sent, and when to change it, once per model."""
-    lines = _log_lines("claude-sonnet-5", "claude-sonnet-5-20260630", "claude-opus-5-5")
+    _, lines = await _stream("claude-sonnet-5", "claude-sonnet-5-20260630", "claude-opus-5-5")
 
     assert len(lines) == 3
     assert all(line.startswith("INFO") for line in lines)
@@ -238,59 +245,47 @@ def test_the_applied_default_is_logged_once_per_model():
     assert "output_config={'effort': 'low'} to claude-opus-5-5," in lines[2]
 
 
-def test_an_unlisted_claude_model_is_warned_about_once():
+@pytest.mark.asyncio
+async def test_an_unlisted_claude_model_is_warned_about_once():
     """A Claude model without a default may think before replying, so the developer hears."""
-    lines = _log_lines("claude-sonnet-6")
+    _, lines = await _stream("claude-sonnet-6")
 
     assert len(lines) == 1
     assert lines[0].startswith("WARNING")
     assert "no thinking default for claude-sonnet-6" in lines[0]
 
 
-def test_nothing_is_logged_for_a_model_id_that_names_no_claude_model():
+@pytest.mark.asyncio
+async def test_nothing_is_logged_for_a_model_id_that_names_no_claude_model():
     """A Bedrock inference profile ARN doesn't say which model it runs."""
     profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
-    assert _log_lines(profile) == []
+    _, lines = await _stream(profile)
+
+    assert lines == []
 
 
-def test_nothing_is_logged_when_reasoning_is_configured():
+@pytest.mark.asyncio
+async def test_nothing_is_logged_when_reasoning_is_configured():
     """An explicit setting is the developer's choice, and needs no comment."""
-    service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-sonnet-6")
-    )
-    sink = io.StringIO()
-    handler_id = logger.add(sink, level="INFO", format="{message}")
-    try:
-        service._maybe_apply_thinking_default({"thinking": {"type": "adaptive"}})
-        service._maybe_apply_thinking_default({"output_config": {"effort": "low"}})
-    finally:
-        logger.remove(handler_id)
+    thinking = AnthropicLLMService.ThinkingConfig(type="adaptive")
+    _, thinking_lines = await _stream("claude-sonnet-6", thinking=thinking)
+    _, effort_lines = await _stream("claude-sonnet-6", effort="low")
 
-    assert sink.getvalue() == ""
+    assert thinking_lines == []
+    assert effort_lines == []
 
 
 # --- use_provider_thinking_default -------------------------------------------
 
 
-def test_use_provider_thinking_default_runs_at_anthropics_default():
+@pytest.mark.asyncio
+async def test_use_provider_thinking_default_runs_at_anthropics_default():
     """The setting sends no default and logs the reason at DEBUG."""
-    service = AnthropicLLMService(
-        api_key="test-key",
-        settings=AnthropicLLMService.Settings(
-            model="claude-opus-5-5", use_provider_thinking_default=True
-        ),
+    requests, lines = await _stream(
+        "claude-opus-5-5", level="DEBUG", use_provider_thinking_default=True
     )
-    params: dict[str, Any] = {}
-    sink = io.StringIO()
-    handler_id = logger.add(sink, level="DEBUG", format="{level} {message}")
-    try:
-        service._maybe_apply_thinking_default(params)
-        service._maybe_apply_thinking_default(params)
-    finally:
-        logger.remove(handler_id)
-    lines = sink.getvalue().splitlines()
 
-    assert params == {}
+    assert [_reasoning(request) for request in requests] == [{}, {}]
     assert len(lines) == 1
     assert lines[0].startswith("DEBUG")
     assert "use_provider_thinking_default is set, so claude-opus-5-5 runs" in lines[0]
@@ -302,11 +297,7 @@ def test_use_provider_thinking_default_runs_at_anthropics_default():
 @pytest.mark.asyncio
 async def test_run_inference_applies_the_thinking_default():
     """Out-of-band inference gets the same default as the in-pipeline path."""
-    service = AnthropicLLMService(
-        api_key="test-key", settings=AnthropicLLMService.Settings(model="claude-sonnet-5")
-    )
-
-    request = await _request(service)
+    request = await _request(AnthropicLLMService.Settings(model="claude-sonnet-5"))
 
     assert request["thinking"] == {"type": "disabled"}
 
@@ -314,33 +305,10 @@ async def test_run_inference_applies_the_thinking_default():
 @pytest.mark.asyncio
 async def test_streaming_applies_the_thinking_default_and_effort():
     """The in-pipeline request carries the default, and the effort setting when set."""
-    requests: list[dict[str, Any]] = []
+    default_requests, _ = await _stream("claude-sonnet-5")
+    effort_requests, _ = await _stream("claude-sonnet-5-5", effort="low")
 
-    async def fake_stream(api_call, params):
-        requests.append(params)
-
-        async def no_events():
-            return
-            yield
-
-        return no_events()
-
-    async def drop_frame(frame, direction=None):
-        pass
-
-    for settings in (
-        AnthropicLLMService.Settings(model="claude-sonnet-5"),
-        AnthropicLLMService.Settings(model="claude-sonnet-5-5", effort="low"),
-    ):
-        service = AnthropicLLMService(api_key="test-key", settings=settings)
-        with (
-            patch.object(service, "push_frame", drop_frame),
-            patch.object(service, "run_function_calls", AsyncMock()),
-            patch.object(service, "_create_message_stream", fake_stream),
-        ):
-            await service._process_context(LLMContext())
-
-    assert requests[0]["thinking"] == {"type": "disabled"}
-    assert "output_config" not in requests[0]
-    assert "thinking" not in requests[1]
-    assert requests[1]["output_config"] == {"effort": "low"}
+    assert default_requests[0]["thinking"] == {"type": "disabled"}
+    assert "output_config" not in default_requests[0]
+    assert "thinking" not in effort_requests[0]
+    assert effort_requests[0]["output_config"] == {"effort": "low"}

@@ -54,6 +54,9 @@
     --color-agent-foreground: var(--agent-foreground);
     --color-client: var(--client-background);
     --color-client-foreground: var(--client-foreground);
+    --color-speaker-2-foreground: var(--speaker-2-foreground);
+    --color-speaker-3-foreground: var(--speaker-3-foreground);
+    --color-speaker-4-foreground: var(--speaker-4-foreground);
     --animate-ptt-pulse: ptt-pulse 1.5s ease-in-out infinite;
     --color-client-background: var(--client-background);
     --color-agent-background: var(--agent-background);
@@ -107,6 +110,9 @@
     --agent-foreground: oklch(0.585 0.233 277.117);
     --client-background: oklch(0.97 0.014 254.604);
     --client-foreground: oklch(0.623 0.214 259.815);
+    --speaker-2-foreground: oklch(from var(--agent-foreground) min(l, 0.48) min(c, 0.25) calc(h + 90));
+    --speaker-3-foreground: oklch(from var(--agent-foreground) min(l, 0.48) min(c, 0.25) calc(h + 180));
+    --speaker-4-foreground: oklch(from var(--agent-foreground) min(l, 0.48) min(c, 0.25) calc(h + 270));
 }
 
 .dark {
@@ -149,6 +155,9 @@
     --agent-foreground: oklch(0.585 0.233 277.117);
     --client-background: oklch(0.19 0.045 259.815);
     --client-foreground: oklch(0.623 0.214 259.815);
+    --speaker-2-foreground: oklch(from var(--agent-foreground) max(l, 0.7) min(c, 0.25) calc(h + 90));
+    --speaker-3-foreground: oklch(from var(--agent-foreground) max(l, 0.7) min(c, 0.25) calc(h + 180));
+    --speaker-4-foreground: oklch(from var(--agent-foreground) max(l, 0.7) min(c, 0.25) calc(h + 270));
 }
 
 @layer base {

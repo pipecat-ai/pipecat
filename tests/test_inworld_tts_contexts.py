@@ -6,65 +6,55 @@
 
 """Tests for InworldTTSService context lifecycle."""
 
-import json
-
 import pytest
-from websockets.protocol import State
 
+from pipecat.frames.frames import LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame
 from pipecat.services.inworld.tts import InworldTTSService
-
-
-class FakeWebsocket:
-    state = State.OPEN
-
-    def __init__(self):
-        self.sent = []
-
-    async def send(self, message):
-        self.sent.append(json.loads(message))
-
-
-def _make_service():
-    service = InworldTTSService(api_key="test-key")
-    service._websocket = FakeWebsocket()
-    return service, service._websocket.sent
-
-
-async def _drain(gen):
-    return [frame async for frame in gen]
+from pipecat.tests.utils import run_test
+from tests.inworld_tts_helpers import fake_inworld, message_kinds
 
 
 @pytest.mark.asyncio
-async def test_context_is_created_with_first_text():
-    service, sent = _make_service()
+async def test_context_is_created_with_first_text(monkeypatch):
+    sent = fake_inworld(monkeypatch)
 
-    await service.on_turn_context_created("ctx-1")
-    assert sent == []
+    await run_test(
+        InworldTTSService(api_key="test-key"),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello there. "),
+            LLMTextFrame("How are you? "),
+            LLMFullResponseEndFrame(),
+        ],
+    )
 
-    await _drain(service.run_tts("Hello there. ", "ctx-1"))
-    await _drain(service.run_tts("How are you? ", "ctx-1"))
-
-    assert [list(m)[0] for m in sent] == ["create", "send_text", "send_text"]
-    assert all(m["contextId"] == "ctx-1" for m in sent)
+    assert message_kinds(sent)[:3] == ["create", "send_text", "send_text"]
+    assert len({m["contextId"] for m in sent}) == 1
 
 
 @pytest.mark.asyncio
-async def test_turn_without_text_sends_nothing():
-    service, sent = _make_service()
+async def test_turn_without_text_sends_nothing(monkeypatch):
+    sent = fake_inworld(monkeypatch)
 
-    service._turn_context_id = service.create_context_id()
-    await service.on_turn_context_created(service._turn_context_id)
-    await service.on_turn_context_completed()
+    await run_test(
+        InworldTTSService(api_key="test-key"),
+        frames_to_send=[LLMFullResponseStartFrame(), LLMFullResponseEndFrame()],
+    )
 
     assert sent == []
 
 
 @pytest.mark.asyncio
-async def test_turn_with_text_is_flushed_and_closed():
-    service, sent = _make_service()
+async def test_turn_with_text_is_flushed_and_closed(monkeypatch):
+    sent = fake_inworld(monkeypatch)
 
-    service._turn_context_id = "ctx-1"
-    await _drain(service.run_tts("Hello there. ", "ctx-1"))
-    await service.on_turn_context_completed()
+    await run_test(
+        InworldTTSService(api_key="test-key"),
+        frames_to_send=[
+            LLMFullResponseStartFrame(),
+            LLMTextFrame("Hello there. "),
+            LLMFullResponseEndFrame(),
+        ],
+    )
 
-    assert [list(m)[0] for m in sent] == ["create", "send_text", "flush_context", "close_context"]
+    assert message_kinds(sent) == ["create", "send_text", "flush_context", "close_context"]

@@ -407,7 +407,7 @@ class ConversationItem(BaseModel):
     """An item in the conversation history.
 
     Parameters:
-        id: Identifier of the item, assigned by the service when absent.
+        id: Identifier of the item, auto-generated if not provided.
         object: Object type, always "realtime.item".
         type: Kind of item this is.
         status: Whether the item is finished.
@@ -419,7 +419,7 @@ class ConversationItem(BaseModel):
         output: JSON-encoded result, for function call output items.
     """
 
-    id: str | None = None
+    id: str = Field(default_factory=lambda: str(uuid.uuid4().hex))
     object: Literal["realtime.item"] | None = None
     type: Literal["message", "function_call", "function_call_output"]
     status: Literal["completed", "in_progress", "incomplete"] | None = None
@@ -596,6 +596,18 @@ class ConversationItemCreateEvent(ClientEvent):
     type: Literal["conversation.item.create"] = "conversation.item.create"
     item: ConversationItem
     previous_item_id: str | None = None
+
+
+class ConversationItemDeleteEvent(ClientEvent):
+    """Event to delete a conversation item.
+
+    Parameters:
+        type: Event type, always "conversation.item.delete".
+        item_id: Item to delete.
+    """
+
+    type: Literal["conversation.item.delete"] = "conversation.item.delete"
+    item_id: str
 
 
 class ConversationItemTruncateEvent(ClientEvent):

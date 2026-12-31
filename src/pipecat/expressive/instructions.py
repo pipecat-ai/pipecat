@@ -177,6 +177,17 @@ def _tags_section(
             f"delivery before it, {example}, on top of the delivery around them, and then goes "
             "back to it. Keep it to a few words."
         )
+    # Taught ahead of the sounds, whose list a reaction's words aren't in.
+    if capabilities.reactions:
+        tags.append(
+            "- [[react: words]] has the person listening react out loud, in one to three "
+            "words, while the other keeps talking, the way real listeners do all the time. "
+            "Write it right after the end of a phrase in the speaker's line, never at the "
+            "start of a line: I was answering emails,[[react: mm-hmm]] then some research. "
+            "Vary the words to fit the moment, such as [[react: right]], [[react: oh wow]], "
+            "[[react: no way]], [[react: ha]] or [[react: wait, really?]]. Only words said out "
+            "loud. It is the one [[...]] tag that holds any words, not a listed sound."
+        )
     # A breath is offered by default only to a policy that asks for breaths.
     core_sounds = [
         s for s in CORE_SOUNDS if s != "breath" or ExpressionGuidance.BREATHE in policy.guidance

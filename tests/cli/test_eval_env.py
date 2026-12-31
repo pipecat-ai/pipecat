@@ -12,7 +12,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from pipecat.cli.commands.eval import _eval_callback
+from typer.testing import CliRunner
+
+from pipecat.cli.commands.eval import eval_app
 
 
 class TestEvalLoadsDotenv(unittest.TestCase):
@@ -38,7 +40,8 @@ class TestEvalLoadsDotenv(unittest.TestCase):
             "pipecat.cli.commands.eval.load_dotenv",
             side_effect=lambda path, **kw: calls.append((path, kw)) or True,
         ):
-            _eval_callback()
+            # Any subcommand loads it first; a missing manifest stops there.
+            CliRunner().invoke(eval_app, ["suite", "missing.yaml"])
         self.assertEqual(len(calls), 1)
         path, kwargs = calls[0]
         self.assertEqual(Path(path).resolve(), self.base / ".env")

@@ -6,7 +6,10 @@
 
 """Tests for the AssemblyAI Sync STT service."""
 
+import asyncio
 import json
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 
 import aiohttp
 import pytest
@@ -14,20 +17,25 @@ from aiohttp import web
 
 from pipecat.frames.frames import (
     ErrorFrame,
+    LLMContextAssistantTurnFrame,
     StartFrame,
+    STTUpdateSettingsFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
 )
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.assemblyai.stt import AssemblyAISyncSTTService
 from pipecat.services.stt_latency import ASSEMBLYAI_SYNC_TTFS_P99
 from pipecat.transcriptions.language import Language
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.errors import ErrorCategory
+from tests.frame_processor_helpers import frame_processor_setup
 
 WAV = b"RIFF....WAVEfmt "
 
 
 def _transcribe_app(captured: dict, *, status: int = 200, body: dict | None = None):
-    """An app serving /v1/transcribe, recording what each request carried."""
+    """An app serving /v1/transcribe and /v1/warm, recording what each request carried."""
 
     async def handler(request):
         captured["headers"] = dict(request.headers)
@@ -45,8 +53,13 @@ def _transcribe_app(captured: dict, *, status: int = 200, body: dict | None = No
             status=status,
         )
 
+    async def warm(request):
+        captured.setdefault("warms", []).append(dict(request.headers))
+        return web.json_response({"warm": "toasty"})
+
     app = web.Application()
     app.router.add_post("/v1/transcribe", handler)
+    app.router.add_get("/v1/warm", warm)
     return app
 
 
@@ -64,6 +77,40 @@ async def _service(aiohttp_client, app, session, **kwargs) -> AssemblyAISyncSTTS
 
 def _config(captured: dict) -> dict:
     return json.loads(captured["parts"]["config"])
+
+
+async def _transcribe(service: AssemblyAISyncSTTService) -> list:
+    """Transcribe one segment and return the frames it yields."""
+    return [frame async for frame in service.run_stt(WAV)]
+
+
+async def _context_sent(service: AssemblyAISyncSTTService, captured: dict) -> list[str] | None:
+    """Transcribe one segment and return the conversation context its request carried."""
+    await _transcribe(service)
+    return _config(captured).get("conversation_context")
+
+
+@asynccontextmanager
+async def _running(service: AssemblyAISyncSTTService):
+    await service.setup(frame_processor_setup(TaskManager()))
+    try:
+        await service.process_frame(StartFrame(), FrameDirection.DOWNSTREAM)
+        yield
+    finally:
+        await service.cleanup()
+
+
+async def _reply(service: AssemblyAISyncSTTService, *replies: str):
+    """Deliver the agent's completed replies, as the assistant aggregator does."""
+    for text in replies:
+        frame = LLMContextAssistantTurnFrame(text=text, timestamp="")
+        await service.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+
+async def _wait_until(predicate: Callable[[], bool]):
+    async with asyncio.timeout(1.0):
+        while not predicate():
+            await asyncio.sleep(0.005)
 
 
 async def _run_and_report(service: AssemblyAISyncSTTService) -> ErrorFrame:
@@ -91,15 +138,15 @@ async def _run_and_report(service: AssemblyAISyncSTTService) -> ErrorFrame:
 def test_defaults_use_the_sync_model_and_english():
     service = AssemblyAISyncSTTService(api_key="k", aiohttp_session=object())
 
-    assert service._settings.model == "universal-3-6-pro"
+    assert service.settings.model == "universal-3-6-pro"
     # The base class converts the Language enum to AssemblyAI's code at init.
-    assert service._settings.language == "en"
+    assert service.settings.language == "en"
 
 
 def test_ttfs_latency_defaults_to_the_service_constant():
     service = AssemblyAISyncSTTService(api_key="k", aiohttp_session=object())
 
-    assert service._ttfs_p99_latency == ASSEMBLYAI_SYNC_TTFS_P99
+    assert service.service_metadata_frame().ttfs_p99_latency == ASSEMBLYAI_SYNC_TTFS_P99
 
 
 def test_language_converts_to_the_assemblyai_code():
@@ -119,9 +166,9 @@ async def test_transcribe_posts_the_audio_and_config_parts(aiohttp_client):
     async with aiohttp.ClientSession() as session:
         service = await _service(aiohttp_client, _transcribe_app(captured), session)
 
-        result = await service._transcribe(WAV)
+        [frame] = await _transcribe(service)
 
-    assert result["text"] == "Hello there"
+    assert frame.text == "Hello there"
     assert captured["headers"]["Authorization"] == "test-key"
     assert captured["headers"]["X-AAI-Model"] == "universal-3-6-pro"
     assert captured["parts"]["audio"] == WAV
@@ -142,7 +189,7 @@ async def test_an_explicit_model_routes_the_request(aiohttp_client, model):
             settings=AssemblyAISyncSTTService.Settings(model=model),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     assert captured["headers"]["X-AAI-Model"] == model
 
@@ -161,7 +208,7 @@ async def test_config_carries_prompt_and_keyterms(aiohttp_client):
             ),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     config = _config(captured)
     assert config["prompt"] == "Transcribe this call."
@@ -181,7 +228,7 @@ async def test_config_carries_declared_language_codes(aiohttp_client):
             ),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     assert _config(captured)["language_codes"] == ["en", "es"]
 
@@ -199,7 +246,7 @@ async def test_language_codes_resolve_to_base_codes_deduped_in_order(aiohttp_cli
             ),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     assert _config(captured)["language_codes"] == ["es", "en"]
 
@@ -230,7 +277,7 @@ async def test_language_codes_are_not_capped(aiohttp_client):
             settings=AssemblyAISyncSTTService.Settings(language_codes=declared),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     assert len(_config(captured)["language_codes"]) == len(declared)
 
@@ -249,7 +296,7 @@ async def test_language_codes_win_over_the_single_language(aiohttp_client):
             ),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     assert _config(captured)["language_codes"] == ["en", "es"]
 
@@ -268,7 +315,7 @@ async def test_the_single_language_is_used_when_no_codes_are_declared(aiohttp_cl
             ),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     assert _config(captured)["language_codes"] == ["fr"]
 
@@ -284,7 +331,7 @@ async def test_config_carries_timestamps_when_requested(aiohttp_client):
             settings=AssemblyAISyncSTTService.Settings(timestamps=True),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     assert _config(captured)["timestamps"] is True
 
@@ -295,7 +342,7 @@ async def test_timestamps_are_omitted_by_default(aiohttp_client):
     async with aiohttp.ClientSession() as session:
         service = await _service(aiohttp_client, _transcribe_app(captured), session)
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     assert "timestamps" not in _config(captured)
 
@@ -311,7 +358,7 @@ async def test_config_part_is_omitted_when_nothing_applies(aiohttp_client):
             settings=AssemblyAISyncSTTService.Settings(language=None),
         )
 
-        await service._transcribe(WAV)
+        await _transcribe(service)
 
     assert "config" not in captured["parts"]
 
@@ -448,49 +495,74 @@ async def test_agent_replies_share_the_buffer_in_the_order_spoken(aiohttp_client
     captured = {}
     async with aiohttp.ClientSession() as session:
         service = await _service(aiohttp_client, _transcribe_app(captured), session)
+        async with _running(service):
+            await _transcribe(service)
+            await _reply(service, "How can I help?")
 
-        [frame async for frame in service.run_stt(WAV)]
-        await service._process_assistant_turn("How can I help?")
-        [frame async for frame in service.run_stt(WAV)]
+            context = await _context_sent(service, captured)
 
-    assert _config(captured)["conversation_context"] == ["Hello there", "How can I help?"]
-
-
-def test_context_evicts_the_oldest_turn_past_the_turn_cap():
-    service = AssemblyAISyncSTTService(api_key="k", aiohttp_session=object(), max_context_turns=2)
-
-    for turn in ("one", "two", "three"):
-        service._append_context_turn(turn)
-
-    assert service._context_turns == ["two", "three"]
+    assert context == ["Hello there", "How can I help?"]
 
 
-def test_context_evicts_the_oldest_turn_past_the_char_cap():
-    service = AssemblyAISyncSTTService(api_key="k", aiohttp_session=object(), max_context_chars=10)
+@pytest.mark.asyncio
+async def test_context_evicts_the_oldest_turn_past_the_turn_cap(aiohttp_client):
+    captured = {}
+    async with aiohttp.ClientSession() as session:
+        service = await _service(
+            aiohttp_client, _transcribe_app(captured), session, max_context_turns=2
+        )
+        async with _running(service):
+            await _reply(service, "one", "two", "three")
 
-    service._append_context_turn("aaaaa")
-    service._append_context_turn("bbbbb")
-    service._append_context_turn("ccccc")
+            context = await _context_sent(service, captured)
+
+    assert context == ["two", "three"]
+
+
+@pytest.mark.asyncio
+async def test_context_evicts_the_oldest_turn_past_the_char_cap(aiohttp_client):
+    captured = {}
+    async with aiohttp.ClientSession() as session:
+        service = await _service(
+            aiohttp_client, _transcribe_app(captured), session, max_context_chars=10
+        )
+        async with _running(service):
+            await _reply(service, "aaaaa", "bbbbb", "ccccc")
+
+            context = await _context_sent(service, captured)
 
     # Eviction stops as soon as the buffer is back within budget.
-    assert service._context_turns == ["bbbbb", "ccccc"]
+    assert context == ["bbbbb", "ccccc"]
 
 
-def test_a_turn_longer_than_the_char_cap_is_kept_alone():
-    service = AssemblyAISyncSTTService(api_key="k", aiohttp_session=object(), max_context_chars=10)
+@pytest.mark.asyncio
+async def test_a_turn_longer_than_the_char_cap_is_kept_alone(aiohttp_client):
+    captured = {}
+    async with aiohttp.ClientSession() as session:
+        service = await _service(
+            aiohttp_client, _transcribe_app(captured), session, max_context_chars=10
+        )
+        async with _running(service):
+            await _reply(service, "aaaaa", "b" * 40)
 
-    service._append_context_turn("aaaaa")
-    service._append_context_turn("b" * 40)
+            context = await _context_sent(service, captured)
 
-    assert service._context_turns == ["b" * 40]
+    assert context == ["b" * 40]
 
 
-def test_blank_turns_are_not_buffered():
-    service = AssemblyAISyncSTTService(api_key="k", aiohttp_session=object())
+@pytest.mark.asyncio
+async def test_blank_turns_are_not_buffered(aiohttp_client):
+    captured = {}
+    app = _transcribe_app(captured, body={"text": "   ", "words": []})
+    async with aiohttp.ClientSession() as session:
+        service = await _service(aiohttp_client, app, session)
+        async with _running(service):
+            await _reply(service, "   ")
+            await _transcribe(service)
 
-    service._append_context_turn("   ")
+            context = await _context_sent(service, captured)
 
-    assert service._context_turns == []
+    assert context is None
 
 
 @pytest.mark.asyncio
@@ -500,12 +572,13 @@ async def test_zero_max_context_turns_disables_the_buffer(aiohttp_client):
         service = await _service(
             aiohttp_client, _transcribe_app(captured), session, max_context_turns=0
         )
+        async with _running(service):
+            await _transcribe(service)
+            await _reply(service, "How can I help?")
 
-        [frame async for frame in service.run_stt(WAV)]
-        [frame async for frame in service.run_stt(WAV)]
+            context = await _context_sent(service, captured)
 
-    assert service._context_turns == []
-    assert "conversation_context" not in _config(captured)
+    assert context is None
 
 
 @pytest.mark.asyncio
@@ -520,12 +593,21 @@ async def test_an_explicit_context_is_sent_as_is_and_stops_buffering(aiohttp_cli
                 conversation_context=["Booking a flight to Lisbon."]
             ),
         )
+        async with _running(service):
+            await _transcribe(service)
+            await _reply(service, "How can I help?")
+            assert await _context_sent(service, captured) == ["Booking a flight to Lisbon."]
 
-        [frame async for frame in service.run_stt(WAV)]
-        [frame async for frame in service.run_stt(WAV)]
+            # With the explicit context cleared, nothing was buffered meanwhile.
+            await service.process_frame(
+                STTUpdateSettingsFrame(
+                    delta=AssemblyAISyncSTTService.Settings(conversation_context=[])
+                ),
+                FrameDirection.DOWNSTREAM,
+            )
+            context = await _context_sent(service, captured)
 
-    assert _config(captured)["conversation_context"] == ["Booking a flight to Lisbon."]
-    assert service._context_turns == []
+    assert context is None
 
 
 #
@@ -536,21 +618,14 @@ async def test_an_explicit_context_is_sent_as_is_and_stops_buffering(aiohttp_cli
 @pytest.mark.asyncio
 async def test_warm_gets_the_warm_path_with_the_model_and_no_auth(aiohttp_client):
     captured = {}
-
-    async def handler(request):
-        captured["headers"] = dict(request.headers)
-        return web.json_response({"warm": "toasty"})
-
-    app = web.Application()
-    app.router.add_get("/v1/warm", handler)
-
     async with aiohttp.ClientSession() as session:
-        service = await _service(aiohttp_client, app, session)
+        service = await _service(aiohttp_client, _transcribe_app(captured), session)
 
         await service.warm()
 
-    assert captured["headers"]["X-AAI-Model"] == "universal-3-6-pro"
-    assert "Authorization" not in captured["headers"]
+    [headers] = captured["warms"]
+    assert headers["X-AAI-Model"] == "universal-3-6-pro"
+    assert "Authorization" not in headers
 
 
 @pytest.mark.asyncio
@@ -569,70 +644,65 @@ async def test_a_failed_warm_is_swallowed(aiohttp_client):
 
 
 @pytest.mark.asyncio
-async def test_speech_start_schedules_a_warm():
-    service = AssemblyAISyncSTTService(api_key="k", aiohttp_session=object())
-    scheduled = []
+async def test_speech_start_schedules_a_warm(aiohttp_client):
+    captured = {}
+    async with aiohttp.ClientSession() as session:
+        service = await _service(aiohttp_client, _transcribe_app(captured), session)
+        async with _running(service):
+            await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
 
-    def create_task(coro, *args, **kwargs):
-        scheduled.append(coro)
-        coro.close()
-        return None
+            await _wait_until(lambda: "warms" in captured)
 
-    service.create_task = create_task
-
-    await service._handle_user_started_speaking(VADUserStartedSpeakingFrame())
-
-    assert len(scheduled) == 1
+    assert len(captured["warms"]) == 1
 
 
 @pytest.mark.asyncio
-async def test_speech_start_schedules_no_warm_when_pre_warming_is_off():
-    service = AssemblyAISyncSTTService(
-        api_key="k", aiohttp_session=object(), enable_prewarming=False
-    )
-    scheduled = []
+async def test_speech_start_schedules_no_warm_when_pre_warming_is_off(aiohttp_client):
+    captured = {}
+    async with aiohttp.ClientSession() as session:
+        service = await _service(
+            aiohttp_client, _transcribe_app(captured), session, enable_prewarming=False
+        )
+        async with _running(service):
+            await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+            # Time enough for a scheduled warm to reach the server.
+            await asyncio.sleep(0.1)
 
-    def create_task(coro, *args, **kwargs):
-        scheduled.append(coro)
-        coro.close()
-        return None
-
-    service.create_task = create_task
-
-    await service._handle_user_started_speaking(VADUserStartedSpeakingFrame())
-
-    assert scheduled == []
+    assert "warms" not in captured
 
 
 @pytest.mark.asyncio
 async def test_cleanup_cancels_a_pending_warm():
     service = AssemblyAISyncSTTService(api_key="k", aiohttp_session=object())
-    cancelled = []
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
 
-    class PendingTask:
-        def done(self):
-            return False
+    async def warm():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
-    async def cancel_task(task, *args, **kwargs):
-        cancelled.append(task)
+    service.warm = warm
+    async with _running(service):
+        await service.process_frame(VADUserStartedSpeakingFrame(), FrameDirection.DOWNSTREAM)
+        await asyncio.wait_for(started.wait(), timeout=1.0)
 
-    service._warm_task = PendingTask()
-    service.cancel_task = cancel_task
-
-    await service.cleanup()
-
-    assert len(cancelled) == 1
-    assert service._warm_task is None
+    assert cancelled.is_set()
 
 
 @pytest.mark.asyncio
-async def test_a_new_run_starts_on_an_empty_conversation_context():
-    service = AssemblyAISyncSTTService(api_key="k", aiohttp_session=object())
-    service._append_context_turn("Booking a flight to Lisbon.")
-    # start() also creates the segment transcription task; this bare service has
-    # no task manager, so stand in for it.
-    service.create_task = lambda coro, *args, **kwargs: coro.close()
+async def test_a_new_run_starts_on_an_empty_conversation_context(aiohttp_client):
+    captured = {}
+    async with aiohttp.ClientSession() as session:
+        service = await _service(aiohttp_client, _transcribe_app(captured), session)
+        async with _running(service):
+            await _reply(service, "Booking a flight to Lisbon.")
+            assert await _context_sent(service, captured) == ["Booking a flight to Lisbon."]
 
-    await service.start(StartFrame())
+        async with _running(service):
+            context = await _context_sent(service, captured)
 
-    assert service._context_turns == []
+    assert context is None

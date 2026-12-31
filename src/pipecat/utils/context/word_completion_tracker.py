@@ -224,7 +224,8 @@ class WordCompletionTracker:
         Returns:
             Always True -- the frame is finished.
         """
-        self._frame_word = self._tts_text[self._segment_map.raw_pos :]
+        # The service's <...> markup is never spoken, so it isn't emitted either.
+        self._frame_word = strip_complete_markup(self._tts_text[self._segment_map.raw_pos :])
         self._user_facing_pos = len(self._user_facing_text)
         if self._llm_text is not None:
             # The whole remainder is this frame's by definition, tags included.

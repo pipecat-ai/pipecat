@@ -152,6 +152,10 @@ class SmallestSTTSettings(STTSettings):
             next final so it normalizes whole. Set to ``True`` to emit every
             final as soon as it is ready instead. No effect unless
             ``itn_normalize`` is ``True``; text is never dropped either way.
+        external_session_id: Client-supplied id stored with the session, so
+            Smallest support can find it by your id when you report an issue.
+            Accepts letters, digits, hyphens, underscores and dots, up to 128
+            characters. Never echoed back and never changes the transcript.
         speaker_format: Optional format string for diarized speaker runs. Use ``{speaker}`` for the
             speaker label, ``{text}`` for the transcript text, and ``{speaker_number}`` for the
             speaker's order of first appearance in the session (``1``, ``2``, ...), e.g.
@@ -174,6 +178,7 @@ class SmallestSTTSettings(STTSettings):
     gender_detection: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     itn_normalize: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     no_format_delay: bool | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    external_session_id: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     speaker_format: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
     #: Fields applied locally to transcripts — changing them needs no reconnect.
@@ -255,6 +260,7 @@ class SmallestSTTService(WebsocketSTTService):
             gender_detection=True,
             itn_normalize=False,
             no_format_delay=False,
+            external_session_id=None,
             speaker_format=None,
         )
 
@@ -386,7 +392,6 @@ class SmallestSTTService(WebsocketSTTService):
 
             query_params = {
                 "model": self._settings.model,
-                "language": self._settings.language,
                 "encoding": self._encoding,
                 "sample_rate": str(self.sample_rate),
                 # Speakers are reported on the words, so diarization needs them.
@@ -411,6 +416,13 @@ class SmallestSTTService(WebsocketSTTService):
             # so omit the parameter entirely when no keywords are configured.
             if self._settings.keywords:
                 query_params["keywords"] = self._settings.keywords
+
+            if self._settings.external_session_id is not None:
+                query_params["external_session_id"] = self._settings.external_session_id
+
+            # Without a language, the server detects it.
+            if self._settings.language:
+                query_params["language"] = self._settings.language
 
             # Omitted unless set, so the server's endpointing-dependent default
             # (600ms/800ms) applies.

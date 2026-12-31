@@ -48,9 +48,13 @@ class MistralTTSSettings(TTSSettings):
         voice: Voice identifier.
         language: Language for speech synthesis.
         watermarking: Whether Mistral marks the generated audio with an audio watermark.
+        voice_locale: Language or accent a custom professional voice is localized to,
+            such as ``fr`` or ``en_gb``. A voice that has no localization for it speaks
+            with its own profile.
     """
 
     watermarking: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    voice_locale: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
 class MistralTTSService(TTSService):
@@ -89,6 +93,7 @@ class MistralTTSService(TTSService):
             voice=None,
             language=None,
             watermarking=None,
+            voice_locale=None,
         )
 
         # Apply settings delta (canonical API, always wins)
@@ -156,6 +161,10 @@ class MistralTTSService(TTSService):
             extra_args: dict[str, Any] = {}
             if self._settings.watermarking is not None:
                 extra_args["watermarking"] = self._settings.watermarking
+            if self._settings.voice_locale is not None:
+                # Every mistralai version within our pin carries `voice_locale` to the
+                # request through the SDK's pass-through argument.
+                extra_args["additional_properties"] = {"voice_locale": self._settings.voice_locale}
 
             async with await self._client.audio.speech.complete_async(
                 input=text,

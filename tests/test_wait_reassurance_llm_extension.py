@@ -92,9 +92,8 @@ def _reports(frames: list) -> list[LLMMarkerResponseFrame]:
 
 def test_the_instruction_explains_the_prompt_and_the_mark():
     service = _service()
-    service._compose_system_instruction()
 
-    instruction = service._settings.system_instruction
+    instruction = service.settings.system_instruction
     assert instruction is not None
     assert MARK in instruction
     assert "{mark}" not in instruction
@@ -133,8 +132,7 @@ async def test_the_instruction_prompt_and_mark_are_the_apps():
         prompt="Quiet for {quiet_secs}s; say {mark} to pass.",
         silent_mark="PASS",
     )
-    service._compose_system_instruction()
-    assert service._settings.system_instruction == "Say PASS to pass."
+    assert service.settings.system_instruction == "Say PASS to pass."
 
     down, _ = await run_test(
         service, frames_to_send=[UserWaitingFrame(quiet_secs=3), *_response("PASS")]

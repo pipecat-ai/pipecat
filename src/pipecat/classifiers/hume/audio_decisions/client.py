@@ -97,8 +97,8 @@ class HumeAudioDecisionsClient:
             base_url=base_url,
             headers={
                 "X-Hume-Api-Key": api_key,
-                "X-Hume-Client-Name": "pipecat",
-                "X-Hume-Client-Version": pipecat_version(),
+                # Hume reads which client sent a request from its User-Agent.
+                "User-Agent": f"pipecat/{pipecat_version()} python-httpx/{httpx.__version__}",
             },
             timeout=timeout,
             http2=True,

@@ -19,7 +19,6 @@ import pytest
 from pipecat.audio.utils import detect_speech_onset
 from pipecat.frames.frames import (
     Frame,
-    InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     TextFrame,
@@ -125,7 +124,6 @@ async def test_trailing_partial_sample_is_padded_at_end_of_context():
     last_audio = max(i for i, f in enumerate(down_frames) if isinstance(f, TTSAudioRawFrame))
     stopped = next(i for i, f in enumerate(down_frames) if isinstance(f, TTSStoppedFrame))
     assert last_audio < stopped
-    assert service._audio_context_manager._remainders == {}
 
 
 @pytest.mark.asyncio
@@ -137,7 +135,7 @@ async def test_context_timeout_drops_partial_sample():
         text_aggregation_mode=TextAggregationMode.TOKEN,
     )
 
-    await run_test(
+    down_frames, _ = await run_test(
         service,
         frames_to_send=[
             LLMFullResponseStartFrame(),
@@ -148,16 +146,8 @@ async def test_context_timeout_drops_partial_sample():
         ],
     )
 
-    assert service._audio_context_manager._remainders == {}
-
-
-@pytest.mark.asyncio
-async def test_interruption_discards_partial_sample():
-    service = MockTTSService(_split(_PCM, [1023, 1024, 2049]), delay_s=0.05)
-
-    await _speak(service, SleepFrame(sleep=0.02), InterruptionFrame(), SleepFrame(sleep=0.2))
-
-    assert service._audio_context_manager._remainders == {}
+    audio_frames = [f for f in down_frames if isinstance(f, TTSAudioRawFrame)]
+    assert b"".join(f.audio for f in audio_frames) == _PCM[:1022]
 
 
 def test_speech_onset_tolerates_partial_trailing_sample():

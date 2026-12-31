@@ -41,6 +41,8 @@ The tags are:
   stand within another span.
 - ``[[name]]`` is a :class:`Sound`, a sound at one point (``[[laugh]]``), or a
   :class:`Pause`, ``[[pause N]]`` for N milliseconds.
+- ``[[react: words]]`` is a :class:`Reaction`, words another speaker says
+  while the line goes on, for a service that voices several speakers.
 
 The brackets decide a tag's kind, except that a universal name, or one the TTS
 service declares, keeps its kind in the other kind's brackets: ``[[warm]]``
@@ -98,7 +100,8 @@ EXPRESSION_TAG_PATTERN = re.compile(
 # A span names its delivery before its colon, then the words it delivers.
 _TAG = re.compile(
     r"<<([\w '\-/]+?):[ \t]*([^<>\n]+?)>>"
-    r"|<<([\w '\-:/]*)>>|\[\[([\w '\-:/]*)\]\]|\^\^([^\n]+?)\^\^"
+    r"|<<([\w '\-:/]*)>>|\[\[react:[ \t]*([^\[\]<>\n]*?)[ \t]*\]\]"
+    r"|\[\[([\w '\-:/]*)\]\]|\^\^([^\n]+?)\^\^"
 )
 _EMPHASIS = re.compile(r"\^\^([^\n]+?)\^\^")
 # What is left of a tag the unit ended in the middle of, and an emphasis that
@@ -209,7 +212,30 @@ class Pause:
         return TextType.EXPRESSION_PAUSE, str(self.duration_within(capabilities))
 
 
-Segment = Text | Sound | Pause
+@dataclass(frozen=True)
+class Reaction:
+    """Words another speaker says while a line goes on, written ``[[react: oh no]]``.
+
+    For a service that voices several speakers. It is reported by the service
+    as the other speaker says it, so it has no span.
+
+    Parameters:
+        words: What the other speaker says.
+        start: Where its tag starts in the unit.
+        end: Where it ends.
+    """
+
+    words: str
+    start: int
+    end: int
+
+    @property
+    def tag(self) -> str:
+        """The reaction written as a tag."""
+        return f"[[react: {self.words}]]"
+
+
+Segment = Text | Sound | Pause | Reaction
 
 
 @dataclass(frozen=True)
@@ -362,13 +388,16 @@ class ExpressionFormatter:
         position = 0
         for match in _TAG.finditer(text):
             self._add_text(segments, text, position, match.start())
-            span_delivery, span_words, delivery_tag, sound_tag, stressed = match.groups()
+            span_delivery, span_words, delivery_tag, reaction, sound_tag, stressed = match.groups()
             if span_words is not None:
                 self._add_span(
                     segments, (_delivery_name(span_delivery),), span_words, match.start(2)
                 )
             elif stressed is not None:
-                self._add_span(segments, (EMPHASIS_DELIVERY,), stressed, match.start(5))
+                self._add_span(segments, (EMPHASIS_DELIVERY,), stressed, match.start(6))
+            elif reaction is not None:
+                if reaction:
+                    segments.append(Reaction(reaction, match.start(), match.end()))
             else:
                 self._add_tag(segments, delivery_tag, sound_tag, match, sounds, delivery)
             position = match.end()
@@ -479,6 +508,12 @@ class ExpressionFormatter:
         last_delivery: list[str] | None = None
         trimmed = False
         for segment in _move_closing_punctuation(segments):
+            if isinstance(segment, Reaction):
+                if capabilities and capabilities.reactions:
+                    parts.append(self._adapter().format_reaction(segment.words))
+                else:
+                    self._warn_unperformed(segment.tag)
+                continue
             if not isinstance(segment, Text):
                 if capabilities and segment.performed_by(capabilities):
                     sound = segment.reported(capabilities)

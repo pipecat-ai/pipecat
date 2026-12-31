@@ -30,7 +30,7 @@ from pipecat.frames.frames import (
     TTSStoppedFrame,
     UserStartedSpeakingFrame,
 )
-from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.tests.utils import WaitUntilFrame, run_test
 
 SPEECH = np.full(160, 1000, dtype=np.int16).tobytes()
 SILENCE = bytes(320)
@@ -59,15 +59,33 @@ class _FakeAudioResampler:
         return [] if frame is None else [frame]
 
 
+class _TailHoldingResampler(_FakeAudioResampler):
+    """Holds back the last frame it was given, as a stream resampler holds a tail."""
+
+    def __init__(self, format: str, layout: str, rate: int):
+        super().__init__(format, layout, rate)
+        self.tail = None
+
+    def resample(self, frame):
+        held, self.tail = self.tail, frame
+        return [] if held is None else [held]
+
+
 class _FakeSimliClient:
-    """Records what the service sends and echoes its audio back."""
+    """Records what the service sends and echoes its audio back.
+
+    ``voiced`` counts the echoes the service has finished handling, so a test
+    can wait for the avatar's voice to have gone on.
+    """
 
     def __init__(self, api_key, config, simliURL, enableSFU):
         self.config = config
         self.sent: list[bytes] = []
         self.sent_immediately: list[bytes] = []
         self.buffer_clears = 0
-        self._echo: asyncio.Queue = asyncio.Queue()
+        self.voiced = 0
+        self.echo: asyncio.Queue = asyncio.Queue()
+        _clients.append(self)
 
     async def start(self):
         return self
@@ -80,23 +98,32 @@ class _FakeSimliClient:
 
     async def send(self, data: bytes):
         self.sent.append(data)
-        self._echo.put_nowait(data)
+        self.echo.put_nowait(data)
 
     async def sendImmediate(self, data: bytes):
         self.sent_immediately.append(data)
-        self._echo.put_nowait(data)
+        self.echo.put_nowait(data)
 
     async def clearBuffer(self):
         self.buffer_clears += 1
 
     async def getAudioStreamIterator(self):
         while True:
-            data = await self._echo.get()
+            data = await self.echo.get()
             yield _FakeAudioFrame(np.frombuffer(data, dtype=np.int16)[None, :], "mono")
+            self.voiced += 1
 
     async def getVideoStreamIterator(self, targetFormat: str = "rgb24"):
         await asyncio.Event().wait()
         yield
+
+
+# The Simli clients the service created, newest last.
+_clients: list[_FakeSimliClient] = []
+
+
+def _client() -> _FakeSimliClient:
+    return _clients[-1]
 
 
 @dataclass
@@ -153,22 +180,26 @@ class _IdleStreamingSimliClient(_FakeSimliClient):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.frames_shown = 0
         for _ in range(3):
-            self._echo.put_nowait(SILENCE)
+            self.echo.put_nowait(SILENCE)
 
     async def getVideoStreamIterator(self, targetFormat: str = "rgb24"):
         for _ in range(3):
             yield _FakeVideoFrame()
+            self.frames_shown += 1
         await asyncio.Event().wait()
 
 
-def _load_simli_video(monkeypatch, client_class=_FakeSimliClient):
+def _load_simli_video(
+    monkeypatch, client_class=_FakeSimliClient, resampler_class=_FakeAudioResampler
+):
     av = types.ModuleType("av")
     av_audio = types.ModuleType("av.audio")
     av_audio_frame = types.ModuleType("av.audio.frame")
     av_audio_frame.AudioFrame = _FakeAudioFrame
     av_audio_resampler = types.ModuleType("av.audio.resampler")
-    av_audio_resampler.AudioResampler = _FakeAudioResampler
+    av_audio_resampler.AudioResampler = resampler_class
     simli = types.ModuleType("simli")
     simli.CameraSetting = _CameraSetting
     simli.SimliClient = client_class
@@ -180,6 +211,7 @@ def _load_simli_video(monkeypatch, client_class=_FakeSimliClient):
     monkeypatch.setitem(sys.modules, "av.audio.resampler", av_audio_resampler)
     monkeypatch.setitem(sys.modules, "simli", simli)
     monkeypatch.delitem(sys.modules, "pipecat.services.simli.video", raising=False)
+    _clients.clear()
     return importlib.import_module("pipecat.services.simli.video")
 
 
@@ -210,11 +242,9 @@ def _audio_frames(frames, frame_type):
 
 
 def test_framing_goes_into_session_request(simli_video):
-    service = simli_video.SimliVideoService(
-        api_key="key", face_id="face", framing=_framing(simli_video)
-    )
+    simli_video.SimliVideoService(api_key="key", face_id="face", framing=_framing(simli_video))
 
-    request = service._simli_client.config.toRequest()
+    request = _client().config.toRequest()
 
     assert request["faceId"] == "face"
     assert request["streaming_width"] == 1366
@@ -230,9 +260,9 @@ def test_framing_goes_into_session_request(simli_video):
 
 def test_background_and_foreground_ids(simli_video):
     framing = simli_video.SimliVideoService.Framing(background_id="bg-id", foreground_id="fg-id")
-    service = simli_video.SimliVideoService(api_key="key", face_id="face", framing=framing)
+    simli_video.SimliVideoService(api_key="key", face_id="face", framing=framing)
 
-    request = service._simli_client.config.toRequest()
+    request = _client().config.toRequest()
 
     assert request["background_id"] == "bg-id"
     assert request["foreground_id"] == "fg-id"
@@ -240,9 +270,9 @@ def test_background_and_foreground_ids(simli_video):
 
 
 def test_no_framing_leaves_session_request_unchanged(simli_video):
-    service = simli_video.SimliVideoService(api_key="key", face_id="face")
+    simli_video.SimliVideoService(api_key="key", face_id="face")
 
-    assert service._simli_client.config.toRequest() == {
+    assert _client().config.toRequest() == {
         "faceId": "face",
         "handleSilence": True,
         "maxSessionLength": 605,
@@ -269,6 +299,16 @@ def test_framing_rejects_out_of_range_values(simli_video, fields):
 #
 
 
+def _voiced(count: int) -> WaitUntilFrame:
+    """Waits until the service has handled ``count`` echoes of the avatar's voice."""
+    return WaitUntilFrame(condition=lambda: _client().voiced >= count)
+
+
+def _cleared(count: int) -> WaitUntilFrame:
+    """Waits until the service has cleared Simli's buffer ``count`` times."""
+    return WaitUntilFrame(condition=lambda: _client().buffer_clears >= count)
+
+
 @pytest.mark.asyncio
 async def test_speech_output_audio_animates_avatar(simli_video):
     """A speech stream (e.g. OpenAILiveLLMService) reaches Simli, and the avatar's
@@ -280,11 +320,11 @@ async def test_speech_output_audio_animates_avatar(simli_video):
         frames_to_send=[
             SpeechOutputAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
             SpeechOutputAudioRawFrame(audio=SILENCE, sample_rate=24000, num_channels=1),
-            SleepFrame(sleep=0.1),
+            _voiced(2),
         ],
     )
 
-    assert service._simli_client.sent == [SPEECH, SILENCE]
+    assert _client().sent == [SPEECH, SILENCE]
     voice = _audio_frames(down, SpeechOutputAudioRawFrame)
     assert [f.audio for f in voice] == [SPEECH]
     assert voice[0].sample_rate == 24000
@@ -303,11 +343,11 @@ async def test_tts_audio_animates_avatar(simli_video):
         frames_to_send=[
             TTSAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
             TTSAudioRawFrame(audio=SILENCE, sample_rate=24000, num_channels=1),
-            SleepFrame(sleep=0.1),
+            _voiced(2),
         ],
     )
 
-    assert service._simli_client.sent == [SPEECH, SILENCE]
+    assert _client().sent == [SPEECH, SILENCE]
     assert [f.audio for f in _audio_frames(down, TTSAudioRawFrame)] == [SPEECH]
     assert not _audio_frames(down, SpeechOutputAudioRawFrame)
 
@@ -324,12 +364,12 @@ async def test_audio_goes_to_simli_as_it_arrives(simli_video):
             TTSAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
             TTSAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
             TTSStoppedFrame(),
-            SleepFrame(sleep=0.1),
+            _voiced(2),
         ],
     )
 
-    assert service._simli_client.sent == [SPEECH, SPEECH]
-    assert service._simli_client.sent_immediately == []
+    assert _client().sent == [SPEECH, SPEECH]
+    assert _client().sent_immediately == []
     assert not any(isinstance(f, TTSStoppedFrame) for f in down)
 
 
@@ -341,33 +381,47 @@ async def test_every_interruption_clears_simli_buffer(simli_video):
         service,
         frames_to_send=[
             SpeechOutputAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
-            SleepFrame(sleep=0.1),
+            _voiced(1),
             InterruptionFrame(),
-            SleepFrame(sleep=0.1),
+            _cleared(1),
             InterruptionFrame(),
-            SleepFrame(sleep=0.1),
+            _cleared(2),
         ],
     )
 
-    assert service._simli_client.buffer_clears == 2
+    assert _client().buffer_clears == 2
+
+
+@pytest.fixture
+def simli_video_tail_holding(monkeypatch):
+    module = _load_simli_video(monkeypatch, resampler_class=_TailHoldingResampler)
+    yield module
+    sys.modules.pop("pipecat.services.simli.video", None)
 
 
 @pytest.mark.asyncio
-async def test_an_interruption_starts_a_new_simli_resampler(simli_video):
-    service = simli_video.SimliVideoService(api_key="key", face_id="face")
-    resampler = service._simli_resampler
+async def test_an_interruption_drops_the_audio_the_simli_resampler_holds(
+    simli_video_tail_holding,
+):
+    """The next reply doesn't start with the end of the interrupted one."""
+    service = simli_video_tail_holding.SimliVideoService(api_key="key", face_id="face")
+    reply = np.full(160, 2000, dtype=np.int16).tobytes()
 
     await run_test(
         service,
         frames_to_send=[
-            SpeechOutputAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
-            SleepFrame(sleep=0.1),
+            TTSAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
+            TTSAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
+            _voiced(1),
             InterruptionFrame(),
-            SleepFrame(sleep=0.1),
+            _cleared(1),
+            TTSAudioRawFrame(audio=reply, sample_rate=24000, num_channels=1),
+            TTSAudioRawFrame(audio=reply, sample_rate=24000, num_channels=1),
+            _voiced(2),
         ],
     )
 
-    assert service._simli_resampler is not resampler
+    assert _client().sent == [SPEECH, reply]
 
 
 @pytest.mark.asyncio
@@ -376,17 +430,17 @@ async def test_user_turn_without_interruption_keeps_simli_buffer(simli_video):
     # without an InterruptionFrame and the bot may keep talking.
     service = simli_video.SimliVideoService(api_key="key", face_id="face")
 
-    await run_test(
+    down, _ = await run_test(
         service,
         frames_to_send=[
             SpeechOutputAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
-            SleepFrame(sleep=0.1),
+            _voiced(1),
             UserStartedSpeakingFrame(),
-            SleepFrame(sleep=0.1),
         ],
     )
 
-    assert service._simli_client.buffer_clears == 0
+    assert any(isinstance(f, UserStartedSpeakingFrame) for f in down)
+    assert _client().buffer_clears == 0
 
 
 @pytest.mark.asyncio
@@ -400,15 +454,15 @@ async def test_is_trinity_avatar_is_deprecated_and_ignored(simli_video):
         service,
         frames_to_send=[
             TTSAudioRawFrame(audio=SPEECH, sample_rate=24000, num_channels=1),
-            SleepFrame(sleep=0.1),
+            _voiced(1),
             InterruptionFrame(),
-            SleepFrame(sleep=0.1),
+            _cleared(1),
         ],
     )
 
-    assert service._simli_client.sent == [SPEECH]
-    assert service._simli_client.sent_immediately == []
-    assert service._simli_client.buffer_clears == 1
+    assert _client().sent == [SPEECH]
+    assert _client().sent_immediately == []
+    assert _client().buffer_clears == 1
 
 
 #
@@ -423,12 +477,17 @@ def simli_video_idle_stream(monkeypatch):
     sys.modules.pop("pipecat.services.simli.video", None)
 
 
+def _idle_streamed() -> WaitUntilFrame:
+    """Waits until the service has handled Simli's idle video and silence."""
+    return WaitUntilFrame(condition=lambda: _client().frames_shown == 3 and _client().voiced == 3)
+
+
 @pytest.mark.asyncio
 async def test_idle_video_streams_before_the_bot_speaks(simli_video_idle_stream):
     """The avatar shows as soon as Simli is connected, not from the bot's first audio."""
     service = simli_video_idle_stream.SimliVideoService(api_key="key", face_id="face")
 
-    down, _ = await run_test(service, frames_to_send=[SleepFrame(sleep=0.1)])
+    down, _ = await run_test(service, frames_to_send=[_idle_streamed()])
 
     assert len([f for f in down if isinstance(f, OutputImageRawFrame)]) == 3
 
@@ -439,7 +498,7 @@ async def test_idle_audio_is_read_but_not_pushed(simli_video_idle_stream):
     when the bot first speaks, and none of it goes on."""
     service = simli_video_idle_stream.SimliVideoService(api_key="key", face_id="face")
 
-    down, _ = await run_test(service, frames_to_send=[SleepFrame(sleep=0.1)])
+    down, _ = await run_test(service, frames_to_send=[_idle_streamed()])
 
-    assert service._simli_client._echo.empty()
+    assert _client().echo.empty()
     assert not [f for f in down if isinstance(f, OutputAudioRawFrame)]

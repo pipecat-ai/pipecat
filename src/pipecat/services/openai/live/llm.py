@@ -102,6 +102,11 @@ class OpenAILiveLLMSettings(LLMSettings):
         voice: Output voice name (for example ``marin`` or ``cedar``). ``None``
             leaves the choice to the API. Cannot be changed once the session
             has started.
+        speech_eagerness: How readily the model starts speaking during a
+            pause: ``low`` gives the user more time to continue, ``high``
+            replies sooner. ``None`` leaves the choice to the API, which
+            defaults to ``medium``. Cannot be changed once the session has
+            started.
         store: Whether the API keeps the session.
 
             .. deprecated:: 1.19.0
@@ -110,6 +115,9 @@ class OpenAILiveLLMSettings(LLMSettings):
     """
 
     voice: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    speech_eagerness: Literal["low", "medium", "high"] | None | NotGiven = field(
+        default_factory=lambda: NOT_GIVEN
+    )
     store: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
@@ -301,8 +309,9 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
         Args:
             api_key: OpenAI project API key.
             base_url: WebSocket base URL of the Live API.
-            settings: Runtime-updatable settings. ``model``, ``voice`` and
-                ``system_instruction`` are fixed once the session has started.
+            settings: Runtime-updatable settings. ``model``, ``voice``,
+                ``speech_eagerness`` and ``system_instruction`` are fixed once
+                the session has started.
             delegation: Where the model's delegated work runs. ``None`` selects
                 client delegation with no backend configured.
             store: Whether the API keeps the session, making it available for
@@ -329,6 +338,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             filter_incomplete_user_turns=False,
             user_turn_completion_config=None,
             voice=None,
+            speech_eagerness=None,
             store=None,
         )
         changed = default_settings.apply_update(settings) if settings is not None else {}
@@ -434,10 +444,11 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
     def service_metadata_frame(self) -> LLMServiceMetadataFrame:
         """Recommend external turn strategies, resolved from the API's projected turns.
 
-        ``is_realtime_service`` is left off on purpose: the aggregators'
-        realtime mode defers the user-message write until the assistant
-        responds, to absorb late transcripts, and here that would place a
-        delegation's tool calls ahead of the user message that caused them.
+        The frame's ``kind`` is left as a cascade LLM's on purpose: for a
+        realtime service the aggregators defer the user-message write until
+        the assistant responds, to absorb late transcripts, and here that
+        would place a delegation's tool calls ahead of the user message that
+        caused them.
         """
         return LLMServiceMetadataFrame(
             service_name=self.name,
@@ -630,6 +641,7 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
             ),
             delegation=self._delegation_config(params["tools"], params["tool_choice"]),
             input=history or None,
+            speech_eagerness=assert_given(self._settings.speech_eagerness),
             store=self._store,
             safety_identifier=self._safety_identifier,
         )

@@ -26,7 +26,7 @@ def test_default_settings_and_lazy_client(monkeypatch):
     constructor = Mock(side_effect=AssertionError("construction must not create a client"))
     monkeypatch.setattr(rime, "Rime", constructor)
     service = RimeSTTService(api_key="test")
-    settings = service._settings
+    settings = service.settings
     assert settings.model is None
     assert settings.language == "en"
     assert settings.mode == "written"
@@ -43,13 +43,15 @@ def test_invalid_construction_settings_raise():
 
 
 @pytest.mark.asyncio
-async def test_language_is_stored_as_its_tag():
+async def test_language_is_stored_as_its_tag(monkeypatch):
+    monkeypatch.setattr(rime, "Rime", lambda **kwargs: FakeRime())
     service = RimeSTTService(api_key="test", settings=RimeSTTService.Settings(language=Language.ES))
-    assert type(service._settings.language) is str and service._settings.language == "es"
-    await service._update_settings(service.Settings(language=Language.EN_US))
-    assert type(service._settings.language) is str and service._settings.language == "en-US"
-    await service._update_settings(service.Settings(language="xx-YY"))
-    assert service._settings.language == "xx-YY"
+    assert type(service.settings.language) is str and service.settings.language == "es"
+    async with harness(service):
+        await send(service, STTUpdateSettingsFrame(delta=service.Settings(language=Language.EN_US)))
+        assert type(service.settings.language) is str and service.settings.language == "en-US"
+        await send(service, STTUpdateSettingsFrame(delta=service.Settings(language="xx-YY")))
+        assert service.settings.language == "xx-YY"
 
 
 @pytest.mark.parametrize(
@@ -70,18 +72,21 @@ def test_invalid_context_terms(terms, match):
 def test_context_terms_at_the_byte_limit():
     terms = ["x" * 511, "y" * 511]
     service = RimeSTTService(api_key="test", settings=RimeSTTService.Settings(context_terms=terms))
-    assert list(service._settings.context_terms) == terms
+    assert list(service.settings.context_terms) == terms
 
 
 @pytest.mark.asyncio
-async def test_model_and_extra_updates_are_ignored():
+async def test_model_and_extra_updates_are_ignored(monkeypatch):
+    monkeypatch.setattr(rime, "Rime", lambda **kwargs: FakeRime())
     service = RimeSTTService(api_key="test")
     delta = service.Settings(language="es", model="unknown")
     delta.extra = {"speed": 2}
-    assert await service._update_settings(delta) == {"language": "en"}
-    assert service._settings.language == "es"
-    assert service._settings.model is None
-    assert service._settings.extra == {}
+    async with harness(service) as (_, upstream):
+        await send(service, STTUpdateSettingsFrame(delta=delta))
+        assert service.settings.language == "es"
+        assert service.settings.model is None
+        assert service.settings.extra == {}
+        assert not [f for f in upstream.frames if isinstance(f, ErrorFrame)]
 
 
 @pytest.mark.asyncio
@@ -95,10 +100,10 @@ async def test_invalid_settings_update_is_rejected_whole(monkeypatch):
         )
         errors = await upstream.wait_for(ErrorFrame)
         assert errors[0].category is ErrorCategory.APPLICATION and "mode" in errors[0].error
-        assert service._settings.language == "en"
+        assert service.settings.language == "en"
         assert service.is_usable
         await send(service, STTUpdateSettingsFrame(delta=service.Settings(language="es-MX")))
-        assert service._settings.language == "es-MX"
+        assert service.settings.language == "es-MX"
 
 
 @pytest.mark.asyncio

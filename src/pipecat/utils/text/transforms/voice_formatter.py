@@ -7,6 +7,8 @@
 """Configurable voice formatting bundle for TTS preprocessing."""
 
 from pipecat.frames.frames import TextType
+from pipecat.transcriptions.language import Language
+from pipecat.utils.text.transforms.text_transform import apply_text_transform
 
 
 class VoiceFormatter:
@@ -15,6 +17,12 @@ class VoiceFormatter:
     Each option enables or disables one transform. Transforms are applied in a
     deliberate order: structural cleanup first, language expansions second, user
     replacements last.
+
+    The formatter is given the language of the text by the service it is
+    registered with, and passes it to each transform. Each transform that writes
+    words (currency, numbers, percentages, units, email addresses, dates, times,
+    ordinals and abbreviations) supports its own languages, and leaves text in any other language unchanged
+    for the TTS service to read as written.
 
     Example::
 
@@ -44,6 +52,9 @@ class VoiceFormatter:
         expand_units: bool = True,
         email_to_speech: bool = True,
         normalize_dates: bool = True,
+        normalize_times: bool = False,
+        expand_ordinals: bool = False,
+        expand_abbreviations: bool = False,
         custom_replacements: list[tuple[str, str]] | None = None,
     ):
         """Initialize the voice formatter.
@@ -79,6 +90,14 @@ class VoiceFormatter:
                 default.
             normalize_dates: Expand date expressions to spoken form. Requires
                 ``num2words``.
+            normalize_times: Expand clock times to spoken form (e.g. ``"at 9:05"`` →
+                ``"at nine oh five"``). Disabled by default.
+            expand_ordinals: Expand ordinals to spoken form (e.g. ``"3rd"`` →
+                ``"third"``, ``"1.º piso"`` → ``"primer piso"`` in Spanish).
+                Disabled by default.
+            expand_abbreviations: Expand the abbreviations a registered language lists
+                in its ``abbreviations``, as Turkish does. Disabled by default; English
+                and Spanish list none, so their text is left unchanged.
             custom_replacements: List of ``(regex_pattern, replacement)`` pairs applied
                 after all other transforms.
         """
@@ -109,6 +128,18 @@ class VoiceFormatter:
 
             self._transforms.append(_normalize_dates)
 
+        # Times run after dates, so "05.03.2026" is read whole rather than as the
+        # time "05.03".
+        if normalize_times:
+            from pipecat.utils.text.transforms.times import normalize_times as _normalize_times
+
+            self._transforms.append(_normalize_times)
+
+        if expand_ordinals:
+            from pipecat.utils.text.transforms.ordinals import expand_ordinals as _expand_ordinals
+
+            self._transforms.append(_expand_ordinals)
+
         if expand_currency:
             from pipecat.utils.text.transforms.currency import expand_currency as _expand_currency
 
@@ -130,6 +161,16 @@ class VoiceFormatter:
 
             self._transforms.append(_expand_units)
 
+        # expand_abbreviations runs after currency and units, which read codes such
+        # as "US$" themselves, and before normalize_acronyms, which would letter-space
+        # an abbreviation such as "IVA".
+        if expand_abbreviations:
+            from pipecat.utils.text.transforms.abbreviations import (
+                expand_abbreviations as _expand_abbreviations,
+            )
+
+            self._transforms.append(_expand_abbreviations)
+
         if normalize_acronyms:
             from pipecat.utils.text.transforms.acronyms import (
                 normalize_acronyms as _normalize_acronyms,
@@ -147,16 +188,19 @@ class VoiceFormatter:
 
             self._transforms.append(replace_text(custom_replacements))
 
-    async def __call__(self, text: str, text_type: str | TextType) -> str:
+    async def __call__(
+        self, text: str, text_type: str | TextType, language: Language | str | None = None
+    ) -> str:
         """Apply all configured transforms in order.
 
         Args:
             text: Input text to transform.
             text_type: Text type passed through to each transform.
+            language: Language of the text, passed through to each transform.
 
         Returns:
             Transformed text ready for TTS synthesis.
         """
         for transform in self._transforms:
-            text = await transform(text, text_type)
+            text = await apply_text_transform(transform, text, text_type, language)
         return text

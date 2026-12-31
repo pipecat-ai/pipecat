@@ -34,4 +34,6 @@ def test_minimax_input_params_accept_documented_emotions(emotion):
             aiohttp_session=None,
             params=MiniMaxHttpTTSService.InputParams(emotion=emotion),
         )
-    assert service._settings.emotion == emotion
+    settings = service.settings
+    assert isinstance(settings, MiniMaxHttpTTSService.Settings)
+    assert settings.emotion == emotion

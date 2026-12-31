@@ -7,67 +7,53 @@
 """Unit tests for SambaNova LLM service."""
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
+from pipecat.frames.frames import InterruptionFrame, LLMContextFrame, LLMTextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.sambanova.llm import SambaNovaLLMService
+from pipecat.tests.utils import SleepFrame, run_test
+
+
+class HangingStream:
+    """A chunk stream that sends one chunk and then waits forever, recording whether it's closed."""
+
+    def __init__(self):
+        self.closed = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        self.closed = True
+        return False
+
+    async def __aiter__(self):
+        delta = SimpleNamespace(content="Hi", tool_calls=None, audio=None)
+        yield SimpleNamespace(usage=None, choices=[SimpleNamespace(delta=delta)])
+        await asyncio.Event().wait()
 
 
 @pytest.mark.asyncio
-async def test_sambanova_llm_stream_closed_on_cancellation():
-    """Test that the stream is closed when CancelledError occurs during iteration.
+async def test_sambanova_llm_stream_closed_on_interruption():
+    """An interruption closes the stream, so the pipeline doesn't leak its socket.
 
-    This prevents socket leaks when the pipeline is interrupted (e.g., user interruption).
     See issue #3639.
     """
-    with patch.object(SambaNovaLLMService, "create_client"):
-        service = SambaNovaLLMService(
-            api_key="test-key", settings=SambaNovaLLMService.Settings(model="test-model")
-        )
-        service._client = AsyncMock()
+    service = SambaNovaLLMService(
+        api_key="test-key", settings=SambaNovaLLMService.Settings(model="test-model")
+    )
+    stream = HangingStream()
+    service.get_chat_completions = AsyncMock(return_value=stream)
+    context = LLMContext(messages=[{"role": "user", "content": "Hello"}])
 
-        stream_closed = False
+    down, _ = await run_test(
+        service,
+        frames_to_send=[LLMContextFrame(context), SleepFrame(sleep=0.2), InterruptionFrame()],
+    )
 
-        class MockAsyncStream:
-            """Mock AsyncStream that tracks close() calls and raises CancelledError."""
-
-            def __init__(self):
-                self.iteration_count = 0
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, exc_type, exc_val, exc_tb):
-                nonlocal stream_closed
-                stream_closed = True
-                return False
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                self.iteration_count += 1
-                if self.iteration_count > 1:
-                    raise asyncio.CancelledError()
-                mock_chunk = AsyncMock()
-                mock_chunk.usage = None
-                mock_chunk.choices = []
-                return mock_chunk
-
-        mock_stream = MockAsyncStream()
-
-        service.get_chat_completions = AsyncMock(return_value=mock_stream)
-        service.start_ttfb_metrics = AsyncMock()
-        service.stop_ttfb_metrics = AsyncMock()
-        service.start_llm_usage_metrics = AsyncMock()
-
-        context = LLMContext(
-            messages=[{"role": "user", "content": "Hello"}],
-        )
-
-        with pytest.raises(asyncio.CancelledError):
-            await service._process_context(context)
-
-        assert stream_closed, "Stream should be closed even when CancelledError occurs"
+    assert [f.text for f in down if isinstance(f, LLMTextFrame)] == ["Hi"]
+    assert stream.closed, "Stream should be closed when the response is interrupted"

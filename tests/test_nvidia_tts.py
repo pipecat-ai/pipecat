@@ -9,6 +9,7 @@
 import asyncio
 import threading
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -20,23 +21,26 @@ from tests.frame_processor_helpers import frame_processor_setup
 
 
 @pytest.mark.asyncio
-async def test_setup_keeps_the_event_loop_running_while_the_server_answers(monkeypatch):
+async def test_setup_keeps_the_event_loop_running_while_the_server_answers():
     service = NvidiaTTSService(api_key="test-key")
     answered = threading.Event()
 
     def get_synthesis_config(_request):
         answered.wait(timeout=5)
 
-    stub = SimpleNamespace(GetRivaSynthesisConfig=get_synthesis_config)
-    monkeypatch.setattr(service, "_service", SimpleNamespace(stub=stub))
+    synthesis = SimpleNamespace(stub=SimpleNamespace(GetRivaSynthesisConfig=get_synthesis_config))
 
-    setup = asyncio.create_task(service.setup(frame_processor_setup(TaskManager())))
-    try:
-        await asyncio.sleep(0.1)
-        assert not setup.done()
+    with (
+        patch("riva.client.Auth", MagicMock()),
+        patch("riva.client.SpeechSynthesisService", return_value=synthesis),
+    ):
+        setup = asyncio.create_task(service.setup(frame_processor_setup(TaskManager())))
+        try:
+            await asyncio.sleep(0.1)
+            assert not setup.done()
 
-        answered.set()
-        await setup
-    finally:
-        answered.set()
-        await service.cleanup()
+            answered.set()
+            await setup
+        finally:
+            answered.set()
+            await service.cleanup()

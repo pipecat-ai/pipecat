@@ -16,10 +16,11 @@ account_sid stays in the URL.
 
 import json
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
 
+from pipecat.frames.frames import CancelFrame, EndFrame
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from tests.frame_processor_helpers import frame_processor_setup
+from tests.twilio_serializer_helpers import FakeTwilioAPI, hang_up
 
 STREAM_SID = "stream123"
 SAMPLE_RATE = 8000
@@ -31,19 +32,6 @@ API_KEY_SID = "SKxxxx"
 API_KEY_SECRET = "secret"
 BASE_URL = "https://api.example.test"
 CREDS = dict(call_sid=CALL_SID, account_sid=ACCOUNT_SID)
-
-
-def _make_client_session() -> MagicMock:
-    response = MagicMock(status=200)
-    response.__aenter__ = AsyncMock(return_value=response)
-    response.__aexit__ = AsyncMock(return_value=None)
-
-    session = MagicMock()
-    session.post = MagicMock(return_value=response)
-    session.__aenter__ = AsyncMock(return_value=session)
-    session.__aexit__ = AsyncMock(return_value=None)
-
-    return session
 
 
 class TestTwilioDeserializeRobustness(unittest.IsolatedAsyncioTestCase):
@@ -58,39 +46,18 @@ class TestTwilioDeserializeRobustness(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_malformed_json_is_ignored_not_raised(self):
-        frame = await self.serializer.deserialize("not json")
-        self.assertIsNone(frame)
+        self.assertEqual(await self.serializer.deserialize("not json"), [])
 
     async def test_media_event_missing_payload_is_ignored_not_raised(self):
-        frame = await self.serializer.deserialize(json.dumps({"event": "media", "media": {}}))
-        self.assertIsNone(frame)
+        self.assertEqual(
+            await self.serializer.deserialize(json.dumps({"event": "media", "media": {}})), []
+        )
 
     async def test_message_missing_event_key_is_ignored_not_raised(self):
-        frame = await self.serializer.deserialize(json.dumps({"foo": "bar"}))
-        self.assertIsNone(frame)
+        self.assertEqual(await self.serializer.deserialize(json.dumps({"foo": "bar"})), [])
 
 
 class TestConstructorCredentialValidation(unittest.TestCase):
-    def test_auth_token_alone_is_accepted(self):
-        serializer = TwilioFrameSerializer(STREAM_SID, auth_token=AUTH_TOKEN, **CREDS)
-        self.assertEqual(serializer._auth_token, AUTH_TOKEN)
-
-    def test_api_key_pair_alone_is_accepted(self):
-        for name, token_part in (
-            ("token_omitted", {}),
-            ("empty_token", {"auth_token": ""}),
-        ):
-            with self.subTest(name=name):
-                serializer = TwilioFrameSerializer(
-                    STREAM_SID,
-                    api_key_sid=API_KEY_SID,
-                    api_key_secret=API_KEY_SECRET,
-                    **token_part,
-                    **CREDS,
-                )
-                self.assertEqual(serializer._api_key_sid, API_KEY_SID)
-                self.assertEqual(serializer._api_key_secret, API_KEY_SECRET)
-
     def test_api_key_sid_without_secret_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "Missing: api_key_secret"):
             TwilioFrameSerializer(STREAM_SID, api_key_sid=API_KEY_SID, **CREDS)
@@ -117,37 +84,42 @@ class TestConstructorCredentialValidation(unittest.TestCase):
 
 
 class TestHangUpBasicAuth(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.session = _make_client_session()
-
     async def test_basic_auth_with_auth_token(self):
         serializer = TwilioFrameSerializer(STREAM_SID, auth_token=AUTH_TOKEN, **CREDS)
 
-        with patch("aiohttp.ClientSession", return_value=self.session):
-            await serializer._hang_up_call()
+        request = await hang_up(serializer)
 
-        self.session.post.assert_called_once()
-
-        auth = self.session.post.call_args.kwargs["auth"]
-        self.assertEqual(auth.login, ACCOUNT_SID)
-        self.assertEqual(auth.password, AUTH_TOKEN)
+        self.assertEqual(
+            request.url,
+            f"https://api.twilio.com/2010-04-01/Accounts/{ACCOUNT_SID}/Calls/{CALL_SID}.json",
+        )
+        self.assertEqual((request.auth.login, request.auth.password), (ACCOUNT_SID, AUTH_TOKEN))
+        self.assertEqual(request.data, {"Status": "completed"})
 
     async def test_basic_auth_with_api_key(self):
-        serializer = TwilioFrameSerializer(
-            STREAM_SID, api_key_sid=API_KEY_SID, api_key_secret=API_KEY_SECRET, **CREDS
-        )
+        for name, token_part in (
+            ("token_omitted", {}),
+            ("empty_token", {"auth_token": ""}),
+        ):
+            with self.subTest(name=name):
+                serializer = TwilioFrameSerializer(
+                    STREAM_SID,
+                    api_key_sid=API_KEY_SID,
+                    api_key_secret=API_KEY_SECRET,
+                    **token_part,
+                    **CREDS,
+                )
 
-        with patch("aiohttp.ClientSession", return_value=self.session):
-            await serializer._hang_up_call()
+                request = await hang_up(serializer)
 
-        self.session.post.assert_called_once()
-
-        auth = self.session.post.call_args.kwargs["auth"]
-        self.assertEqual(auth.login, API_KEY_SID)
-        self.assertEqual(auth.password, API_KEY_SECRET)
-
-        url = self.session.post.call_args.args[0]
-        self.assertIn(f"/Accounts/{ACCOUNT_SID}/", url)
+                self.assertEqual(
+                    request.url,
+                    f"https://api.twilio.com/2010-04-01/Accounts/{ACCOUNT_SID}/Calls/{CALL_SID}.json",
+                )
+                self.assertEqual(
+                    (request.auth.login, request.auth.password), (API_KEY_SID, API_KEY_SECRET)
+                )
+                self.assertEqual(request.data, {"Status": "completed"})
 
     async def test_base_url_working_with_api_key(self):
         serializer = TwilioFrameSerializer(
@@ -158,17 +130,42 @@ class TestHangUpBasicAuth(unittest.IsolatedAsyncioTestCase):
             **CREDS,
         )
 
-        with patch("aiohttp.ClientSession", return_value=self.session):
-            await serializer._hang_up_call()
+        request = await hang_up(serializer)
 
-        self.session.post.assert_called_once()
+        self.assertEqual(
+            request.url, f"{BASE_URL}/2010-04-01/Accounts/{ACCOUNT_SID}/Calls/{CALL_SID}.json"
+        )
+        self.assertEqual((request.auth.login, request.auth.password), (API_KEY_SID, API_KEY_SECRET))
 
-        auth = self.session.post.call_args.kwargs["auth"]
-        self.assertEqual(auth.login, API_KEY_SID)
-        self.assertEqual(auth.password, API_KEY_SECRET)
+    async def test_call_is_hung_up_once(self):
+        serializer = TwilioFrameSerializer(STREAM_SID, auth_token=AUTH_TOKEN, **CREDS)
 
-        url = self.session.post.call_args.args[0]
-        self.assertTrue(url.startswith(f"{BASE_URL}/"), url)
+        with FakeTwilioAPI().patching() as api:
+            self.assertEqual(await serializer.serialize(EndFrame()), [])
+            self.assertEqual(await serializer.serialize(CancelFrame()), [])
+
+        self.assertEqual(len(api.requests), 1)
+
+    async def test_call_is_hung_up_on_cancel(self):
+        serializer = TwilioFrameSerializer(STREAM_SID, auth_token=AUTH_TOKEN, **CREDS)
+
+        with FakeTwilioAPI().patching() as api:
+            self.assertEqual(await serializer.serialize(CancelFrame()), [])
+
+        self.assertEqual(len(api.requests), 1)
+
+    async def test_call_is_not_hung_up_without_auto_hang_up(self):
+        serializer = TwilioFrameSerializer(
+            STREAM_SID,
+            auth_token=AUTH_TOKEN,
+            params=TwilioFrameSerializer.InputParams(auto_hang_up=False),
+            **CREDS,
+        )
+
+        with FakeTwilioAPI().patching() as api:
+            self.assertEqual(await serializer.serialize(EndFrame()), [])
+
+        self.assertEqual(api.requests, [])
 
 
 if __name__ == "__main__":

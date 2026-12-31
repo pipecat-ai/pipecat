@@ -5,6 +5,7 @@
 #
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from openai.types.audio import Transcription, TranscriptionDiarized
@@ -14,6 +15,7 @@ from pipecat.frames.frames import (
     MetricsFrame,
     TranscriptionFrame,
     TranscriptionSpeaker,
+    UserAudioRawFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -26,15 +28,35 @@ from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 SAMPLE_RATE = 16000
 
 
+class FakeOpenAIClient:
+    """Stands in for ``AsyncOpenAI``: records each transcription request."""
+
+    def __init__(self):
+        self.requests: list[dict] = []
+        self.response = Transcription(text="hello world")
+        self.audio = SimpleNamespace(transcriptions=SimpleNamespace(create=self.create))
+
+    async def create(self, **kwargs):
+        self.requests.append(kwargs)
+        return self.response
+
+
+@pytest.fixture
+def openai_client():
+    client = FakeOpenAIClient()
+    with patch("pipecat.services.whisper.base_stt.AsyncOpenAI", lambda **kwargs: client):
+        yield client
+
+
+async def transcribe(service: OpenAISTTService, audio: bytes = b"\x01\x02") -> list:
+    """The transcriptions the service yields for one audio segment."""
+    return [f async for f in service.run_stt(audio) if isinstance(f, TranscriptionFrame)]
+
+
 @pytest.mark.asyncio
-async def test_segment_emits_usage_and_transcription(monkeypatch):
+async def test_segment_emits_usage_and_transcription(openai_client):
     # No trailing padding, so usage equals the buffered audio.
     service = OpenAISTTService(api_key="test-key", trailing_silence_secs=0)
-
-    async def fake_transcribe(audio: bytes) -> Transcription:
-        return Transcription(text="hello world")
-
-    monkeypatch.setattr(service, "_transcribe", fake_transcribe)
 
     pcm = b"\x01\x02" * SAMPLE_RATE  # 1s of 16-bit mono audio
     received_down, _ = await run_test(
@@ -107,7 +129,7 @@ def test_openai_realtime_local_vad_mode_recommends_no_strategies():
     ],
 )
 @pytest.mark.asyncio
-async def test_prob_metrics_request_shape(model, expected):
+async def test_prob_metrics_request_shape(openai_client, model, expected):
     """Probability metrics are requested in the form each model family accepts."""
     service = OpenAISTTService(
         api_key="test-key",
@@ -115,35 +137,22 @@ async def test_prob_metrics_request_shape(model, expected):
         include_prob_metrics=True,
     )
 
-    captured = {}
+    await transcribe(service)
 
-    async def fake_create(**kwargs):
-        captured.update(kwargs)
-        return Transcription(text="hello world")
-
-    service._client.audio.transcriptions.create = fake_create
-
-    await service._transcribe(b"\x01\x02")
-
+    [captured] = openai_client.requests
     assert captured["model"] == model
     assert {k: captured[k] for k in ("response_format", "include") if k in captured} == expected
 
 
 @pytest.mark.asyncio
-async def test_diarization_model_requests_speaker_segments():
+async def test_diarization_model_requests_speaker_segments(openai_client):
     service = OpenAISTTService(
         api_key="test-key", settings=OpenAISTTService.Settings(model="gpt-4o-transcribe-diarize")
     )
-    captured = {}
 
-    async def fake_create(**kwargs):
-        captured.update(kwargs)
-        return Transcription(text="hello")
+    await transcribe(service)
 
-    service._client.audio.transcriptions.create = fake_create
-
-    await service._transcribe(b"\x01\x02")
-
+    [captured] = openai_client.requests
     assert captured["response_format"] == "diarized_json"
     assert captured["chunking_strategy"] == "auto"
 
@@ -170,25 +179,33 @@ def _diarized(text: str, segments: list[tuple[str, str]]) -> TranscriptionDiariz
 
 
 @pytest.mark.asyncio
-async def test_diarized_response_emits_one_frame_per_speaker_run():
+async def test_diarized_response_emits_one_frame_per_speaker_run(openai_client):
     service = OpenAISTTService(
         api_key="test-key",
         settings=OpenAISTTService.Settings(
             model="gpt-4o-transcribe-diarize", speaker_format="{speaker}: {text}"
         ),
     )
-    service._user_id = "session-user"
-    response = _diarized(
+    openai_client.response = _diarized(
         "Hi there. How are you? Fine.",
         [(" Hi there.", "A"), (" How are you?", "A"), (" Fine.", "B")],
     )
 
-    async def fake_transcribe(audio):
-        return response
+    received_down, _ = await run_test(
+        service,
+        frames_to_send=[
+            VADUserStartedSpeakingFrame(),
+            UserAudioRawFrame(
+                audio=b"\x01\x02" * 160,
+                sample_rate=SAMPLE_RATE,
+                num_channels=1,
+                user_id="session-user",
+            ),
+            VADUserStoppedSpeakingFrame(),
+        ],
+    )
 
-    service._transcribe = fake_transcribe
-
-    frames = [f async for f in service.run_stt(b"audio") if isinstance(f, TranscriptionFrame)]
+    frames = [f for f in received_down if isinstance(f, TranscriptionFrame)]
 
     assert [(f.speaker, f.text) for f in frames] == [
         (TranscriptionSpeaker("A", 1), "A: Hi there. How are you?"),
@@ -198,21 +215,16 @@ async def test_diarized_response_emits_one_frame_per_speaker_run():
 
 
 @pytest.mark.asyncio
-async def test_segments_without_speakers_are_not_split():
+async def test_segments_without_speakers_are_not_split(openai_client):
     """Whisper's verbose segments carry no speaker, so the result is one unlabelled frame."""
     service = OpenAISTTService(
         api_key="test-key", settings=OpenAISTTService.Settings(model="whisper-1")
     )
-    response = SimpleNamespace(
+    openai_client.response = SimpleNamespace(
         text="Hi there. Hello.",
         segments=[SimpleNamespace(text="Hi there."), SimpleNamespace(text="Hello.")],
     )
 
-    async def fake_transcribe(audio):
-        return response
-
-    service._transcribe = fake_transcribe
-
-    frames = [f async for f in service.run_stt(b"audio") if isinstance(f, TranscriptionFrame)]
+    frames = await transcribe(service)
 
     assert [(f.speaker, f.text) for f in frames] == [(None, "Hi there. Hello.")]

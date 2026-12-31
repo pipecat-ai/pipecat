@@ -247,9 +247,15 @@ class ActionManager:
         """
         self._deferred_post_actions = post_actions
 
-    def clear_deferred_post_actions(self) -> None:
-        """Clear any scheduled deferred post-actions."""
+    def clear_deferred_post_actions(self) -> list[ActionConfig]:
+        """Clear any scheduled deferred post-actions.
+
+        Returns:
+            The post-actions that were scheduled, so they can be scheduled again.
+        """
+        actions = self._deferred_post_actions
         self._deferred_post_actions = []
+        return actions
 
     async def _execute_deferred_post_actions(self) -> None:
         """Execute deferred post-actions."""

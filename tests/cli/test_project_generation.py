@@ -768,9 +768,15 @@ def test_format_warns_when_ruff_cannot_run(monkeypatch, temp_output_dir, capsys)
         tts_service="cartesia_tts",
     )
     generator = ProjectGenerator(config)
-    # Force Ruff resolution to a non-existent binary so the subprocess raises
-    # FileNotFoundError — the case that used to be silently ignored.
-    monkeypatch.setattr(generator, "_ruff_command", lambda: ["pipecat-cli-no-such-ruff-binary"])
+    # Ruff can't be started: the subprocess raises FileNotFoundError.
+    real_run = subprocess.run
+
+    def _run(args, *a, **kwargs):
+        if "format" in args or "check" in args:
+            raise FileNotFoundError(args[0])
+        return real_run(args, *a, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _run)
     generator.generate(output_dir=temp_output_dir, non_interactive=True)
 
     captured = capsys.readouterr()
@@ -1410,8 +1416,8 @@ def test_env_example_shows_each_setting_default(tmp_path, service, services):
     generator = ProjectGenerator(
         ProjectConfig(project_name="env", bot_type="web", transports=["daily"], **services)
     )
-    generator._generate_env_example(tmp_path)
-    env = (tmp_path / ".env.example").read_text().splitlines()
+    project = generator.generate(output_dir=tmp_path, non_interactive=True)
+    env = (project / "server" / ".env.example").read_text().splitlines()
 
     for env_var, default in ServiceRegistry.SETTING_DEFAULTS.get(service, {}).items():
         if default is None:

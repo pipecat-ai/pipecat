@@ -5,7 +5,6 @@
 #
 
 import unittest
-from unittest.mock import AsyncMock
 
 from pipecat.frames.frames import (
     EagerTranscriptionFrame,
@@ -19,6 +18,7 @@ from pipecat.frames.frames import (
     LLMTextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
+    StartFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     UserStoppedSpeakingFrame,
@@ -384,6 +384,22 @@ class GatedLLM(LLMService):
         await self.push_frame(LLMFullResponseEndFrame())
 
 
+class RecordingTransport(BaseOutputTransport):
+    """Records every frame the transport writes."""
+
+    def __init__(self):
+        super().__init__(TransportParams())
+        self.written: list[Frame] = []
+
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        await self.set_transport_ready(frame)
+
+    async def write_frame(self, frame: Frame) -> bool:
+        self.written.append(frame)
+        return True
+
+
 class TestGatedPipeline(unittest.IsolatedAsyncioTestCase):
     async def test_the_transport_sees_a_response_only_once_it_is_confirmed(self):
         # The whole path: aggregator, gating LLM, output transport. Nothing the
@@ -394,8 +410,7 @@ class TestGatedPipeline(unittest.IsolatedAsyncioTestCase):
             context,
             params=LLMUserAggregatorParams(user_turn_strategies=EagerUserTurnStrategies()),
         )
-        transport = BaseOutputTransport(TransportParams())
-        transport._handle_frame = AsyncMock()
+        transport = RecordingTransport()
 
         await run_test(
             Pipeline([aggregator, GatedLLM(), transport]),
@@ -411,8 +426,10 @@ class TestGatedPipeline(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        spoken = [call.args[0] for call in transport._handle_frame.await_args_list]
-        assert [f.text for f in spoken if isinstance(f, LLMTextFrame)] == ["Booking your flight."]
+        written = [type(f) for f in transport.written]
+        assert written.index(UserStoppedSpeakingFrame) < written.index(LLMTextFrame)
+        texts = [f.text for f in transport.written if isinstance(f, LLMTextFrame)]
+        assert texts == ["Booking your flight."]
         assert context.messages == [{"role": "user", "content": "Book a flight."}]
 
 

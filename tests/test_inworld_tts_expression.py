@@ -13,11 +13,17 @@ from pipecat.adapters.tts.services.inworld_adapter import (
     InworldExpressionAdapter,
     InworldFlashExpressionAdapter,
 )
-from pipecat.expressive.expression import ExpressionDelivery
-from pipecat.frames.frames import LLMFullResponseEndFrame, LLMFullResponseStartFrame, LLMTextFrame
+from pipecat.frames.frames import (
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMTextFrame,
+    TTSSpeakFrame,
+    TTSTextFrame,
+)
 from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.inworld.tts import InworldHttpTTSService, InworldTTSService
 from pipecat.tests.utils import run_test
+from tests.inworld_tts_helpers import fake_inworld
 
 
 class _RejectingResponse:
@@ -134,14 +140,20 @@ async def test_each_request_writes_its_instructions():
     ]
 
 
-def test_a_pause_is_left_out_of_the_words_reported():
-    service = InworldTTSService(api_key="key")
-    alignment = {
-        "words": ["there", ' <break time="500ms"/> ', "friend"],
-        "wordStartTimeSeconds": [0.1, 0.4, 0.9],
-        "wordEndTimeSeconds": [0.3, 0.9, 1.2],
-    }
+@pytest.mark.asyncio
+async def test_a_pause_is_left_out_of_the_words_reported(monkeypatch):
+    fake_inworld(
+        monkeypatch,
+        word_alignment={
+            "words": ["there", ' <break time="500ms"/> ', "friend"],
+            "wordStartTimeSeconds": [0.1, 0.4, 0.9],
+            "wordEndTimeSeconds": [0.3, 0.9, 1.2],
+        },
+    )
 
-    word_times = service._calculate_word_times({"wordAlignment": alignment})
+    down, _ = await run_test(
+        InworldTTSService(api_key="key"),
+        frames_to_send=[TTSSpeakFrame('there <break time="500ms"/> friend')],
+    )
 
-    assert [word for word, _ in word_times] == ["there", "  ", "friend"]
+    assert [f.text for f in down if isinstance(f, TTSTextFrame)] == ["there", "friend"]

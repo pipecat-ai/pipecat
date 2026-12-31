@@ -42,7 +42,7 @@ sys.path.insert(0, str(HERE.parents[3] / "examples" / "multi-worker" / "llm-with
 
 from backend import FRONTEND_INSTRUCTIONS  # noqa: E402
 
-from pipecat.frames.frames import LLMContextFrame  # noqa: E402
+from pipecat.frames.frames import LLMContextFrame, LLMServiceKind  # noqa: E402
 from pipecat.pipeline.llm_with_backend import BackendConnector  # noqa: E402
 from pipecat.pipeline.llm_with_backend.connector import (  # noqa: E402
     DELEGATE_TOOL_NAME,
@@ -97,7 +97,7 @@ async def _run_once(frontend: str, messages: list[dict]) -> tuple[bool, str, str
     """
     llm = _frontend(frontend)
     connector = BackendConnector()
-    connector.bind(ConnectorContext(backend_name="backend", frontend_is_realtime=False))
+    connector.bind(ConnectorContext(backend_name="backend", frontend_kind=LLMServiceKind.CASCADE))
     if connector.frontend_instruction:
         llm.append_system_instruction(connector.frontend_instruction)
 

@@ -122,16 +122,17 @@ class GroqSTTService(BaseWhisperSTTService):
         )
 
     async def _transcribe(self, audio: bytes) -> Transcription:
-        assert self._settings.language is not None
-
         # Build kwargs dict with only set parameters
         kwargs = {
             "file": ("audio.wav", audio, "audio/wav"),
             "model": self._settings.model,
             # Use verbose_json to get probability metrics
             "response_format": "verbose_json" if self._include_prob_metrics else "json",
-            "language": self._settings.language,
         }
+
+        # With no language, the API detects it from the audio.
+        if self._settings.language:
+            kwargs["language"] = self._settings.language
 
         if self._settings.prompt is not None:
             kwargs["prompt"] = self._settings.prompt

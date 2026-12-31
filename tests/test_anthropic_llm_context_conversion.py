@@ -6,35 +6,36 @@
 
 """Unit tests for AnthropicLLMService's file-message cleanup on error."""
 
-from unittest.mock import AsyncMock, patch
-
 import anthropic
 import httpx
 import pytest
 
-from pipecat.adapters.llm.base_llm_adapter import LLMContextConversionError
+from pipecat.frames.frames import ErrorFrame, LLMContextFrame
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.anthropic.llm import AnthropicLLMService
+from pipecat.tests.utils import run_test
+from tests.anthropic_llm_helpers import FakeAnthropicClient
 
 
-def _make_service() -> AnthropicLLMService:
-    service = AnthropicLLMService(api_key="test-key")
-    # push_frame is mocked, so pushed error frames go nowhere — but push_error
-    # itself stays real so error classification and the usability verdict run.
-    service.push_frame = AsyncMock()
-    service.start_processing_metrics = AsyncMock()
-    service.stop_processing_metrics = AsyncMock()
-    service.start_ttfb_metrics = AsyncMock()
-    return service
-
-
-async def _context_with_file_message() -> LLMContext:
+async def _context_with_file_message(format: str = "application/pdf") -> LLMContext:
     context = LLMContext()
     context.add_message({"role": "user", "content": "hello"})
     await context.add_file_frame_message(
-        type="bytes", format="application/pdf", file="data:application/pdf;base64,ZmFrZSBwZGY="
+        type="bytes", format=format, file=f"data:{format};base64,ZmFrZSBwZGY="
     )
     return context
+
+
+async def _run(context: LLMContext, error: Exception | None = None) -> AnthropicLLMService:
+    """Send the context through a service whose requests fail with error.
+
+    Returns:
+        The service, to check whether it is still usable.
+    """
+    service = AnthropicLLMService(api_key="test-key", client=FakeAnthropicClient(error=error))
+    _, up_frames = await run_test(service, frames_to_send=[LLMContextFrame(context)])
+    assert any(isinstance(f, ErrorFrame) for f in up_frames)
+    return service
 
 
 def _api_status_error(error_cls, status_code: int):
@@ -54,14 +55,9 @@ async def test_anthropic_llm_removes_file_message_on_context_conversion_error():
     file was the problem. Without this, the file stays in context forever,
     since it was never actually sent for Anthropic to reject.
     """
-    service = _make_service()
-    context = await _context_with_file_message()
+    context = await _context_with_file_message(format="application/x-unsupported")
 
-    async def raising_create_message_stream(api_call, params):
-        raise LLMContextConversionError(ValueError("Unsupported 'file' MIME type"))
-
-    with patch.object(service, "_create_message_stream", raising_create_message_stream):
-        await service._process_context(context)
+    await _run(context)
 
     messages = context.get_messages()
     assert len(messages) == 1
@@ -75,14 +71,9 @@ async def test_anthropic_llm_removes_file_message_on_bad_request_error():
     This prevents the context from getting permanently stuck retrying a file
     Anthropic has already rejected.
     """
-    service = _make_service()
     context = await _context_with_file_message()
 
-    async def raising_create_message_stream(api_call, params):
-        raise _api_status_error(anthropic.BadRequestError, 400)
-
-    with patch.object(service, "_create_message_stream", raising_create_message_stream):
-        await service._process_context(context)
+    service = await _run(context, _api_status_error(anthropic.BadRequestError, 400))
 
     messages = context.get_messages()
     assert len(messages) == 1
@@ -97,16 +88,11 @@ async def test_anthropic_llm_removes_image_message_on_bad_request_error():
     """A rejected image (e.g. bytes that don't match the declared media type)
     gets the same cleanup as a rejected file, so the context doesn't get
     permanently stuck resending it."""
-    service = _make_service()
     context = LLMContext()
     context.add_message({"role": "user", "content": "hello"})
     await context.add_image_frame_message(format="image/png", size=(2, 2), image=b"RIFF webp")
 
-    async def raising_create_message_stream(api_call, params):
-        raise _api_status_error(anthropic.BadRequestError, 400)
-
-    with patch.object(service, "_create_message_stream", raising_create_message_stream):
-        await service._process_context(context)
+    service = await _run(context, _api_status_error(anthropic.BadRequestError, 400))
 
     messages = context.get_messages()
     assert len(messages) == 1
@@ -118,15 +104,10 @@ async def test_anthropic_llm_removes_image_message_on_bad_request_error():
 async def test_anthropic_llm_bad_request_without_a_file_marks_service_unusable():
     """With nothing to repair, an invalid request really will keep recurring,
     so the standard permanent-error verdict stands."""
-    service = _make_service()
     context = LLMContext()
     context.add_message({"role": "user", "content": "hello"})
 
-    async def raising_create_message_stream(api_call, params):
-        raise _api_status_error(anthropic.BadRequestError, 400)
-
-    with patch.object(service, "_create_message_stream", raising_create_message_stream):
-        await service._process_context(context)
+    service = await _run(context, _api_status_error(anthropic.BadRequestError, 400))
 
     assert len(context.get_messages()) == 1
     assert not service.is_usable
@@ -139,14 +120,9 @@ async def test_anthropic_llm_leaves_context_alone_on_server_error():
     A server-side failure isn't evidence that our request (or its file) was
     bad, so the message should survive to be retried.
     """
-    service = _make_service()
     context = await _context_with_file_message()
 
-    async def raising_create_message_stream(api_call, params):
-        raise _api_status_error(anthropic.InternalServerError, 500)
-
-    with patch.object(service, "_create_message_stream", raising_create_message_stream):
-        await service._process_context(context)
+    await _run(context, _api_status_error(anthropic.InternalServerError, 500))
 
     assert len(context.get_messages()) == 2
 
@@ -159,13 +135,8 @@ async def test_anthropic_llm_leaves_context_alone_on_rate_limit_error():
     its file) was bad — removing the file wouldn't help the next retry
     succeed, and would just discard it for no reason.
     """
-    service = _make_service()
     context = await _context_with_file_message()
 
-    async def raising_create_message_stream(api_call, params):
-        raise _api_status_error(anthropic.RateLimitError, 429)
-
-    with patch.object(service, "_create_message_stream", raising_create_message_stream):
-        await service._process_context(context)
+    await _run(context, _api_status_error(anthropic.RateLimitError, 429))
 
     assert len(context.get_messages()) == 2

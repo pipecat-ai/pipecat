@@ -29,6 +29,7 @@ from pipecat.frames.frames import (
     BotConnectedFrame,
     CancelFrame,
     ClientConnectedFrame,
+    ClientDisconnectedFrame,
     EndFrame,
     Frame,
     ImageRawFrame,
@@ -1894,6 +1895,7 @@ class LiveKitTransport(BaseTransport):
     async def _on_participant_disconnected(self, participant_id: str):
         """Handle participant disconnected events."""
         if self._input:
+            await self._input.broadcast_frame(ClientDisconnectedFrame, client_id=participant_id)
             await self._input.remove_participant_video(participant_id)
         await self._call_event_handler("on_participant_disconnected", participant_id)
         await self._call_event_handler("on_participant_left", participant_id, "disconnected")

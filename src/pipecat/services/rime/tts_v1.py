@@ -344,8 +344,8 @@ class RimeV1TTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -528,9 +528,6 @@ class RimeV1TTSService(WebsocketTTSService):
         if context_id in self._failed_contexts:
             return
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 if context_id not in self._contexts:
                     await self._send(self._build_start_request(context_id))

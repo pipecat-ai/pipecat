@@ -127,7 +127,7 @@ from pathlib import Path
 
 import yaml
 
-from pipecat.evals.scenario_config import EvalConfigured, describe_config
+from pipecat.evals.scenario_config import EvalClientFunction, EvalConfigured, describe_config
 from pipecat.evals.script import (
     FUNCTION_CALL_EVENTS,
     JUDGEABLE_EVENTS,
@@ -153,6 +153,7 @@ from pipecat.utils.yaml import include_loader
 __all__ = [
     "FUNCTION_CALL_EVENTS",
     "JUDGEABLE_EVENTS",
+    "EvalClientFunction",
     "EvalConfigured",
     "EvalKind",
     "EvalRubric",
@@ -336,10 +337,13 @@ def _load_mapping(path: Path) -> dict:
     """Load a scenario file's top-level mapping, resolving ``!include`` tags relative to the file.
 
     Raises:
-        ValueError: If the top level is not a mapping.
+        ValueError: If the file isn't valid YAML, or its top level is not a mapping.
     """
     with path.open(encoding="utf-8") as f:
-        data = yaml.load(f, include_loader(path.parent, base=_ScenarioLoader))
+        try:
+            data = yaml.load(f, include_loader(path.parent, base=_ScenarioLoader))
+        except yaml.YAMLError as e:
+            raise ValueError(f"{path}: not valid YAML: {e}") from e
     if not isinstance(data, dict):
         raise ValueError(f"{path}: top level must be a mapping")
     return data
@@ -389,5 +393,5 @@ def is_scenario_file(path: str | Path) -> bool:
     """
     try:
         return "name" in _load_mapping(Path(path))
-    except (ValueError, OSError, yaml.YAMLError):
+    except (ValueError, OSError):
         return True

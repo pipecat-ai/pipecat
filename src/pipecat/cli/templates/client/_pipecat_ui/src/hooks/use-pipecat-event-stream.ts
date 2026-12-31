@@ -26,6 +26,11 @@ export interface PipecatEventGroup {
 
 /** High-frequency events never captured into the shared log. */
 const CAPTURE_IGNORED: string[] = [
+  RTVIEvent.ClientUserAudioLevel,
+  RTVIEvent.ClientBotAudioLevel,
+  RTVIEvent.ServerUserAudioLevel,
+  RTVIEvent.ServerBotAudioLevel,
+  // Deprecated aliases of the above.
   RTVIEvent.LocalAudioLevel,
   RTVIEvent.RemoteAudioLevel,
 ];

@@ -8,77 +8,105 @@
 
 Covers:
 - ``response.done`` usage details (audio/cached breakdown) land on the
-  ``LLMTokenUsage`` passed to ``start_llm_usage_metrics``.
+  ``LLMTokenUsage`` the service reports in its usage metrics.
 - Missing detail objects degrade to ``None`` fields rather than errors.
-- ``_add_token_usage_to_span`` emits the audio token span attributes for
-  both ``LLMTokenUsage`` objects and plain dicts.
+- A traced LLM span carries the audio token attributes, for both
+  ``LLMTokenUsage`` objects and plain dicts.
 """
 
-from unittest.mock import AsyncMock
+from typing import Any
 
 import pytest
 
-from pipecat.metrics.metrics import LLMTokenUsage
-from pipecat.services.openai.realtime import events
+try:
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    HAS_OPENTELEMETRY = True
+except ImportError:  # pragma: no cover
+    HAS_OPENTELEMETRY = False
+
+from pipecat.frames.frames import ErrorFrame, Frame, LLMFullResponseEndFrame, MetricsFrame
+from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData
+from pipecat.pipeline.worker import PipelineParams
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.services.llm_service import LLMService
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
-from pipecat.utils.tracing.service_decorators import _add_token_usage_to_span
+from pipecat.tests.utils import SleepFrame
+from pipecat.utils.asyncio.task_manager import TaskManager
+from pipecat.utils.tracing.service_decorators import traced_llm
+from pipecat.utils.tracing.tracing_context import TracingContext
+from tests.frame_processor_helpers import frame_processor_setup
+from tests.openai_realtime_helpers import FakeRealtimeServer, ServerEventFrame, run_realtime
 
 # ---------------------------------------------------------------------------
 # response.done -> LLMTokenUsage
 # ---------------------------------------------------------------------------
 
 
-def _response_done_evt(usage: dict) -> events.ResponseDone:
-    return events.ResponseDone.model_validate(
+def _response_done(response: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "response.done", "response": response}
+
+
+def _completed_with_usage(usage: dict) -> dict[str, Any]:
+    return _response_done(
         {
-            "event_id": "ev_1",
-            "type": "response.done",
-            "response": {
-                "id": "resp_1",
-                "object": "realtime.response",
-                "status": "completed",
-                "status_details": None,
-                "output": [],
-                "usage": usage,
-            },
+            "id": "resp_1",
+            "object": "realtime.response",
+            "status": "completed",
+            "status_details": None,
+            "output": [],
+            "usage": usage,
         }
     )
 
 
-def _service_for_usage_capture() -> OpenAIRealtimeLLMService:
+async def _receive(event: dict[str, Any]) -> tuple[list[Frame], list[Frame]]:
+    """Have the server send an event; return the frames pushed downstream and upstream."""
     service = OpenAIRealtimeLLMService(
         api_key="test-key",
         settings=OpenAIRealtimeLLMService.Settings(model="gpt-realtime"),
     )
-    service.start_llm_usage_metrics = AsyncMock()
-    service.stop_processing_metrics = AsyncMock()
-    service.push_frame = AsyncMock()
-    service._call_event_handler = AsyncMock()
-    service._current_audio_response = None
-    return service
+    return await run_realtime(
+        service,
+        FakeRealtimeServer(),
+        [ServerEventFrame(event), SleepFrame(sleep=0.1)],
+        pipeline_params=PipelineParams(enable_metrics=True, enable_usage_metrics=True),
+    )
+
+
+def _usage_reports(frames: list[Frame]) -> list[LLMTokenUsage]:
+    return [
+        data.value
+        for frame in frames
+        if isinstance(frame, MetricsFrame)
+        for data in frame.data
+        if isinstance(data, LLMUsageMetricsData)
+    ]
 
 
 @pytest.mark.asyncio
 async def test_response_done_reports_audio_and_cached_audio_tokens():
-    service = _service_for_usage_capture()
-    evt = _response_done_evt(
-        {
-            "total_tokens": 100,
-            "input_tokens": 60,
-            "output_tokens": 40,
-            "input_token_details": {
-                "cached_tokens": 30,
-                "text_tokens": 20,
-                "audio_tokens": 40,
-                "cached_tokens_details": {"text_tokens": 10, "audio_tokens": 20},
-            },
-            "output_token_details": {"text_tokens": 15, "audio_tokens": 25},
-        }
+    down, _ = await _receive(
+        _completed_with_usage(
+            {
+                "total_tokens": 100,
+                "input_tokens": 60,
+                "output_tokens": 40,
+                "input_token_details": {
+                    "cached_tokens": 30,
+                    "text_tokens": 20,
+                    "audio_tokens": 40,
+                    "cached_tokens_details": {"text_tokens": 10, "audio_tokens": 20},
+                },
+                "output_token_details": {"text_tokens": 15, "audio_tokens": 25},
+            }
+        )
     )
 
-    await service._handle_evt_response_done(evt)
-
-    tokens: LLMTokenUsage = service.start_llm_usage_metrics.call_args.args[0]
+    [tokens] = _usage_reports(down)
     assert tokens.prompt_tokens == 60
     assert tokens.completion_tokens == 40
     assert tokens.total_tokens == 100
@@ -90,20 +118,19 @@ async def test_response_done_reports_audio_and_cached_audio_tokens():
 
 @pytest.mark.asyncio
 async def test_response_done_without_cached_details_reports_none():
-    service = _service_for_usage_capture()
-    evt = _response_done_evt(
-        {
-            "total_tokens": 10,
-            "input_tokens": 6,
-            "output_tokens": 4,
-            "input_token_details": {"cached_tokens": 0, "text_tokens": 6, "audio_tokens": 0},
-            "output_token_details": {"text_tokens": 4, "audio_tokens": 0},
-        }
+    down, _ = await _receive(
+        _completed_with_usage(
+            {
+                "total_tokens": 10,
+                "input_tokens": 6,
+                "output_tokens": 4,
+                "input_token_details": {"cached_tokens": 0, "text_tokens": 6, "audio_tokens": 0},
+                "output_token_details": {"text_tokens": 4, "audio_tokens": 0},
+            }
+        )
     )
 
-    await service._handle_evt_response_done(evt)
-
-    tokens: LLMTokenUsage = service.start_llm_usage_metrics.call_args.args[0]
+    [tokens] = _usage_reports(down)
     assert tokens.cache_read_input_audio_tokens is None
     assert tokens.input_audio_tokens == 0
     assert tokens.output_audio_tokens == 0
@@ -111,47 +138,73 @@ async def test_response_done_without_cached_details_reports_none():
 
 @pytest.mark.asyncio
 async def test_response_done_without_usage_reports_no_usage():
-    service = _service_for_usage_capture()
-    evt = events.ResponseDone.model_validate(
-        {"event_id": "ev_1", "type": "response.done", "response": {"status": "completed"}}
-    )
+    down, up = await _receive(_response_done({"status": "completed"}))
 
-    await service._handle_evt_response_done(evt)
-
-    service.start_llm_usage_metrics.assert_not_called()
-    service.stop_processing_metrics.assert_awaited_once()
+    assert _usage_reports(down) == []
+    assert any(isinstance(f, LLMFullResponseEndFrame) for f in down)
+    assert not any(isinstance(f, ErrorFrame) for f in up)
 
 
 @pytest.mark.asyncio
 async def test_failed_response_without_status_details_pushes_error():
-    service = _service_for_usage_capture()
-    service.push_error = AsyncMock()
-    evt = events.ResponseDone.model_validate(
-        {"event_id": "ev_1", "type": "response.done", "response": {"status": "failed"}}
+    _, up = await _receive(_response_done({"status": "failed"}))
+
+    errors = [f for f in up if isinstance(f, ErrorFrame)]
+    assert [e.error for e in errors] == ["Response failed"]
+
+
+# ---------------------------------------------------------------------------
+# Token usage on a traced LLM span
+# ---------------------------------------------------------------------------
+
+
+class TracedLLMService(LLMService):
+    """Reports the given usage while running a context, as LLM services do."""
+
+    @traced_llm
+    async def run_context(self, context: LLMContext, usage: Any):
+        await self.start_llm_usage_metrics(usage)
+
+
+_exporter: "InMemorySpanExporter | None" = None
+
+
+def _install_exporter() -> "InMemorySpanExporter":
+    global _exporter
+    if _exporter is None:
+        _exporter = InMemorySpanExporter()
+        processor = SimpleSpanProcessor(_exporter)
+        existing = trace.get_tracer_provider()
+        if isinstance(existing, TracerProvider):
+            existing.add_span_processor(processor)
+        else:
+            provider = TracerProvider()
+            provider.add_span_processor(processor)
+            trace.set_tracer_provider(provider)
+    return _exporter
+
+
+async def _span_attributes(usage: Any) -> dict[str, Any]:
+    """The attributes of the span of a traced LLM call that reports ``usage``."""
+    spans = _install_exporter()
+    spans.clear()
+    service = TracedLLMService()
+    await service.setup(
+        frame_processor_setup(TaskManager(), enable_tracing=True, tracing_context=TracingContext())
     )
-
-    await service._handle_evt_response_done(evt)
-
-    service.push_error.assert_awaited_once_with(error_msg="Response failed")
-
-
-# ---------------------------------------------------------------------------
-# _add_token_usage_to_span
-# ---------------------------------------------------------------------------
+    await service.run_context(LLMContext(), usage)
+    await service.cleanup()
+    [span] = [s for s in spans.get_finished_spans() if s.name == "llm"]
+    return dict(span.attributes or {})
 
 
-class _FakeSpan:
-    def __init__(self):
-        self.attributes = {}
-
-    def set_attribute(self, key, value):
-        self.attributes[key] = value
+tracing = pytest.mark.skipif(not HAS_OPENTELEMETRY, reason="opentelemetry not installed")
 
 
-def test_span_attributes_from_llm_token_usage_object():
-    span = _FakeSpan()
-    _add_token_usage_to_span(
-        span,
+@tracing
+@pytest.mark.asyncio
+async def test_span_attributes_from_llm_token_usage_object():
+    attributes = await _span_attributes(
         LLMTokenUsage(
             prompt_tokens=60,
             completion_tokens=40,
@@ -162,37 +215,38 @@ def test_span_attributes_from_llm_token_usage_object():
             cache_read_input_audio_tokens=20,
         ),
     )
-    assert span.attributes["gen_ai.usage.input_tokens"] == 60
-    assert span.attributes["gen_ai.usage.output_tokens"] == 40
-    assert span.attributes["gen_ai.usage.cache_read.input_tokens"] == 30
-    assert span.attributes["gen_ai.usage.audio.input_tokens"] == 40
-    assert span.attributes["gen_ai.usage.audio.output_tokens"] == 25
-    assert span.attributes["gen_ai.usage.audio.cache_read.input_tokens"] == 20
+    assert attributes["gen_ai.usage.input_tokens"] == 60
+    assert attributes["gen_ai.usage.output_tokens"] == 40
+    assert attributes["gen_ai.usage.cache_read.input_tokens"] == 30
+    assert attributes["gen_ai.usage.audio.input_tokens"] == 40
+    assert attributes["gen_ai.usage.audio.output_tokens"] == 25
+    assert attributes["gen_ai.usage.audio.cache_read.input_tokens"] == 20
 
 
-def test_span_attributes_omitted_when_audio_fields_unset():
-    span = _FakeSpan()
-    _add_token_usage_to_span(
-        span,
-        LLMTokenUsage(prompt_tokens=6, completion_tokens=4, total_tokens=10),
+@tracing
+@pytest.mark.asyncio
+async def test_span_attributes_omitted_when_audio_fields_unset():
+    attributes = await _span_attributes(
+        LLMTokenUsage(prompt_tokens=6, completion_tokens=4, total_tokens=10)
     )
-    assert "gen_ai.usage.audio.input_tokens" not in span.attributes
-    assert "gen_ai.usage.audio.output_tokens" not in span.attributes
-    assert "gen_ai.usage.audio.cache_read.input_tokens" not in span.attributes
+    assert attributes["gen_ai.usage.input_tokens"] == 6
+    assert "gen_ai.usage.audio.input_tokens" not in attributes
+    assert "gen_ai.usage.audio.output_tokens" not in attributes
+    assert "gen_ai.usage.audio.cache_read.input_tokens" not in attributes
 
 
-def test_span_attributes_from_dict():
-    span = _FakeSpan()
-    _add_token_usage_to_span(
-        span,
+@tracing
+@pytest.mark.asyncio
+async def test_span_attributes_from_dict():
+    attributes = await _span_attributes(
         {
             "prompt_tokens": 60,
             "completion_tokens": 40,
             "input_audio_tokens": 40,
             "output_audio_tokens": 25,
             "cache_read_input_audio_tokens": 20,
-        },
+        }
     )
-    assert span.attributes["gen_ai.usage.audio.input_tokens"] == 40
-    assert span.attributes["gen_ai.usage.audio.output_tokens"] == 25
-    assert span.attributes["gen_ai.usage.audio.cache_read.input_tokens"] == 20
+    assert attributes["gen_ai.usage.audio.input_tokens"] == 40
+    assert attributes["gen_ai.usage.audio.output_tokens"] == 25
+    assert attributes["gen_ai.usage.audio.cache_read.input_tokens"] == 20

@@ -10,7 +10,10 @@ import io
 import json
 import os
 import ssl
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -36,11 +39,30 @@ USAGE = {"input_tokens": 12, "output_tokens": 0}
 NOUL = {"answer": {"type": "noul", "instructions": "?"}}
 
 
+@contextmanager
+def _http_clients(handler: Callable | None = None) -> Iterator[list[Any]]:
+    """Collect the httpx clients built inside, each keeping the arguments it was built with.
+
+    A ``handler`` answers their requests instead of the network.
+    """
+    built = []
+
+    class RecordedClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            self.arguments = kwargs
+            if handler:
+                kwargs = {**kwargs, "transport": httpx.MockTransport(handler)}
+            super().__init__(**kwargs)
+            built.append(self)
+
+    with patch.object(httpx, "AsyncClient", RecordedClient):
+        yield built
+
+
 def _client(handler: Callable[[httpx.Request], httpx.Response], **kwargs) -> ClefClient:
     """A client whose requests ``handler`` answers instead of Workers AI."""
-    client = ClefClient(account_id="acct", api_key="key", **kwargs)
-    client._http._transport = httpx.MockTransport(handler)
-    return client
+    with _http_clients(handler):
+        return ClefClient(account_id="acct", api_key="key", **kwargs)
 
 
 def _success(result: dict) -> httpx.Response:
@@ -282,8 +304,9 @@ class TestClefClient:
 
     @pytest.mark.asyncio
     async def test_keeps_idle_connections_open_between_questions(self):
-        client = ClefClient(account_id="acct", api_key="key")
-        assert client._http._transport._pool._keepalive_expiry == 240.0
+        with _http_clients() as built:
+            client = ClefClient(account_id="acct", api_key="key")
+        assert built[0].arguments["limits"].keepalive_expiry == 240.0
         await client.close()
 
     def test_needs_an_account_id_and_an_api_key(self):
@@ -569,23 +592,25 @@ class TestClefClassifier:
             ClefClassifier(account_id="acct")
 
     def test_a_client_of_its_own_takes_the_model_and_timeout(self):
-        classifier = ClefClassifier(
-            account_id="acct", api_key="key", model="clef-flash", timeout=1.5
-        )
-        assert classifier._owns_client
+        with _http_clients() as built:
+            classifier = ClefClassifier(
+                account_id="acct", api_key="key", model="clef-flash", timeout=1.5
+            )
         assert classifier.model == "clef-flash"
-        assert classifier.client._http.timeout.read == 1.5
+        assert built[0].timeout.read == 1.5
 
     @pytest.mark.asyncio
     async def test_cleanup_closes_only_an_owned_client(self):
-        owned = ClefClassifier(account_id="acct", api_key="key")
+        with _http_clients() as built:
+            owned = ClefClassifier(account_id="acct", api_key="key")
         await owned.cleanup()
-        assert owned.client._http.is_closed
+        assert built[0].is_closed
 
-        shared = ClefClient(account_id="acct", api_key="key")
+        with _http_clients() as built:
+            shared = ClefClient(account_id="acct", api_key="key")
         classifier = ClefClassifier(client=shared)
         await classifier.cleanup()
-        assert not shared._http.is_closed
+        assert not built[0].is_closed
         await shared.close()
 
     @pytest.mark.asyncio

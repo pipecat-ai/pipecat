@@ -7,7 +7,6 @@
 """Tests for finish_reason handling in GoogleLLMService."""
 
 from contextlib import contextmanager
-from unittest.mock import patch
 
 import pytest
 from google.genai.types import (
@@ -25,7 +24,7 @@ from pipecat.frames.frames import (
     LLMTextFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.services.google.llm import GoogleLLMService
+from tests.google_llm_helpers import FakeGenaiModels, chunks, google_llm_service, run_context
 
 
 def _chunk(*, parts=None, finish_reason=None) -> GenerateContentResponse:
@@ -47,31 +46,16 @@ def _captured_warnings():
         logger.remove(sink_id)
 
 
-async def _stream(*chunks):
+async def _stream(*responses):
     """Run a context through the service against a canned stream.
 
     Returns:
         The pushed frames and any warnings logged while streaming.
     """
-    service = GoogleLLMService(api_key="test-key")
-    frames = []
+    service = google_llm_service(FakeGenaiModels(chunks(*responses)))
 
-    async def capture_frame(frame, direction=None):
-        frames.append(frame)
-
-    async def fake_stream(context):
-        async def generator():
-            for chunk in chunks:
-                yield chunk
-
-        return generator()
-
-    with (
-        patch.object(service, "push_frame", capture_frame),
-        patch.object(service, "_stream_content", fake_stream),
-        _captured_warnings() as warnings,
-    ):
-        await service._process_context(LLMContext())
+    with _captured_warnings() as warnings:
+        frames, _ = await run_context(service)
 
     return frames, warnings
 
@@ -81,8 +65,8 @@ async def test_response_is_bracketed_when_no_text_is_generated():
     """An empty response still opens and closes, so aggregators aren't left waiting."""
     frames, warnings = await _stream(_chunk(parts=[], finish_reason=FinishReason.STOP))
 
-    assert isinstance(frames[0], LLMFullResponseStartFrame)
-    assert isinstance(frames[-1], LLMFullResponseEndFrame)
+    types = [type(f) for f in frames]
+    assert types[-2:] == [LLMFullResponseStartFrame, LLMFullResponseEndFrame]
     assert warnings == []
 
 
@@ -149,15 +133,10 @@ async def _run_inference(*, parts=None, finish_reason=None):
     Returns:
         The returned text and any warnings logged during the call.
     """
-    service = GoogleLLMService(api_key="test-key")
+    models = FakeGenaiModels(response=_chunk(parts=parts, finish_reason=finish_reason))
+    service = google_llm_service(models)
 
-    async def generate_content(**kwargs):
-        return _chunk(parts=parts, finish_reason=finish_reason)
-
-    with (
-        patch.object(service._client.aio.models, "generate_content", generate_content),
-        _captured_warnings() as warnings,
-    ):
+    with _captured_warnings() as warnings:
         result = await service.run_inference(LLMContext())
 
     return result, warnings

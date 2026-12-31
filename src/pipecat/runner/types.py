@@ -140,6 +140,41 @@ class ExotelCallData(CallData):
     custom_parameters: str | dict | None = None
 
 
+class AmazonConnectCallData(CallData):
+    """Amazon Connect parsed handshake data, from the ``INIT_SESSION`` request.
+
+    ``call_id`` is the contact ARN and ``stream_id`` the A2A session (context) ID.
+
+    Parameters:
+        context_id: The A2A session ID. A reconnected voice session reuses it.
+        instance_arn: ARN of the Connect instance.
+        contact_arn: ARN of the Connect contact.
+        is_audio: Whether Connect negotiated audio streaming (voice) rather than text (chat).
+        interaction_mode: ``"HANDOFF"`` when the agent talks to the customer, ``"DELEGATE"``
+            when it handles a request for Connect's own AI agent.
+        supported_finish_types: The finish types the orchestrator can route on.
+        history: Conversation so far, as A2A messages, oldest first.
+        contact_context: Customer address, system address and channel, when Connect shares them.
+        init_message: The raw ``INIT_SESSION`` frame, which ``create_transport`` hands to the
+            serializer.
+    """
+
+    context_id: str | None = None
+    instance_arn: str | None = None
+    contact_arn: str | None = None
+    is_audio: bool = False
+    interaction_mode: str = "HANDOFF"
+    supported_finish_types: list[str] = Field(default_factory=list)
+    history: list[dict] = Field(default_factory=list)
+    contact_context: dict | None = None
+    init_message: str = ""
+
+    @property
+    def is_delegated(self) -> bool:
+        """Whether the agent handles a request for Connect's own AI agent, not the customer."""
+        return self.interaction_mode == "DELEGATE"
+
+
 @dataclass
 class RunnerArguments:
     """Base class for runner session arguments.

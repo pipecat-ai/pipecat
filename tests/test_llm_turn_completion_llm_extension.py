@@ -17,6 +17,7 @@ from pipecat.frames.frames import (
     LLMMarkerFrame,
     LLMMarkerResponseFrame,
     LLMTextFrame,
+    LLMUpdateSettingsFrame,
     UserTurnCompletionFrame,
     UserTurnInferenceCompletedFrame,
 )
@@ -30,7 +31,6 @@ from pipecat.turns.user_turn_completion import (
     USER_TURN_COMPLETION_INSTRUCTIONS,
     USER_TURN_INCOMPLETE_LONG_MARKER,
     USER_TURN_INCOMPLETE_SHORT_MARKER,
-    TurnMarker,
     UserTurnCompletionConfig,
 )
 
@@ -155,15 +155,23 @@ class TestLLMTurnCompletionLLMExtension(unittest.IsolatedAsyncioTestCase):
         """Test that the turn marker is reset when LLMFullResponseEndFrame is pushed."""
         reader = _Reader()
 
-        # Simulate first LLM response: complete marker sets the marker to COMPLETE
+        # A complete marker lets the rest of the response stream straight through.
         await reader.text(f"{USER_TURN_COMPLETE_MARKER} Hello!")
-        self.assertEqual(reader.extension._turn_marker, TurnMarker.COMPLETE)
+        await reader.text(" Bye.")
+        self.assertEqual([f.text for f in reader.of(LLMTextFrame)], ["Hello!", " Bye."])
 
         await reader.push(LLMFullResponseEndFrame())
 
-        # The marker must now be cleared — ready for the next response
-        self.assertIsNone(reader.extension._turn_marker)
-        self.assertEqual(reader.extension._turn_text_buffer, "")
+        # The next responses have no marker, so their text is held back, and
+        # each one's own text goes out when it ends.
+        await reader.text("Next")
+        self.assertEqual([f.text for f in reader.of(LLMTextFrame)], ["Hello!", " Bye."])
+        await reader.push(LLMFullResponseEndFrame())
+        await reader.text("Last")
+        await reader.push(LLMFullResponseEndFrame())
+        self.assertEqual(
+            [f.text for f in reader.of(LLMTextFrame)], ["Hello!", " Bye.", "Next", "Last"]
+        )
 
     async def test_response_end_reports_the_raw_text_and_marker(self):
         """When the response ends, the extension reports what the LLM wrote and the marker it read."""
@@ -250,14 +258,19 @@ class MockLLMService(LLMService):
         super().__init__(settings=settings, **kwargs)
 
 
+async def _update_settings(service: LLMService, delta: LLMSettings):
+    await service.process_frame(LLMUpdateSettingsFrame(delta=delta), FrameDirection.DOWNSTREAM)
+
+
 async def _enable_turn_completion(
     service: LLMService, config: UserTurnCompletionConfig | None = None
 ) -> LLMTurnCompletionLLMExtension:
     """Install the extension the way the stop strategy does: over a settings update."""
-    await service._update_settings(
-        LLMSettings(extensions=[partial(LLMTurnCompletionLLMExtension, config)])
+    await _update_settings(
+        service, LLMSettings(extensions=[partial(LLMTurnCompletionLLMExtension, config)])
     )
-    (extension,) = [e for e in service._extensions if isinstance(e, LLMTurnCompletionLLMExtension)]
+    extension = service.get_extension(LLMTurnCompletionLLMExtension)
+    assert extension
     return extension
 
 
@@ -267,12 +280,11 @@ class TestSystemInstructionComposition(unittest.IsolatedAsyncioTestCase):
     async def test_enable_turn_completion_sets_system_instruction(self):
         """Enabling turn completion should set system_instruction to completion instructions."""
         service = MockLLMService()
-        self.assertIsNone(service._settings.system_instruction)
+        self.assertIsNone(service.settings.system_instruction)
 
         await _enable_turn_completion(service)
 
-        self.assertEqual(service._settings.system_instruction, USER_TURN_COMPLETION_INSTRUCTIONS)
-        self.assertIsNone(service._base_system_instruction)
+        self.assertEqual(service.settings.system_instruction, USER_TURN_COMPLETION_INSTRUCTIONS)
 
     async def test_enable_turn_completion_appends_to_existing_system_instruction(self):
         """Enabling turn completion should append instructions to existing system_instruction."""
@@ -281,8 +293,7 @@ class TestSystemInstructionComposition(unittest.IsolatedAsyncioTestCase):
         await _enable_turn_completion(service)
 
         expected = f"You are a helpful assistant.\n\n{USER_TURN_COMPLETION_INSTRUCTIONS}"
-        self.assertEqual(service._settings.system_instruction, expected)
-        self.assertEqual(service._base_system_instruction, "You are a helpful assistant.")
+        self.assertEqual(service.settings.system_instruction, expected)
 
     async def test_update_system_instruction_while_turn_completion_active(self):
         """Changing system_instruction while turn completion is active should recompose."""
@@ -290,13 +301,12 @@ class TestSystemInstructionComposition(unittest.IsolatedAsyncioTestCase):
 
         await _enable_turn_completion(service)
         expected = f"Original prompt.\n\n{USER_TURN_COMPLETION_INSTRUCTIONS}"
-        self.assertEqual(service._settings.system_instruction, expected)
+        self.assertEqual(service.settings.system_instruction, expected)
 
         # Now update system_instruction
-        await service._update_settings(LLMSettings(system_instruction="New prompt."))
+        await _update_settings(service, LLMSettings(system_instruction="New prompt."))
         expected = f"New prompt.\n\n{USER_TURN_COMPLETION_INSTRUCTIONS}"
-        self.assertEqual(service._settings.system_instruction, expected)
-        self.assertEqual(service._base_system_instruction, "New prompt.")
+        self.assertEqual(service.settings.system_instruction, expected)
 
     async def test_custom_instructions_compose_in_place_of_the_default(self):
         service = MockLLMService(system_instruction="Base prompt.")
@@ -306,7 +316,7 @@ class TestSystemInstructionComposition(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(
-            service._settings.system_instruction, "Base prompt.\n\nCustom turn instructions."
+            service.settings.system_instruction, "Base prompt.\n\nCustom turn instructions."
         )
 
     async def test_simultaneous_enable_and_system_instruction_change(self):
@@ -314,18 +324,16 @@ class TestSystemInstructionComposition(unittest.IsolatedAsyncioTestCase):
         should use the new system_instruction as the base."""
         service = MockLLMService(system_instruction="Original prompt.")
 
-        await service._update_settings(
+        await _update_settings(
+            service,
             LLMSettings(
                 extensions=[LLMTurnCompletionLLMExtension],
                 system_instruction="New prompt.",
-            )
+            ),
         )
 
-        # apply_update sets system_instruction to "New prompt." before _update_settings
-        # runs, so the base should be the new value the user explicitly set.
-        self.assertEqual(service._base_system_instruction, "New prompt.")
         expected = f"New prompt.\n\n{USER_TURN_COMPLETION_INSTRUCTIONS}"
-        self.assertEqual(service._settings.system_instruction, expected)
+        self.assertEqual(service.settings.system_instruction, expected)
 
 
 class TestDeprecatedTurnCompletionSettings(unittest.IsolatedAsyncioTestCase):
@@ -335,32 +343,24 @@ class TestDeprecatedTurnCompletionSettings(unittest.IsolatedAsyncioTestCase):
         service = MockLLMService(system_instruction="You are a helpful assistant.")
 
         with self.assertWarns(DeprecationWarning):
-            await service._update_settings(LLMSettings(filter_incomplete_user_turns=True))
-        self.assertIsInstance(service._extensions[0], LLMTurnCompletionLLMExtension)
-        self.assertIn(USER_TURN_COMPLETION_INSTRUCTIONS, service._settings.system_instruction)
+            await _update_settings(service, LLMSettings(filter_incomplete_user_turns=True))
+        self.assertIsNotNone(service.get_extension(LLMTurnCompletionLLMExtension))
+        self.assertIn(USER_TURN_COMPLETION_INSTRUCTIONS, service.settings.system_instruction)
 
-        with self.assertWarns(DeprecationWarning):
-            await service._update_settings(LLMSettings(filter_incomplete_user_turns=False))
-        self.assertFalse(
-            any(isinstance(e, LLMTurnCompletionLLMExtension) for e in service._extensions)
-        )
-        self.assertEqual(service._settings.system_instruction, "You are a helpful assistant.")
-        # The base prompt is retained — it's the single source of truth that
-        # composition rebuilds from; disabling just recomposes without the
-        # turn-completion addon.
-        self.assertEqual(service._base_system_instruction, "You are a helpful assistant.")
+        # The warning comes once per call site, so switching it off doesn't warn again.
+        await _update_settings(service, LLMSettings(filter_incomplete_user_turns=False))
+        self.assertIsNone(service.get_extension(LLMTurnCompletionLLMExtension))
+        self.assertEqual(service.settings.system_instruction, "You are a helpful assistant.")
 
     async def test_disable_turn_completion_restores_none(self):
         service = MockLLMService()
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
-            await service._update_settings(LLMSettings(filter_incomplete_user_turns=True))
-            self.assertEqual(
-                service._settings.system_instruction, USER_TURN_COMPLETION_INSTRUCTIONS
-            )
-            await service._update_settings(LLMSettings(filter_incomplete_user_turns=False))
-        self.assertIsNone(service._settings.system_instruction)
+            await _update_settings(service, LLMSettings(filter_incomplete_user_turns=True))
+            self.assertEqual(service.settings.system_instruction, USER_TURN_COMPLETION_INSTRUCTIONS)
+            await _update_settings(service, LLMSettings(filter_incomplete_user_turns=False))
+        self.assertIsNone(service.settings.system_instruction)
 
     async def test_the_config_field_reconfigures_the_extension(self):
         service = MockLLMService(system_instruction="Base prompt.")
@@ -368,11 +368,11 @@ class TestDeprecatedTurnCompletionSettings(unittest.IsolatedAsyncioTestCase):
 
         custom_config = UserTurnCompletionConfig(instructions="Custom turn instructions.")
         with self.assertWarns(DeprecationWarning):
-            await service._update_settings(LLMSettings(user_turn_completion_config=custom_config))
+            await _update_settings(service, LLMSettings(user_turn_completion_config=custom_config))
 
         self.assertIs(extension.config, custom_config)
         self.assertEqual(
-            service._settings.system_instruction, "Base prompt.\n\nCustom turn instructions."
+            service.settings.system_instruction, "Base prompt.\n\nCustom turn instructions."
         )
 
 

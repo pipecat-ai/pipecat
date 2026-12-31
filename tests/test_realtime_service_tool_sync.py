@@ -16,21 +16,30 @@ handler bundled on a service-configured ``FunctionSchema`` (or a direct
 function) registers without a separate ``register_function`` call, mirroring how
 the base service syncs from the context's tools on every ``LLMContextFrame``.
 
-Each service is imported with ``pytest.importorskip`` (per service, inside
-``_service``) so a provider whose optional dependencies aren't installed is
-skipped rather than failing collection for the whole module.
+Each service is set up against a fake of its provider's connection, and is
+imported with ``pytest.importorskip`` (per service, inside ``_build``) so a
+provider whose optional dependencies aren't installed is skipped rather than
+failing collection for the whole module.
 """
 
+import asyncio
+import json
 import unittest
-from unittest.mock import AsyncMock
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
-from pipecat.processors.aggregators.llm_context import NOT_GIVEN, LLMContext
-from pipecat.services.llm_service import FunctionCallParams
+from pipecat.frames.frames import LLMContextFrame
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.llm_service import FunctionCallFromLLM, FunctionCallParams
+from pipecat.utils.asyncio.task_manager import TaskManager
+from tests.frame_processor_helpers import frame_processor_setup
 
 
 async def sample_handler(params: FunctionCallParams):
@@ -62,40 +71,114 @@ def _names(tools) -> set[str]:
     return {t.get("name") or t["function"]["name"] for t in tools}
 
 
+async def _advertise(service, context: LLMContext):
+    """Hand the service a context frame, which syncs its handlers to the tools advertised."""
+    await service.process_frame(LLMContextFrame(context=context), FrameDirection.DOWNSTREAM)
+
+
+async def _registration(service, function_name: str):
+    """The registry item a call to ``function_name`` runs with.
+
+    Starts the call, reads it from the calls in flight and cancels it before
+    its handler runs.
+    """
+    await service.run_function_calls(
+        [
+            FunctionCallFromLLM(
+                function_name=function_name,
+                tool_call_id="probe",
+                arguments={},
+                context=LLMContext(),
+            )
+        ]
+    )
+    [call] = service.running_function_calls()
+    await service.cancel_function_calls()
+    return call.registry_item
+
+
+class FakeRealtimeSocket:
+    """Stands in for a realtime WebSocket.
+
+    Records what the service sends and hands it the server events a test
+    feeds, one at a time.
+    """
+
+    def __init__(self):
+        self.sent: list[dict] = []
+        self._events: asyncio.Queue[str | None] = asyncio.Queue()
+        self._idle = asyncio.Event()
+
+    async def feed(self, event: dict):
+        """Hand the service a server event and wait until it has handled it."""
+        self._idle.clear()
+        self._events.put_nowait(json.dumps(event))
+        await asyncio.wait_for(self._idle.wait(), timeout=5)
+
+    def session_updates(self) -> list[dict]:
+        return [e["session"] for e in self.sent if e["type"] == "session.update"]
+
+    async def send(self, message: str):
+        self.sent.append(json.loads(message))
+
+    async def close(self):
+        self._events.put_nowait(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._events.empty():
+            self._idle.set()
+        message = await self._events.get()
+        if message is None:
+            raise StopAsyncIteration
+        return message
+
+
 class _ServiceToolSyncTests:
     """Shared cases for services that auto-register their service-configured tools.
 
-    Subclasses provide ``_service(tools)``, building the service with the given
+    Subclasses provide ``_build(tools)``, building the service with the given
     tools (a ``ToolsSchema``, a plain list of standard tools, or ``None``) wired
-    into its tool parameter. They use ``pytest.importorskip`` so a service whose
+    into its tool parameter, and ``_set_up(service)``, setting it up against a
+    fake connection. They use ``pytest.importorskip`` so a service whose
     optional dependencies aren't installed is skipped rather than erroring.
     """
 
-    def _service(self, tools):
+    def _build(self, tools):
         raise NotImplementedError
 
+    async def _set_up(self, service):
+        raise NotImplementedError
+
+    async def _service(self, tools):
+        service = self._build(tools)
+        await self._set_up(service)
+        return service
+
     async def test_service_schema_handler_registers(self):
-        service = self._service(_tools(sample_handler))
+        service = await self._service(_tools(sample_handler))
         # An empty context (NOT_GIVEN tools) falls back to the service tools.
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _advertise(service, LLMContext())
         self.assertTrue(service.has_function("sample"))
 
     async def test_service_tool_list_registers(self):
         # The tool parameter accepts a plain list of standard tools, not just a
         # ToolsSchema; the handler still auto-registers.
-        service = self._service([_sample_schema(sample_handler)])
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        service = await self._service([_sample_schema(sample_handler)])
+        await _advertise(service, LLMContext())
         self.assertTrue(service.has_function("sample"))
 
     async def test_service_async_tool_option_honored(self):
-        service = self._service(_tools(sample_async_handler))
-        service._sync_registered_tool_handlers(NOT_GIVEN)
-        self.assertFalse(service._functions["sample"].cancel_on_interruption)
+        service = await self._service(_tools(sample_async_handler))
+        await _advertise(service, LLMContext())
+        self.assertFalse((await _registration(service, "sample")).cancel_on_interruption)
 
     async def test_no_service_tools_is_safe(self):
-        service = self._service(None)
-        service._sync_registered_tool_handlers(NOT_GIVEN)
-        self.assertEqual(list(service._functions), [])
+        service = await self._service(None)
+        await _advertise(service, LLMContext())
+        self.assertFalse(service.has_function("sample"))
 
 
 class TestRealtimeSessionTools(unittest.IsolatedAsyncioTestCase):
@@ -128,8 +211,25 @@ class TestRealtimeSessionTools(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bare["tools"], [])
 
 
-class _SessionUpdateToolPreservationTests:
-    """Regression cases for services with a ``_send_session_update``.
+class _WebSocketServiceTests(_ServiceToolSyncTests):
+    """Sets a service up against a fake WebSocket.
+
+    Subclasses name the service's ``module`` and the server event that has the
+    service send its first ``session.update``.
+    """
+
+    module: str
+    session_update_event: dict
+
+    async def _set_up(self, service):
+        self.socket = FakeRealtimeSocket()
+        with patch(f"{self.module}.websocket_connect", AsyncMock(return_value=self.socket)):
+            await service.setup(frame_processor_setup(TaskManager()))
+        self.addAsyncCleanup(service.cleanup)
+
+
+class _SessionUpdateToolPreservationTests(_WebSocketServiceTests):
+    """Regression cases for services that send a ``session.update``.
 
     These services (OpenAI/Grok/Inworld realtime) convert their
     ``session_properties.tools`` from a ``ToolsSchema`` to the provider's list
@@ -140,98 +240,163 @@ class _SessionUpdateToolPreservationTests:
     """
 
     async def test_send_session_update_preserves_service_tools(self):
-        service = self._service(_tools(sample_handler))
-        service.send_client_event = AsyncMock()
-        # Mirrors reality: session.created triggers a session.update before the
-        # first (empty) context frame arrives.
-        await service._send_session_update()
+        service = await self._service(_tools(sample_handler))
+        # Mirrors reality: the server's first event triggers a session.update
+        # before the first (empty) context frame arrives.
+        await self.socket.feed(self.session_update_event)
+        self.assertEqual(len(self.socket.session_updates()), 1)
         # The stored ToolsSchema survives, so the empty-context fallback still
         # finds and registers the handler.
-        self.assertIsInstance(service._settings.session_properties.tools, ToolsSchema)
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        self.assertIsInstance(service.settings.session_properties.tools, ToolsSchema)
+        await _advertise(service, LLMContext())
         self.assertTrue(service.has_function("sample"))
 
     async def test_built_in_tools_join_the_service_tools(self):
-        service = self._service(_tools(sample_handler))
-        service.send_client_event = AsyncMock()
+        service = await self._service(_tools(sample_handler))
         service.get_llm_adapter().builtin_tools["delegate"] = FunctionSchema(
             name="delegate", description="Delegate.", properties={}, required=[]
         )
-        service._context = LLMContext()
+        await _advertise(service, LLMContext())
 
-        await service._send_session_update()
+        await self.socket.feed(self.session_update_event)
 
-        session = service.send_client_event.await_args.args[0].session
-        self.assertEqual(_names(session.tools), {"sample", "delegate"})
+        (session,) = self.socket.session_updates()
+        self.assertEqual(_names(session["tools"]), {"sample", "delegate"})
 
     async def test_built_in_tools_are_sent_when_the_service_has_none(self):
-        service = self._service(None)
-        service.send_client_event = AsyncMock()
+        service = await self._service(None)
         service.get_llm_adapter().builtin_tools["delegate"] = FunctionSchema(
             name="delegate", description="Delegate.", properties={}, required=[]
         )
-        service._context = LLMContext()
+        await _advertise(service, LLMContext())
 
-        await service._send_session_update()
+        await self.socket.feed(self.session_update_event)
 
-        session = service.send_client_event.await_args.args[0].session
-        self.assertEqual(_names(session.tools), {"delegate"})
+        (session,) = self.socket.session_updates()
+        self.assertEqual(_names(session["tools"]), {"delegate"})
 
     async def test_session_properties_normalizes_tool_list(self):
         # A plain list passed to SessionProperties.tools is normalized to a
         # ToolsSchema by the field validator.
-        service = self._service([_sample_schema(sample_handler)])
-        self.assertIsInstance(service._settings.session_properties.tools, ToolsSchema)
+        service = self._build([_sample_schema(sample_handler)])
+        self.assertIsInstance(service.settings.session_properties.tools, ToolsSchema)
+
+
+SESSION_CREATED = {"type": "session.created", "event_id": "ev_session", "session": {}}
+
+
+class _FakeLiveSession:
+    """Stands in for a Gemini Live session that receives nothing."""
+
+    def receive(self):
+        return self._messages()
+
+    async def _messages(self):
+        await asyncio.Event().wait()
+        yield
+
+    async def close(self):
+        pass
 
 
 class TestGeminiLiveServiceToolSync(_ServiceToolSyncTests, unittest.IsolatedAsyncioTestCase):
-    def _service(self, tools):
+    def _build(self, tools):
         mod = pytest.importorskip("pipecat.services.google.gemini_live.llm")
-        return mod.GeminiLiveLLMService(api_key="test-key", tools=tools)
+
+        @asynccontextmanager
+        async def connect(*, model, config):
+            yield _FakeLiveSession()
+
+        client = SimpleNamespace(aio=SimpleNamespace(live=SimpleNamespace(connect=connect)))
+        with patch("pipecat.services.google.gemini_live.llm.Client", return_value=client):
+            return mod.GeminiLiveLLMService(api_key="test-key", tools=tools)
+
+    async def _set_up(self, service):
+        await service.setup(frame_processor_setup(TaskManager()))
+        self.addAsyncCleanup(service.cleanup)
 
     async def test_raw_dict_service_tools_register_nothing(self):
         # Gemini accepts provider-native dict tools, which carry no handler.
-        service = self._service([{"function_declarations": []}])
-        service._sync_registered_tool_handlers(NOT_GIVEN)
-        self.assertEqual(list(service._functions), [])
+        service = await self._service(
+            [{"function_declarations": [{"name": "native", "description": "d"}]}]
+        )
+        await _advertise(service, LLMContext())
+        self.assertFalse(service.has_function("native"))
 
     async def test_context_tools_take_precedence(self):
-        service = self._service(
+        service = await self._service(
             ToolsSchema(
                 standard_tools=[FunctionSchema("from_init", "d", {}, [], handler=sample_handler)]
             )
         )
         # When the context advertises tools, the service tools aren't used.
-        service._sync_registered_tool_handlers(
-            ToolsSchema(
-                standard_tools=[FunctionSchema("from_context", "d", {}, [], handler=sample_handler)]
-            )
+        await _advertise(
+            service,
+            LLMContext(
+                tools=ToolsSchema(
+                    standard_tools=[
+                        FunctionSchema("from_context", "d", {}, [], handler=sample_handler)
+                    ]
+                )
+            ),
         )
         self.assertTrue(service.has_function("from_context"))
         self.assertFalse(service.has_function("from_init"))
 
 
 class TestAWSNovaSonicServiceToolSync(_ServiceToolSyncTests, unittest.IsolatedAsyncioTestCase):
-    def _service(self, tools):
+    def _build(self, tools):
         mod = pytest.importorskip("pipecat.services.aws.nova_sonic.llm")
-        return mod.AWSNovaSonicLLMService(
+
+        stream = SimpleNamespace(
+            input_stream=SimpleNamespace(send=AsyncMock()),
+            await_output=lambda: asyncio.Event().wait(),
+            close=AsyncMock(),
+        )
+
+        class FakeStreamNovaSonic(mod.AWSNovaSonicLLMService):
+            def create_client(self):
+                return SimpleNamespace(
+                    invoke_model_with_bidirectional_stream=AsyncMock(return_value=stream)
+                )
+
+        return FakeStreamNovaSonic(
             secret_access_key="test", access_key_id="test", region="us-east-1", tools=tools
         )
 
+    async def _set_up(self, service):
+        task_manager = TaskManager()
+        await service.setup(frame_processor_setup(task_manager))
+        # Cancel the service's tasks rather than disconnect, which pauses for a
+        # second to let the stream close.
+        self.addAsyncCleanup(self._cancel_tasks, task_manager)
+
+    async def _cancel_tasks(self, task_manager: TaskManager):
+        for task in task_manager.current_tasks():
+            await task_manager.cancel_task(task)
+
 
 class TestUltravoxServiceToolSync(_ServiceToolSyncTests, unittest.IsolatedAsyncioTestCase):
-    def _service(self, tools):
+    def _build(self, tools):
         mod = pytest.importorskip("pipecat.services.ultravox.llm")
         return mod.UltravoxRealtimeLLMService(
             params=mod.OneShotInputParams(api_key="test-key", system_prompt="test"),
             one_shot_selected_tools=tools,
         )
 
+    async def _set_up(self, service):
+        # Ultravox connects at start, so setting it up opens no connection.
+        await service.setup(frame_processor_setup(TaskManager()))
+        self.addAsyncCleanup(service.cleanup)
+
 
 class TestOpenAIRealtimeServiceToolSync(
-    _ServiceToolSyncTests, _SessionUpdateToolPreservationTests, unittest.IsolatedAsyncioTestCase
+    _SessionUpdateToolPreservationTests, unittest.IsolatedAsyncioTestCase
 ):
-    def _service(self, tools):
+    module = "pipecat.services.openai.realtime.llm"
+    session_update_event = SESSION_CREATED
+
+    def _build(self, tools):
         mod = pytest.importorskip("pipecat.services.openai.realtime.llm")
         events = pytest.importorskip("pipecat.services.openai.realtime.events")
         sp = events.SessionProperties(tools=tools)
@@ -242,9 +407,17 @@ class TestOpenAIRealtimeServiceToolSync(
 
 
 class TestGrokRealtimeServiceToolSync(
-    _ServiceToolSyncTests, _SessionUpdateToolPreservationTests, unittest.IsolatedAsyncioTestCase
+    _SessionUpdateToolPreservationTests, unittest.IsolatedAsyncioTestCase
 ):
-    def _service(self, tools):
+    module = "pipecat.services.xai.realtime.llm"
+    # Grok configures the session once the conversation is created.
+    session_update_event = {
+        "type": "conversation.created",
+        "event_id": "ev_conversation",
+        "conversation": {"id": "conv_1", "object": "realtime.conversation"},
+    }
+
+    def _build(self, tools):
         mod = pytest.importorskip("pipecat.services.xai.realtime.llm")
         events = pytest.importorskip("pipecat.services.xai.realtime.events")
         sp = events.SessionProperties(tools=tools)
@@ -255,9 +428,12 @@ class TestGrokRealtimeServiceToolSync(
 
 
 class TestAzureVoiceLiveServiceToolSync(
-    _ServiceToolSyncTests, _SessionUpdateToolPreservationTests, unittest.IsolatedAsyncioTestCase
+    _SessionUpdateToolPreservationTests, unittest.IsolatedAsyncioTestCase
 ):
-    def _service(self, tools):
+    module = "pipecat.services.azure.voice_live.llm"
+    session_update_event = SESSION_CREATED
+
+    def _build(self, tools):
         mod = pytest.importorskip("pipecat.services.azure.voice_live.llm")
         events = pytest.importorskip("pipecat.services.azure.voice_live.events")
         sp = events.SessionProperties(tools=tools)
@@ -269,41 +445,38 @@ class TestAzureVoiceLiveServiceToolSync(
 
 
 class TestInworldRealtimeServiceToolSync(
-    _ServiceToolSyncTests, _SessionUpdateToolPreservationTests, unittest.IsolatedAsyncioTestCase
+    _SessionUpdateToolPreservationTests, unittest.IsolatedAsyncioTestCase
 ):
-    def _service(self, tools):
+    module = "pipecat.services.inworld.realtime.llm"
+    session_update_event = SESSION_CREATED
+
+    def _build(self, tools, provider_data=None):
         mod = pytest.importorskip("pipecat.services.inworld.realtime.llm")
         events = pytest.importorskip("pipecat.services.inworld.realtime.events")
-        sp = events.SessionProperties(tools=tools)
+        sp = events.SessionProperties(tools=tools, provider_data=provider_data)
         return mod.InworldRealtimeLLMService(
             api_key="test-key",
             settings=mod.InworldRealtimeLLMService.Settings(session_properties=sp),
         )
 
     async def test_session_update_serializes_provider_data(self):
-        mod = pytest.importorskip("pipecat.services.inworld.realtime.llm")
-        events = pytest.importorskip("pipecat.services.inworld.realtime.events")
         provider_data = {"stt": {"voice_profile": True}}
-        sp = events.SessionProperties(provider_data=provider_data)
-        service = mod.InworldRealtimeLLMService(
-            api_key="test-key",
-            settings=mod.InworldRealtimeLLMService.Settings(session_properties=sp),
-        )
-        service._ws_send = AsyncMock()
+        service = self._build(None, provider_data=provider_data)
+        await self._set_up(service)
 
-        await service._send_session_update()
+        await self.socket.feed(SESSION_CREATED)
 
-        message = service._ws_send.await_args.args[0]
-        self.assertNotIn("provider_data", message["session"])
+        (session,) = self.socket.session_updates()
+        self.assertNotIn("provider_data", session)
         self.assertEqual(
-            message["session"]["providerData"],
+            session["providerData"],
             {
                 "stt": {"voice_profile": True},
                 "metadata": {"sdk": "pipecat-realtime"},
                 "auto_tool_response": False,
             },
         )
-        self.assertEqual(service._settings.session_properties.provider_data, provider_data)
+        self.assertEqual(service.settings.session_properties.provider_data, provider_data)
 
 
 if __name__ == "__main__":

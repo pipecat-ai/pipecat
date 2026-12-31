@@ -319,11 +319,14 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
 
     # ── Connection management (WebsocketService abstract interface) ────────────
 
+    def _connection_open(self) -> bool:
+        return self._client is not None and self._client.is_active
+
     async def _connect(self):
         await super()._connect()
         await self._connect_websocket()
-        if self._client and self._client.is_active and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._connection_open():
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -382,7 +385,13 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         self._reset_audio_buffer()
-        if (self._bot_speaking or self._tts_started) and self._client:
+        # _disconnecting stays set until the base class reconnects, which it does
+        # only for a settled connection.
+        if (
+            (self._bot_speaking or self._tts_started)
+            and self._client
+            and self._connection_settled()
+        ):
             logger.debug(
                 f"{self}: interruption detected, sending input_text.done and waiting for speech.completed"
             )
@@ -494,15 +503,13 @@ class NvidiaSageMakerTTSService(InterruptibleTTSService):
             return
 
         try:
-            if not self._client or not self._client.is_active:
-                await self._connect()
+            client = self._client
+            if not client or not client.is_active:
+                yield ErrorFrame(error=f"{self} is not connected")
+                return
 
-                if not self._client or not self._client.is_active:
-                    yield ErrorFrame(error=f"{self} is not connected")
-                    return
-
-            await self._client.send_json({"type": "input_text.append", "text": text})
-            await self._client.send_json({"type": "input_text.commit"})
+            await client.send_json({"type": "input_text.append", "text": text})
+            await client.send_json({"type": "input_text.commit"})
             await self.start_tts_usage_metrics(text)
             yield None
         except Exception as e:

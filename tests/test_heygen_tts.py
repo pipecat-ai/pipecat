@@ -10,7 +10,7 @@ import asyncio
 import base64
 import json
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
@@ -41,7 +41,9 @@ from pipecat.services.heygen.tts import (
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
+from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.errors import ErrorCategory
+from tests.frame_processor_helpers import frame_processor_setup
 
 STREAM_PATH = "/v3/models/audio/tts/stream"
 DEFAULT_VOICE_ID = "83548de556df48ba8c09c42a57c51d85"
@@ -414,7 +416,10 @@ async def test_heygen_websocket_refusal_loses_the_turn_not_the_service(close_cod
 
 @pytest.mark.asyncio
 async def test_heygen_websocket_reconnect_waits_as_long_as_a_refused_handshake_asks():
-    """A handshake refused with Retry-After is retried once, after that wait."""
+    """A handshake refused with Retry-After is retried once, after that wait.
+
+    Text that arrives meanwhile waits for the reconnect and is spoken on it.
+    """
     heygen = _FakeHeyGen(refused_sockets=1, close_code=1008)
     handshakes = []
 
@@ -432,7 +437,7 @@ async def test_heygen_websocket_reconnect_waits_as_long_as_a_refused_handshake_a
             frames_to_send=[
                 TTSSpeakFrame(text="Lost."),
                 SleepFrame(sleep=0.2),
-                TTSSpeakFrame(text="Not connected."),
+                TTSSpeakFrame(text="Waits."),
                 SleepFrame(sleep=1.2),
                 TTSSpeakFrame(text="Spoken."),
                 SleepFrame(sleep=0.5),
@@ -442,7 +447,7 @@ async def test_heygen_websocket_reconnect_waits_as_long_as_a_refused_handshake_a
     assert tts.is_usable
     assert len(handshakes) == 3
     assert handshakes[2] - handshakes[1] >= 1.0
-    assert [f.text for f in down_frames if isinstance(f, TTSTextFrame)] == ["Spoken."]
+    assert [f.text for f in down_frames if isinstance(f, TTSTextFrame)] == ["Waits.", "Spoken."]
 
 
 @pytest.mark.asyncio
@@ -623,24 +628,35 @@ async def test_heygen_websocket_interruption_closes_context_and_keeps_socket():
 
 
 @pytest.mark.asyncio
-async def test_heygen_websocket_keepalive_never_names_a_closed_context():
+async def test_heygen_websocket_keepalive_never_names_a_closed_context(monkeypatch):
     """Keepalives name only an open context; HeyGen opens a context for any other."""
     heygen = _FakeHeyGen(final_delay=0.3)
+    real_sleep = asyncio.sleep
+    shortened = []
 
-    with patch("pipecat.services.heygen.tts._KEEPALIVE_INTERVAL_S", 0.05):
-        async with serve(heygen, "127.0.0.1", 0) as server:
-            await run_test(
-                _service(server, text_aggregation_mode=TextAggregationMode.TOKEN),
-                frames_to_send=[
-                    SleepFrame(sleep=0.2),
-                    LLMFullResponseStartFrame(),
-                    LLMTextFrame("Hello there. "),
-                    SleepFrame(sleep=0.2),
-                    LLMFullResponseEndFrame(),
-                    SleepFrame(sleep=0.5),
-                ],
-            )
+    async def sleep(delay, *args, **kwargs):
+        # Send the 10 s keepalives every 50 ms.
+        if delay == 10:
+            shortened.append(delay)
+            delay = 0.05
+        await real_sleep(delay, *args, **kwargs)
 
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    async with serve(heygen, "127.0.0.1", 0) as server:
+        await run_test(
+            _service(server, text_aggregation_mode=TextAggregationMode.TOKEN),
+            frames_to_send=[
+                SleepFrame(sleep=0.2),
+                LLMFullResponseStartFrame(),
+                LLMTextFrame("Hello there. "),
+                SleepFrame(sleep=0.2),
+                LLMFullResponseEndFrame(),
+                SleepFrame(sleep=0.5),
+            ],
+        )
+
+    assert shortened, "the keepalive interval is no longer 10 s"
     context_id = _spoken_contexts(heygen)[0]
     assert {"text": "", "context_id": context_id} in heygen.messages
     assert any(m.get("close_context") and m["context_id"] != context_id for m in heygen.messages)
@@ -668,13 +684,19 @@ async def test_heygen_websocket_turn_without_text_sends_nothing():
 @pytest.mark.asyncio
 async def test_heygen_websocket_flush_names_only_an_open_context():
     """Flushing a context the service never opened would open it at HeyGen."""
-    tts = HeyGenTTSService(api_key="test-key", sample_rate=24000)
-    websocket = AsyncMock()
-    tts._websocket = websocket
+    heygen = _FakeHeyGen()
 
-    await tts.flush_audio("never-opened")
+    async with serve(heygen, "127.0.0.1", 0) as server:
+        tts = _service(server)
+        await tts.setup(frame_processor_setup(TaskManager()))
+        try:
+            await tts.flush_audio("never-opened")
+            await asyncio.sleep(0.1)
+        finally:
+            await tts.cleanup()
 
-    websocket.send.assert_not_called()
+    assert len(heygen.sockets) == 1
+    assert heygen.messages == []
 
 
 @pytest.mark.asyncio

@@ -136,6 +136,17 @@ Keep your service page lightweight: it should point readers to your repository a
 - [AnthropicLLMService](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/anthropic/llm.py)
 - [GoogleLLMService](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/google/llm.py)
 
+#### Realtime (Speech-to-Speech) Services
+
+**Requires:** Full implementation
+
+**Examples:**
+
+- [OpenAIRealtimeLLMService](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/openai/realtime/llm.py)
+- [GeminiLiveLLMService](https://github.com/pipecat-ai/pipecat/blob/main/src/pipecat/services/google/gemini_live/llm.py)
+
+A realtime service announces itself with `kind=LLMServiceKind.REALTIME` (see [Service Metadata](#service-metadata)). Its provider keeps its own copy of the conversation, so the context aggregators pass each context edit (`LLMMessagesAppendFrame`, `LLMMessagesUpdateFrame`, `LLMMessagesTransformFrame`) through the service before recording it in the `LLMContext`. Handle those frames, the `LLMContextFrame` that starts the session, and function call results with `RealtimeContextSync` (`src/pipecat/services/realtime_context_sync.py`): it works out what to add to and remove from the provider's conversation and fires an event for each change. Its class docstring says how a service uses it, and `docs/architecture/realtime-context-edits/README.md` records what each built-in service does with a context edit.
+
 #### Key requirements:
 
 - **`_process_context(self, context: LLMContext)`** — The main method that processes an LLM context and generates a response. Each LLM service overrides `process_frame` to extract context from `LLMContextFrame` and calls `_process_context`.
@@ -424,7 +435,12 @@ The base `ServiceMetadataFrame` carries:
 Subtypes add fields for their service kind:
 
 - **`STTMetadataFrame`** — `ttfs_p99_latency`, the 99th-percentile time from end-of-speech to final transcript, which turn strategies use to tune their timing.
-- **`LLMServiceMetadataFrame`** — `is_realtime_service`, flagging a realtime (speech-to-speech) LLM so the context aggregator auto-enables realtime mode.
+- **`LLMServiceMetadataFrame`** — `kind`, an `LLMServiceKind` saying which kind of LLM service this is, so the context aggregators configure themselves for it:
+  - `LLMServiceKind.CASCADE` (the default) — a text LLM, which answers from the `LLMContext` at the end of the user's turn.
+  - `LLMServiceKind.REALTIME` — a realtime (speech-to-speech) LLM, whose provider keeps its own copy of the conversation.
+  - `LLMServiceKind.AUDIO_INPUT` — an LLM that hears the user's audio itself, in place of an STT service, and is otherwise a cascade LLM.
+
+  `is_realtime_service=True` is the deprecated way to say `kind=LLMServiceKind.REALTIME`.
 
 The base `STTService` and `LLMService` already return a sensible frame, so most services need nothing here. Override `service_metadata_frame()` — calling `super()` and adjusting the frame — only when your service has something extra to declare, e.g. an STT that detects turns server-side:
 

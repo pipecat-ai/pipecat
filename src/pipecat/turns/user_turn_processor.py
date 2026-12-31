@@ -98,6 +98,7 @@ class UserTurnProcessor(FrameProcessor):
         user_turn_stop_timeout: float = 5.0,
         user_idle_timeout: float = 0,
         user_waiting_timeout: float = 0,
+        user_idle_on_client_connected: bool = False,
         **kwargs,
     ):
         """Initialize the user turn processor.
@@ -116,6 +117,9 @@ class UserTurnProcessor(FrameProcessor):
                 progress (e.g. an asynchronous function call, or a task delegated
                 to an `LLMWithBackend` backend), before the processor emits an
                 `on_user_waiting` event. Set to 0 to disable waiting detection.
+            user_idle_on_client_connected: Whether the wait for the user also
+                starts when a client connects, for a conversation that opens on
+                the user's turn. A bot that speaks first cancels it.
             **kwargs: Additional keyword arguments.
         """
         super().__init__(**kwargs)
@@ -155,7 +159,9 @@ class UserTurnProcessor(FrameProcessor):
         )
 
         self._user_idle_controller = UserIdleController(
-            user_idle_timeout=user_idle_timeout, user_waiting_timeout=user_waiting_timeout
+            user_idle_timeout=user_idle_timeout,
+            user_waiting_timeout=user_waiting_timeout,
+            user_idle_on_client_connected=user_idle_on_client_connected,
         )
         self._user_idle_controller.add_event_handler("on_user_turn_idle", self._on_user_turn_idle)
         self._user_idle_controller.add_event_handler("on_user_waiting", self._on_user_waiting)

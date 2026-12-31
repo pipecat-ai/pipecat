@@ -8,7 +8,7 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from urllib.parse import parse_qs
 
 import pytest
@@ -28,6 +28,7 @@ from pipecat.frames.frames import (  # noqa: E402
     TTSSpeakFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.services.deepgram.flux.sagemaker.tts import (  # noqa: E402
     DeepgramFluxSageMakerTTSService,
@@ -252,58 +253,47 @@ async def test_flux_sagemaker_tts_interruption_sends_interrupt(fake_client):
     assert not tts_service.get_audio_contexts()
 
 
-def _connected_service(**kwargs) -> tuple[DeepgramFluxSageMakerTTSService, FakeBidiClient]:
-    """Build a service with a stub open session, without connecting."""
+async def _run_settings_update(delta: DeepgramFluxSageMakerTTSService.Settings):
+    """Open a session on the fake endpoint and apply a settings update."""
     tts_service = DeepgramFluxSageMakerTTSService(
         endpoint_name="test-endpoint",
         region="us-east-2",
         sample_rate=24000,
-        **kwargs,
     )
-    client = FakeBidiClient(
-        endpoint_name="test-endpoint",
-        region="us-east-2",
-        model_invocation_path="v2/speak",
-        model_query_string=tts_service._build_query_string(),
+
+    await run_test(
+        tts_service,
+        frames_to_send=[
+            SleepFrame(sleep=0.1),
+            TTSUpdateSettingsFrame(delta=delta),
+            SleepFrame(sleep=0.2),
+        ],
     )
-    client.is_active = True
-    tts_service._client = client
-    return tts_service, client
+
+    return tts_service
 
 
 @pytest.mark.asyncio
 async def test_flux_sagemaker_tts_speed_update_sends_configure(fake_client):
     """A speed change is applied on the open session, without reconnecting."""
-    tts_service, client = _connected_service()
+    tts_service = await _run_settings_update(DeepgramFluxSageMakerTTSService.Settings(speed=1.1))
 
-    with (
-        patch.object(tts_service, "_connect", new=AsyncMock()) as connect_spy,
-        patch.object(tts_service, "_disconnect", new=AsyncMock()) as disconnect_spy,
-    ):
-        await tts_service._update_settings(DeepgramFluxSageMakerTTSService.Settings(speed=1.1))
-
-    assert not disconnect_spy.called
-    assert not connect_spy.called
-    assert client.messages == [{"type": "Configure", "speed": 1.1}]
-    assert tts_service._settings.speed == 1.1
+    assert len(fake_client.instances) == 1
+    assert fake_client.instances[0].messages == [{"type": "Configure", "speed": 1.1}]
+    assert tts_service.settings.speed == 1.1
 
 
 @pytest.mark.asyncio
 async def test_flux_sagemaker_tts_voice_update_reconnects(fake_client):
     """The voice is a query parameter, so a change reconnects."""
-    tts_service, client = _connected_service()
+    tts_service = await _run_settings_update(
+        DeepgramFluxSageMakerTTSService.Settings(voice="flux-alexis-en")
+    )
 
-    with (
-        patch.object(tts_service, "_connect", new=AsyncMock()) as connect_spy,
-        patch.object(tts_service, "_disconnect", new=AsyncMock()) as disconnect_spy,
-    ):
-        await tts_service._update_settings(
-            DeepgramFluxSageMakerTTSService.Settings(voice="flux-alexis-en")
-        )
-
-    assert disconnect_spy.called
-    assert connect_spy.called
-    assert not client.messages
+    assert len(fake_client.instances) == 2
+    first, second = fake_client.instances
+    assert not first.messages
+    assert parse_qs(first.model_query_string)["model"] == ["flux-heather-en"]
+    assert parse_qs(second.model_query_string)["model"] == ["flux-alexis-en"]
     # Deepgram passes the voice as its model, so metrics follow the voice.
-    assert tts_service._settings.model == "flux-alexis-en"
-    assert "model=flux-alexis-en" in tts_service._build_query_string()
+    assert tts_service.settings.model == "flux-alexis-en"

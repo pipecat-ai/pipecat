@@ -308,8 +308,8 @@ class FishAudioTTSService(InterruptibleTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -454,9 +454,6 @@ class FishAudioTTSService(InterruptibleTTSService):
         """
         logger.debug(f"{self}: Generating Fish TTS: [{text}]")
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             # Send the text
             text_message = {
                 "event": "text",

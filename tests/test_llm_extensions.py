@@ -9,16 +9,17 @@
 import asyncio
 import unittest
 from collections.abc import Callable
-from dataclasses import dataclass
-from unittest.mock import AsyncMock
+from dataclasses import dataclass, field
 
 from loguru import logger
 
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.frames.frames import (
+    DataFrame,
     EndFrame,
     Frame,
     FunctionCallFromLLM,
+    FunctionCallInProgressFrame,
     FunctionCallsStartedFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
@@ -31,13 +32,12 @@ from pipecat.frames.frames import (
     TextFrame,
     UserTurnInferenceCompletedFrame,
 )
-from pipecat.processors.aggregators.llm_context import NOT_GIVEN, LLMContext
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.base_llm_extension import BaseLLMExtension, LLMExtensionTool
 from pipecat.services.llm_service import LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.tests.utils import SleepFrame, run_test
-from pipecat.turns.user_stop.llm_turn_completion.llm_extension import LLMTurnCompletionLLMExtension
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -64,7 +64,17 @@ class _MockLLMService(LLMService):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
-        await self.push_frame(frame, direction)
+        if isinstance(frame, _FunctionCallsFrame):
+            await self.run_function_calls(_function_calls(frame.names))
+        else:
+            await self.push_frame(frame, direction)
+
+
+@dataclass
+class _FunctionCallsFrame(DataFrame):
+    """Asks the service to run a call of each named function, as an inference would."""
+
+    names: list[str] = field(default_factory=list)
 
 
 class _Recorder(BaseLLMExtension):
@@ -145,29 +155,33 @@ def _function_calls(names: list[str]) -> list[FunctionCallFromLLM]:
 
 
 def _record_function_runs(service: LLMService, names: list[str]) -> list[str]:
-    """Register the named functions; the list the service adds a name to when it runs one."""
+    """Register the named functions; the list each one adds its name to when it runs."""
+    run: list[str] = []
 
     async def handler(params):
+        run.append(params.function_name)
         await params.result_callback("ok")
 
     for name in names:
         if not service.has_function(name):
             service.register_function(name, handler)
-    run: list[str] = []
-
-    async def record_run(runner_items):
-        run.extend(runner_item.function_name for runner_item in runner_items)
-
-    service._run_parallel_function_calls = record_run
-    service._run_sequential_function_calls = record_run
     return run
 
 
-async def _run_function_calls(service: LLMService, names: list[str]) -> list[str]:
-    """Have the service run a call of each named function; the names of the ones it ran."""
-    run = _record_function_runs(service, names)
-    await service.run_function_calls(_function_calls(names))
+async def _run_function_calls(service: LLMService, *calls: list[str]) -> list[str]:
+    """Have the service run each list of function calls in turn; the names of the ones it ran."""
+    run = _record_function_runs(service, [name for names in calls for name in names])
+    await run_test(service, frames_to_send=[_FunctionCallsFrame(names) for names in calls])
     return run
+
+
+async def _sync_tools(service: LLMService):
+    """Have the service sync its tools, as it does on every inference."""
+    await service.process_frame(LLMContextFrame(LLMContext()), FrameDirection.DOWNSTREAM)
+
+
+async def _update_settings(service: LLMService, delta: LLMSettings):
+    await service.process_frame(LLMUpdateSettingsFrame(delta=delta), FrameDirection.DOWNSTREAM)
 
 
 class _SlowInferenceService(_MockLLMService):
@@ -397,8 +411,8 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(extension.set_up)
         self.assertTrue(extension.cleaned_up)
-        # The service's handlers are gone with it.
-        self.assertEqual(extension._event_handlers["on_push_frame"].handlers, [])
+        # The service lets the extension go with it.
+        self.assertIsNone(extension.attached_service)
 
     async def test_an_extension_added_in_hand_is_set_up_with_the_service(self):
         service = _MockLLMService(system_instruction="APP")
@@ -408,8 +422,7 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
         await service.setup(frame_processor_setup(TaskManager()))
 
         self.assertTrue(extension.set_up)
-        service._compose_system_instruction()
-        self.assertEqual(service._settings.system_instruction, "APP\n\nADDED")
+        self.assertEqual(service.settings.system_instruction, "APP\n\nADDED")
         await service.cleanup()
         self.assertTrue(extension.cleaned_up)
 
@@ -431,9 +444,7 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        service._compose_system_instruction()
-
-        self.assertEqual(service._settings.system_instruction, "APP\n\nEARLIER\n\nLATER")
+        self.assertEqual(service.settings.system_instruction, "APP\n\nEARLIER\n\nLATER")
 
     async def test_an_extensions_tools_are_advertised_and_withdrawn_with_the_registry(self):
         """A tool an extension returns is built in; one it stops returning goes."""
@@ -464,23 +475,39 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
 
         service = _MockLLMService(extensions=[Companion()])
         service.register_function("go_fetch", handler)
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _sync_tools(service)
 
         self.assertEqual(set(service.get_llm_adapter().builtin_tools), {"stop_go_fetch"})
-        self.assertFalse(service._functions["stop_go_fetch"].cancel_on_interruption)
+        self.assertTrue(service.has_function("stop_go_fetch"))
         # The name is reserved while the tool is built in.
         with self.assertRaises(ValueError):
             service.register_function("stop_go_fetch", handler)
 
         service.unregister_function("go_fetch")
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await _sync_tools(service)
 
         self.assertEqual(set(service.get_llm_adapter().builtin_tools), set())
-        self.assertNotIn("stop_go_fetch", service._functions)
+        self.assertFalse(service.has_function("stop_go_fetch"))
+
+        # The tool runs with the options it was built with.
+        service = _MockLLMService(extensions=[Companion()])
+        service.register_function("go_fetch", handler)
+        down, _ = await run_test(service, frames_to_send=[_FunctionCallsFrame(["stop_go_fetch"])])
+
+        (in_progress,) = [f for f in down if isinstance(f, FunctionCallInProgressFrame)]
+        self.assertFalse(in_progress.cancel_on_interruption)
+        self.assertEqual(calls, ["stop_go_fetch"])
 
     async def test_a_users_tool_keeps_its_name_over_an_extensions(self):
+        calls = []
+
         async def handler(params):
-            pass
+            calls.append("user")
+            await params.result_callback("ok")
+
+        async def builtin_handler(params):
+            calls.append("builtin")
+            await params.result_callback("ok")
 
         class Companion(BaseLLMExtension):
             def builtin_tools(self, registered):
@@ -491,22 +518,24 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
                             description="",
                             properties={},
                             required=[],
-                            handler=handler,
+                            handler=builtin_handler,
                         )
                     )
                 ]
 
         service = _MockLLMService(extensions=[Companion()])
         service.register_function("helper", handler)
-        service._sync_registered_tool_handlers(NOT_GIVEN)
+        await run_test(service, frames_to_send=[_FunctionCallsFrame(["helper"])])
 
         self.assertEqual(set(service.get_llm_adapter().builtin_tools), set())
-        self.assertIs(service._functions["helper"].handler, handler)
+        self.assertEqual(calls, ["user"])
 
     async def test_an_extension_tools_call_start_is_announced_only_if_the_tool_asks(self):
         """Either way the call is run, and the tool's name is reserved."""
+        run = []
 
         async def handler(params):
+            run.append(params.function_name)
             await params.result_callback("ok")
 
         def tool(name: str, **kwargs) -> LLMExtensionTool:
@@ -520,38 +549,19 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
                 return [tool("quiet"), tool("announced", announce_call_start=True)]
 
         service = _MockLLMService(extensions=[Companion()])
-        service._sync_registered_tool_handlers(NOT_GIVEN)
-        service._call_event_handler = AsyncMock()
-        broadcast = []
-        run = []
+        started_events = []
 
-        async def record_broadcast(frame_cls, **kwargs):
-            broadcast.append(frame_cls(**kwargs))
+        @service.event_handler("on_function_calls_started")
+        async def on_function_calls_started(service, function_calls):
+            started_events.append([c.function_name for c in function_calls])
 
-        async def record_run(runner_items):
-            run.extend(runner_item.function_name for runner_item in runner_items)
-
-        service.broadcast_frame = record_broadcast
-        service._run_parallel_function_calls = record_run
-        service._run_sequential_function_calls = record_run
-
-        await service.run_function_calls(
-            [
-                FunctionCallFromLLM(
-                    function_name=name, tool_call_id=name, arguments={}, context=LLMContext()
-                )
-                for name in ("quiet", "announced")
-            ]
+        down, _ = await run_test(
+            service, frames_to_send=[_FunctionCallsFrame(["quiet", "announced"])]
         )
 
-        (started,) = [f for f in broadcast if isinstance(f, FunctionCallsStartedFrame)]
+        (started,) = [f for f in down if isinstance(f, FunctionCallsStartedFrame)]
         self.assertEqual([c.function_name for c in started.function_calls], ["announced"])
-        (event,) = [
-            call.args
-            for call in service._call_event_handler.call_args_list
-            if call.args[0] == "on_function_calls_started"
-        ]
-        self.assertEqual([c.function_name for c in event[1]], ["announced"])
+        self.assertEqual(started_events, [["announced"]])
         self.assertEqual(run, ["quiet", "announced"])
         for name in ("quiet", "announced"):
             with self.assertRaises(ValueError):
@@ -571,8 +581,9 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
 
         service = _MockLLMService(extensions=[Dropper()])
 
-        self.assertEqual(await _run_function_calls(service, ["kept", "dropped"]), ["kept"])
-        self.assertEqual(await _run_function_calls(service, ["dropped"]), [])
+        self.assertEqual(
+            await _run_function_calls(service, ["kept", "dropped"], ["dropped"]), ["kept"]
+        )
 
     async def test_function_calls_go_through_the_extensions_closest_first(self):
         seen: list[tuple[str, list[str]]] = []
@@ -765,13 +776,13 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        recorders = [e for e in service._extensions if isinstance(e, _Recorder)]
+        recorders = [e for e in service.settings.extensions if isinstance(e, _Recorder)]
         self.assertEqual(len(recorders), 2)
         self.assertIs(recorders[0], first)
         second = recorders[1]
         self.assertIsInstance(second, _Beta)
         self.assertTrue(second.set_up)
-        self.assertEqual(service._settings.system_instruction, "FIRST\n\nSECOND")
+        self.assertEqual(service.settings.system_instruction, "FIRST\n\nSECOND")
 
     async def test_get_extension_finds_the_attached_extension_of_a_class(self):
         alpha = _Alpha()
@@ -790,9 +801,9 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             service.add_extension(_Recorder())
         with self.assertRaises(ValueError):
-            await service._update_settings(LLMSettings(extensions=[_Recorder]))
+            await _update_settings(service, LLMSettings(extensions=[_Recorder]))
         self.assertEqual(
-            [e for e in service._extensions if isinstance(e, _Recorder)], service._extensions[:1]
+            len([e for e in service.settings.extensions if isinstance(e, _Recorder)]), 1
         )
 
     async def test_constructor_settings_build_a_callable_entry(self):
@@ -804,7 +815,7 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
         service = _MockLLMService()
         extension = _Recorder()
 
-        await service._update_settings(LLMSettings(extensions=[extension]))
+        await _update_settings(service, LLMSettings(extensions=[extension]))
 
         self.assertIs(service.get_extension(_Recorder), extension)
 
@@ -816,10 +827,10 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
         await one.setup(frame_processor_setup(TaskManager()))
         await another.setup(frame_processor_setup(TaskManager()))
 
-        await one._update_settings(LLMSettings(extensions=[extension]))
+        await _update_settings(one, LLMSettings(extensions=[extension]))
         self.assertIs(extension.attached_service, one)
         with self.assertRaises(ValueError):
-            await another._update_settings(LLMSettings(extensions=[extension]))
+            await _update_settings(another, LLMSettings(extensions=[extension]))
 
         await one.cleanup()
         await another.cleanup()
@@ -829,11 +840,12 @@ class TestLLMExtensions(unittest.IsolatedAsyncioTestCase):
         one = _MockLLMService()
         another = _MockLLMService()
 
-        await one._update_settings(delta)
-        await another._update_settings(delta)
+        await _update_settings(one, delta)
+        await _update_settings(another, delta)
 
-        (built_for_one,) = [e for e in one._extensions if isinstance(e, _Recorder)]
-        (built_for_another,) = [e for e in another._extensions if isinstance(e, _Recorder)]
+        built_for_one = one.get_extension(_Recorder)
+        built_for_another = another.get_extension(_Recorder)
+        self.assertIsNotNone(built_for_one)
         self.assertIsNot(built_for_one, built_for_another)
 
 

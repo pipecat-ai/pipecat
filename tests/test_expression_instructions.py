@@ -100,6 +100,13 @@ def test_only_the_controls_a_service_performs_are_taught():
     assert "[[pause 500]]" in fixed
     assert "^^word^^ stresses a word." in free_text
     assert "[[pause" not in free_text
+    assert "[[react:" not in fixed
+
+
+def test_reactions_are_taught_to_a_service_where_a_listener_can_react():
+    instructions = expression_instructions(ExpressionCapabilities(reactions=True))
+
+    assert "[[react: words]] has the person listening react out loud" in instructions
 
 
 def test_a_policy_narrows_a_fixed_list_in_its_own_order():

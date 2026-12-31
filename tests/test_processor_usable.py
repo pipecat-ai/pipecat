@@ -44,6 +44,10 @@ class ReportingService(AIService):
         else:
             await self.push_frame(frame, direction)
 
+    async def apply_settings(self, delta: ServiceSettings):
+        """Apply a settings change, as a service does for its update-settings frame."""
+        await self._update_settings(delta)
+
 
 class TestErrorClassification(unittest.TestCase):
     def test_status_codes_map_to_categories(self):
@@ -318,7 +322,7 @@ class TestProcessorUsable(unittest.IsolatedAsyncioTestCase):
         service = ReportingService(exception=websocket_rejection(401))
         await service.set_usable(False)
 
-        await service._update_settings(ServiceSettings(model="another-model"))
+        await service.apply_settings(ServiceSettings(model="another-model"))
 
         self.assertTrue(service.is_usable)
 
@@ -326,7 +330,7 @@ class TestProcessorUsable(unittest.IsolatedAsyncioTestCase):
         service = ReportingService(exception=websocket_rejection(401))
         await service.set_usable(False)
 
-        await service._update_settings(ServiceSettings())
+        await service.apply_settings(ServiceSettings())
 
         self.assertFalse(service.is_usable)
 

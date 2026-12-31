@@ -918,16 +918,25 @@ async def test_text_connects_after_the_loop_ends(plivo, refused):
     error = {"type": "error", "code": "backend_error", "status_code": 502}
     # On the new connection, the turn's context is answered after the turn has ended.
     plivo.answer_after[" there."] = _after(service, LLMFullResponseEndFrame)
+    # The receive loop reports the closed connection as it ends.
+    closed = asyncio.Event()
     loop_ended = []
+
+    @service.event_handler("on_connection_error")
+    async def on_connection_error(service, error):
+        if "connection closed by server" in error:
+            closed.set()
 
     async def drop_and_wait_for_loop_end(message: dict):
         if message.get("text") == "Hello":
             if refused:
                 plivo.end(message["context_id"], error | {"message": "the engine failed"})
-            receive_loop = service._receive_task
             plivo.drop()
-            done, _ = await asyncio.wait([receive_loop], timeout=5)
-            loop_ended.append(receive_loop in done)
+            try:
+                await asyncio.wait_for(closed.wait(), 5)
+                loop_ended.append(True)
+            except TimeoutError:
+                loop_ended.append(False)
 
     plivo.after_send = drop_and_wait_for_loop_end
 
@@ -981,11 +990,13 @@ async def test_interruption_on_a_lost_connection(plivo, logged):
             '{"code": "concurrency_limit"}',
             id="429 with Retry-After",
         ),
-        pytest.param(EOFError(), 4, "", id="EOFError"),
+        # The first text retries at once; the texts after it fall within the
+        # backoff, so they go unsent without a handshake.
+        pytest.param(EOFError(), 2, "", id="EOFError"),
     ],
 )
 async def test_refused_handshake_reports_its_reason(plivo, refusal, connects, reason):
-    """A text tries to connect again, but not after a 401 or before the Retry-After time."""
+    """A text connects again only once a failed handshake's wait is over, and never after a 401."""
     plivo.refusals = itertools.repeat(refusal)
     # The turn gets no audio, and a short idle timeout ends its audio context.
     service = _make_service(stop_frame_timeout_s=0.05)

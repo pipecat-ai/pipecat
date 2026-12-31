@@ -23,7 +23,7 @@ from loguru import logger
 
 from pipecat.frames.frames import Frame, TranscriptionFrame
 from pipecat.services.settings import STTSettings
-from pipecat.services.stt_service import SegmentedSTTService
+from pipecat.services.stt_service import SegmentedSTTService, STTService
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
@@ -85,12 +85,7 @@ def language_to_moonshine_language(language: Language) -> str:
 
 def moonshine_language_to_frame_language(language: str | None) -> Language | None:
     """Map a Moonshine language code back to a pipecat ``Language`` when possible."""
-    if language is None:
-        return None
-    try:
-        return Language(language)
-    except ValueError:
-        return None
+    return STTService._frame_language(language)
 
 
 class Model(StrEnum):

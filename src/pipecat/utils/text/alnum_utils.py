@@ -8,7 +8,7 @@
 
 import unicodedata
 
-from pipecat.utils.text.markup_utils import strip_complete_markup
+from pipecat.utils.text.markup_utils import markup_end, strip_complete_markup
 
 
 def strip_trailing_punctuation(text: str) -> str:
@@ -149,7 +149,8 @@ def has_alnum(text: str) -> bool:
 def advance_by_chars(text: str, start_pos: int, n: int) -> int:
     """Return the position in *text* after advancing past *n* characters.
 
-    XML/HTML tags (``<...>``) are crossed without counting against the budget, so
+    Tags (as :func:`~pipecat.utils.text.markup_utils.markup_end` defines them)
+    are crossed without counting against the budget, so
     the span returned includes any tag met on the way. Everything else counts,
     punctuation and spaces included.
 
@@ -169,9 +170,9 @@ def advance_by_chars(text: str, start_pos: int, n: int) -> int:
     pos = start_pos
     count = 0
     while pos < len(text) and count < n:
-        if text[pos] == "<":
-            end = text.find(">", pos)
-            pos = end + 1 if end != -1 else pos + 1
+        end = markup_end(text, pos)
+        if end is not None:
+            pos = end
         else:
             count += 1
             pos += 1
@@ -182,7 +183,8 @@ def advance_by_alnums(text: str, start_pos: int, n: int) -> int:
     """Return the position in *text* after advancing past *n* alphanumeric chars.
 
     Moves through the text one character at a time, counting only alphanumeric
-    characters. XML/HTML tags (``<...>``) are skipped entirely — their content
+    characters. Tags (as :func:`~pipecat.utils.text.markup_utils.markup_end`
+    defines them) are skipped entirely — their content
     is not counted against the budget, so the returned span includes the full tag.
     Other non-alphanumeric characters (spaces, punctuation) are also passed over
     without decrementing the budget.
@@ -203,9 +205,9 @@ def advance_by_alnums(text: str, start_pos: int, n: int) -> int:
     pos = start_pos
     count = 0
     while pos < len(text) and count < n:
-        if text[pos] == "<":
-            end = text.find(">", pos)
-            pos = end + 1 if end != -1 else pos + 1
+        end = markup_end(text, pos)
+        if end is not None:
+            pos = end
         elif text[pos].isalnum():
             count += 1
             pos += 1
@@ -213,13 +215,16 @@ def advance_by_alnums(text: str, start_pos: int, n: int) -> int:
             pos += 1
 
     while pos < len(text):
-        if text[pos] == "<":
+        end = markup_end(text, pos)
+        if end is None and markup_end(text, pos, fragment=True) is not None:
+            # A tag not closed yet is left for the next word.
+            break
+        if end is not None:
             # A tag goes with the word it touches, so with none consumed it is
             # left for the next word.
-            end = text.find(">", pos)
-            if end == -1 or not count:
+            if not count:
                 break
-            pos = end + 1
+            pos = end
             continue
         if text[pos].isalnum() or text[pos].isspace():
             break

@@ -15,9 +15,9 @@ from pipecat.classifiers.base_classifier import (
     YesNoQuestion,
     YesNoResult,
 )
+from pipecat.classifiers.tone import classifier as tone_classifier
 from pipecat.classifiers.tone.classifier import PipecatToneClassifier
 from pipecat.classifiers.tone.model import PipecatToneReaderModel
-from pipecat.utils import models
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 TAGS = {
@@ -54,8 +54,15 @@ class FakeReaderModel:
 
 @pytest.fixture(autouse=True)
 def _unshared_models(monkeypatch):
-    """Each test loads its own model."""
-    monkeypatch.setattr(models, "_models", {})
+    """Each test loads its own models, shared only within the test."""
+    loaded = {}
+
+    async def load_shared_model(key, load):
+        if key not in loaded:
+            loaded[key] = load()
+        return loaded[key]
+
+    monkeypatch.setattr(tone_classifier, "load_shared_model", load_shared_model)
 
 
 async def _classifier(monkeypatch, model: FakeReaderModel) -> PipecatToneClassifier:

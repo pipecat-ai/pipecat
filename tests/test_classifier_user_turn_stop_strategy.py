@@ -30,7 +30,12 @@ from pipecat.turns.user_stop import (
 )
 from pipecat.turns.user_stop.classifier_user_turn_stop_strategy import TURN_COMPLETION_QUESTION
 from pipecat.turns.user_turn_controller import UserTurnController
-from pipecat.turns.user_turn_strategies import ClassifierUserTurnStrategies, UserTurnStrategies
+from pipecat.turns.user_turn_strategies import (
+    ClassifierUserTurnStrategies,
+    MergeMode,
+    UserTurnStrategies,
+    UserTurnStrategiesParams,
+)
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -426,10 +431,17 @@ class TestClassifierUserTurnStrategies(unittest.TestCase):
     def test_extending_a_service_adds_only_the_classifier_and_given_strategies(self):
         classifier = _FakeClassifier()
         strategies = ClassifierUserTurnStrategies(classifier=classifier)
-        extension = strategies._stop_extension or []
+        service_strategy = _VADStopStrategy()
+        recommended = UserTurnStrategies(stop=[service_strategy])
 
-        self.assertEqual(len(extension), 1)
-        self.assertIsInstance(extension[0], ClassifierUserTurnStopStrategy)
+        merged = strategies.merge_with(
+            recommended, UserTurnStrategiesParams(stop_merge_mode=MergeMode.EXTEND)
+        )
+
+        stop = merged.stop or []
+        self.assertEqual(len(stop), 2)
+        self.assertIs(stop[0], service_strategy)
+        self.assertIsInstance(stop[1], ClassifierUserTurnStopStrategy)
 
     def test_needs_a_classifier(self):
         with self.assertRaises(ValueError):

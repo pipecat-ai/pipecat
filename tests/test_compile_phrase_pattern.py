@@ -11,7 +11,6 @@ from pipecat.frames.frames import TranscriptionFrame
 from pipecat.turns.types import ProcessFrameResult
 from pipecat.turns.user_start.wake_phrase_user_turn_start_strategy import (
     WakePhraseUserTurnStartStrategy,
-    _WakeState,
 )
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.string import compile_phrase_pattern
@@ -55,7 +54,7 @@ class TestWakePhraseUnspacedScripts(unittest.IsolatedAsyncioTestCase):
             TranscriptionFrame(text="小助手，今天天气怎么样？", user_id="user1", timestamp="")
         )
         self.assertEqual(result, ProcessFrameResult.STOP)
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         await strategy.cleanup()
 
@@ -67,7 +66,7 @@ class TestWakePhraseUnspacedScripts(unittest.IsolatedAsyncioTestCase):
         await strategy.process_frame(
             TranscriptionFrame(text="你好小助手帮我订一张机票", user_id="user1", timestamp="")
         )
-        self.assertEqual(strategy.state, _WakeState.AWAKE)
+        self.assertEqual(strategy.state.value, "awake")
 
         await strategy.cleanup()
 

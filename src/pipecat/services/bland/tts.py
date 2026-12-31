@@ -224,8 +224,8 @@ class BlandTTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -291,13 +291,10 @@ class BlandTTSService(WebsocketTTSService):
             self._websocket = None
             await self._call_event_handler("on_connection_error", f"{e}")
 
-    async def _close_socket(self):
-        """Settle and close the socket.
+    async def _disconnect_websocket(self):
+        """Settle the session's usage and close the socket."""
+        await self.stop_all_metrics()
 
-        Split from ``_disconnect_websocket`` so ``run_tts`` can replace a socket
-        Bland closed while idle without stopping the metrics of the turn it is
-        about to send.
-        """
         websocket = self._websocket
         try:
             # Only a live socket can be settled. Bland reaps an idle session after
@@ -330,9 +327,6 @@ class BlandTTSService(WebsocketTTSService):
                     logger.debug(f"{self} failed to close Bland websocket: {e}")
             self._websocket = None
 
-    async def _disconnect_websocket(self):
-        await self.stop_all_metrics()
-        await self._close_socket()
         await self._call_event_handler("on_disconnected")
 
     def _get_websocket(self):
@@ -452,17 +446,6 @@ class BlandTTSService(WebsocketTTSService):
             Frame: Nothing directly; audio arrives on the receive task.
         """
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                # Bland ends a session after 60s without a client message, which a
-                # conversational gap reaches easily. The receive task has finished
-                # but is still set after a server close, so it has to be cleared or
-                # `_connect()` will not restart it.
-                if self._receive_task:
-                    await self.cancel_task(self._receive_task)
-                    self._receive_task = None
-                await self._close_socket()
-                await self._connect()
-
             await self._get_websocket().send(
                 json.dumps({"type": "speak", "context_id": context_id, "text": text})
             )

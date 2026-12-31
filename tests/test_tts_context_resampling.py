@@ -68,11 +68,18 @@ class MockTTSService(TTSService):
 class IteratorTTSService(TTSService):
     """TTS service that streams raw PCM through the iterator helper."""
 
-    def __init__(self, chunks: list[bytes], in_sample_rate: int, delay_s: float = 0):
+    def __init__(
+        self,
+        chunks: list[bytes],
+        in_sample_rate: int | None,
+        delay_s: float = 0,
+        strip_wav_header: bool = False,
+    ):
         super().__init__(push_text_frames=False, push_stop_frames=True, sample_rate=_SERVICE_RATE)
         self._chunks = chunks
         self._in_sample_rate = in_sample_rate
         self._delay_s = delay_s
+        self._strip_wav_header = strip_wav_header
 
     async def _iterate(self) -> AsyncIterator[bytes]:
         for chunk in self._chunks:
@@ -82,7 +89,10 @@ class IteratorTTSService(TTSService):
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
         async for frame in self._stream_audio_frames_from_iterator(
-            self._iterate(), in_sample_rate=self._in_sample_rate, context_id=context_id
+            self._iterate(),
+            in_sample_rate=self._in_sample_rate,
+            strip_wav_header=self._strip_wav_header,
+            context_id=context_id,
         ):
             yield frame
 
@@ -189,20 +199,11 @@ async def test_the_iterator_helper_takes_the_rate_from_a_wav_header():
         wav.setsampwidth(2)
         wav.setframerate(16000)
         wav.writeframes(clip)
-    service = MockTTSService([])
+    service = IteratorTTSService([buffer.getvalue()], in_sample_rate=None, strip_wav_header=True)
 
-    async def chunks() -> AsyncIterator[bytes]:
-        yield buffer.getvalue()
+    audio = _audio(await _run(service))
 
-    frames = [
-        frame
-        async for frame in service._stream_audio_frames_from_iterator(
-            chunks(), strip_wav_header=True, context_id="wav"
-        )
-    ]
-
-    assert [f.sample_rate for f in frames] == [16000]
-    assert b"".join(f.audio for f in frames) == clip
+    assert b"".join(f.audio for f in audio) == await _resampled(clip, 16000)
 
 
 @pytest.mark.asyncio

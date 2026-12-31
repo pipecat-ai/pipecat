@@ -16,6 +16,7 @@ import pytest
 try:
     from pipecat.audio.filters.rnnoise_filter import RNNoiseFilter
     from pipecat.audio.resamplers.sinc_stream_resampler import SincStreamAudioResampler
+    from pipecat.audio.utils import create_stream_resampler
     from pipecat.frames.frames import FilterEnableFrame
 except ImportError as e:
     # If dependencies are missing (like numpy?), we can't test
@@ -26,11 +27,24 @@ except ImportError as e:
 @pytest.mark.asyncio
 async def test_rnnoise_resamples_with_the_stream_resampler(monkeypatch):
     monkeypatch.setattr("pipecat.audio.filters.rnnoise_filter.RNNoise", MagicMock())
-    rnnoise_filter = RNNoiseFilter()
-    await rnnoise_filter.start(16000)
+    resamplers = []
 
-    assert isinstance(rnnoise_filter._resampler_in, SincStreamAudioResampler)
-    assert isinstance(rnnoise_filter._resampler_out, SincStreamAudioResampler)
+    def create_resampler(**kwargs):
+        resamplers.append(create_stream_resampler(**kwargs))
+        return resamplers[-1]
+
+    monkeypatch.setattr(
+        "pipecat.audio.filters.rnnoise_filter.create_stream_resampler", create_resampler
+    )
+
+    # 48 kHz is RNNoise's own rate, so no resampling.
+    await RNNoiseFilter().start(48000)
+    assert resamplers == []
+
+    # One resampler to 48 kHz and one back.
+    await RNNoiseFilter().start(16000)
+    assert len(resamplers) == 2
+    assert all(isinstance(r, SincStreamAudioResampler) for r in resamplers)
 
 
 def test_rnnoise_resampler_quality_is_deprecated():

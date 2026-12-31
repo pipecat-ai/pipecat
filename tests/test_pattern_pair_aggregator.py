@@ -369,10 +369,17 @@ class TestPatternPairAggregator(unittest.IsolatedAsyncioTestCase):
         nested inside its span) is skipped, and the cut happens at the
         genuinely unmatched occurrence that follows it.
         """
-        # Seed the buffer directly: aggregate() strips closed REMOVE pairs
-        # eagerly, so flush() seeing one only happens in edge cases (e.g. a
-        # pair completing while _last_processed_position is stale).
-        self.aggregator._text = "Start <test>closed</test> middle <test>unclosed"
+        # aggregate() strips a closed REMOVE pair as soon as it completes,
+        # except one completed by the character right after another pair was
+        # removed: "[note]" is removed, then ">" closes "<test>closed</test>",
+        # which stays in the buffer.
+        self.aggregator.add_pattern(type="note", start_pattern="[", end_pattern="]")
+        text = "Start <test>closed</test[note]> middle <test>unclosed"
+        results = [result async for result in self.aggregator.aggregate(text)]
+        self.assertEqual(results, [])
+        self.assertEqual(
+            self.aggregator.text.text, "Start <test>closed</test> middle <test>unclosed"
+        )
 
         result = await self.aggregator.flush()
         self.assertIsNotNone(result)

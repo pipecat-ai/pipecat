@@ -13,16 +13,20 @@ quality one, so model predictions on representative inputs are unchanged.
 These tests exist to catch regressions if anyone later changes the resampler.
 """
 
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 
 soxr = pytest.importorskip("soxr")
 ort = pytest.importorskip("onnxruntime")  # noqa: F841 -- needed by LocalSmartTurnAnalyzerV3
 
+from pipecat.audio.turn.smart_turn import local_smart_turn_v3  # noqa: E402
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import (  # noqa: E402
-    _MODEL_SAMPLE_RATE,
     LocalSmartTurnAnalyzerV3,
 )
+
+MODEL_SAMPLE_RATE = 16_000
 
 
 def _synthesize_48k_speechlike(duration_secs: float = 3.0) -> np.ndarray:
@@ -43,7 +47,29 @@ def _synthesize_48k_speechlike(duration_secs: float = 3.0) -> np.ndarray:
     return (chirp + tone + noise).astype(np.float32)
 
 
-def test_resample_48k_to_16k_close_to_vhq():
+def _to_int16(audio: np.ndarray) -> np.ndarray:
+    return np.clip(np.rint(audio * 32768), -32768, 32767).astype(np.int16)
+
+
+async def _analyze(analyzer: LocalSmartTurnAnalyzerV3, audio_int16: np.ndarray):
+    """Analyze the audio as one speech segment.
+
+    Returns the analysis metrics and the 16 kHz waveform the model's features
+    were computed from, with the zero padding that fills it to 8 seconds removed.
+    """
+    with patch.object(
+        local_smart_turn_v3,
+        "compute_whisper_log_mel_features",
+        wraps=local_smart_turn_v3.compute_whisper_log_mel_features,
+    ) as features:
+        analyzer.append_audio(audio_int16.tobytes(), is_speech=True)
+        _, metrics = await analyzer.analyze_end_of_turn()
+    await analyzer.cleanup()
+    return metrics, np.trim_zeros(features.call_args.args[0], "f")
+
+
+@pytest.mark.asyncio
+async def test_resample_48k_to_16k_close_to_vhq():
     """The analyzer's 16 kHz waveform should be near-identical to soxr VHQ's.
 
     Both line the output up with the input and keep the speech band flat, so the
@@ -51,11 +77,12 @@ def test_resample_48k_to_16k_close_to_vhq():
     differently, and from 16-bit rounding. On a band-limited speech-like signal
     that difference is small.
     """
-    audio = _synthesize_48k_speechlike()
+    audio_int16 = _to_int16(_synthesize_48k_speechlike())
     analyzer = LocalSmartTurnAnalyzerV3()
     analyzer.set_sample_rate(48_000)
-    resampled = analyzer._resample_to_model_rate(audio)
-    vhq = soxr.resample(audio, 48_000, _MODEL_SAMPLE_RATE, quality="VHQ")
+    _, resampled = await _analyze(analyzer, audio_int16)
+    audio = audio_int16.astype(np.float32) / 32768.0
+    vhq = soxr.resample(audio, 48_000, MODEL_SAMPLE_RATE, quality="VHQ")
 
     assert resampled.shape == vhq.shape
     diff = resampled - vhq
@@ -66,29 +93,29 @@ def test_resample_48k_to_16k_close_to_vhq():
     assert peak < 5e-2, f"resampled vs VHQ peak error too large: {peak}"
 
 
-def test_resample_16k_fast_path_unchanged():
-    """When input is already 16 kHz the resample step must short-circuit."""
-    analyzer = LocalSmartTurnAnalyzerV3(sample_rate=_MODEL_SAMPLE_RATE)
-    audio = np.linspace(-0.5, 0.5, 16_000, dtype=np.float32)
-    out = analyzer._resample_to_model_rate(audio)
-    # Fast path returns the same array object (no copy), guaranteeing zero
-    # resample cost when transports already deliver 16 kHz.
-    assert out is audio
+@pytest.mark.asyncio
+async def test_resample_16k_input_unchanged():
+    """When input is already 16 kHz the model gets the samples as they are."""
+    analyzer = LocalSmartTurnAnalyzerV3()
+    analyzer.set_sample_rate(MODEL_SAMPLE_RATE)
+    audio_int16 = _to_int16(np.linspace(-0.5, 0.5, 16_000, dtype=np.float32))
+    _, model_input = await _analyze(analyzer, audio_int16)
+
+    np.testing.assert_array_equal(model_input, audio_int16.astype(np.float32) / 32768.0)
 
 
-def test_predict_endpoint_on_48k_input_runs():
+@pytest.mark.asyncio
+async def test_analyze_48k_input_runs():
     """End-to-end smoke: 48 kHz input -> resample -> features -> ONNX.
 
     We don't assert a specific prediction value (the model can move; the test
-    would become noise). We only assert the pipeline returns a well-shaped
-    result, which proves the resampler produces a 16 kHz waveform that the
+    would become noise). We only assert the analysis returns well-formed
+    metrics, which proves the resampler produces a 16 kHz waveform that the
     Whisper feature extractor accepts.
     """
     analyzer = LocalSmartTurnAnalyzerV3()
     analyzer.set_sample_rate(48_000)
-    audio = _synthesize_48k_speechlike()
-    result = analyzer._predict_endpoint(audio)
+    metrics, _ = await _analyze(analyzer, _to_int16(_synthesize_48k_speechlike()))
 
-    assert set(result.keys()) == {"prediction", "probability"}
-    assert result["prediction"] in (0, 1)
-    assert 0.0 <= result["probability"] <= 1.0
+    assert metrics.is_complete in (True, False)
+    assert 0.0 <= metrics.probability <= 1.0

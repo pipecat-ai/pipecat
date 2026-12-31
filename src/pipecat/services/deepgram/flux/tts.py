@@ -19,6 +19,7 @@ import aiohttp
 from loguru import logger
 from websockets.protocol import State
 
+from pipecat import version as pipecat_version
 from pipecat.frames.frames import ErrorFrame, Frame
 from pipecat.services.deepgram._errors import describe_refusal
 from pipecat.services.deepgram.flux.tts_base import (
@@ -29,6 +30,8 @@ from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TextAggregationMode, TTSService
 from pipecat.services.websocket_service import WebsocketService
 from pipecat.utils.tracing.service_decorators import traced_tts
+
+USER_AGENT = f"pipecat/{pipecat_version()}"
 
 # `DeepgramFluxTTSSettings` is defined with the base but belongs to this
 # service's public API.
@@ -186,7 +189,9 @@ class DeepgramFluxTTSService(DeepgramFluxTTSBase, WebsocketService):
 
             headers = {"Authorization": f"Token {self._api_key}"}
 
-            websocket = await self._websocket_connect(url, additional_headers=headers)
+            websocket = await self._websocket_connect(
+                url, additional_headers=headers, user_agent_header=USER_AGENT
+            )
             self._websocket = websocket
 
             # `response` is populated after the handshake completes (which it
@@ -363,7 +368,11 @@ class DeepgramFluxHttpTTSService(TTSService):
         """
         url = f"{self._base_url}/v2/speak"
 
-        headers = {"Authorization": f"Token {self._api_key}", "Content-Type": "application/json"}
+        headers = {
+            "Authorization": f"Token {self._api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        }
 
         # Audio is always requested as raw linear16 PCM, the format Pipecat
         # pipelines use internally.

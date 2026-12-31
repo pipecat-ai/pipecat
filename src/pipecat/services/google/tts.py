@@ -1225,7 +1225,7 @@ class GeminiTTSService(GoogleBaseTTSService):
     to ``gemini-3.1-flash-tts-preview``; the Gemini API takes
     ``gemini-3.8-flash-tts`` and ``gemini-3.8-flash-lite-tts``, defaults to
     ``gemini-3.8-flash-lite-tts``, and shuts ``gemini-3.1-flash-tts-preview``
-    down on December 18, 2026.
+    down on January 30, 2027.
 
     Gemini 3.8 TTS models (Gemini API backend, google-genai >= 2.25.0) treat the
     input text strictly as a verbatim transcript: the ``prompt`` setting is sent
@@ -1389,7 +1389,7 @@ class GeminiTTSService(GoogleBaseTTSService):
         # 1. Initialize default_settings with hardcoded defaults. The backends'
         # TTS catalogues are disjoint at the top: Cloud Text-to-Speech serves no
         # Gemini 3.8 model, and the Gemini API retires
-        # gemini-3.1-flash-tts-preview on December 18, 2026 in favour of
+        # gemini-3.1-flash-tts-preview on January 30, 2027 in favour of
         # gemini-3.8-flash-lite-tts.
         default_settings = self.Settings(
             model=(
