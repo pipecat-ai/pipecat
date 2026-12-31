@@ -52,3 +52,14 @@ class WorkerErrorData:
 
     worker_name: str
     error: str
+
+
+@dataclass
+class WorkerFinishedData:
+    """Information about a child worker that finished.
+
+    Parameters:
+        worker_name: The name of the worker that finished.
+    """
+
+    worker_name: str

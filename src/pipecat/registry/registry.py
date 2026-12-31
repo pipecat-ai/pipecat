@@ -21,8 +21,9 @@ class WorkerRegistry:
 
     Owned by a runner and shared with its workers. Organizes workers into
     local (this runner) and remote (other runners) so they are easy to
-    distinguish. Deduplication is built in: each worker name is
-    registered at most once.
+    distinguish. Deduplication is built in: a worker name is registered
+    at most once at a time. Once a worker is unregistered (the runner does
+    this when a local worker finishes), a new worker may use its name.
 
     Notifications use a targeted watch mechanism: call
     ``watch(worker_name, handler)`` to be notified when a specific worker
@@ -131,6 +132,40 @@ class WorkerRegistry:
         locality = "local" if is_local else worker_data.runner
         logger.debug(f"Worker '{worker_data.worker_name}' ready ({locality})")
         await self._notify(worker_data)
+        return True
+
+    def unregister(self, worker_data: WorkerReadyData) -> bool:
+        """Forget a registered worker, so a new worker can use its name.
+
+        The runner calls this when a local worker finishes; apps don't need
+        to call it.
+
+        Watches on the name are kept: a handler watching it fires again
+        when a new worker with that name registers.
+
+        Args:
+            worker_data: The worker to forget, as it was registered.
+
+        Returns:
+            True if the worker was registered, False if it wasn't.
+        """
+        is_local = worker_data.runner == self._runner_name
+
+        if is_local:
+            target = self._local_workers
+        else:
+            target = self._remote_workers.get(worker_data.runner, {})
+
+        if target.pop(worker_data.worker_name, None) is None:
+            return False
+
+        # If this was the last worker in the runner, remove the runner.
+        if not is_local and not target:
+            self._remote_workers.pop(worker_data.runner, None)
+
+        locality = "local" if is_local else worker_data.runner
+        logger.debug(f"Worker '{worker_data.worker_name}' unregistered ({locality})")
+
         return True
 
     async def _notify(self, worker_data: WorkerReadyData) -> None:

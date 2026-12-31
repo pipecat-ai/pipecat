@@ -964,18 +964,27 @@ class TestPipelineWorkerLifecycle(unittest.IsolatedAsyncioTestCase):
         await parent.add_workers(child_a)
         await parent.add_workers(child_b)
 
-        # Pre-set children as finished so gather returns immediately
-        await child_a.stop()
-        await child_b.stop()
+        def end_targets():
+            return {m.target for m in sent if isinstance(m, BusEndWorkerMessage)}
 
-        await parent.on_bus_message(
-            BusEndWorkerMessage(source="runner", target="parent", reason="shutdown")
+        # The parent waits for its children, so stop them once it has sent the ends.
+        end = asyncio.create_task(
+            parent.on_bus_message(
+                BusEndWorkerMessage(source="runner", target="parent", reason="shutdown")
+            )
         )
 
-        end_msgs = [m for m in sent if isinstance(m, BusEndWorkerMessage)]
-        targets = {m.target for m in end_msgs}
-        self.assertIn("child_a", targets)
-        self.assertIn("child_b", targets)
+        async def ends_sent():
+            while not {"child_a", "child_b"} <= end_targets():
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(ends_sent(), timeout=2.0)
+        await child_a.stop()
+        await child_b.stop()
+        await asyncio.wait_for(end, timeout=2.0)
+
+        self.assertIn("child_a", end_targets())
+        self.assertIn("child_b", end_targets())
 
     async def test_end_waits_for_children(self):
         """Parent waits for children to finish before completing _handle_worker_end."""

@@ -303,14 +303,30 @@ class BusWorkerErrorMessage(BusSystemMessage):
 class BusWorkerLocalErrorMessage(BusSystemMessage, BusLocalMessage):
     """Reports an error from a child worker to its parent.
 
-    Local-only: never crosses the network. The parent receives it
-    via `on_worker_failed()`.
+    Addressed to the parent. Local-only: never crosses the network. The
+    parent receives it via `on_worker_failed()`.
 
     Parameters:
         error: Description of the error.
     """
 
     error: str
+
+
+@dataclass
+class BusWorkerFinishedMessage(BusSystemMessage, BusLocalMessage):
+    """Tells a parent worker that one of its children has finished.
+
+    Sent by the runner once the child is gone. The parent receives it via
+    `on_worker_finished()`. It is a system message, like a child's error
+    report, so the parent handles any error the child sent before it
+    finished first. Local-only: children run on their parent's runner.
+
+    Parameters:
+        worker_name: The name of the child worker that finished.
+    """
+
+    worker_name: str
 
 
 # ---------------------------------------------------------------------------

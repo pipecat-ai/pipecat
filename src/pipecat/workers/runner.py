@@ -55,6 +55,7 @@ from pipecat.bus import (
     BusEndMessage,
     BusEndWorkerMessage,
     BusMessage,
+    BusWorkerFinishedMessage,
     BusWorkerRegistryMessage,
     WorkerBus,
 )
@@ -190,9 +191,12 @@ class WorkerRunner(BaseObject, BusSubscriber):
 
         Returns:
             The worker, or None if this runner has no worker by that name.
+            A worker that has finished is no longer on the runner.
         """
         entry = self._entries.get(name)
-        return entry.worker if entry else None
+        if entry is None or entry.worker.has_finished():
+            return None
+        return entry.worker
 
     async def add_workers(self, *workers: BaseWorker) -> None:
         """Add one or more workers to the runner.
@@ -205,15 +209,24 @@ class WorkerRunner(BaseObject, BusSubscriber):
 
         Every added worker is a peer: the runner privileges none of them.
         They run concurrently, and whichever are still running when the
-        runner ends are cancelled. With ``auto_end=True`` the runner ends
-        once every root worker has finished, so a worker that never
-        finishes on its own, such as a bus-only one waiting for messages,
-        keeps it up until :meth:`end` or :meth:`cancel` is called.
+        runner ends are cancelled. A worker's name is taken while it runs:
+        adding another worker with the same name is skipped. Once a worker
+        has finished (its :meth:`~BaseWorker.wait` has returned), the runner
+        and its registry forget it, so a new worker can use that name. With
+        ``auto_end=True`` the runner ends once every root worker has
+        finished, so a worker that never finishes on its own, such as a
+        bus-only one waiting for messages, keeps it up until :meth:`end` or
+        :meth:`cancel` is called.
 
         Args:
             *workers: One or more workers to add.
         """
         for worker in workers:
+            # A finished worker may still be cleaning up; it gives up its name
+            # now rather than when its task returns.
+            existing = self._entries.get(worker.name)
+            if existing and existing.worker.has_finished():
+                await self._forget_worker(existing.worker)
             if worker.name in self._entries:
                 logger.error(
                     f"WorkerRunner '{self}': worker '{worker.name}' already exists, skipping"
@@ -473,6 +486,7 @@ class WorkerRunner(BaseObject, BusSubscriber):
         except asyncio.CancelledError:
             pass
         finally:
+            await self._forget_worker(worker)
             # End the runner once every root worker has finished. The
             # current worker's task is still "running" (we're inside its
             # body), so exclude it from the check.
@@ -484,6 +498,34 @@ class WorkerRunner(BaseObject, BusSubscriber):
                 )
                 if not others_running:
                     self._shutdown_event.set()
+
+    async def _forget_worker(self, worker: BaseWorker) -> None:
+        """Drop a finished worker from the runner, the registry, the bus and its parent.
+
+        Frees its name, so a new worker can be added under it. The bus keeps
+        one subscription per name, so the finished worker is unsubscribed too;
+        otherwise it would keep receiving the new worker's messages. Only this
+        runner's registry forgets it: other runners that learned about it
+        through a registry message still list it. A child's parent hears about
+        it over the bus, after any error the child reported.
+        """
+        entry = self._entries.get(worker.name)
+        if entry is None or entry.worker is not worker:
+            return
+        # Free the name in the registry before the first await, so a worker
+        # added under it meanwhile isn't refused by the registry.
+        del self._entries[worker.name]
+        self._registry.unregister(
+            WorkerReadyData(worker_name=worker.name, runner=self._registry.runner_name)
+        )
+        await self._bus.unsubscribe(worker)
+        if worker.parent:
+            await self._bus.send(
+                BusWorkerFinishedMessage(
+                    source=self.name, target=worker.parent, worker_name=worker.name
+                )
+            )
+        logger.debug(f"WorkerRunner '{self}': removed finished worker '{worker.name}'")
 
     async def _on_local_worker_ready(self, data: WorkerReadyData) -> None:
         """Called when a local added worker registers as ready."""
