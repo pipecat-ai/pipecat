@@ -189,6 +189,60 @@ def test_quoted_abbreviation_offsets(quote):
     assert match_endofsentence(f"She said, {quote}Dr. S") == 0
 
 
+@pytest.mark.parametrize("quote", ['"', "'", "“", "‘", "«", "「"])
+@pytest.mark.parametrize("ending", [".", "!", "?", "..."])
+def test_opening_quote_after_a_sentence_starts_the_next(quote, ending):
+    assert match_endofsentence(f"He left{ending} {quote}Are") == len(f"He left{ending}")
+    assert match_endofsentence(f"He left{ending}\n{quote}Are") == len(f"He left{ending}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [1, 3, 1000])
+@pytest.mark.parametrize(
+    ("language", "sentences"),
+    [
+        ("en", ["She smiled.", '"Are you ok?" she asked.']),
+        ("en", ["He left.", "“Wait for me!”", "Then he ran."]),
+        ("en", ["It's done.", "'Tis a pity.", "Next."]),
+        ("ko", ["좋아요!", '"정말 고마워요."', "그녀가 말했다."]),
+        ("es", ["Se fue.", "«Hola, amigo», dijo."]),
+    ],
+)
+async def test_opening_quote_stays_with_the_sentence_it_opens(chunk_size, language, sentences):
+    await test_chunk_boundaries_do_not_change_sentences(chunk_size, language, sentences)
+
+
+@pytest.mark.parametrize(
+    ("language", "text", "sentence"),
+    [
+        ("en", 'He left. "**Are** you', "He left."),
+        ("fr", "Il dit. «\u00a0Oui", "Il dit."),
+        ("fr", "Il dit. «\u202fOui", "Il dit."),
+    ],
+)
+def test_opening_quote_before_emphasis_or_a_no_break_space_starts_the_next(
+    language, text, sentence
+):
+    assert match_endofsentence(text, language=language) == len(sentence)
+
+
+@pytest.mark.parametrize(
+    ("language", "text", "sentence"),
+    [
+        # The mark closes a quote this sentence opened...
+        ("fr", '" Bonjour. " Puis', '" Bonjour. "'),
+        ("en", "'Hello. ' Next", "'Hello. '"),
+        ("de", "»Hallo. « Weiter", "»Hallo. «"),
+        # ...or one opened in text that was consumed before this call.
+        ("en", ' Next sentence. " Then', ' Next sentence. "'),
+        # A closing emphasis marker after the mark keeps both in the sentence.
+        ("en", '**He left. "** Are', '**He left. "**'),
+    ],
+)
+def test_spaced_quote_stays_with_the_sentence_before_it(language, text, sentence):
+    assert match_endofsentence(text, language=language) == len(sentence)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("word_length", [64, 65, 10_000])
 async def test_long_lookahead_word_retries_at_delimiter(monkeypatch, word_length):
