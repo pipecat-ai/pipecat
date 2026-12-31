@@ -103,9 +103,10 @@ class English(SpokenLanguage):
     group = ","
     lakh_grouping = True
 
-    # Acronyms may already be letter-spaced. Lowercase "pin" can be a verb.
+    # A spaced label must not be the tail of a longer sequence of initials.
+    # Lowercase "pin" can be a verb.
     identifier_patterns = (
-        _identifier(r"(?:OTP|O T P|PIN|P I N)(?:[ \t]+code)?", r"[0-9]{4,8}"),
+        _identifier(r"(?:OTP|PIN|(?<!\b[A-Z] )(?:O T P|P I N))(?:[ \t]+code)?", r"[0-9]{4,8}"),
         _identifier(r"Aadhaar(?:[ \t]+number)?", r"[0-9]{12}|[0-9]{4} [0-9]{4} [0-9]{4}"),
     )
 

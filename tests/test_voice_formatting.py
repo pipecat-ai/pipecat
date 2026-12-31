@@ -936,6 +936,22 @@ class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
             with self.subTest(text=text):
                 self.assertEqual(await formatter(text, "*", "en-IN"), expected)
 
+    async def test_identifier_labels_are_whole_acronyms(self):
+        formatter = VoiceFormatter(expand_numbers=True)
+        quantity = await formatter("1234", "*")
+        for label in ("SPIN", "TOTP", "COPIN", "S P I N"):
+            with self.subTest(label=label):
+                self.assertEqual(
+                    await formatter(f"{label} 1234", "*"),
+                    f"{await formatter(label, '*')} {quantity}",
+                )
+        for label in ("P I N", "O T P"):
+            with self.subTest(label=label):
+                self.assertEqual(
+                    await formatter(f"{label} 1234", "*"), f"{label} one two three four"
+                )
+        self.assertEqual(await formatter("A PIN 1234", "*"), "A P I N one two three four")
+
     async def test_labeled_identifiers_with_number_expansion_disabled(self):
         self.assertEqual(await VoiceFormatter()("PIN 1234", "*"), "P I N 1234")
 

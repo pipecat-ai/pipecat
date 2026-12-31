@@ -172,17 +172,19 @@ class VoiceFormatter:
 
             self._transforms.append(_expand_abbreviations)
 
+        # Recognize identifier labels before spacing acronyms. Otherwise "SPIN"
+        # and "S PIN" both become "S P I N" and the label boundary is lost.
+        if expand_numbers:
+            from pipecat.utils.text.transforms.numbers import expand_numbers as _expand_numbers
+
+            self._transforms.append(_expand_numbers(digit_cutoff=number_digit_cutoff))
+
         if normalize_acronyms:
             from pipecat.utils.text.transforms.acronyms import (
                 normalize_acronyms as _normalize_acronyms,
             )
 
             self._transforms.append(_normalize_acronyms)
-
-        if expand_numbers:
-            from pipecat.utils.text.transforms.numbers import expand_numbers as _expand_numbers
-
-            self._transforms.append(_expand_numbers(digit_cutoff=number_digit_cutoff))
 
         if custom_replacements:
             from pipecat.utils.text.transforms.replacements import replace_text
