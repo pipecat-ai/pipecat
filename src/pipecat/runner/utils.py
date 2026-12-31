@@ -200,8 +200,8 @@ async def parse_telephony_websocket(websocket: "WebSocket"):
                 "body": dict  # the connection's eval flags
             }
 
-        An eval is recognized from the first message alone; no second message
-        is read, so the harness's next message reaches the eval transport.
+        A second message is only read if the first one does not identify the
+        provider. Otherwise the next message is left for the transport.
 
     Raises:
         ValueError: If WebSocket closes before sending any messages.
@@ -226,7 +226,6 @@ async def parse_telephony_websocket(websocket: "WebSocket"):
     if isinstance(cached, tuple):
         return cached
 
-    # Read first two messages
     message_stream = websocket.iter_text()
     first_message = {}
     second_message = {}
@@ -248,7 +247,8 @@ async def parse_telephony_websocket(websocket: "WebSocket"):
         setattr(websocket, "_pipecat_parsed_telephony", result)  # noqa: B010
         return result
 
-    if _detect_transport_type_from_message(first_message) == "amazon_connect":
+    detected_type_first = _detect_transport_type_from_message(first_message)
+    if detected_type_first == "amazon_connect":
         # INIT_SESSION is recognized from the first message alone. The next message
         # (CHANNEL_STATE) is left for the transport's serializer.
         if getattr(websocket.state, "pipecat_generic_telephony", False) is True:
@@ -279,19 +279,20 @@ async def parse_telephony_websocket(websocket: "WebSocket"):
         setattr(websocket, "_pipecat_parsed_telephony", result)  # noqa: B010
         return result
 
-    try:
-        # Second message - optional, some providers may only send one
-        second_message_raw = await message_stream.__anext__()
-        logger.trace(f"Second message: {second_message_raw}")
-        second_message = json.loads(second_message_raw) if second_message_raw else {}
-    except json.JSONDecodeError:
-        pass
-    except StopAsyncIteration:
-        logger.warning("Only received one WebSocket message, expected two")
+    if detected_type_first == "unknown":
+        # Twilio, Telnyx and Exotel send a "connected" message before "start". Plivo
+        # does not: what follows its "start" is the caller's first audio or key press,
+        # which belongs to the transport and may take a while to arrive.
+        try:
+            second_message_raw = await message_stream.__anext__()
+            logger.trace(f"Second message: {second_message_raw}")
+            second_message = json.loads(second_message_raw) if second_message_raw else {}
+        except json.JSONDecodeError:
+            pass
+        except StopAsyncIteration:
+            logger.warning("Only received one WebSocket message, expected two")
 
     try:
-        # Try auto-detection on both messages
-        detected_type_first = _detect_transport_type_from_message(first_message)
         detected_type_second = _detect_transport_type_from_message(second_message)
 
         # Use the successful detection

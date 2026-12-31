@@ -4,12 +4,19 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
+import asyncio
 import json
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from starlette.websockets import WebSocketState
+
 from pipecat.evals.serializer import EvalConnectionFlags, eval_connect_message
+from pipecat.frames.frames import EndFrame, InputDTMFFrame
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.runner.types import (
     AmazonConnectCallData,
     CallData,
@@ -24,6 +31,7 @@ from pipecat.runner.utils import (
     maybe_capture_participant_screen,
     parse_telephony_websocket,
 )
+from pipecat.workers.runner import WorkerRunner
 
 try:
     import daily  # noqa: F401
@@ -110,8 +118,18 @@ class TestParseTelephonyWebSocket(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("WebSocket closed before receiving", str(context.exception))
 
-    async def test_one_message_logs_warning_and_continues(self):
-        """Test that one message logs warning but continues processing."""
+    async def test_connected_message_alone_is_unknown(self):
+        """Test that a connection closed before the start message has no provider."""
+        mock_websocket = MagicMock()
+        mock_websocket.iter_text.return_value = MockAsyncIterator(['{"event": "connected"}'])
+
+        transport_type, call_data = await parse_telephony_websocket(mock_websocket)
+
+        self.assertEqual(transport_type, "unknown")
+        self.assertIsNone(call_data.call_id)
+
+    async def test_start_message_alone_is_enough(self):
+        """Test that a start message identifies the call without a second message."""
         twilio_message = json.dumps(
             {
                 "event": "start",
@@ -245,6 +263,89 @@ class TestParseTelephonyWebSocket(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call_data["stream_id"], "stream_exo_123")
         self.assertEqual(call_data["call_id"], "call_exo_123")
         self.assertEqual(call_data["account_sid"], "acc_123")
+
+    async def test_start_as_first_message_leaves_the_next_message_unread(self):
+        """Test that the message after the start message is left for the transport."""
+        start_messages = {
+            "twilio": {"event": "start", "start": {"streamSid": "MZ1", "callSid": "CA1"}},
+            "telnyx": {
+                "stream_id": "stream_1",
+                "start": {"call_control_id": "cc_1", "media_format": {"encoding": "PCMU"}},
+            },
+            "plivo": {"event": "start", "start": {"streamId": "stream_1", "callId": "call_1"}},
+            "exotel": {
+                "event": "start",
+                "start": {"stream_sid": "stream_1", "call_sid": "call_1", "account_sid": "acc_1"},
+            },
+        }
+        for provider, start_message in start_messages.items():
+            with self.subTest(provider=provider):
+                messages = MockAsyncIterator([json.dumps(start_message), '{"event": "media"}'])
+                mock_websocket = MagicMock()
+                mock_websocket.iter_text.return_value = messages
+
+                transport_type, _ = await parse_telephony_websocket(mock_websocket)
+
+                self.assertEqual(transport_type, provider)
+                self.assertEqual(messages.index, 1)
+
+
+class QueueWebSocket:
+    """WebSocket that receives the messages put into a queue."""
+
+    def __init__(self):
+        self.queue = asyncio.Queue()
+        self.state = SimpleNamespace()
+        self.client_state = self.application_state = WebSocketState.CONNECTED
+
+    async def iter_text(self):
+        while (message := await self.queue.get()) is not None:
+            yield message
+
+    async def receive(self):
+        if (message := await self.queue.get()) is None:
+            return {"type": "websocket.disconnect"}
+        return {"type": "websocket.receive", "text": message}
+
+    async def close(self):
+        self.application_state = WebSocketState.DISCONNECTED
+        await self.queue.put(None)
+
+
+class TestPlivoCall(unittest.IsolatedAsyncioTestCase):
+    async def test_first_key_press_reaches_the_pipeline(self):
+        """Test that the bot starts before the caller does anything, and misses no key."""
+        websocket = QueueWebSocket()
+        start = {"event": "start", "start": {"streamId": "stream_1", "callId": "call_1"}}
+        await websocket.queue.put(json.dumps(start))
+
+        plivo_env = {"PLIVO_AUTH_ID": "unused", "PLIVO_AUTH_TOKEN": "unused"}
+        with patch.dict(os.environ, plivo_env):
+            transport = await asyncio.wait_for(
+                create_transport(WebSocketRunnerArguments(websocket=websocket)), timeout=5
+            )
+
+        worker = PipelineWorker(
+            Pipeline([transport.input()]),
+            params=PipelineParams(audio_in_sample_rate=8000),
+            enable_rtvi=False,
+        )
+        worker.set_reached_downstream_filter((InputDTMFFrame,))
+        digits = []
+
+        @worker.event_handler("on_frame_reached_downstream")
+        async def on_frame_reached_downstream(worker, frame):
+            digits.append(frame.button.value)
+            if frame.button.value == "#":
+                await worker.queue_frame(EndFrame())
+
+        for digit in "42#":
+            await websocket.queue.put(json.dumps({"event": "dtmf", "dtmf": {"digit": digit}}))
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        await asyncio.wait_for(runner.run(), timeout=10)
+
+        self.assertEqual(digits, ["4", "2", "#"])
 
 
 class TestParseTelephonyIdempotent(unittest.IsolatedAsyncioTestCase):
