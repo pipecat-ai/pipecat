@@ -653,6 +653,21 @@ _CONTEXT_SCOPED_SETTINGS = frozenset(
 )
 
 
+@dataclass
+class _GenerationClock:
+    """Word timing of one context, whose timestamps restart at zero in every generation.
+
+    Parameters:
+        cumulative_time: Seconds of audio in the context's completed generations;
+            the offset for the words of the current one.
+        generation_end_time: When the last word of the current generation ends,
+            offset included.
+    """
+
+    cumulative_time: float = 0.0
+    generation_end_time: float = 0.0
+
+
 class InworldTTSService(WebsocketTTSService):
     """Inworld AI WebSocket-based TTS service.
 
@@ -843,13 +858,9 @@ class InworldTTSService(WebsocketTTSService):
 
         self._receive_task = None
 
-        # Track cumulative time across generations for monotonic timestamps within a turn.
-        # When auto_mode is enabled, the server controls generations and timestamps reset
-        # to 0 after each generation, as indicated by a "flushCompleted" message. We
-        # add _cumulative_time to maintain monotonically increasing timestamps.
-        self._cumulative_time = 0.0
-        # Track the end time of the last word in the current generation
-        self._generation_end_time = 0.0
+        # Word timing per context ID. A context can still be receiving words when the
+        # next one opens, so they can't share an offset.
+        self._generation_clocks: dict[str, _GenerationClock] = {}
 
         # Fallback tracking for when timestamps are not received. Without
         # timestamps, interruptions commit the full text rather than only the
@@ -939,20 +950,22 @@ class InworldTTSService(WebsocketTTSService):
             except Exception as e:
                 await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
 
-    def _reset_generation_timing(self):
-        """Reset the cumulative time and generation end time for a new generation."""
-        self._cumulative_time = 0.0
-        self._generation_end_time = 0.0
+    def _reset_generation_clock(self, context_id: str):
+        """Discard the word timing of one context."""
+        self._generation_clocks.pop(context_id, None)
 
-    def _calculate_word_times(self, timestamp_info: dict[str, Any]) -> list[tuple[str, float]]:
+    def _calculate_word_times(
+        self, timestamp_info: dict[str, Any], context_id: str
+    ) -> list[tuple[str, float]]:
         """Calculate word timestamps from Inworld WebSocket API response.
 
-        Adds cumulative time offset to maintain monotonically increasing timestamps
-        across multiple generations within an agent turn. Also tracks the generation
-        end time for updating cumulative time on flush.
+        Adds the context's cumulative time offset to maintain monotonically increasing
+        timestamps across its generations. Also tracks the generation end time for
+        updating the offset on flush.
 
         Args:
             timestamp_info: The timestamp information from Inworld API.
+            context_id: The context the timestamps belong to.
 
         Returns:
             List of (word, timestamp) tuples with cumulative offset applied.
@@ -965,19 +978,20 @@ class InworldTTSService(WebsocketTTSService):
         end_times = alignment.get("wordEndTimeSeconds", [])
 
         if words and start_times and len(words) == len(start_times):
+            clock = self._generation_clocks.setdefault(context_id, _GenerationClock())
             for i, word in enumerate(words):
-                word_start = self._cumulative_time + start_times[i]
+                word_start = clock.cumulative_time + start_times[i]
                 word_times.append((_BREAK_TAG.sub("", word), word_start))
 
             # Track cumulative end time for this generation
             if end_times and len(end_times) > 0:
-                self._generation_end_time = self._cumulative_time + end_times[-1]
+                clock.generation_end_time = clock.cumulative_time + end_times[-1]
 
             logger.trace(
                 f"{self}: Word timestamps - raw_start_times={start_times}, "
-                f"cumulative_offset={self._cumulative_time}, "
+                f"cumulative_offset={clock.cumulative_time}, "
                 f"adjusted_times={[t for _, t in word_times]}, "
-                f"generation_end_time={self._generation_end_time}"
+                f"generation_end_time={clock.generation_end_time}"
             )
 
         return word_times
@@ -1011,7 +1025,13 @@ class InworldTTSService(WebsocketTTSService):
         """Callback invoked when an audio context has been interrupted."""
         await self._maybe_push_fallback_text(context_id)
         await self._close_context(context_id, cancel=True)
+        self._reset_generation_clock(context_id)
         await super().on_audio_context_interrupted(context_id)
+
+    async def on_audio_context_completed(self, context_id: str):
+        """Discard the context's word timing after all its audio has played."""
+        self._reset_generation_clock(context_id)
+        await super().on_audio_context_completed(context_id)
 
     async def _maybe_push_fallback_text(self, context_id: str):
         """Push the full text as fallback when no timestamps were received.
@@ -1098,7 +1118,6 @@ class InworldTTSService(WebsocketTTSService):
             if self.audio_context_available(old_ctx):
                 await self.flush_audio(context_id=old_ctx)
                 await self._close_context(old_ctx)
-            self._reset_generation_timing()
             # create_context_id() reuses the turn's ID while one is set.
             self._turn_context_id = None
             self._turn_context_id = self.create_context_id()
@@ -1144,7 +1163,7 @@ class InworldTTSService(WebsocketTTSService):
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
         finally:
             self._websocket = None
-            self._reset_generation_timing()
+            self._generation_clocks.clear()
             self._context_texts.clear()
             self._contexts_with_timestamps.clear()
             await self._call_event_handler("on_disconnected")
@@ -1218,20 +1237,21 @@ class InworldTTSService(WebsocketTTSService):
 
             # timestampInfo is inside audioChunk
             timestamp_info = audio_chunk.get("timestampInfo")
-            if timestamp_info:
-                word_times = self._calculate_word_times(timestamp_info)
+            # Words can still arrive for a context that was interrupted.
+            if timestamp_info and ctx_id and self.audio_context_available(ctx_id):
+                word_times = self._calculate_word_times(timestamp_info, ctx_id)
                 if word_times:
-                    if ctx_id:
-                        self._contexts_with_timestamps.add(ctx_id)
+                    self._contexts_with_timestamps.add(ctx_id)
                     await self.add_word_timestamps(word_times, ctx_id, pre_merge_tokens=True)
 
             # Handle flush completion, which indicates the end of a generation
-            if "flushCompleted" in result:
+            clock = self._generation_clocks.get(ctx_id)
+            if "flushCompleted" in result and clock:
                 logger.trace(
                     f"{self}: Generation completed - updating cumulative_time: "
-                    f"{self._cumulative_time} -> {self._generation_end_time}"
+                    f"{clock.cumulative_time} -> {clock.generation_end_time}"
                 )
-                self._cumulative_time = self._generation_end_time
+                clock.cumulative_time = clock.generation_end_time
 
             # Handle context closed - context no longer exists on server
             if "contextClosed" in result:
@@ -1368,7 +1388,7 @@ class InworldTTSService(WebsocketTTSService):
 
             try:
                 if not self.audio_context_available(context_id):
-                    self._reset_generation_timing()
+                    self._reset_generation_clock(context_id)
                     await self.create_audio_context(context_id)
                     await self.start_ttfb_metrics()
                     yield TTSStartedFrame(context_id=context_id)
