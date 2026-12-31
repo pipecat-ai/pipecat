@@ -12,6 +12,7 @@ voice transcription, streaming responses, and tool usage.
 """
 
 import asyncio
+import hashlib
 import io
 import re
 import time
@@ -1994,20 +1995,43 @@ class GeminiLiveLLMService(LLMService[GeminiLiveLLMAdapter]):
         ):
             return
 
+        if not frame.image:
+            return
+
         now = time.time()
         if now - self._last_sent_time < 1:
             return  # Ignore if less than 1 second has passed
 
+        # Skip exact-duplicate consecutive frames (keeping a 10 s keyframe heartbeat)
+        frame_key = (
+            hashlib.blake2b(frame.image, digest_size=8).digest(),
+            frame.size,
+            frame.format,
+        )
+        last_key = getattr(self, "_last_video_frame_key", None)
+        last_keyframe = getattr(self, "_last_video_keyframe_time", 0.0)
+        if frame_key == last_key and (now - last_keyframe) < 10.0:
+            return
+
         self._last_sent_time = now  # Update last sent time
         logger.trace(f"Sending video frame to Gemini: {frame}")
 
-        buffer = io.BytesIO()
-        Image.frombytes(frame.format, frame.size, frame.image).save(buffer, format="JPEG")
+        def _encode_jpeg() -> bytes:
+            img = Image.frombytes(frame.format, frame.size, frame.image)
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG")
+            return buf.getvalue()
+
+        jpeg_bytes = await asyncio.to_thread(_encode_jpeg)
 
         try:
             await self._session.send_realtime_input(
-                video=Blob(data=buffer.getvalue(), mime_type="image/jpeg")
+                video=Blob(data=jpeg_bytes, mime_type="image/jpeg")
             )
+            self._last_video_frame_key = frame_key
+            self._last_video_keyframe_time = now
         except Exception as e:
             await self._handle_send_error(e)
 
