@@ -1534,7 +1534,8 @@ class PipelineWorker(BaseWorker):
         nothing has passed the end on to its children. A child that has
         already finished takes no notice.
         """
-        for child in self._children:
+        # Children that finish meanwhile leave the list, so loop over a copy.
+        for child in list(self._children):
             await self.send_bus_message(
                 BusCancelWorkerMessage(
                     source=self.name, target=child.name, reason=f"{self.name} finished"

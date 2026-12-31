@@ -40,6 +40,7 @@ from pipecat.bus import (
     BusJobUpdateUrgentMessage,
     BusMessage,
     BusWorkerErrorMessage,
+    BusWorkerFinishedMessage,
     BusWorkerLocalErrorMessage,
     BusWorkerReadyMessage,
     WorkerBus,
@@ -106,13 +107,15 @@ class WorkerActivationArgs:
 
 
 #: Messages an inactive worker still receives: the ones that change whether it
-#: is active, and the ones that stop it. Gating these would leave it with no
-#: way to be woken or shut down.
+#: is active, the ones that stop it, and the ones that drop its finished
+#: children. Gating these would leave it with no way to be woken or shut down,
+#: or holding on to children that are gone.
 _ALWAYS_DELIVERED = (
     BusActivateWorkerMessage,
     BusDeactivateWorkerMessage,
     BusEndWorkerMessage,
     BusCancelWorkerMessage,
+    BusWorkerFinishedMessage,
 )
 
 
@@ -345,7 +348,7 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     @property
     def children(self) -> list["BaseWorker"]:
-        """The list of child workers added via ``add_workers()``."""
+        """The child workers added via ``add_workers()`` that haven't finished."""
         return self._children
 
     @property
@@ -543,6 +546,8 @@ class BaseWorker(BaseObject, BusSubscriber):
 
         if isinstance(message, (BusWorkerErrorMessage, BusWorkerLocalErrorMessage)):
             await self._handle_worker_error(message)
+        elif isinstance(message, BusWorkerFinishedMessage):
+            await self._handle_worker_finished(message)
         elif isinstance(message, BusActivateWorkerMessage):
             await self._handle_worker_activate(message)
         elif isinstance(message, BusDeactivateWorkerMessage):
@@ -1338,6 +1343,11 @@ class BaseWorker(BaseObject, BusSubscriber):
             await self.on_worker_failed(error_info)
             await self._call_event_handler("on_worker_failed", error_info)
 
+    async def _handle_worker_finished(self, message: BusWorkerFinishedMessage) -> None:
+        """Drop a finished child from this worker's children."""
+        if message.worker in self._children:
+            self._children.remove(message.worker)
+
     async def _handle_worker_activate(self, message: BusActivateWorkerMessage) -> None:
         """Handle an activation message.
 
@@ -1393,7 +1403,8 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     async def _propagate_end_to_children(self, message: BusEndWorkerMessage) -> None:
         """Forward a ``BusEndWorkerMessage`` to each child and wait for them."""
-        for child in self._children:
+        # Children that finish meanwhile leave the list, so loop over a copy.
+        for child in list(self._children):
             await self.send_bus_message(
                 BusEndWorkerMessage(source=self.name, target=child.name, reason=message.reason)
             )
@@ -1401,7 +1412,8 @@ class BaseWorker(BaseObject, BusSubscriber):
 
     async def _propagate_cancel_to_children(self, message: BusCancelWorkerMessage) -> None:
         """Forward a ``BusCancelWorkerMessage`` to each child."""
-        for child in self._children:
+        # Children that finish meanwhile leave the list, so loop over a copy.
+        for child in list(self._children):
             await self.send_bus_message(
                 BusCancelWorkerMessage(source=self.name, target=child.name, reason=message.reason)
             )

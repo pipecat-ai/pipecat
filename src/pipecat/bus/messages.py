@@ -313,6 +313,22 @@ class BusWorkerLocalErrorMessage(BusSystemMessage, BusLocalMessage):
     error: str
 
 
+@dataclass
+class BusWorkerFinishedMessage(BusSystemMessage, BusLocalMessage):
+    """Tells a parent worker that one of its children has finished.
+
+    Sent by the runner once the child is gone. Local-only: carries an
+    in-memory worker reference that cannot be serialized over the network.
+    It is a system message, like a child's error report, so the parent
+    handles any error the child sent before it finished first.
+
+    Parameters:
+        worker: The child worker that finished.
+    """
+
+    worker: BaseWorker
+
+
 # ---------------------------------------------------------------------------
 # Jobs
 # ---------------------------------------------------------------------------

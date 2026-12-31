@@ -55,6 +55,7 @@ from pipecat.bus import (
     BusEndMessage,
     BusEndWorkerMessage,
     BusMessage,
+    BusWorkerFinishedMessage,
     BusWorkerRegistryMessage,
     WorkerBus,
 )
@@ -491,13 +492,14 @@ class WorkerRunner(BaseObject, BusSubscriber):
                     self._shutdown_event.set()
 
     async def _forget_worker(self, worker: BaseWorker) -> None:
-        """Drop a finished worker from the runner, the registry and the bus.
+        """Drop a finished worker from the runner, the registry, the bus and its parent.
 
         Frees its name, so a new worker can be added under it. The bus keeps
         one subscription per name, so the finished worker is unsubscribed too;
         otherwise it would keep receiving the new worker's messages. Only this
         runner's registry forgets it: other runners that learned about it
-        through a registry message still list it.
+        through a registry message still list it. A child's parent hears about
+        it over the bus, after any error the child reported.
         """
         entry = self._entries.get(worker.name)
         if entry is None or entry.worker is not worker:
@@ -507,6 +509,10 @@ class WorkerRunner(BaseObject, BusSubscriber):
         self._registry.unregister(
             WorkerReadyData(worker_name=worker.name, runner=self._registry.runner_name)
         )
+        if worker.parent:
+            await self._bus.send(
+                BusWorkerFinishedMessage(source=self.name, target=worker.parent, worker=worker)
+            )
         logger.debug(f"WorkerRunner '{self}': removed finished worker '{worker.name}'")
 
     async def _on_local_worker_ready(self, data: WorkerReadyData) -> None:

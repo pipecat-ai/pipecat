@@ -7,6 +7,7 @@
 import asyncio
 import unittest
 import warnings
+from dataclasses import dataclass, field
 
 from pipecat.bus import (
     AsyncQueueBus,
@@ -15,6 +16,8 @@ from pipecat.bus import (
     BusCancelWorkerMessage,
     BusEndMessage,
     BusEndWorkerMessage,
+    BusLocalMessage,
+    BusSystemMessage,
 )
 from pipecat.pipeline.runner import PipelineRunner  # deprecated alias, kept at the legacy path
 from pipecat.workers.base_worker import BaseWorker
@@ -215,6 +218,13 @@ class TestWorkerRunner(unittest.IsolatedAsyncioTestCase):
         await runner.add_workers(StubTask("task_b"))
 
 
+@dataclass
+class HoldMessage(BusSystemMessage, BusLocalMessage):
+    """Keeps its target from handling system messages until released."""
+
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 class TestFinishedWorkers(unittest.IsolatedAsyncioTestCase):
     """A finished worker is forgotten, so its name can be used again."""
 
@@ -223,6 +233,11 @@ class TestFinishedWorkers(unittest.IsolatedAsyncioTestCase):
             async def start(self):
                 await super().start()
                 self.create_task(self.drive(), "drive")
+
+            async def on_bus_message(self, message):
+                if isinstance(message, HoldMessage) and message.target == self.name:
+                    await message.release.wait()
+                await super().on_bus_message(message)
 
             async def drive(self):
                 await drive(self)
@@ -281,6 +296,54 @@ class TestFinishedWorkers(unittest.IsolatedAsyncioTestCase):
 
         await self.run_app(drive)
         self.assertEqual(ready, [True, True])
+
+    async def left_parent(self, app, worker):
+        async def poll():
+            while worker in app.children:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(poll(), timeout=2.0)
+
+    async def test_finished_child_is_removed_from_parent(self):
+        """Once a child finishes, its parent no longer lists it."""
+        seen = {}
+
+        async def drive(app):
+            child = BaseWorker("child")
+            other = BaseWorker("other")
+            await app.add_workers(child, other)
+            await self.ready(app, "child")
+            await self.ready(app, "other")
+            await self.end_and_wait(app, child)
+            await self.left_parent(app, child)
+            seen["children"] = list(app.children)
+            seen["other"] = other
+
+        await self.run_app(drive)
+        self.assertEqual(seen["children"], [seen["other"]])
+
+    async def test_child_error_reaches_parent_before_child_leaves(self):
+        """An error a child reports just before finishing still fires on_worker_failed."""
+        failed = []
+
+        async def drive(app):
+            @app.event_handler("on_worker_failed")
+            async def on_worker_failed(worker, data):
+                failed.append(data)
+
+            child = BaseWorker("child")
+            await app.add_workers(child)
+            await self.ready(app, "child")
+            # The error waits in the parent's queue while the child finishes.
+            hold = HoldMessage(source="test", target=app.name)
+            await app.send_bus_message(hold)
+            await child.send_bus_error_message("boom")
+            await self.end_and_wait(app, child)
+            hold.release.set()
+            await self.left_parent(app, child)
+
+        await self.run_app(drive)
+        self.assertEqual([(d.worker_name, d.error) for d in failed], [("child", "boom")])
 
     async def test_running_worker_name_is_still_taken(self):
         """While a worker runs, a second worker with its name is still skipped."""
