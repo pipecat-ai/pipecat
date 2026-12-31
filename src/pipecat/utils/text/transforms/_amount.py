@@ -32,7 +32,12 @@ def grouped_digits(group: str, lakh: bool) -> str:
     """
     g = re.escape(group)
     plain = rf"\d{{1,3}}(?:{g}\d{{3}})*|\d+"
-    return rf"\d{{1,2}}(?:{g}\d{{2}})+{g}\d{{3}}|{plain}" if lakh else plain
+    body = rf"\d{{1,2}}(?:{g}\d{{2}})+{g}\d{{3}}|{plain}" if lakh else plain
+    # A grouped number must not match up to its first group ("1,000x" is not "1"),
+    # while a separator followed by one or two digits can still be a decimal
+    # ("2.50 TL" in Turkish, where "." groups).
+    guard = rf"(?!{g}\d{{2}})" if lakh else rf"(?!{g}\d{{3}})"
+    return rf"(?:{body}){guard}"
 
 
 def minus_before(amount_start: str) -> re.Pattern[str]:
