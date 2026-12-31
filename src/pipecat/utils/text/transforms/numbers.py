@@ -65,12 +65,13 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
     # of them matches.
     joined = re.escape(number_separators(spoken)) + ":"
     # A grouped number glued to letters ("10,000th", "10,000sqft") is left whole rather
-    # than read up to its first separator.
-    not_glued = rf"(?!(?:{g}\d{{2,3}})*{g}\d{{3}}(?:{d}\d+)?[^\W\d])"
+    # than read up to its first separator. Checked once, before the number, and without
+    # backtracking, so a very long one costs no more than reading it.
+    not_glued = rf"(?!\d++(?:{g}\d{{2,3}}+)++(?<={g}\d{{3}})(?:{d}\d++)?+[^\W\d])"
     # A number grouped with spaces ("10 000") is left whole rather than read as two.
     number = (
-        rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b({spoken.grouped_digits})(?:{d}(\d+))?\b"
-        rf"(?![{joined}]\d){not_glued}{NOT_BEFORE_SPACE_GROUP}"
+        rf"(?<!\d[{joined}]){NOT_AFTER_SPACE_GROUP}\b{not_glued}({spoken.grouped_digits})(?:{d}(\d+))?\b"
+        rf"(?![{joined}]\d){NOT_BEFORE_SPACE_GROUP}"
     )
     marks = alternation(m for m in spoken.ordinal_marks if not m.endswith("."))
     return _NumberPatterns(

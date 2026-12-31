@@ -10,10 +10,13 @@
 template for another language's test file.
 """
 
+import time
+
 import pytest
 
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms.languages import English
+from pipecat.utils.text.transforms.numbers import expand_numbers
 from tests.text_transform_language_helpers import (
     DEFAULT_FORMATTER,
     FULL_FORMATTER,
@@ -233,6 +236,16 @@ async def test_case(transform, language, written, spoken):
 async def test_everyday_sentence(written, by_default, in_full):
     assert await DEFAULT_FORMATTER(written, "*", Language.EN) == by_default
     assert await FULL_FORMATTER(written, "*", Language.EN) == in_full
+
+
+@pytest.mark.asyncio
+async def test_long_grouped_number_joined_to_letters_is_quick():
+    # Matching runs on the event loop, so a very long number must not hold it up. This
+    # takes milliseconds; a pattern that backtracks takes seconds.
+    text = "1" + ",000" * 800 + "th"
+    start = time.perf_counter()
+    assert await expand_numbers()(text, "*", Language.EN) == text
+    assert time.perf_counter() - start < 1
 
 
 def test_every_category_english_writes_has_cases():
