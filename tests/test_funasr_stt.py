@@ -43,7 +43,11 @@ def funasr_module(monkeypatch):
     monkeypatch.setitem(sys.modules, "funasr", funasr)
     monkeypatch.setitem(sys.modules, "funasr.utils", funasr_utils)
     monkeypatch.setitem(sys.modules, "funasr.utils.postprocess_utils", postprocess_utils)
-    sys.modules.pop("pipecat.services.funasr.stt", None)
+    # Restore the real module afterwards so later patches by module path still reach its classes.
+    monkeypatch.delitem(sys.modules, "pipecat.services.funasr.stt", raising=False)
+    monkeypatch.setattr(
+        importlib.import_module("pipecat.services.funasr"), "stt", None, raising=False
+    )
 
     module = importlib.import_module("pipecat.services.funasr.stt")
     yield module, FakeAutoModel
