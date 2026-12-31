@@ -143,6 +143,7 @@ class DeepgramSageMakerTTSService(TTSService):
 
         self._client: SageMakerBidiClient | None = None
         self._response_task: asyncio.Task | None = None
+        self._reconnect_pending = False
 
     @classmethod
     def format_pronunciation(cls, word: str, ipa: str) -> str | None:
@@ -236,6 +237,7 @@ class DeepgramSageMakerTTSService(TTSService):
 
         try:
             await self._client.start_session()
+            self._reconnect_pending = False
 
             self._response_task = self.create_task(self._process_responses())
 
@@ -275,29 +277,44 @@ class DeepgramSageMakerTTSService(TTSService):
             await self._call_event_handler("on_disconnected")
 
     async def _update_settings(self, delta: TTSSettings) -> dict[str, Any]:
-        """Apply a settings delta and reconnect if necessary.
+        """Apply a settings delta, reconnecting if the voice changed.
 
-        Since all settings are part of the SageMaker session query string,
-        any setting change requires reconnecting to apply the new values.
+        The voice is the only setting in the SageMaker session's query string,
+        so a new session is the only way to change it. During speech, the new
+        voice applies from the next reply.
         """
         changed = await super()._update_settings(delta)
 
         if not changed:
             return changed
 
-        # Deepgram uses voice as the model, so keep them in sync for metrics
         if "voice" in changed:
+            # Deepgram uses voice as the model, so keep them in sync for metrics
             self._settings.model = self._settings.voice
             self._sync_model_name_to_metrics()
+            # Pending until a new session starts, so a reconnect that fails or is
+            # interrupted is tried again when the next reply starts.
+            self._reconnect_pending = True
+            # Reconnecting drops audio still to come, so it waits for the speech
+            # in progress.
+            if not (self._turn_context_id or self.get_audio_contexts()):
+                await self._disconnect()
+                await self._connect()
 
-        # TODO: someday we could reconnect here to apply updated settings.
-        # Code might look something like the below:
-        # await self._disconnect()
-        # await self._connect()
-
-        self._warn_unhandled_updated_settings(changed)
+        self._warn_unhandled_updated_settings(changed.keys() - {"voice"})
 
         return changed
+
+    async def on_turn_context_created(self, context_id: str):
+        """Reconnect for a voice change that waited for earlier speech to finish.
+
+        Args:
+            context_id: The ID of the new turn's audio context.
+        """
+        await super().on_turn_context_created(context_id)
+        if self._reconnect_pending and not self.get_audio_contexts():
+            await self._disconnect()
+            await self._connect()
 
     async def _process_responses(self):
         """Process streaming responses from Deepgram TTS on SageMaker.
