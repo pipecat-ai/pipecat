@@ -567,7 +567,10 @@ class BaseOutputTransport(FrameProcessor):
             await sender.handle_audio_frame(frame)
         elif isinstance(frame, (OutputImageRawFrame, SpriteFrame)):
             await sender.handle_image_frame(frame)
-            if isinstance(frame, AssistantImageRawFrame):
+            # An image synced with audio is already in the audio queue, which pushes it on.
+            if isinstance(frame, AssistantImageRawFrame) and not (
+                frame.sync_with_audio and self._params.video_out_enabled
+            ):
                 # This will push it further, to be handled by the assistant
                 # aggregator, say
                 await sender.handle_sync_frame(frame)
@@ -1096,6 +1099,15 @@ class BaseOutputTransport(FrameProcessor):
             """
             if isinstance(frame, OutputAudioRawFrame):
                 await self._handle_bot_speech(frame)
+            elif (
+                isinstance(frame, OutputImageRawFrame)
+                and frame.sync_with_audio
+                and self._params.video_out_enabled
+                and self._params.video_out_is_live
+            ):
+                # An image held back for the audio before it (`sync_with_audio`)
+                # joins the live video stream.
+                await self._video_queue.put(frame)
             elif isinstance(frame, OutputImageRawFrame):
                 await self._set_video_image(frame)
             elif isinstance(frame, SpriteFrame):
