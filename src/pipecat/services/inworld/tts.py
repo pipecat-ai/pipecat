@@ -1099,6 +1099,8 @@ class InworldTTSService(WebsocketTTSService):
                 await self.flush_audio(context_id=old_ctx)
                 await self._close_context(old_ctx)
             self._reset_generation_timing()
+            # create_context_id() reuses the turn's ID while one is set.
+            self._turn_context_id = None
             self._turn_context_id = self.create_context_id()
 
         return changed
