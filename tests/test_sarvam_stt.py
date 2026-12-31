@@ -28,7 +28,9 @@ from websockets.protocol import State
 pytest.importorskip("sarvamai")
 
 from sarvamai import AsyncSarvamAI
+from sarvamai.core.pydantic_utilities import parse_obj_as
 from sarvamai.environment import SarvamAIEnvironment
+from sarvamai.types import SpeechToTextStreamingResponse
 
 import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat import version as pipecat_version
@@ -455,6 +457,28 @@ async def test_recognized_language_code_is_mapped(sarvam_sdk):
     )
 
     assert frames[0].language == Language.HI_IN
+
+
+@pytest.mark.asyncio
+async def test_server_error_message_is_reported(sarvam_sdk):
+    """A `type: "error"` message from Sarvam reaches the pipeline with its reason."""
+    service = SarvamSTTService(api_key="test-key")
+
+    # The payload Sarvam sends when it rejects an audio message, parsed the
+    # same way the SDK parses it.
+    raw = {
+        "type": "error",
+        "data": {
+            "message": "Error in Pipeline : Invalid request: 'audio.sample_rate' must be 16000"
+        },
+    }
+    async with _running(service) as (before, _):
+        sarvam_sdk.sockets[0].deliver(parse_obj_as(SpeechToTextStreamingResponse, raw))
+        errors = await before.wait_for(ErrorFrame)
+
+    assert errors[0].error == (
+        "Sarvam STT error: Error in Pipeline : Invalid request: 'audio.sample_rate' must be 16000"
+    )
 
 
 @pytest.mark.asyncio
