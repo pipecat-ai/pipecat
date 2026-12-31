@@ -21,7 +21,6 @@ from pipecat.frames.frames import (
     TTSTextFrame,
 )
 from pipecat.utils.context.word_completion_tracker import WordCompletionTracker
-from pipecat.utils.string import match_endofsentence
 from pipecat.utils.text.markup_utils import strip_complete_markup
 from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
 
@@ -115,36 +114,25 @@ class _ParallelSentenceAggregator:
         """
         token_identical = tts_text == llm_text == user_facing_text
 
-        # The inner SENTENCE aggregator is the source of truth for *when* and *how
-        # many* boundaries are confirmed (it applies the lookahead rule char by
-        # char on the TTS text).
-        boundary_count = 0
-        async for _ in self._aggregator.aggregate(tts_text):
-            boundary_count += 1
-
-        if boundary_count and self._aligned and token_identical:
-            # Channels are identical for the whole pending sentence, so the tts
-            # buffer mirrors the inner aggregator's buffer and we can slice inside
-            # this token at each confirmed boundary, keeping the channels aligned.
+        # A token can contain more punctuation after the lookahead that confirmed
+        # a sentence, so tokenizing the whole chunk again can give a different cut.
+        confirmed = [agg.text async for agg in self._aggregator.aggregate(tts_text)]
+        if confirmed and self._aligned and token_identical:
             combined = self._tts + tts_text
-            idx = 0
-            for _ in range(boundary_count):
-                boundary = match_endofsentence(combined[idx:], language=self._aggregator.language)
-                if boundary <= 0:
-                    break
-                sentence = combined[idx : idx + boundary]
+            start = 0
+            for text in confirmed:
+                # Keep the leading spaces SimpleTextAggregator trims from each sentence.
+                end = combined.index(text, start) + len(text)
+                sentence = combined[start:end]
                 yield _ParallelAggregation(sentence, sentence, sentence)
-                idx += boundary
-            # The remainder came from identical channels, so the next pending
-            # sentence starts aligned and its buffer still mirrors the inner one.
-            self._tts = self._llm = self._user = combined[idx:]
-            self._aligned = True
+                start = end
+            self._tts = self._llm = self._user = combined[start:]
             return
 
         # A transform has diverged the channels (or nothing is buffered before this
         # token): we can only cut at the token boundary. Emit whatever was buffered
         # before this token and let this token begin the next sentence's buffer.
-        if boundary_count and (self._tts or self._llm or self._user):
+        if confirmed and (self._tts or self._llm or self._user):
             yield _ParallelAggregation(self._tts, self._llm, self._user)
             self._tts = self._llm = self._user = ""
 
