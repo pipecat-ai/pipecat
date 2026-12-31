@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import struct
 import unittest
 from unittest.mock import patch
 
@@ -46,6 +47,52 @@ class MockVADAnalyzer(VADAnalyzer):
 class TestVADController(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.task_manager = TaskManager()
+
+    async def test_analyzer_receives_mono_without_changing_the_input_frame(self):
+        analyzer = MockVADAnalyzer()
+        controller = VADController(analyzer)
+        await controller.setup(frame_processor_setup(self.task_manager))
+        self.addAsyncCleanup(controller.cleanup)
+
+        mono = struct.pack("<3h", 32767, -32768, 0)
+        stereo = struct.pack("<6h", 32767, 32767, -32768, -32768, 30000, -30000)
+        for channels, audio in ((1, mono), (2, stereo)):
+            with self.subTest(channels=channels):
+                frame = InputAudioRawFrame(audio=audio, sample_rate=16000, num_channels=channels)
+                with patch.object(
+                    analyzer, "analyze_audio", wraps=analyzer.analyze_audio
+                ) as analyze:
+                    await controller.process_frame(frame)
+                    analyze.assert_awaited_once_with(mono)
+                self.assertIs(frame.audio, audio)
+                self.assertEqual(frame.num_channels, channels)
+                self.assertEqual(frame.num_frames, 3)
+
+    async def test_stereo_speech_start_counts_audio_duration_once(self):
+        class SpeechAnalyzer(VADAnalyzer):
+            def num_frames_required(self) -> int:
+                return 512
+
+            def voice_confidence(self, buffer: bytes) -> float:
+                return 1.0
+
+        analyzer = SpeechAnalyzer(params=VADParams(start_secs=0.064, min_volume=0))
+        controller = VADController(analyzer)
+        await controller.setup(frame_processor_setup(self.task_manager, audio_in_sample_rate=16000))
+        self.addAsyncCleanup(controller.cleanup)
+        started = asyncio.Event()
+
+        @controller.event_handler("on_speech_started")
+        async def on_speech_started(_controller):
+            started.set()
+
+        # Each 32 ms stereo packet contains one analysis window per channel.
+        packet = struct.pack("<2h", 10000, 10000) * 512
+        frame = InputAudioRawFrame(audio=packet, sample_rate=16000, num_channels=2)
+        await controller.process_frame(frame)
+        self.assertFalse(started.is_set())
+        await controller.process_frame(frame)
+        self.assertTrue(started.is_set())
 
     async def test_speech_started_event(self):
         """Test that on_speech_started event is triggered when speech begins."""
