@@ -297,10 +297,10 @@ class FalSTTService(SegmentedSTTService):
 
     @traced_stt
     async def _handle_transcription(
-        self, transcript: str, is_final: bool, language: str | None = None
+        self, transcript: str, is_final: bool, language: Language | str | None = None
     ):
         """Handle a transcription result with tracing."""
-        await self.stop_processing_metrics()
+        pass
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Transcribes an audio segment using Fal's Wizper API.
@@ -315,16 +315,15 @@ class FalSTTService(SegmentedSTTService):
             The audio is already in WAV format from the SegmentedSTTService.
             Only non-empty transcriptions are yielded.
         """
+        await self.start_processing_metrics()
         try:
-            await self.start_processing_metrics()
-
             if not self._session:
                 self._session = aiohttp.ClientSession()
 
-            data_uri = f"data:audio/x-wav;base64,{base64.b64encode(audio).decode()}"
-            payload: dict = {"audio_url": data_uri}
             # A settings update can land while the request is in flight.
             language = assert_given(self._settings.language)
+            data_uri = f"data:audio/x-wav;base64,{base64.b64encode(audio).decode()}"
+            payload: dict = {"audio_url": data_uri}
             if language is not None:
                 payload["language"] = language
             if self._task is not None:
@@ -345,9 +344,12 @@ class FalSTTService(SegmentedSTTService):
             ) as resp:
                 if resp.status != 200:
                     error_text = await resp.text()
+                    await self.stop_processing_metrics()
                     yield ErrorFrame(error=f"Fal API error ({resp.status}): {error_text}")
                     return
                 response = await resp.json()
+
+            await self.stop_processing_metrics()
 
             if response and "text" in response:
                 text = response["text"].strip()
@@ -363,4 +365,5 @@ class FalSTTService(SegmentedSTTService):
                     )
 
         except Exception as e:
+            await self.stop_processing_metrics()
             yield ErrorFrame(error=f"Unknown error occurred: {e}")
