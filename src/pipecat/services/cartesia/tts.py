@@ -316,6 +316,7 @@ class CartesiaTTSService(WebsocketTTSService):
         settings: Settings | None = None,
         text_aggregation_mode: TextAggregationMode | None = None,
         aggregate_sentences: bool | None = None,
+        append_trailing_space: bool = True,
         **kwargs,
     ):
         """Initialize the Cartesia TTS service.
@@ -366,6 +367,9 @@ class CartesiaTTSService(WebsocketTTSService):
                 .. deprecated:: 0.0.104
                     Use ``text_aggregation_mode`` instead. Will be removed in 2.0.0.
 
+            append_trailing_space: Whether to end each sentence with a space, as Cartesia joins
+                the texts of a turn without a separator. Applies in sentence aggregation
+                mode only.
             **kwargs: Additional arguments passed to the parent service.
         """
         # By default, we aggregate sentences before sending to TTS. This adds
@@ -423,6 +427,7 @@ class CartesiaTTSService(WebsocketTTSService):
             pause_frame_processing=False,
             sample_rate=sample_rate,
             push_start_frame=True,
+            append_trailing_space=append_trailing_space,
             settings=default_settings,
             **kwargs,
         )
