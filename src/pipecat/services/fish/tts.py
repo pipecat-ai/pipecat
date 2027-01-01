@@ -10,7 +10,9 @@ This module provides integration with Fish Audio's real-time TTS WebSocket API
 for streaming text-to-speech synthesis with customizable voice parameters.
 """
 
+import weakref
 from collections.abc import AsyncGenerator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Literal, Self
 
@@ -37,6 +39,7 @@ from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
 try:
     import ormsgpack
+    from websockets.asyncio.client import ClientConnection
     from websockets.protocol import State
 except ModuleNotFoundError as e:
     logger.error(f"Exception: {e}")
@@ -45,6 +48,13 @@ except ModuleNotFoundError as e:
 
 # FishAudio supports various output formats
 FishAudioOutputFormat = Literal["opus", "mp3", "pcm", "wav"]
+
+# The connection the running _disconnect() drops instead of closing, if any. Two can
+# overlap, so each passes its own choice to _disconnect_websocket(). The reference is
+# weak because every task and timer an event handler starts keeps a copy of the context.
+_dropping: ContextVar[weakref.ref[ClientConnection] | None] = ContextVar(
+    "_fish_dropping_connection", default=None
+)
 
 
 @dataclass
@@ -232,6 +242,8 @@ class FishAudioTTSService(InterruptibleTTSService):
         self._s2_expression_adapter = FishAudioS2ExpressionAdapter()
         self._websocket = None
         self._receive_task = None
+        # The connection the next _disconnect() drops instead of closing, if any.
+        self._drop_connection: weakref.ref[ClientConnection] | None = None
 
         # Init-only audio format config (not runtime-updatable).
         self._fish_sample_rate = 0  # Set in start()
@@ -311,14 +323,32 @@ class FishAudioTTSService(InterruptibleTTSService):
         if self._websocket:
             self._start_receive_task()
 
+    def _connection_settled(self) -> bool:
+        # The base class asks this last before an interruption's own reconnect, and
+        # calls _disconnect() next with no await in between, so no other task or
+        # handler can disconnect first and take the connection noted here.
+        settled = super()._connection_settled()
+        websocket = self._websocket
+        # Clearing the connection aborts only a websockets one, so any other is closed.
+        if settled and isinstance(websocket, ClientConnection):
+            self._drop_connection = weakref.ref(websocket)
+        else:
+            self._drop_connection = None
+        return settled
+
     async def _disconnect(self):
+        drop, self._drop_connection = self._drop_connection, None
         await super()._disconnect()
 
         if self._receive_task:
             await self.cancel_task(self._receive_task)
             self._receive_task = None
 
-        await self._disconnect_websocket()
+        token = _dropping.set(drop)
+        try:
+            await self._disconnect_websocket()
+        finally:
+            _dropping.reset(token)
 
     async def _connect_websocket(self):
         try:
@@ -380,7 +410,10 @@ class FishAudioTTSService(InterruptibleTTSService):
     async def _disconnect_websocket(self):
         try:
             await self.stop_all_metrics()
-            if self._websocket:
+            # The bot plays on until an interruption is handled, so that doesn't wait
+            # for a closing handshake: clearing the connection below aborts it.
+            dropping = _dropping.get()
+            if self._websocket and not (dropping and dropping() is self._websocket):
                 logger.debug("Disconnecting from Fish Audio")
                 # Send stop event with ormsgpack
                 stop_message = {"event": "stop"}
