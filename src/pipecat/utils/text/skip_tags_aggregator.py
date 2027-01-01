@@ -91,7 +91,7 @@ class SkipTagsAggregator(SimpleTextAggregator):
             # resets to 0 so the retained partial tag is rescanned once complete.
             if not self._current_tag and self._text:
                 held_back = longest_trailing_partial_match(
-                    self._text, [start for start, _ in self._tags]
+                    self._text[self._current_tag_index :], [start for start, _ in self._tags]
                 )
                 yield_length = len(self._text) - held_back
                 if yield_length > 0:
