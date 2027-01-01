@@ -214,6 +214,7 @@ class TestStripMarkdown(unittest.IsolatedAsyncioTestCase):
         cases = {
             "See [the docs](https://example.com/docs) here.": "See the docs here.",
             "See ![a cat](cat.png) here.": "See a cat here.",
+            "See [![a cat](cat.png)](https://example.com) here.": "See a cat here.",
             "Go to [example.com](https://example.com).": "Go to example.com.",
             "Visit https://example.com today": "Visit https://example.com today",
             "[**bold** link](x)": "bold link",

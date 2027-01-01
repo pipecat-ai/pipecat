@@ -98,11 +98,13 @@ class StripMarkdown:
         # level of brackets and the URL one of parentheses (``wiki/Python_(language)``);
         # a URL with an unbalanced parenthesis ends at the first ``)``.
         if self._strip_urls:
-            text = re.sub(
-                r"!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\](?:\((?:[^()]|\([^()]*\))*\)|\([^)]*\))",
-                r"\1",
-                text,
-            )
+            link = r"\[((?:[^\[\]]|\[[^\[\]]*\])*)\](?:\((?:[^()]|\([^()]*\))*\)|\([^)]*\))"
+
+            def _label(match: re.Match) -> str:
+                label = match.group(1)
+                return re.sub("!" + link, r"\1", label) if "![" in label else label
+
+            text = re.sub("!?" + link, _label, text)
         # Strikethrough, with the space before it so the words around it still join
         text = re.sub(r"[ \t]?~~(?=\S).+?(?<=\S)~~", "", text)
         # Horizontal rules (---, ***, * * *), before list bullets so a spaced one
