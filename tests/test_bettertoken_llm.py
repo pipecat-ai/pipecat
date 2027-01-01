@@ -53,7 +53,7 @@ def test_api_key_env_fallback_and_defaults(service_factory):
 
     assert mock_create_client.call_args.kwargs["api_key"] == "env-key"
     assert mock_create_client.call_args.kwargs["base_url"] == "https://bettertoken.ai/v1"
-    assert service._settings.model == "deepseek-pro"
+    assert service.settings.model == "deepseek-pro"
     assert service.supports_developer_role is False
 
 
@@ -66,4 +66,4 @@ def test_custom_settings_and_base_url(service_factory):
     )
 
     assert mock_create_client.call_args.kwargs["base_url"] == "https://custom.bettertoken.ai/v1"
-    assert service._settings.model == "claude-sonnet-5-5"
+    assert service.settings.model == "claude-sonnet-5-5"
