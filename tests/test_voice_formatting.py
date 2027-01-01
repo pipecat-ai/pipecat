@@ -311,6 +311,8 @@ class TestExpandPhoneNumbers(unittest.IsolatedAsyncioTestCase):
     async def test_phone_before_price_or_longer_word(self):
         for number, tail in (
             ("2125550100", "$20"),
+            ("2125550100", "$\t20"),
+            ("2125550100", "$\n20"),
             ("2125550100", "$ 20"),
             ("2125550100", "$.50"),
             ("2125550100", "USD 20"),

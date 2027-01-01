@@ -11,7 +11,7 @@ from functools import lru_cache
 
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
-from pipecat.utils.text.transforms._amount import SPACES, alternation, word_after
+from pipecat.utils.text.transforms._amount import alternation, word_after
 from pipecat.utils.text.transforms.languages import (
     CURRENCY_SYMBOLS,
     SpokenLanguage,
@@ -40,23 +40,32 @@ def _currency_suffix(languages: tuple[type[SpokenLanguage], ...]) -> re.Pattern[
     codes = {code for lang in languages if lang.symbol_after for code in lang.currency_codes}
     symbols = alternation(CURRENCY_SYMBOLS)
     return re.compile(
-        rf"(?:[.,]\d{{1,2}})?{SPACES}*"
-        rf"(?:{symbols}|(?P<code>{alternation(codes)})(?!\w))"
-        # In "2125550100 $ 20" or "2125550100 $.50" the price starts at the symbol.
-        rf"(?!{SPACES}*[.,]?\d)"
+        r"(?:[.,]\d{1,2})?\s?"
+        rf"(?P<marker>{symbols}|(?:{alternation(codes)})(?!\w))"
+        r"(?![.,]?\d)"  # A price like "$20" or "$.50" starts at the symbol.
     )
+
+
+_SPACED_NUMBER = re.compile(r"\s+[.,]?\d")
 
 
 def _is_amount(match: re.Match, language: Language | str | None) -> bool:
     suffix = _currency_suffix(registered_languages()).match(match.string, match.end())
     if not suffix:
         return False
-    # TRY can start an English instruction after a phone number ("TRY AGAIN").
-    code = suffix["code"]
-    if code != "TRY" or not word_after(match.string, suffix.end()):
-        return True
+    marker = suffix["marker"]
     spoken = spoken_language(to_language(language) or Language.EN)
-    return spoken is not None and code in spoken.currency_codes
+    # In "12 € 3 meses" the euro belongs to 12, but in English "$ 20" starts a price.
+    if _SPACED_NUMBER.match(match.string, suffix.end()):
+        return bool(
+            spoken
+            and spoken.symbol_after
+            and (marker in spoken.currency_symbols or marker in spoken.currency_codes)
+        )
+    # TRY can start an English instruction after a phone number ("TRY AGAIN").
+    if marker == "TRY" and word_after(match.string, suffix.end()):
+        return spoken is not None and marker in spoken.currency_codes
+    return True
 
 
 async def expand_phone_numbers(
