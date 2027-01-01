@@ -3318,8 +3318,8 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase
             {
                 "role": "assistant",
                 "content": [
-                    {"type": "text", "text": "I'll check the weather"},
-                    {"type": "text", "text": "and find a restaurant."},
+                    {"type": "text", "text": "Checking options for airport S"},
+                    {"type": "text", "text": "FO."},
                 ],
                 "tool_calls": [
                     {
@@ -3344,7 +3344,13 @@ class TestOpenAIResponsesGetLLMInvocationParams(unittest.IsolatedAsyncioTestCase
         self.assertEqual(len(params["input"]), 3)
         self.assertEqual(
             params["input"][0],
-            {"role": "assistant", "content": "I'll check the weather and find a restaurant."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "input_text", "text": "Checking options for airport S"},
+                    {"type": "input_text", "text": "FO."},
+                ],
+            },
         )
         self.assertEqual(params["input"][1]["name"], "get_weather")
         self.assertEqual(params["input"][2]["name"], "get_restaurant")
