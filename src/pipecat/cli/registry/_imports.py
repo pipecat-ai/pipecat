@@ -76,6 +76,7 @@ IMPORTS = {
     "aws_bedrock_llm": ["from pipecat.services.aws.llm import AWSBedrockLLMService"],
     "azure_llm": ["from pipecat.services.azure.llm import AzureLLMService"],
     "baseten_llm": ["from pipecat.services.baseten.llm import BasetenLLMService"],
+    "bettertoken_llm": ["from pipecat.services.bettertoken.llm import BetterTokenLLMService"],
     "cerebras_llm": ["from pipecat.services.cerebras.llm import CerebrasLLMService"],
     "crusoe_llm": ["from pipecat.services.crusoe.llm import CrusoeLLMService"],
     "deepgram_llm": ["from pipecat.services.deepgram.llm import DeepgramLLMService"],
