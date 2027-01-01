@@ -671,8 +671,16 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         always folds into what it says next. An intermediate one goes in as
         text: interactive when the model should say something about it,
         plain text for it to take in otherwise.
+
+        Nova Sonic rejects a tool result that isn't JSON, so a final result
+        that isn't JSON, such as the ``"COMPLETED"`` of a call whose result is
+        ``None``, goes as the JSON object ``{"status": <result>}``.
         """
         if is_final:
+            try:
+                json.loads(result)
+            except json.JSONDecodeError:
+                result = json.dumps({"status": result})
             await self._send_tool_result(tool_call_id, result)
             return
         message = async_tool_messages.build_intermediate_result_message(tool_call_id, result)

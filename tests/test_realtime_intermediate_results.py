@@ -766,6 +766,24 @@ class TestNovaSonicIntermediateResults(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(self.stream.tool_results()), 1)
 
+    async def test_a_final_result_that_isnt_json_is_sent_as_a_json_object(self):
+        await self._set_up_session()
+        await self.service.push_frame(
+            FunctionCallResultFrame(
+                function_name="delegate",
+                tool_call_id="call_1",
+                arguments={},
+                result=None,
+                properties=FunctionCallResultProperties(is_final=True),
+            )
+        )
+        await self.service.push_frame(_result("call_2", is_final=True, result="COMPLETED"))
+
+        self.assertEqual(
+            self.stream.tool_results(),
+            [("call_1", '{"status": "COMPLETED"}'), ("call_2", '"COMPLETED"')],
+        )
+
     async def test_a_call_cancelled_by_its_timeout_is_answered_as_cancelled(self):
         await self._set_up_session()
         await self.service.push_frame(_cancel(run_llm=True))

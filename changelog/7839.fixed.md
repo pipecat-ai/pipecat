@@ -1,0 +1,1 @@
+- Fixed `AWSNovaSonicLLMService` answering a function call whose result is `None` with the tool result `COMPLETED`, which isn't JSON. It now sends the JSON object `{"status": "COMPLETED"}`.
