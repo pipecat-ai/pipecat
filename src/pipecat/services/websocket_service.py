@@ -211,7 +211,7 @@ class _BoundedConnection(ClientConnection):
 
     async def _ping_and_wait(self) -> None:
         with contextlib.suppress(ConnectionClosed):
-            pong = await self.ping()
+            pong = asyncio.ensure_future(await self.ping())
             # Unlike awaiting the pong, this leaves it alone when cancelled. Before
             # 14.2, websockets fails on a pong whose waiter was cancelled.
             await asyncio.wait({pong})
