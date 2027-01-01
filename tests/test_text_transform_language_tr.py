@@ -57,6 +57,9 @@ CASES = {
         (TR, "%5-%10 indirim", "yüzde beş ila on indirim"),
         (TR, "İndirim %5-10. Sonra", "İndirim yüzde beş ila on. Sonra"),
         (TR, "Yıllık -%5 düşüş", "Yıllık eksi yüzde beş düşüş"),
+        # A hyphen joined to a word that ends in a combining mark is not a minus.
+        (TR, "फी-%5 düşüş", "फी-yüzde beş düşüş"),
+        (TR, "cafe\u0301-%5 indirim", "cafe\u0301-yüzde beş indirim"),
         (TR, "-%5-10 arası", "eksi yüzde beş ile on arası"),
         (TR, "-%12.5 faiz", "-%12.5 faiz"),
         (TR, "%50'yken", "yüzde elliyken"),

@@ -1561,5 +1561,51 @@ class TestUnitsAndNumbersComposition(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await formatter(text, "*"), expected)
 
 
+class TestMinusAfterWordWithCombiningMark(unittest.IsolatedAsyncioTestCase):
+    """A word ending in a combining mark is still a word, so a hyphen after it joins it.
+
+    Scripts such as Devanagari and Tamil write vowels as combining marks, and Python's
+    ``\\w`` does not count those, so ``(?<![\\w.,])`` saw the word end before the mark.
+    """
+
+    async def test_hyphen_after_word_is_not_a_minus(self):
+        cases = {
+            "Fee-₹500": "Fee-five hundred rupees",
+            "फी-₹500": "फी-five hundred rupees",
+            "घट झाली-5%": "घट झाली-five percent",
+            "रस्ता-5 km": "रस्ता-5 kilometers",
+            "ராமு-$5": "ராமு-five dollars",
+            "ราคานี้-$5": "ราคานี้-five dollars",
+            "cafe\u0301-$5": "cafe\u0301-five dollars",
+        }
+        formatter = VoiceFormatter()
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(await formatter(text, "*"), expected)
+
+    async def test_transform_negatives_after_combining_mark(self):
+        self.assertEqual(await expand_currency("फी-₹500", "*"), "फी-five hundred rupees")
+        self.assertEqual(await expand_currency("cafe\u0301-$5", "*"), "cafe\u0301-five dollars")
+        self.assertEqual(await expand_percentages()("घट झाली-5%", "*"), "घट झाली-five percent")
+        self.assertEqual(await expand_percentages()("-घट 5%", "*"), "-घट five percent")
+        self.assertEqual(await expand_units("रस्ता-5 km", "*"), "रस्ता-5 kilometers")
+        self.assertEqual(await expand_numbers(digit_cutoff=None)("फी-5", "*"), "फी-five")
+
+    async def test_real_minus_after_combining_mark_is_still_spoken(self):
+        # The sign is a minus when it is not joined to the word: spaced like this,
+        # it is its own token, and a minus before an amount still reads as minus.
+        self.assertEqual(await expand_currency("-₹500", "*"), "minus five hundred rupees")
+        self.assertEqual(await expand_percentages()("-5%", "*"), "minus five percent")
+        self.assertEqual(await expand_units("-5km", "*"), "minus 5 kilometers")
+        self.assertEqual(await expand_units("−5°C", "*"), "minus 5 degrees Celsius")
+        self.assertEqual(await expand_percentages()("घट झाली - 5%", "*"), "घट झाली - five percent")
+
+    async def test_variation_selector_does_not_join_the_word(self):
+        # U+FE0F only changes how the previous character is drawn; it does not make
+        # the following hyphen part of the word.
+        self.assertEqual(await expand_currency("-₹5", "*"), "minus five rupees")
+        self.assertEqual(await expand_currency("☀\ufe0f-₹5", "*"), "☀\ufe0fminus five rupees")
+
+
 if __name__ == "__main__":
     unittest.main()

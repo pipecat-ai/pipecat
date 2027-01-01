@@ -18,6 +18,7 @@ from pipecat.utils.text.transforms._amount import (
     missing_zero,
     say_minus,
     word_after,
+    word_character_class,
 )
 from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
 from pipecat.utils.text.transforms.languages import (
@@ -244,7 +245,7 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
         # A minus sign in front of a unit quantity, not a hyphen joined to a
         # preceding word or number. Like the percentage transform, also exclude + and
         # / so a tolerance such as "+/-0.5°C" is left alone.
-        negative=re.compile(rf"(?<![\w.,/+])[-−](?={quantity})"),
+        negative=re.compile(rf"(?<![.,/+]|{word_character_class()})[-−](?={quantity})"),
     )
 
 
