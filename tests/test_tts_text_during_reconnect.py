@@ -87,7 +87,7 @@ async def test_text_during_a_reconnect_uses_the_new_connection(handshake_delays)
         )
 
     assert cartesia.handshakes == 2
-    assert cartesia.text_per_connection == [["One."], ["Two."]]
+    assert cartesia.text_per_connection == [["One. "], ["Two. "]]
     assert any(isinstance(frame, TTSAudioRawFrame) for frame in down_frames)
 
 
@@ -122,7 +122,7 @@ async def test_text_before_the_receive_loop_reconnects_waits_for_it():
         )
 
     assert cartesia.handshakes == 2
-    assert cartesia.text_per_connection == [["One."], ["Two."]]
+    assert cartesia.text_per_connection == [["One. "], ["Two. "]]
     assert any(isinstance(frame, TTSAudioRawFrame) for frame in down_frames)
 
 
@@ -152,7 +152,7 @@ async def test_text_while_a_closed_connection_reopens_is_spoken_on_it():
         )
 
     assert cartesia.handshakes == 2
-    assert cartesia.text_per_connection == [["One."], ["Two."]]
+    assert cartesia.text_per_connection == [["One. "], ["Two. "]]
     assert any(isinstance(frame, TTSAudioRawFrame) for frame in down_frames)
 
 

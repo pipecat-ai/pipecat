@@ -473,3 +473,29 @@ async def test_soniox_connect_failure_reports_error_with_exception(monkeypatch):
 @pytest.mark.parametrize("language", [Language.NB, Language.NB_NO])
 def test_norwegian_bokmal_maps_to_soniox_norwegian(language):
     assert language_to_soniox_tts_language(language) == "no"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, tokens",
+    [
+        (TextAggregationMode.SENTENCE, ["Your total is $5.", " 10 people are ahead."]),
+        (TextAggregationMode.TOKEN, ["Your", " total", " is", " $5", ".", " 10", " people", "."]),
+    ],
+)
+async def test_soniox_texts_of_a_turn_join_with_the_spaces_of_the_reply(monkeypatch, mode, tokens):
+    # Soniox joins the texts of a stream without a separator.
+    _, _, fake = await _run(
+        monkeypatch,
+        [
+            LLMFullResponseStartFrame(),
+            *(LLMTextFrame(token) for token in tokens),
+            LLMFullResponseEndFrame(),
+        ],
+        text_aggregation_mode=mode,
+    )
+
+    texts = [message for message in fake.sent if message.get("text")]
+    assert len(texts) > 1
+    assert len({message["stream_id"] for message in texts}) == 1
+    assert "".join(message["text"] for message in texts).rstrip() == "".join(tokens)

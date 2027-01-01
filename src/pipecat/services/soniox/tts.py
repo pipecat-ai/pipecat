@@ -178,6 +178,7 @@ class SonioxTTSService(WebsocketTTSService):
         audio_format: str = "pcm_s16le",
         settings: Settings | None = None,
         text_aggregation_mode: TextAggregationMode | None = None,
+        append_trailing_space: bool = True,
         **kwargs,
     ):
         """Initialize the Soniox TTS service.
@@ -195,6 +196,9 @@ class SonioxTTSService(WebsocketTTSService):
                 deprecated parameters, ``settings`` values take precedence.
             text_aggregation_mode: How to aggregate incoming text before
                 synthesis. Defaults to ``TextAggregationMode.SENTENCE``.
+            append_trailing_space: Whether to end each sentence with a space, as Soniox joins
+                the texts of a turn without a separator. Applies in sentence aggregation
+                mode only.
             **kwargs: Additional arguments passed to the parent service.
         """
         # Initialize default_settings
@@ -221,6 +225,7 @@ class SonioxTTSService(WebsocketTTSService):
             # Let the base class create audio contexts and emit TTSStartedFrame.
             push_start_frame=True,
             pause_frame_processing=False,
+            append_trailing_space=append_trailing_space,
             sample_rate=sample_rate,
             settings=default_settings,
             **kwargs,

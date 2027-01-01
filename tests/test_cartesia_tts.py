@@ -732,3 +732,29 @@ async def test_spell_tag_aggregator_keeps_the_settings_language(monkeypatch):
     await _run(service, [*_reply("C'est env. 5 km. "), SleepFrame(sleep=0.1)])
 
     assert [r["transcript"].strip() for r in server.transcripts] == ["C'est env. 5 km."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, tokens",
+    [
+        (TextAggregationMode.SENTENCE, ["Your total is $5.", " 10 people are ahead."]),
+        (TextAggregationMode.TOKEN, ["Your", " total", " is", " $5", ".", " 10", " people", "."]),
+    ],
+)
+async def test_transcripts_of_a_turn_join_with_the_spaces_of_the_reply(monkeypatch, mode, tokens):
+    # Cartesia joins the transcripts of a context verbatim.
+    server = FakeCartesia(monkeypatch)
+    service = CartesiaTTSService(
+        api_key="test",
+        sample_rate=24000,
+        text_aggregation_mode=mode,
+        settings=CartesiaTTSService.Settings(voice="voice"),
+    )
+
+    await _run(service, [*_reply(*tokens), SleepFrame(sleep=0.1)])
+
+    assert len(server.transcripts) > 1
+    assert len({r["context_id"] for r in server.transcripts}) == 1
+    joined = "".join(r["transcript"] for r in server.transcripts)
+    assert joined.rstrip() == "".join(tokens)
