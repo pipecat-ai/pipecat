@@ -291,7 +291,7 @@ class BaseWhisperSTTService(SegmentedSTTService):
 
             await self.stop_processing_metrics()
 
-            text = response.text.strip()
+            text = (response.text or "").strip()
 
             if not text:
                 logger.warning("Received empty transcription from API")
