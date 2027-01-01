@@ -558,8 +558,16 @@ class RimeTTSService(WebsocketTTSService):
         """Process incoming websocket messages."""
         async for message in self._get_websocket():
             msg = json.loads(message)
+            if not msg:
+                continue
 
-            if not msg or not self.audio_context_available(msg.get("contextId")):
+            # Rime's errors carry no contextId, so they can't be matched to a context.
+            if msg["type"] == "error":
+                await self.stop_all_metrics()
+                await self.push_error(error_msg=f"Error: {msg['message']}")
+                continue
+
+            if not self.audio_context_available(msg.get("contextId")):
                 continue
 
             context_id = msg["contextId"]
@@ -594,12 +602,6 @@ class RimeTTSService(WebsocketTTSService):
                     context_id, TTSStoppedFrame(context_id=context_id)
                 )
                 await self.remove_audio_context(context_id)
-
-            elif msg["type"] == "error":
-                await self.push_frame(TTSStoppedFrame())
-                await self.stop_all_metrics()
-                await self.push_error(error_msg=f"Error: {msg['message']}")
-                self.reset_active_audio_context()
 
     @traced_tts
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:

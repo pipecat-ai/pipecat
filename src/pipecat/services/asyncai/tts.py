@@ -372,6 +372,14 @@ class AsyncAITTSService(WebsocketTTSService):
                 logger.trace(f"Received final message for context {received_ctx_id}")
                 continue
 
+            # Async's errors carry no context_id, so they can't be matched to a context.
+            if msg.get("error_code") and not received_ctx_id:
+                await self.stop_all_metrics()
+                await self.push_error(
+                    error_msg=f"Async API error ({msg['error_code']}): {msg.get('message')}"
+                )
+                continue
+
             # Check if this message belongs to the current context.
             if not self.audio_context_available(received_ctx_id):
                 if self.get_active_audio_context_id() == received_ctx_id:
