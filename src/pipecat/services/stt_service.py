@@ -1441,8 +1441,8 @@ class WebsocketSTTService(STTService, WebsocketService):
             reconnect_on_error: Whether to automatically reconnect on websocket errors.
             ws_liveness_timeout: Time, in seconds, to hear nothing from the
                 server, not even an answer to a ping, before reconnecting. Pass
-                ``None`` to leave it to the ``websockets`` keepalive, which takes 20
-                to 40 seconds.
+                ``None`` to leave it to ``ws_send_timeout`` and the ``websockets``
+                keepalive, which takes 20 to 40 seconds.
             **kwargs: Additional arguments passed to parent classes (including
                 keepalive_timeout and keepalive_interval for STTService).
         """

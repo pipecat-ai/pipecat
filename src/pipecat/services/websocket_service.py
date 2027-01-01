@@ -118,8 +118,9 @@ WS_RECONNECT_OPEN_TIMEOUT = 5.0
 # Default ceiling, in seconds, on hearing nothing from an STT service's peer, not
 # even the pong to a ping, before the connection is dropped. A peer that vanished
 # without closing (a provider server that died, a NAT that forgot the connection) looks
-# like one with nothing to transcribe, so without this only the websockets keepalive
-# notices, after 20 to 40s in which the user isn't heard.
+# like one with nothing to transcribe. Without this, it is noticed once a send stalls for
+# WS_SEND_TIMEOUT, which takes the longer the less audio is sent to fill the buffers, or
+# when the websockets keepalive gives up after 20 to 40s. The user isn't heard meanwhile.
 WS_LIVENESS_TIMEOUT = 6.0
 
 
@@ -366,9 +367,9 @@ class WebsocketService(ABC):
                 receive loop reconnects. The ping goes out after a third of it. If
                 the answer is late, one attempt to connect to the URI's host, around
                 any proxy, tells whether the network is up. If that fails, or the peer
-                never answered a ping, the connection is left to the ``websockets``
-                keepalive, which takes 20 to 40 seconds. So is everything with
-                ``None``, the default except for STT services. Applied to connections opened through
+                never answered a ping, the connection is left to ``ws_send_timeout``
+                and the ``websockets`` keepalive, which takes 20 to 40 seconds. So is
+                everything with ``None``, the default except for STT services. Applied to connections opened through
                 :meth:`_websocket_connect`, except those that pass their own
                 ``ping_interval`` or ``ping_timeout``. Below about 4 seconds, a peer
                 that goes silent right after connecting counts as a connection that
