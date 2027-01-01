@@ -31,7 +31,7 @@ from pipecat.metrics.metrics import LLMUsageMetricsData  # noqa: E402
 from pipecat.pipeline.worker import PipelineParams  # noqa: E402
 from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402
 from pipecat.processors.frameworks.strands_agents import StrandsAgentsProcessor  # noqa: E402
-from pipecat.tests.utils import SleepFrame, run_test  # noqa: E402
+from pipecat.tests.utils import WaitUntilFrame, run_test  # noqa: E402
 
 
 class _FakeModel(Model):
@@ -164,11 +164,17 @@ async def test_graph_reports_nodes_that_ran_before_a_failure():
 @pytest.mark.asyncio
 async def test_graph_reports_nodes_that_ran_before_an_interruption():
     """A turn interrupted in its second node still reports the first node's tokens."""
-    graph = _graph(_agent(100), _agent(10, before_answer=asyncio.Event().wait))
+    second_node_started = asyncio.Event()
+
+    async def hang():
+        second_node_started.set()
+        await asyncio.Event().wait()
+
+    graph = _graph(_agent(100), _agent(10, before_answer=hang))
 
     down_frames, _ = await _run(
         StrandsAgentsProcessor(graph=graph, graph_exit_node="second"),
-        [_turn(), SleepFrame(0.5), InterruptionFrame()],
+        [_turn(), WaitUntilFrame(second_node_started.is_set), InterruptionFrame()],
     )
 
     assert [tokens.prompt_tokens for tokens in _usage(down_frames)] == [100]
