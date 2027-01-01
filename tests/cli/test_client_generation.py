@@ -218,6 +218,31 @@ class TestClientGeneration:
         assert "'daily'" in config_content
         assert "AVAILABLE_TRANSPORTS" in config_content
 
+    @pytest.mark.parametrize(
+        ("transports", "has_route"),
+        [(["daily"], False), (["smallwebrtc"], True), (["daily", "smallwebrtc"], True)],
+    )
+    def test_nextjs_sessions_route_is_only_for_smallwebrtc(self, tmp_path, transports, has_route):
+        """Only a SmallWebRTC client gets the sessions API route."""
+        config = ProjectConfig(
+            project_name="test-nextjs-sessions",
+            bot_type="web",
+            transports=transports,
+            mode="cascade",
+            stt_service="deepgram_stt",
+            llm_service="openai_llm",
+            tts_service="cartesia_tts",
+            generate_client=True,
+            client_framework="react",
+            client_server="nextjs",
+        )
+
+        project_path = ProjectGenerator(config).generate(output_dir=tmp_path)
+
+        api = project_path / "client" / "src" / "app" / "api"
+        assert (api / "start" / "route.ts").exists()
+        assert (api / "sessions").exists() == has_route
+
     def test_server_only_no_client(self, tmp_path):
         """Test server-only generation (no client)."""
         config = ProjectConfig(
