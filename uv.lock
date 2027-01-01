@@ -6493,7 +6493,7 @@ requires-dist = [
     { name = "soundfile", specifier = "~=0.13.1" },
     { name = "soxr", marker = "extra == 'soxr'", specifier = "~=1.0.0" },
     { name = "speechmatics-agent-stt", marker = "extra == 'speechmatics'", specifier = "~=0.3.0" },
-    { name = "strands-agents", marker = "extra == 'strands'", specifier = ">=1.9.1,<2" },
+    { name = "strands-agents", marker = "extra == 'strands'", specifier = ">=1.15.0,<2" },
     { name = "tenacity", marker = "extra == 'livekit'", specifier = ">=8.2.3,<10.0.0" },
     { name = "timm", marker = "extra == 'moondream'", specifier = ">=1.0.13,<2" },
     { name = "tokenizers", marker = "extra == 'expressivity'", specifier = ">=0.23,<1" },

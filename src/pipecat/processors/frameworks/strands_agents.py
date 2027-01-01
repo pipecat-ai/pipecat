@@ -4,6 +4,8 @@ This module provides integration with Strands Agents for handling conversational
 interactions. It supports both single agent and multi-agent graphs.
 """
 
+from typing import Any
+
 from loguru import logger
 
 from pipecat.frames.frames import (
@@ -100,12 +102,17 @@ class StrandsAgentsProcessor(FrameProcessor):
                 # `__init__` asserts `graph_exit_node` is set whenever `graph`
                 # is, so this can't be None here.
                 assert self.graph_exit_node is not None
-                # Graph does not stream; await full result then emit assistant text
-                graph_result = await self.graph.invoke_async(text)
+                # The answer is the exit node's, so its text waits for the full result
+                graph_result = None
+                async for event in self.graph.stream_async(text):
+                    await self._report_usage_metrics(event)
+                    if "result" in event:
+                        graph_result = event["result"]
                 if ttfb_tracking:
                     await self.stop_ttfb_metrics()
                     ttfb_tracking = False
                 try:
+                    assert graph_result is not None
                     node_result = graph_result.results[self.graph_exit_node]
                     logger.debug(f"Node result: {node_result}")
                     for agent_result in node_result.get_agent_results():
@@ -115,12 +122,6 @@ class StrandsAgentsProcessor(FrameProcessor):
                             for block in message["content"]:
                                 if isinstance(block, dict) and "text" in block:
                                     await self.push_frame(LLMTextFrame(str(block["text"])))
-                        # Update usage metrics
-                        await self._report_usage_metrics(
-                            agent_result.metrics.accumulated_usage.get("inputTokens", 0),
-                            agent_result.metrics.accumulated_usage.get("outputTokens", 0),
-                            agent_result.metrics.accumulated_usage.get("totalTokens", 0),
-                        )
                 except Exception as parse_err:
                     logger.warning(f"Failed to extract messages from GraphResult: {parse_err}")
             else:
@@ -136,19 +137,7 @@ class StrandsAgentsProcessor(FrameProcessor):
                             await self.stop_ttfb_metrics()
                             ttfb_tracking = False
 
-                    # Update usage metrics
-                    if (
-                        isinstance(event, dict)
-                        and "event" in event
-                        and "metadata" in event["event"]
-                    ):
-                        if "usage" in event["event"]["metadata"]:
-                            usage = event["event"]["metadata"]["usage"]
-                            await self._report_usage_metrics(
-                                usage.get("inputTokens", 0),
-                                usage.get("outputTokens", 0),
-                                usage.get("totalTokens", 0),
-                            )
+                    await self._report_usage_metrics(event)
         except GeneratorExit:
             logger.warning(f"{self} generator was closed prematurely")
         except Exception as e:
@@ -168,12 +157,23 @@ class StrandsAgentsProcessor(FrameProcessor):
         """
         return True
 
-    async def _report_usage_metrics(
-        self, prompt_tokens: int, completion_tokens: int, total_tokens: int
-    ):
+    async def _report_usage_metrics(self, event: dict[str, Any]):
+        """Report the token usage of a model call, if the event carries it.
+
+        Args:
+            event: An event streamed by the agent or graph.
+        """
+        # A graph wraps the events of its nodes, once per level of nesting.
+        while event.get("type") == "multiagent_node_stream":
+            event = event["event"]
+        usage = event.get("event", {}).get("metadata", {}).get("usage")
+        if not usage:
+            return
         tokens = LLMTokenUsage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
+            prompt_tokens=usage.get("inputTokens", 0),
+            completion_tokens=usage.get("outputTokens", 0),
+            total_tokens=usage.get("totalTokens", 0),
+            cache_read_input_tokens=usage.get("cacheReadInputTokens"),
+            cache_creation_input_tokens=usage.get("cacheWriteInputTokens"),
         )
         await self.start_llm_usage_metrics(tokens)
