@@ -93,8 +93,9 @@ class LocalSmartTurnAnalyzerV3(BaseSmartTurn):
         import wave
         from datetime import datetime
 
-        # Generate filename with current timestamp (millisecond precision)
-        timestamp = datetime.now().strftime("%Y-%m-%d__%H:%M:%S.%f")[:-3]
+        # Generate filename with current timestamp (millisecond precision). Windows
+        # doesn't allow a colon in a file name.
+        timestamp = datetime.now().strftime("%Y-%m-%d__%H-%M-%S.%f")[:-3]
         log_dir = "./smart_turn_audio_log"
         os.makedirs(log_dir, exist_ok=True)
         filename = os.path.join(log_dir, f"{timestamp}{suffix}.wav")
