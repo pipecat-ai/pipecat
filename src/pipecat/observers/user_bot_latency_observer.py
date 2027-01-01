@@ -33,6 +33,7 @@ from pipecat.frames.frames import (
     MetricsFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
+    UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -351,6 +352,18 @@ class MeasuredFrom(StrEnum):
     CLIENT_CONNECTED = "client_connected"
 
 
+class LatencyUnavailableReason(StrEnum):
+    """Why user-to-bot latency could not be measured for a completed turn.
+
+    Parameters:
+        MISSING_VAD_ANCHOR: The user turn ended without a prior
+            ``VADUserStoppedSpeakingFrame`` to anchor when the user stopped
+            speaking.
+    """
+
+    MISSING_VAD_ANCHOR = "missing_vad_anchor"
+
+
 class LatencyOwnerKind(StrEnum):
     """What kind of thing a contribution's owner is.
 
@@ -545,6 +558,12 @@ class UserBotLatencyObserver(BaseObserver):
             the first time ``BotStartedSpeakingFrame`` arrives after
             ``ClientConnectedFrame``. Measures the time from client connection
             to the first bot speech.
+        on_turn_latency_unavailable(observer, reason): Emitted once per
+            completed user-turn to bot-response cycle when no valid latency
+            measurement can be computed, passing a
+            :class:`LatencyUnavailableReason` (such as
+            ``LatencyUnavailableReason.MISSING_VAD_ANCHOR``). Does not emit
+            for greetings, repeated bot speaking frames, or interrupted turns.
     """
 
     def __init__(
@@ -583,6 +602,7 @@ class UserBotLatencyObserver(BaseObserver):
         self._user_stopped_time: float | None = None
         self._user_turn_start_time: float | None = None
         self._user_turn: float | None = None
+        self._unmeasured_user_turn: bool = False
 
         # First bot speech tracking
         self._client_connected_time: float | None = None
@@ -605,6 +625,7 @@ class UserBotLatencyObserver(BaseObserver):
         self._register_event_handler("on_latency_measured")
         self._register_event_handler("on_latency_breakdown")
         self._register_event_handler("on_first_bot_speech_latency")
+        self._register_event_handler("on_turn_latency_unavailable")
 
     async def on_pipeline_started(self):
         """Record that the pipeline finished starting.
@@ -653,13 +674,28 @@ class UserBotLatencyObserver(BaseObserver):
             # that had to elapse before the VAD confirmed speech ended.
             self._user_stopped_time = data.frame.timestamp - data.frame.stop_secs
             self._user_turn_start_time = self._user_stopped_time
+            self._unmeasured_user_turn = False
             self._mark(_MomentKind.VAD_STOP, at=data.frame.timestamp)
+        elif isinstance(data.frame, UserStartedSpeakingFrame):
+            # A turn may start without VAD (e.g. TranscriptionUserTurnStartStrategy).
+            # Abandon any pending greeting measurement, without clearing a valid
+            # VAD stop anchor if a dual strategy fires after VAD stop.
+            if self._user_stopped_time is None and not self._first_bot_speech_measured:
+                self._reset_accumulators()
+            self._unmeasured_user_turn = False
+            self._first_bot_speech_measured = True
         elif isinstance(data.frame, UserStoppedSpeakingFrame):
             # Measure the user turn duration: from actual user silence to
             # turn release. Includes VAD silence detection, STT finalization,
             # and any turn analyzer wait.
             if self._user_stopped_time is not None:
                 self._user_turn = self._now() - self._user_stopped_time
+            else:
+                # Without a VAD stop anchor, mark the turn as unmeasurable so
+                # the bot's reply can signal unavailability instead of dropping
+                # it silently or emitting an inaccurate latency.
+                self._unmeasured_user_turn = True
+                self._first_bot_speech_measured = True
         elif isinstance(data.frame, TranscriptionFrame):
             # A service can finalize an utterance in several pieces. The turn is
             # not detectable until the last of them, which is also where the
@@ -977,8 +1013,15 @@ class UserBotLatencyObserver(BaseObserver):
         if self._user_stopped_time is not None:
             latency = self._now() - self._user_stopped_time
             self._user_stopped_time = None
+            self._unmeasured_user_turn = False
             await self._call_event_handler("on_latency_measured", latency)
             emit_breakdown = True
+        elif self._unmeasured_user_turn:
+            self._unmeasured_user_turn = False
+            await self._call_event_handler(
+                "on_turn_latency_unavailable",
+                LatencyUnavailableReason.MISSING_VAD_ANCHOR,
+            )
 
         if emit_breakdown:
             contributions = self._build_contributions()
@@ -1053,5 +1096,6 @@ class UserBotLatencyObserver(BaseObserver):
         self._text_aggregation = None
         self._user_turn_start_time = None
         self._user_turn = None
+        self._unmeasured_user_turn = False
         self._function_call_starts = {}
         self._function_call_metrics = []
