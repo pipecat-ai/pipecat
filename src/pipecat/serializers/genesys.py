@@ -241,7 +241,8 @@ class GenesysAudioHookSerializer(FrameSerializer):
             params: Configuration parameters.
             **kwargs: Additional arguments passed to BaseObject (e.g., name).
         """
-        params = params or GenesysAudioHookSerializer.InputParams()
+        # The negotiated channel is written to the params, so each session keeps its own copy.
+        params = (params or GenesysAudioHookSerializer.InputParams()).model_copy()
         super().__init__(params, **kwargs)
         self._params: GenesysAudioHookSerializer.InputParams = params
 

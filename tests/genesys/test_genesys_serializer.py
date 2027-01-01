@@ -234,6 +234,20 @@ class TestGenesysAudioHookSerializer:
         assert result.message["parameters"]["startPaused"] is True
 
     @pytest.mark.asyncio
+    async def test_sessions_sharing_params_keep_their_own_channel(self, sample_open_message):
+        """Opening a stereo session doesn't drop samples from a mono session."""
+        params = GenesysAudioHookSerializer.InputParams()
+        mono, stereo = [GenesysAudioHookSerializer(params=params) for _ in range(2)]
+        await mono.setup(frame_processor_setup(audio_in_sample_rate=8000))
+
+        await mono.deserialize(json.dumps(sample_open_message))
+        sample_open_message["parameters"]["media"][0]["channels"] = ["external", "internal"]
+        await stereo.deserialize(json.dumps(sample_open_message))
+        [frame] = await mono.deserialize(b"\xff" * 160)
+
+        assert frame.num_frames == 160
+
+    @pytest.mark.asyncio
     async def test_handle_open_message_extracts_input_variables(
         self, sample_open_message_with_input_variables
     ):
