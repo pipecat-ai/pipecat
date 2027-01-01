@@ -16,6 +16,7 @@ from pipecat.frames.frames import (
     TextFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
+    UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -31,6 +32,7 @@ from pipecat.observers.user_bot_latency_observer import (
     LatencyBreakdown,
     LatencyContribution,
     LatencyOwnerKind,
+    LatencyUnavailableReason,
     MeasuredFrom,
     TextAggregationBreakdownMetrics,
     TTFBBreakdownMetrics,
@@ -571,6 +573,45 @@ class TestUserBotLatencyObserver(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(breakdowns), 1)
         self.assertEqual(len(breakdowns[0].function_calls), 0)
+
+    async def test_no_vad_turn_emits_unavailable_signal(self):
+        """A completed turn without VAD emits unavailable instead of latency."""
+        observer = UserBotLatencyObserver()
+        processor = IdentityFilter()
+
+        latencies = []
+        breakdowns = []
+        unavailable = []
+
+        @observer.event_handler("on_latency_measured")
+        async def on_latency(obs, latency_seconds):
+            latencies.append(latency_seconds)
+
+        @observer.event_handler("on_latency_breakdown")
+        async def on_breakdown(obs, breakdown):
+            breakdowns.append(breakdown)
+
+        @observer.event_handler("on_turn_latency_unavailable")
+        async def on_unavailable(obs, reason):
+            unavailable.append(reason)
+
+        frames_to_send = [
+            TranscriptionFrame(user_id="u", text="Yes.", timestamp=""),
+            UserStartedSpeakingFrame(),
+            UserStoppedSpeakingFrame(),
+            BotStartedSpeakingFrame(),
+        ]
+
+        await run_test(
+            processor,
+            frames_to_send=frames_to_send,
+            observers=[observer],
+        )
+
+        self.assertEqual(latencies, [])
+        self.assertEqual(breakdowns, [])
+        self.assertEqual(unavailable, [LatencyUnavailableReason.MISSING_VAD_ANCHOR])
+        self.assertEqual(unavailable, ["missing_vad_anchor"])
 
 
 class TestLatencyBreakdownChronologicalEvents(unittest.TestCase):
@@ -1448,6 +1489,238 @@ class TestObserverEdges(_CycleDriver, unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(second_total, self.spoke_at - self.silence_at, places=6)
         self.assertLess(second_total, first_total)
         self.assertNotIn("waiting for user", [c.label for c in second.contributions])
+
+
+class TestLatencyUnavailableSignal(_CycleDriver, unittest.IsolatedAsyncioTestCase):
+    """Signals unmeasurable user turns without emitting fabricated latency."""
+
+    async def _observe(self, **kwargs):
+        await super()._observe(**kwargs)
+        self.latencies = []
+        self.first_speech_latencies = []
+        self.unavailable = []
+
+        @self.observer.event_handler("on_latency_measured")
+        async def on_latency(obs, latency_seconds):
+            self.latencies.append(latency_seconds)
+
+        @self.observer.event_handler("on_first_bot_speech_latency")
+        async def on_first_bot_speech(obs, latency_seconds):
+            self.first_speech_latencies.append(latency_seconds)
+
+        @self.observer.event_handler("on_turn_latency_unavailable")
+        async def on_unavailable(obs, reason):
+            self.unavailable.append(reason)
+
+    async def test_no_vad_turn_emits_once_per_completed_cycle(self):
+        """Repeated bot frames or repeated stops do not duplicate the signal."""
+        await self._push(UserStartedSpeakingFrame())
+        self._wait(0.2)
+        await self._push(TranscriptionFrame(user_id="u", text="hello", timestamp=""))
+        await self._push(UserStoppedSpeakingFrame())
+        await self._push(UserStoppedSpeakingFrame())
+        self._wait(0.1)
+        await self._push(BotStartedSpeakingFrame())
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(self.latencies, [])
+        self.assertEqual(self.breakdowns, [])
+        self.assertEqual(self.first_speech_latencies, [])
+        self.assertEqual(self.unavailable, [LatencyUnavailableReason.MISSING_VAD_ANCHOR])
+
+    async def test_user_stopped_without_user_started_emits_unavailable(self):
+        """A turn release without a preceding start frame still signals missing VAD."""
+        await self._push(UserStoppedSpeakingFrame())
+        self._wait(0.1)
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(self.latencies, [])
+        self.assertEqual(self.breakdowns, [])
+        self.assertEqual(self.unavailable, [LatencyUnavailableReason.MISSING_VAD_ANCHOR])
+
+    async def test_valid_vad_turn_keeps_numeric_latency_only(self):
+        """A turn anchored by VAD emits latency and breakdown, not unavailable."""
+        await self._push(VADUserStartedSpeakingFrame())
+        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=self.clock))
+        self._wait(0.1)
+        await self._push(UserStoppedSpeakingFrame())
+        self._wait(0.3)
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(len(self.latencies), 1)
+        self.assertAlmostEqual(self.latencies[0], 0.6, places=6)
+        self.assertEqual(len(self.breakdowns), 1)
+        self.assertEqual(self.unavailable, [])
+
+    async def test_dual_strategy_late_user_started_keeps_vad_anchor(self):
+        """A UserStartedSpeakingFrame after VAD stop must not discard the anchor."""
+        await self._push(VADUserStartedSpeakingFrame())
+        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=self.clock))
+        self._wait(0.05)
+        await self._push(UserStartedSpeakingFrame())
+        self._wait(0.05)
+        await self._push(UserStoppedSpeakingFrame())
+        self._wait(0.3)
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(len(self.latencies), 1)
+        self.assertAlmostEqual(self.latencies[0], 0.6, places=6)
+        self.assertEqual(len(self.breakdowns), 1)
+        self.assertEqual(self.unavailable, [])
+
+    async def test_late_vad_stop_after_user_stopped_measures_latency(self):
+        """A VAD stop arriving before bot speech supersedes the unavailable flag."""
+        await self._push(UserStoppedSpeakingFrame())
+        self._wait(0.05)
+        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=self.clock))
+        self._wait(0.3)
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(len(self.latencies), 1)
+        self.assertAlmostEqual(self.latencies[0], 0.5, places=6)
+        self.assertEqual(len(self.breakdowns), 1)
+        self.assertEqual(self.unavailable, [])
+
+    async def test_greeting_does_not_emit_unavailable(self):
+        """A bot greeting emits first-bot-speech latency, never unavailable."""
+        await self._push(ClientConnectedFrame())
+        self._wait(0.3)
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(len(self.first_speech_latencies), 1)
+        self.assertEqual(len(self.breakdowns), 1)
+        self.assertEqual(self.latencies, [])
+        self.assertEqual(self.unavailable, [])
+
+    async def test_no_vad_user_turn_before_greeting_not_treated_as_greeting(self):
+        """A no-VAD user turn before bot speech abandons greeting measurement."""
+        await self._push(ClientConnectedFrame())
+        self._wait(0.2)
+        await self._push(UserStartedSpeakingFrame())
+        await self._push(UserStoppedSpeakingFrame())
+        self._wait(0.1)
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(self.first_speech_latencies, [])
+        self.assertEqual(self.latencies, [])
+        self.assertEqual(self.breakdowns, [])
+        self.assertEqual(self.unavailable, [LatencyUnavailableReason.MISSING_VAD_ANCHOR])
+
+    async def test_no_vad_user_start_clears_stale_greeting_metrics_before_vad_turn(self):
+        """Metrics collected while waiting for a greeting do not leak into a turn."""
+        await self._push(ClientConnectedFrame())
+        await self._push(MetricsFrame(data=[TTFBMetricsData(processor="LLM#0", value=0.4)]))
+        await self._push(UserStartedSpeakingFrame())
+        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=self.clock))
+        self._wait(0.1)
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(self.first_speech_latencies, [])
+        self.assertEqual(len(self.latencies), 1)
+        self.assertEqual(len(self.breakdowns), 1)
+        self.assertEqual(self.breakdowns[0].ttfb, [])
+        self.assertEqual(self.unavailable, [])
+
+    async def test_interrupted_no_vad_turn_emits_nothing(self):
+        """An interrupted unmeasured turn must not emit unavailable on later bot speech."""
+        await self._push(UserStartedSpeakingFrame())
+        await self._push(UserStoppedSpeakingFrame())
+        await self._push(InterruptionFrame())
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(self.latencies, [])
+        self.assertEqual(self.breakdowns, [])
+        self.assertEqual(self.first_speech_latencies, [])
+        self.assertEqual(self.unavailable, [])
+
+    async def test_interrupted_no_vad_turn_before_greeting_emits_nothing(self):
+        """A cancelled no-VAD turn before greeting emits neither greeting nor unavailable."""
+        await self._push(ClientConnectedFrame())
+        await self._push(UserStoppedSpeakingFrame())
+        await self._push(InterruptionFrame())
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(self.first_speech_latencies, [])
+        self.assertEqual(self.latencies, [])
+        self.assertEqual(self.breakdowns, [])
+        self.assertEqual(self.unavailable, [])
+
+    async def test_user_started_without_stop_emits_nothing(self):
+        """Bot speech without a completed user turn emits no unavailable signal."""
+        await self._push(UserStartedSpeakingFrame())
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(self.latencies, [])
+        self.assertEqual(self.breakdowns, [])
+        self.assertEqual(self.unavailable, [])
+
+    async def test_upstream_user_stopped_is_ignored(self):
+        """Only downstream turn release frames signal an unmeasured turn."""
+        await self.observer.on_push_frame(
+            FramePushed(
+                source=IdentityFilter(name="UserTurn#0"),
+                destination=IdentityFilter(name="destination"),
+                frame=UserStoppedSpeakingFrame(),
+                direction=FrameDirection.UPSTREAM,
+                timestamp=0,
+            )
+        )
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(self.latencies, [])
+        self.assertEqual(self.breakdowns, [])
+        self.assertEqual(self.unavailable, [])
+
+    async def test_unmeasured_and_measured_turns_alternate_cleanly(self):
+        """Unmeasured and measured cycles do not leak state across turns."""
+        # Greeting
+        await self._push(ClientConnectedFrame())
+        self._wait(0.2)
+        await self._push(BotStartedSpeakingFrame())
+        # Turn 1: no VAD
+        await self._push(UserStartedSpeakingFrame())
+        await self._push(UserStoppedSpeakingFrame())
+        self._wait(0.1)
+        await self._push(BotStartedSpeakingFrame())
+        # Turn 2: valid VAD
+        await self._push(VADUserStartedSpeakingFrame())
+        await self._push(VADUserStoppedSpeakingFrame(stop_secs=0.2, timestamp=self.clock))
+        self._wait(0.3)
+        await self._push(BotStartedSpeakingFrame())
+        # Turn 3: interrupted no-VAD
+        await self._push(UserStartedSpeakingFrame())
+        await self._push(UserStoppedSpeakingFrame())
+        await self._push(InterruptionFrame())
+        # Turn 4: no VAD completes
+        await self._push(UserStartedSpeakingFrame())
+        await self._push(UserStoppedSpeakingFrame())
+        self._wait(0.1)
+        await self._push(BotStartedSpeakingFrame())
+        await self._settle()
+
+        self.assertEqual(len(self.first_speech_latencies), 1)
+        self.assertEqual(len(self.latencies), 1)
+        self.assertAlmostEqual(self.latencies[0], 0.5, places=6)
+        self.assertEqual(len(self.breakdowns), 2)
+        self.assertEqual(
+            self.unavailable,
+            [
+                LatencyUnavailableReason.MISSING_VAD_ANCHOR,
+                LatencyUnavailableReason.MISSING_VAD_ANCHOR,
+            ],
+        )
 
 
 class TTFBReporter(FrameProcessor):
