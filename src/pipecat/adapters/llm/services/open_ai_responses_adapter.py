@@ -207,6 +207,19 @@ class OpenAIResponsesLLMAdapter(BaseLLMAdapter[OpenAIResponsesLLMInvocationParam
             elif role == "assistant":
                 tool_calls = message.get("tool_calls")
                 if tool_calls:
+                    content = message.get("content")
+                    if isinstance(content, str) and content.strip():
+                        result.append({"role": "assistant", "content": content})
+                    elif isinstance(content, list):
+                        # A single word or identifier can span multiple text parts.
+                        parts = [part for part in content if part.get("type") == "text"]
+                        if any(part.get("text", "").strip() for part in parts):
+                            result.append(
+                                {
+                                    "role": "assistant",
+                                    "content": self._convert_multimodal_content(parts),
+                                }
+                            )
                     for tc in tool_calls:
                         func = tc.get("function", {})
                         result.append(
