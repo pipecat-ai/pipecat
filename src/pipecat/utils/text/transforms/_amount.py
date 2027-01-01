@@ -7,7 +7,26 @@
 """Shared handling of how an amount is written, for the number-like transforms."""
 
 import re
+import unicodedata
 from collections.abc import Iterable
+from functools import cache
+
+
+@cache
+def word_character_class() -> str:
+    """Return a regex class of the characters that continue a word.
+
+    ``re`` does not count combining marks as word characters, but scripts such as
+    Devanagari and Tamil write their vowels with them, so a word ending in one
+    would otherwise look finished before the mark. Variation selectors are marks
+    too, but only change how the character before them is drawn, so they stay out.
+    """
+    marks = "".join(
+        char
+        for char in map(chr, range(0x300, 0x20000))
+        if unicodedata.category(char) in ("Mn", "Mc") and not "\ufe00" <= char <= "\ufe0f"
+    )
+    return rf"[\w{marks}]"
 
 
 def alternation(words: Iterable[str]) -> str:
@@ -38,9 +57,10 @@ def grouped_digits(group: str, lakh: bool) -> str:
 def minus_before(amount_start: str) -> re.Pattern[str]:
     """Build a pattern for a minus sign touching an amount.
 
-    The sign must not follow a word character, ``.`` or ``,``, so a hyphen
-    inside "5-10", "555-1234" or "COVID-19" is not a minus. A spaced dash such
-    as "10 - 5" does not touch the amount, so it is not matched either.
+    The sign must not follow a word character (a combining mark included),
+    ``.`` or ``,``, so a hyphen inside "5-10", "555-1234", "COVID-19" or after a
+    word written with vowel signs such as "फी-₹500" is not a minus. A spaced
+    dash such as "10 - 5" does not touch the amount, so it is not matched either.
 
     Args:
         amount_start: Regex fragment for the first character of the amount.
@@ -48,7 +68,7 @@ def minus_before(amount_start: str) -> re.Pattern[str]:
     Returns:
         A compiled pattern matching only the sign (hyphen or Unicode minus).
     """
-    return re.compile(rf"(?<![\w.,])[-−](?={amount_start})")
+    return re.compile(rf"(?<![.,]|{word_character_class()})[-−](?={amount_start})")
 
 
 def say_minus(pattern: re.Pattern[str], text: str, minus: str) -> str:

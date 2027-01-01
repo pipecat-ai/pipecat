@@ -22,6 +22,7 @@ from pipecat.utils.text.transforms._amount import (
     missing_zero,
     say_minus,
     word_after,
+    word_character_class,
 )
 from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
 from pipecat.utils.text.transforms.languages import (
@@ -75,9 +76,9 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
         ),
         # A minus sign in front of a percentage, not a hyphen joined to a preceding
         # word or number.
-        negative=re.compile(rf"(?<![\w.,%/+])[-−](?={number}\s*%)"),
+        negative=re.compile(rf"(?<![.,%/+]|{word_character_class()})[-−](?={number}\s*%)"),
         # The same, in front of a percentage written with its sign first ("-%5").
-        negative_first=re.compile(rf"(?<![\w.,%/+])[-−](?={first})"),
+        negative_first=re.compile(rf"(?<![.,%/+]|{word_character_class()})[-−](?={first})"),
         # A number written with these separators, unlike "2.5" in Turkish.
         number=re.compile(rf"{grouped_digits(group, lakh=False)}(?:{d}\d+)?"),
     )
