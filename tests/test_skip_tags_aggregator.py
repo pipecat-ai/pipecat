@@ -277,6 +277,45 @@ class TestSkipTagsAggregatorTokenMode(unittest.IsolatedAsyncioTestCase):
         texts = [r.text for r in results]
         self.assertEqual(texts, ["<spell>abc</spell>", "<spell>def</spell>", " done"])
 
+    async def test_token_symmetric_tag_not_split_at_close(self):
+        """A closing tag equal to its start tag is not partially held back.
+
+        Regression test for https://github.com/pipecat-ai/pipecat/issues/7164:
+        when start and end tags are identical (e.g. ``^^``), checking the
+        entire buffer for a trailing partial start tag matches the end of the
+        closing tag and splits it across tokens.
+        """
+        from pipecat.utils.text.base_text_aggregator import TextType
+
+        aggregator = SkipTagsAggregator([("^^", "^^")], aggregation_type=TextType.TOKEN)
+
+        results = []
+        for token in ["It's ", "^^back^^", " up."]:
+            async for agg in aggregator.aggregate(token):
+                results.append(agg)
+
+        texts = [r.text for r in results]
+        self.assertEqual(texts, ["It's ", "^^back^^", " up."])
+
+    async def test_token_symmetric_tags_consecutive_and_split(self):
+        """Consecutive symmetric tags and a split second tag after close reassemble cleanly."""
+        from pipecat.utils.text.base_text_aggregator import TextType
+
+        aggregator = SkipTagsAggregator([("^^", "^^")], aggregation_type=TextType.TOKEN)
+
+        results = []
+        for token in ["^^a^^", ", ", "^^b^^", " x"]:
+            async for agg in aggregator.aggregate(token):
+                results.append(agg)
+        self.assertEqual([r.text for r in results], ["^^a^^", ", ", "^^b^^", " x"])
+
+        aggregator2 = SkipTagsAggregator([("^^", "^^")], aggregation_type=TextType.TOKEN)
+        results2 = []
+        for token in ["^^a^^^", "^b^^", " done"]:
+            async for agg in aggregator2.aggregate(token):
+                results2.append(agg)
+        self.assertEqual([r.text for r in results2], ["^^a^^", "^^b^^", " done"])
+
 
 if __name__ == "__main__":
     unittest.main()
