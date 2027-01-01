@@ -608,6 +608,15 @@ class ServiceRegistry:
             settings_params=["model", "system_instruction"],
         ),
         ServiceDefinition(
+            value="bettertoken_llm",
+            label="BetterToken",
+            package="pipecat-ai[bettertoken]",
+            class_name=["BetterTokenLLMService"],
+            env_prefix="BETTERTOKEN",
+            include_params=["api_key"],
+            settings_params=["model", "system_instruction"],
+        ),
+        ServiceDefinition(
             value="cerebras_llm",
             label="Cerebras",
             package="pipecat-ai[cerebras]",

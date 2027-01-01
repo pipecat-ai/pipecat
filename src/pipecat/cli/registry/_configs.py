@@ -144,6 +144,15 @@ SERVICE_CONFIGS = {
         "        ),\n"
         "    )\n"
     ),
+    "bettertoken_llm": (
+        "BetterTokenLLMService(\n"
+        '        api_key=os.environ["BETTERTOKEN_API_KEY"],\n'
+        "        settings=BetterTokenLLMService.Settings(\n"
+        '            model=os.getenv("BETTERTOKEN_MODEL") or "deepseek-pro",\n'
+        '            system_instruction="You are a helpful assistant in a voice conversation. Your responses will be spoken aloud, so avoid emojis, bullet points, or other formatting that can\'t be spoken. Respond to what the user said in a creative, helpful, and brief way.",\n'
+        "        ),\n"
+        "    )\n"
+    ),
     "cerebras_llm": (
         "CerebrasLLMService(\n"
         '        api_key=os.environ["CEREBRAS_API_KEY"],\n'
@@ -922,6 +931,9 @@ SETTING_DEFAULTS: dict[str, dict[str, str | int | None]] = {
     },
     "baseten_llm": {
         "BASETEN_MODEL": "zai-org/GLM-5.3",
+    },
+    "bettertoken_llm": {
+        "BETTERTOKEN_MODEL": "deepseek-pro",
     },
     "cerebras_llm": {
         "CEREBRAS_MODEL": "gpt-oss-120b",
