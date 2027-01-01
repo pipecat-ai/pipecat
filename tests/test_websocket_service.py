@@ -7,7 +7,9 @@
 """Tests for WebsocketService reconnection and lifecycle behavior."""
 
 import asyncio
+import contextlib
 import time
+from collections.abc import Iterator
 from unittest.mock import Mock, patch
 
 import pytest
@@ -16,17 +18,21 @@ from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.protocol import State
 
 from pipecat.frames.frames import InputAudioRawFrame, STTUpdateSettingsFrame
+from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
 from pipecat.services.settings import STTSettings
 from pipecat.services.websocket_service import (
     WS_CLOSE_TIMEOUT,
+    WS_LIVENESS_TIMEOUT,
     WS_RECONNECT_OPEN_TIMEOUT,
     WS_SEND_TIMEOUT,
 )
 from tests.websocket_service_helpers import (
     FAIL_PREFIX,
     START,
+    BareClient,
     ConnectRecorder,
     EchoSTTService,
+    EchoTTSService,
     FakeClock,
     LogRecorder,
     PeerConnection,
@@ -34,6 +40,7 @@ from tests.websocket_service_helpers import (
     WebsocketServer,
     audio,
     running,
+    serving_in_a_thread,
     wait_until,
 )
 
@@ -619,6 +626,266 @@ async def test_a_timeout_raised_by_the_send_itself_is_not_the_send_timeout(logs,
         assert logs.matching("did not complete") == []
         assert connection.open
         assert len(server.handshakes) == 1
+
+
+# ---------------------------------------------------------------------------
+# Liveness timeout: a peer that vanished without closing
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def pongs() -> Iterator[list[asyncio.Future]]:
+    """Collect what each ping a client sends waits on, which is done once it is answered."""
+    waiting = []
+    ping = ClientConnection.ping
+
+    async def recording_ping(self, *args, **kwargs):
+        pong = await ping(self, *args, **kwargs)
+        waiting.append(pong)
+        return pong
+
+    with patch.object(ClientConnection, "ping", recording_ping):
+        yield waiting
+
+
+async def _stay_quiet(connection: PeerConnection, seconds: float):
+    await asyncio.sleep(seconds)
+
+
+async def _answer_no_pings(connection: PeerConnection, seconds: float):
+    await connection.send("hello")
+    connection.stop_reading()
+    await asyncio.sleep(seconds)
+
+
+async def _send_without_answering_more_pings(connection: PeerConnection, seconds: float):
+    # Seldom enough to be pinged in between.
+    await asyncio.sleep(0.5)
+    connection.stop_reading()
+    for _ in range(round(seconds / 0.3)):
+        await connection.send("hello")
+        await asyncio.sleep(0.3)
+
+
+@pytest.mark.asyncio
+async def test_a_peer_that_vanished_is_noticed_and_reconnected(logs):
+    """A peer that answers nothing is dropped after the liveness timeout, with no send stuck.
+
+    A peer that stops reading is what the client sees of a vanished one: its
+    data is taken and nothing ever comes back.
+    """
+    server = WebsocketServer()
+    make = lambda uri: EchoSTTService(uri, ws_liveness_timeout=0.6, ws_close_timeout=0.1)
+    with pongs() as answers:
+        async with running(server, make) as run:
+            first = await server.connection(0)
+            await wait_until(lambda: answers and answers[0].done(), "an answered ping")
+            first.stop_reading()
+
+            started = time.monotonic()
+            await (await server.connection(1)).send("hello")
+            elapsed = time.monotonic() - started
+            await run.wait_transcripts(1)
+
+        assert 0.3 <= elapsed < 1.5
+        assert run.transcripts() == [("final", "hello")]
+        assert run.errors == []
+        assert logs.matching("did not answer a ping") == [
+            f"Websocket peer {server.host} sent nothing for 0.6s and did not answer a ping, "
+            f"dropping the connection"
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "behave",
+    [_stay_quiet, _send_without_answering_more_pings, _answer_no_pings],
+    ids=["quiet but answers pings", "sends but stopped answering", "never answered a ping"],
+)
+async def test_a_peer_that_did_not_go_silent_keeps_its_connection(logs, behave):
+    """An answered ping is enough, and so is any message.
+
+    One that never answered a ping may be slow to start, or not answer them at
+    all, and a new connection would go the same way.
+    """
+    server = WebsocketServer()
+    make = lambda uri: EchoSTTService(uri, ws_liveness_timeout=0.6, ws_close_timeout=0.1)
+    async with running(server, make):
+        connection = await server.connection(0)
+        await behave(connection, 1.8)
+
+        assert connection.open
+        assert len(server.handshakes) == 1
+        assert logs.matching("did not answer a ping") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_service, pings",
+    [
+        (EchoSTTService, True),
+        (lambda uri: DeepgramFluxSTTService(api_key="key", url=uri), True),
+        (EchoTTSService, False),
+    ],
+    ids=["stt", "flux stt", "tts"],
+)
+async def test_only_stt_services_check_on_a_quiet_peer_by_default(make_service, pings):
+    """An STT service with a dead connection looks like one with nothing to transcribe."""
+    server = WebsocketServer()
+    with patch.object(
+        ClientConnection, "ping", autospec=True, side_effect=ClientConnection.ping
+    ) as ping:
+        async with running(server, make_service):
+            await server.connection(0)
+            await asyncio.sleep(WS_LIVENESS_TIMEOUT / 3 + 0.5)
+
+    assert ping.called == pings
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_ends_while_a_ping_is_out_is_not_called_silent(logs):
+    """The peer closed the connection rather than going silent."""
+    server = WebsocketServer()
+    make = lambda uri: EchoSTTService(uri, ws_liveness_timeout=0.6, ws_close_timeout=0.1)
+    with pongs() as answers:
+        async with running(server, make):
+            first = await server.connection(0)
+            await wait_until(lambda: answers and answers[0].done(), "an answered ping")
+            first.stop_reading()
+            await wait_until(lambda: len(answers) == 2, "the second ping")
+            first.drop()
+            await server.connection(1)
+            await asyncio.sleep(0.6)
+
+    assert len(server.handshakes) == 2
+    assert logs.matching("did not answer a ping") == []
+
+
+@pytest.mark.asyncio
+async def test_a_network_outage_keeps_the_connection(logs):
+    """The old connection is kept, even if new ones work again before it recovers."""
+    server = WebsocketServer()
+    make = lambda uri: EchoSTTService(uri, ws_liveness_timeout=0.6)
+    with pongs() as answers:
+        async with running(server, make) as run:
+            connection = await server.connection(0)
+            await wait_until(lambda: answers and answers[0].done(), "an answered ping")
+            server.stop_listening()
+            connection.stop_reading()
+            await asyncio.sleep(1.2)
+            async with await asyncio.start_server(
+                lambda reader, writer: writer.close(), "127.0.0.1", server.port
+            ):
+                await asyncio.sleep(1.2)
+            connection.resume_reading()
+            await connection.send("hello")
+            await run.wait_transcripts(1)
+
+            assert connection.open
+            assert run.errors == []
+            assert logs.matching("did not answer a ping") == []
+
+
+@pytest.mark.asyncio
+async def test_whether_the_network_is_up_is_judged_by_the_address_in_the_uri(logs):
+    """The open connection may be to a proxy, which still answers when the network past it is down."""
+    server = WebsocketServer()
+
+    def make(uri):
+        elsewhere = {"host": "127.0.0.1", "port": server.port}
+        return EchoSTTService(
+            "ws://provider.invalid",
+            ws_liveness_timeout=0.6,
+            ws_close_timeout=0.1,
+            connect_kwargs=elsewhere,
+        )
+
+    with pongs() as answers:
+        async with running(server, make):
+            connection = await server.connection(0)
+            await wait_until(lambda: answers and answers[0].done(), "an answered ping")
+            connection.stop_reading()
+            await asyncio.sleep(1.8)
+
+            assert connection.open
+            assert logs.matching("did not answer a ping") == []
+
+
+class HeldClient(BareClient):
+    """Handles no messages until ``release`` is set."""
+
+    def __init__(self, uri: str, **kwargs):
+        super().__init__(uri, **kwargs)
+        self.release = asyncio.Event()
+
+    async def _receive_messages(self):
+        await self.release.wait()
+        await super()._receive_messages()
+
+
+@pytest.mark.asyncio
+async def test_time_with_reading_paused_does_not_count(logs):
+    """A peer can't be heard while the messages it sent wait to be handled.
+
+    ``websockets`` pauses reading once more messages wait than its queue holds,
+    and pongs then go unread too.
+    """
+    server = WebsocketServer()
+    messages = [str(i) for i in range(40)]
+    async with server.serving():
+        client = HeldClient(server.uri, ws_liveness_timeout=0.6)
+        with pongs() as answers:
+            await client.open()
+            await wait_until(lambda: answers and answers[0].done(), "an answered ping")
+        connection = await server.connection(0)
+        for message in messages:
+            await connection.send(message)
+        await asyncio.sleep(1.8)
+        client.release.set()
+        await wait_until(lambda: client.messages == messages, "the messages")
+
+        assert connection.open
+        assert logs.matching("did not answer a ping") == []
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_kwargs",
+    [
+        {"ws_liveness_timeout": None},
+        {"ws_liveness_timeout": 0.3, "connect_kwargs": {"ping_interval": None}},
+        {"ws_liveness_timeout": 0.3, "connect_kwargs": {"ping_timeout": 60}},
+    ],
+    ids=["no timeout", "pings turned off", "own ping timeout"],
+)
+async def test_liveness_is_not_watched_when_turned_off(service_kwargs):
+    """Without a timeout, or for a connect with its own keepalive, silence is left alone."""
+    server = WebsocketServer()
+    make = lambda uri: EchoSTTService(uri, ws_close_timeout=0.1, **service_kwargs)
+    async with running(server, make):
+        connection = await server.connection(0)
+        await asyncio.sleep(0.5)
+        connection.stop_reading()
+        await asyncio.sleep(1.0)
+
+        assert connection.open
+        assert len(server.handshakes) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_event_loop_does_not_drop_the_connection(logs):
+    """Hearing nothing while the client couldn't listen doesn't count against the peer."""
+    # The peer needs an event loop of its own, to answer while the client's is blocked.
+    with serving_in_a_thread() as uri, pongs() as answers:
+        client = BareClient(uri, ws_liveness_timeout=0.6)
+        await client.open()
+        await wait_until(lambda: answers and answers[0].done(), "an answered ping")
+        time.sleep(1.0)  # noqa: ASYNC251
+        await asyncio.sleep(0.3)
+
+        assert logs.matching("did not answer a ping") == []
+        await client.close()
 
 
 # ---------------------------------------------------------------------------

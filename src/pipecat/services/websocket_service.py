@@ -7,6 +7,7 @@
 """Base websocket service with automatic reconnection and error handling."""
 
 import asyncio
+import contextlib
 import random
 import time
 from abc import ABC, abstractmethod
@@ -16,8 +17,14 @@ from typing import Protocol
 from loguru import logger
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect as websocket_connect
-from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK, InvalidStatus
+from websockets.exceptions import (
+    ConnectionClosed,
+    ConnectionClosedError,
+    ConnectionClosedOK,
+    InvalidStatus,
+)
 from websockets.protocol import State
+from websockets.uri import parse_uri
 
 from pipecat.frames.frames import ErrorFrame
 from pipecat.utils.deprecation import deprecated
@@ -108,6 +115,14 @@ WS_SEND_TIMEOUT = 5.0
 # longer websockets default, since its server may still be starting up.
 WS_RECONNECT_OPEN_TIMEOUT = 5.0
 
+# Default ceiling, in seconds, on hearing nothing from an STT service's peer, not
+# even the pong to a ping, before the connection is dropped. A peer that vanished
+# without closing (a provider server that died, a NAT that forgot the connection) looks
+# like one with nothing to transcribe. Without this, it is noticed once a send stalls for
+# WS_SEND_TIMEOUT, which takes the longer the less audio is sent to fill the buffers, or
+# when the websockets keepalive gives up after 20 to 40s. The user isn't heard meanwhile.
+WS_LIVENESS_TIMEOUT = 6.0
+
 
 class _BoundedConnection(ClientConnection):
     """Websocket connection with bounded sends that reports an unacknowledged close.
@@ -121,9 +136,103 @@ class _BoundedConnection(ClientConnection):
     ``websockets`` puts no bound on :meth:`send`: once the peer stops reading and
     the write buffer fills, the send waits until the connection drops, and TCP can
     take many minutes to notice. ``send_timeout`` bounds that wait.
+
+    A peer that vanished without closing the connection takes data for a while and
+    never answers. :meth:`watch_liveness` drops the connection once nothing has
+    arrived for a given time.
     """
 
     send_timeout: float | None = None
+    _liveness_task: asyncio.Task | None = None
+    _last_received = 0.0
+
+    def data_received(self, data: bytes) -> None:
+        """Note that the peer is alive, then handle the data."""
+        self._last_received = self.loop.time()
+        super().data_received(data)
+
+    def watch_liveness(self, uri: str, timeout: float) -> None:
+        """Drop the connection once nothing has arrived for ``timeout`` seconds.
+
+        Any data counts, so a peer that keeps sending isn't pinged. One that has been
+        quiet for a third of ``timeout`` is, and has the rest of it to answer.
+        While reading is paused, because messages wait to be handled, nothing can
+        arrive and the time doesn't count.
+
+        This starts once the peer has answered a first ping, sent after a third of
+        ``timeout``. A peer that hasn't may be slow to start or not answer pings at
+        all, and a new connection wouldn't help. Nor would it during a network outage,
+        so if a new connection can't reach the peer either, this waits for the answer.
+
+        Args:
+            uri: The URI this connection was opened with.
+            timeout: Time, in seconds, without hearing from the peer. One that goes
+                silent while a ping is out can take a sixth longer to be noticed.
+        """
+        self._last_received = self.loop.time()
+        self._liveness_task = self.loop.create_task(self._watch_liveness(uri, timeout))
+
+    async def _watch_liveness(self, uri: str, timeout: float) -> None:
+        quiet_before_ping = timeout / 3
+        parsed = parse_uri(uri)
+        host, port = parsed.host, parsed.port
+        await asyncio.wait({self.connection_lost_waiter}, timeout=quiet_before_ping)
+        await self._ping_and_wait()
+        while self.state is State.OPEN:
+            if not self.transport.is_reading():
+                self._last_received = self.loop.time()
+            last_received = self._last_received
+            quiet = self.loop.time() - last_received
+            if quiet < quiet_before_ping:
+                await asyncio.wait({self.connection_lost_waiter}, timeout=quiet_before_ping - quiet)
+                continue
+
+            answer = self.loop.create_task(self._ping_and_wait())
+            # The ping goes out before its answer is timed.
+            await asyncio.wait({answer}, timeout=0)
+            deadline = self.loop.time() + timeout - quiet_before_ping
+            await asyncio.wait({answer}, timeout=quiet_before_ping / 2)
+            if self._last_received == last_received and self.state is State.OPEN:
+                if not await self._accepts_connections(host, port, quiet_before_ping):
+                    # The network is down. TCP holds what was sent and delivers it if
+                    # the connection outlives the outage.
+                    await asyncio.wait({answer})
+                await asyncio.wait({answer}, timeout=deadline - self.loop.time())
+            answer.cancel()
+            if self._last_received != last_received or self.state is not State.OPEN:
+                continue
+
+            # No closing handshake: there is nobody to complete it.
+            self.transport.abort()
+            logger.warning(
+                f"Websocket peer {host}:{port} sent nothing for {timeout}s and did not answer a "
+                f"ping, dropping the connection"
+            )
+            return
+
+    async def _ping_and_wait(self) -> None:
+        with contextlib.suppress(ConnectionClosed):
+            pong = asyncio.ensure_future(await self.ping())
+            # Unlike awaiting the pong, this leaves it alone when cancelled. Before
+            # 14.2, websockets fails on a pong whose waiter was cancelled.
+            await asyncio.wait({pong})
+
+    async def _accepts_connections(self, host: str, port: int, timeout: float) -> bool:
+        """Whether ``host`` accepts a new TCP connection within ``timeout``.
+
+        This goes around any proxy, which would accept one whatever the network past
+        it is like.
+        """
+        attempt = self.loop.create_task(self.loop.create_connection(asyncio.Protocol, host, port))
+        await asyncio.wait({attempt}, timeout=timeout)
+        if not attempt.done():
+            attempt.cancel()
+            return False
+        if attempt.exception():
+            return False
+        transport, _ = attempt.result()
+        transport.abort()
+        return True
 
     async def send(self, *args, **kwargs) -> None:
         """Send a message, dropping the connection if the send stalls.
@@ -230,6 +339,7 @@ class WebsocketService(ABC):
         reconnect_on_error: bool = True,
         ws_close_timeout: float = WS_CLOSE_TIMEOUT,
         ws_send_timeout: float | None = WS_SEND_TIMEOUT,
+        ws_liveness_timeout: float | None = None,
         **kwargs,
     ):
         """Initialize the websocket service.
@@ -252,6 +362,18 @@ class WebsocketService(ABC):
                 and the send raises ``ConnectionClosedError``. Applied to
                 connections opened through :meth:`_websocket_connect`. Pass
                 ``None`` to wait indefinitely.
+            ws_liveness_timeout: Time, in seconds, to hear nothing from the peer, not
+                even an answer to a ping, before the connection is dropped and the
+                receive loop reconnects. The ping goes out after a third of it. If
+                the answer is late, one attempt to connect to the URI's host, around
+                any proxy, tells whether the network is up. If that fails, or the peer
+                never answered a ping, the connection is left to ``ws_send_timeout``
+                and the ``websockets`` keepalive, which takes 20 to 40 seconds. So is
+                everything with ``None``, the default except for STT services. Applied to connections opened through
+                :meth:`_websocket_connect`, except those that pass their own
+                ``ping_interval`` or ``ping_timeout``. Below about 4 seconds, a peer
+                that goes silent right after connecting counts as a connection that
+                failed at once.
             **kwargs: Additional arguments (unused, for compatibility).
         """
         self._reconnect_backoff_min_wait = reconnect_backoff_min_wait
@@ -259,6 +381,7 @@ class WebsocketService(ABC):
         self._reconnect_on_error = reconnect_on_error
         self._ws_close_timeout = ws_close_timeout
         self._ws_send_timeout = ws_send_timeout
+        self._ws_liveness_timeout = ws_liveness_timeout
         self._reconnect_in_progress: bool = False
         # True while the receive loop runs. The loop owns the connection then:
         # a dropped one is the loop's to reopen.
@@ -326,8 +449,9 @@ class WebsocketService(ABC):
         """Open a websocket connection with the service's timeouts applied.
 
         Wraps :func:`websockets.asyncio.client.connect`, defaulting
-        ``close_timeout`` to ``ws_close_timeout`` and bounding each send by
-        ``ws_send_timeout``. A reconnect also defaults ``open_timeout`` to
+        ``close_timeout`` to ``ws_close_timeout``, bounding each send by
+        ``ws_send_timeout`` and dropping a connection whose peer goes silent for
+        ``ws_liveness_timeout``. A reconnect also defaults ``open_timeout`` to
         ``WS_RECONNECT_OPEN_TIMEOUT``. Pass ``close_timeout`` or
         ``open_timeout`` explicitly to override it for a service whose peer
         needs something different. Failed handshakes hold back the next ones,
@@ -358,6 +482,10 @@ class WebsocketService(ABC):
         self._handshake_not_before = 0.0
         if isinstance(websocket, _BoundedConnection):
             websocket.send_timeout = self._ws_send_timeout
+            # A connect that sets its own keepalive knows how its peer answers pings.
+            own_keepalive = {"ping_interval", "ping_timeout"} & kwargs.keys()
+            if self._ws_liveness_timeout is not None and not own_keepalive:
+                websocket.watch_liveness(uri, self._ws_liveness_timeout)
         return websocket
 
     @property

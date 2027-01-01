@@ -26,7 +26,7 @@ from pipecat.services.deepgram.flux.stt_base import (
     FluxEventType,
     FluxMessageType,
 )
-from pipecat.services.websocket_service import WebsocketService
+from pipecat.services.websocket_service import WS_LIVENESS_TIMEOUT, WebsocketService
 from pipecat.utils.deprecation import deprecated
 
 USER_AGENT = f"pipecat/{pipecat_version()}"
@@ -273,6 +273,7 @@ class DeepgramFluxSTTService(DeepgramFluxSTTBase, WebsocketService):
             sample_rate=sample_rate,
             **kwargs,
         )
+        kwargs.setdefault("ws_liveness_timeout", WS_LIVENESS_TIMEOUT)
         WebsocketService.__init__(self, **kwargs)
 
         self._api_key = api_key
