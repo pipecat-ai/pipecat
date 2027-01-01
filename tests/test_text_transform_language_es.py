@@ -278,6 +278,25 @@ CASES = {
         (Language.ES, "La 2.ª cita es a las 9:30", "La segunda cita es a las nueve y treinta"),
     ],
     "VoiceFormatter": [
+        (Language.ES, "2500000000 €", "dos mil quinientos millones de euros"),
+        (Language.ES, "2125550100  € 20", "2 1 2 5 5 5 0 1 0 0  veinte euros"),
+        (Language.ES, "2125550100  USD 20", "2 1 2 5 5 5 0 1 0 0  veinte dólares"),
+        (Language.ES, "2500000000\t€ 3 meses", "dos mil quinientos millones de euros 3 meses"),
+        (Language.ES, "2500000000\nUSD 3 meses", "dos mil quinientos millones de dólares 3 meses"),
+        (Language.ES, "2500000000 € 3 meses", "dos mil quinientos millones de euros 3 meses"),
+        (Language.ES, "2500000000 USD 3 meses", "dos mil quinientos millones de dólares 3 meses"),
+        (Language.ES, "2500000000 USD", "dos mil quinientos millones de dólares"),
+        (Language.ES, "2.500.000.000 €", "dos mil quinientos millones de euros"),
+        (
+            Language.ES,
+            "2500000000,50 €",
+            "dos mil quinientos millones de euros con cincuenta céntimos",
+        ),
+        (
+            Language.ES,
+            "2500000000,50 USD",
+            "dos mil quinientos millones de dólares con cincuenta centavos",
+        ),
         (
             Language.ES,
             "Un 15 % de $40 para ana@empresa.es",

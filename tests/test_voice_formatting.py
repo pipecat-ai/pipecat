@@ -302,6 +302,41 @@ class TestExpandPhoneNumbers(unittest.IsolatedAsyncioTestCase):
         for text in ("The budget is $2500000000.", "It cost ₹2500000000 to build"):
             self.assertEqual(await expand_phone_numbers(text, "*"), text, text)
 
+    async def test_currency_suffix_preserves_amount(self):
+        for suffix in ("€", " USD", " MXN", " US$", "\u00a0EUR", ".50 USD", ",5\u202f€"):
+            text = f"2500000000{suffix}."
+            with self.subTest(text=text):
+                self.assertEqual(await expand_phone_numbers(text, "*"), text)
+
+    async def test_phone_before_price_or_longer_word(self):
+        for number, tail in (
+            ("2125550100", "$20"),
+            ("2125550100", "$\t20"),
+            ("2125550100", "$\n20"),
+            ("2125550100", "$ 20"),
+            ("2125550100", "$.50"),
+            ("2125550100", "USD 20"),
+            ("2125550100", "USData"),
+            ("212-555-0100", "$20"),
+        ):
+            with self.subTest(number=number, tail=tail):
+                result = await expand_phone_numbers(f"{number} {tail}", "*")
+                self.assertEqual(result, f"2 1 2 5 5 5 0 1 0 0 {tail}")
+
+    async def test_try_as_english_word_and_turkish_currency(self):
+        formatter = VoiceFormatter(normalize_acronyms=False, expand_currency=False)
+        for language in (None, "en-US"):
+            result = await formatter("2125550100 TRY AGAIN", "*", language)
+            self.assertEqual(result, "2 1 2 5 5 5 0 1 0 0 TRY AGAIN")
+        for language, text in (
+            (None, "2500000000 TRY"),
+            ("en", "2500000000 USD today"),
+            ("tr", "2500000000 TRY tutarında"),
+            ("tr-TR", "2500000000 TRY tutarında"),
+        ):
+            with self.subTest(language=language, text=text):
+                self.assertEqual(await formatter(text, "*", language), text)
+
     async def test_dotted_number_with_country_code(self):
         result = await expand_phone_numbers("Call 1.800.555.1234 or 800.555.1234", "*")
         self.assertEqual(result, "Call 1 8 0 0 5 5 5 1 2 3 4 or 8 0 0 5 5 5 1 2 3 4")

@@ -266,6 +266,11 @@ EVERYDAY = [
         "Fiyat yirmi beş Türk lirası elli kuruştur.",
     ),
     (
+        "2500000000 TRY 3 ay",
+        "iki milyar beş yüz milyon Türk lirası 3 ay",
+        "iki milyar beş yüz milyon Türk lirası üç ay",
+    ),
+    (
         "100 TL 3 taksit yapabiliriz.",
         "yüz Türk lirası 3 taksit yapabiliriz.",
         "yüz Türk lirası üç taksit yapabiliriz.",
