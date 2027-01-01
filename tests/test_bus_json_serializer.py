@@ -20,6 +20,7 @@ from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.bus.messages import BusDataMessage, BusFrameMessage
 from pipecat.bus.serializers.json import JSONMessageSerializer
 from pipecat.frames.frames import (
+    LLMSetToolsFrame,
     LLMUpdateSettingsFrame,
     OutputDTMFFrame,
     STTUpdateSettingsFrame,
@@ -160,6 +161,44 @@ class TestExplicitNullRoundTrip(unittest.TestCase):
 
         self.assertNotIn("callback", json.loads(encoded)["__data__"])
         self.assertIsNone(restored.callback)
+
+
+class TestNotGivenRoundTrip(unittest.TestCase):
+    """``NOT_GIVEN`` comes back as the sentinel, not as ``None``."""
+
+    def setUp(self):
+        self.serializer = JSONMessageSerializer()
+
+    def round_trip(self, message):
+        return self.serializer.deserialize(self.serializer.serialize(message))
+
+    def test_set_tools_frame_clears_tools(self):
+        tool = FunctionSchema(name="get_weather", description="", properties={}, required=[])
+        context = LLMContext(tools=ToolsSchema(standard_tools=[tool]))
+        message = BusFrameMessage(
+            source="controller",
+            frame=LLMSetToolsFrame(tools=NOT_GIVEN),
+            direction=FrameDirection.DOWNSTREAM,
+        )
+
+        restored = self.round_trip(message)
+        context.set_tools(restored.frame.tools)
+
+        self.assertIs(context.tools, NOT_GIVEN)
+
+    def test_field_with_another_default(self):
+        message = ValueMessage(source="controller", value=NOT_GIVEN)
+
+        self.assertIs(self.round_trip(message).value, NOT_GIVEN)
+
+    def test_unset_settings_are_left_out_of_the_message(self):
+        message = ValueMessage(source="controller", value=LLMSettings(temperature=0.5))
+
+        encoded = json.loads(self.serializer.serialize(message))
+        settings = encoded["__data__"]["value"]["__data__"]
+
+        self.assertEqual(settings["temperature"], 0.5)
+        self.assertNotIn("model", settings)
 
 
 class TestStrEnumRoundTrip(unittest.TestCase):

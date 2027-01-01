@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from pipecat.bus.adapters.base import TypeAdapter
 from pipecat.bus.messages import BusMessage
 from pipecat.bus.serializers.base import MessageSerializer
+from pipecat.utils.types import NOT_GIVEN, is_given
 
 # JSON-native types that don't need an adapter.
 _JSON_NATIVE = (str, int, float, bool, type(None))
@@ -28,8 +29,8 @@ _JSON_NATIVE = (str, int, float, bool, type(None))
 class JSONMessageSerializer(MessageSerializer):
     """Serialize bus messages as JSON with pluggable type adapters.
 
-    Handles JSON-native types, enums, tuples, bytes, dataclasses, and any type
-    with a registered ``TypeAdapter`` (e.g. ``LLMContext``, ``ToolsSchema``).
+    Handles JSON-native types, enums, tuples, bytes, ``NOT_GIVEN``, dataclasses,
+    and any type with a registered ``TypeAdapter`` (e.g. ``LLMContext``, ``ToolsSchema``).
     Adapters for common Pipecat types are registered by default.
     Additional type adapters can be registered via ``register_adapter()``.
 
@@ -101,6 +102,8 @@ class JSONMessageSerializer(MessageSerializer):
             return [self._serialize_value(v) for v in value]
         if isinstance(value, bytes):
             return {"__type__": "bytes", "__data__": base64.b64encode(value).decode("ascii")}
+        if not is_given(value):
+            return {"__type__": "not_given", "__data__": None}
         if isinstance(value, BaseModel):
             return {
                 "__type__": f"{type(value).__module__}.{type(value).__name__}",
@@ -125,6 +128,9 @@ class JSONMessageSerializer(MessageSerializer):
             fields = {}
             for f in dataclasses.fields(value):
                 v = getattr(value, f.name)
+                # The receiver restores an omitted field from its default.
+                if not is_given(v) and _defaults_to_not_given(f):
+                    continue
                 serialized = self._serialize_value(v)
                 # Preserve explicit nulls without retaining unsupported values.
                 if v is None or serialized is not None:
@@ -156,6 +162,8 @@ class JSONMessageSerializer(MessageSerializer):
             return base64.b64decode(data)
         if type_name == "tuple":
             return tuple(self._deserialize_value(v) for v in data)
+        if type_name == "not_given":
+            return NOT_GIVEN
         cls = _resolve_type(type_name)
         if cls is None:
             logger.warning(f"JSONMessageSerializer: could not resolve type {type_name}")
@@ -197,6 +205,13 @@ class JSONMessageSerializer(MessageSerializer):
             if cls in self._adapters:
                 return self._adapters[cls]
         return None
+
+
+def _defaults_to_not_given(field: dataclasses.Field) -> bool:
+    """Check whether a dataclass field is ``NOT_GIVEN`` when left out."""
+    if field.default_factory is not dataclasses.MISSING:
+        return not is_given(field.default_factory())
+    return not is_given(field.default)
 
 
 @cache
