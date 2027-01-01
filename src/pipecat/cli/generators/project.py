@@ -681,7 +681,7 @@ class ProjectGenerator:
                 # Skip SmallWebRTC-specific files if SmallWebRTC is not in transports
                 if "smallwebrtc" not in self.config.transports:
                     # Skip the sessions API route for Next.js
-                    if "api/sessions" in str(rel_path):
+                    if "api/sessions" in rel_path.as_posix():
                         continue
 
                 # Determine destination path
