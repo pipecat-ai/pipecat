@@ -89,6 +89,19 @@ async def test_segment_emits_usage_and_transcription(openai_client):
     assert usage_indexes[0] < received_down.index(transcripts[0])
 
 
+@pytest.mark.asyncio
+async def test_null_text_is_an_empty_transcription(openai_client):
+    """Some OpenAI-compatible servers return ``{"text": null}`` for silent audio."""
+    # The SDK doesn't validate responses, so a null text arrives as None.
+    openai_client.response = Transcription.model_construct(text=None)
+    service = OpenAISTTService(api_key="test-key")
+
+    frames = [f async for f in service.run_stt(b"\x01\x02")]
+
+    # No ErrorFrame, and no TranscriptionFrame as push_empty_transcripts is off.
+    assert frames == []
+
+
 def test_openai_realtime_should_interrupt_rides_on_recommended_strategies():
     # should_interrupt configures the strategies the service recommends via its
     # metadata frame; the service never broadcasts the interruption itself.
