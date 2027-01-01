@@ -210,6 +210,110 @@ class TestGeminiInteractionsInvocationParams(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_parallel_calls_after_signed_text_regrouped(self):
+        """Test parallel calls following signed text staying in one signed turn."""
+        params = await self.params(
+            [
+                {"role": "user", "content": "Weather in Paris and Tokyo?"},
+                signature({"text": "Let me check both cities."}),
+                {"role": "assistant", "content": "Let me check both cities."},
+                {"role": "assistant", "tool_calls": [tool_call("call_1", "Paris")]},
+                tool_result("call_1", {"temperature_f": 72}),
+                {"role": "assistant", "tool_calls": [tool_call("call_2", "Tokyo")]},
+                tool_result("call_2", {"temperature_f": 60}),
+                signature({"text": "Checking Rome too."}),
+                {"role": "assistant", "content": "Checking Rome too."},
+                {"role": "assistant", "tool_calls": [tool_call("call_3", "Rome")]},
+                tool_result("call_3", {"temperature_f": 80}),
+            ]
+        )
+
+        self.assertEqual(
+            [
+                (s["type"], s.get("signature") or s.get("id") or s.get("call_id"))
+                for s in params["input"]
+            ],
+            [
+                ("user_input", None),
+                ("thought", SIGNATURE_B64),
+                ("model_output", None),
+                ("function_call", "call_1"),
+                ("function_call", "call_2"),
+                ("function_result", "call_1"),
+                ("function_result", "call_2"),
+                ("thought", SIGNATURE_B64),
+                ("model_output", None),
+                ("function_call", "call_3"),
+                ("function_result", "call_3"),
+            ],
+        )
+
+    async def test_signed_text_turn_before_unsigned_calls_stays_apart(self):
+        """Test a signed text reply not absorbing unsigned calls from a later turn."""
+        params = await self.params(
+            [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!"},
+                signature({"text": "Hello!"}),
+                {"role": "user", "content": "Weather in Rome and Oslo?"},
+                {"role": "assistant", "tool_calls": [tool_call("call_1", "Rome")]},
+                tool_result("call_1", {"temperature_f": 70}),
+                {"role": "assistant", "tool_calls": [tool_call("call_2", "Oslo")]},
+                tool_result("call_2", {"temperature_f": 50}),
+            ]
+        )
+
+        self.assertEqual(
+            [
+                (s["type"], s.get("signature") or s.get("id") or s.get("call_id"))
+                for s in params["input"]
+            ],
+            [
+                ("user_input", None),
+                ("thought", SIGNATURE_B64),
+                ("model_output", None),
+                ("user_input", None),
+                ("thought", PLACEHOLDER_B64),
+                ("function_call", "call_1"),
+                ("function_result", "call_1"),
+                ("thought", PLACEHOLDER_B64),
+                ("function_call", "call_2"),
+                ("function_result", "call_2"),
+            ],
+        )
+
+    async def test_separately_signed_text_and_parallel_calls_keep_both_thoughts(self):
+        """Test a turn with signatures on both its text and its first call keeping both."""
+        params = await self.params(
+            [
+                {"role": "user", "content": "Weather in Paris and Tokyo?"},
+                signature({"text": "Let me check."}, value="text-sig"),
+                {"role": "assistant", "content": "Let me check."},
+                signature({"function_call": "call_1"}, value="call-sig"),
+                {"role": "assistant", "tool_calls": [tool_call("call_1", "Paris")]},
+                tool_result("call_1", {"temperature_f": 72}),
+                {"role": "assistant", "tool_calls": [tool_call("call_2", "Tokyo")]},
+                tool_result("call_2", {"temperature_f": 60}),
+            ]
+        )
+
+        self.assertEqual(
+            [
+                (s["type"], s.get("signature") or s.get("id") or s.get("call_id"))
+                for s in params["input"]
+            ],
+            [
+                ("user_input", None),
+                ("thought", "text-sig"),
+                ("model_output", None),
+                ("thought", "call-sig"),
+                ("function_call", "call_1"),
+                ("function_call", "call_2"),
+                ("function_result", "call_1"),
+                ("function_result", "call_2"),
+            ],
+        )
+
     async def test_sequential_signed_calls_stay_apart(self):
         """Test a call signed on its own starting a new turn rather than joining the last batch."""
         params = await self.params(

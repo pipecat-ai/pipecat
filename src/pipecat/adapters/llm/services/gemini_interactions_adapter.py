@@ -344,29 +344,33 @@ class GeminiInteractionsLLMAdapter(BaseLLMAdapter[GeminiInteractionsLLMInvocatio
         """Put a batch of parallel calls back together, ahead of their results.
 
         The context stores each call with its result right after it, while the
-        model made the batch's calls in one turn and signed only the first. So
-        a signed call starts a batch, the unsigned calls and the results that
-        follow it belong to it, and the next thought step ends it.
+        model made the batch's calls in one turn and signed only the turn's
+        first output step. So a thought step followed by optional model output
+        and a function call starts a batch, the unsigned calls and the results
+        that follow it belong to it, and the next thought step ends it.
         """
         result: list[dict[str, Any]] = []
         i = 0
         while i < len(steps):
-            if not (
-                steps[i]["type"] == "thought"
-                and i + 1 < len(steps)
-                and steps[i + 1]["type"] == "function_call"
-            ):
-                result.append(steps[i])
-                i += 1
-                continue
-            calls = [steps[i]]
-            results = []
+            if steps[i]["type"] == "thought":
+                j = i + 1
+                while j < len(steps) and steps[j]["type"] == "model_output":
+                    j += 1
+                if j < len(steps) and steps[j]["type"] == "function_call":
+                    calls = list(steps[i:j])
+                    results = []
+                    while j < len(steps) and steps[j]["type"] in (
+                        "function_call",
+                        "function_result",
+                    ):
+                        (calls if steps[j]["type"] == "function_call" else results).append(steps[j])
+                        j += 1
+                    result.extend(calls)
+                    result.extend(results)
+                    i = j
+                    continue
+            result.append(steps[i])
             i += 1
-            while i < len(steps) and steps[i]["type"] in ("function_call", "function_result"):
-                (calls if steps[i]["type"] == "function_call" else results).append(steps[i])
-                i += 1
-            result.extend(calls)
-            result.extend(results)
         return result
 
     @staticmethod
