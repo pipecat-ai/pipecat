@@ -116,7 +116,8 @@ class TelnyxFrameSerializer(FrameSerializer):
             api_key: Your Telnyx API key (required for auto hang-up).
             params: Configuration parameters.
         """
-        params = params or TelnyxFrameSerializer.InputParams()
+        # The call's encodings are written to the params, so each call keeps its own copy.
+        params = (params or TelnyxFrameSerializer.InputParams()).model_copy()
         super().__init__(params)
         self._params: TelnyxFrameSerializer.InputParams = params
 

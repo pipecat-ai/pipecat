@@ -12,10 +12,15 @@ malformed JSON and messages missing expected fields rather than raising, since
 the transport's receive loop ends the call on any exception.
 """
 
+import base64
 import json
 import unittest
 
-from pipecat.frames.frames import OutputTransportMessageFrame, OutputTransportMessageUrgentFrame
+from pipecat.frames.frames import (
+    OutputAudioRawFrame,
+    OutputTransportMessageFrame,
+    OutputTransportMessageUrgentFrame,
+)
 from pipecat.serializers.telnyx import TelnyxFrameSerializer
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -74,6 +79,32 @@ class TestTelnyxDeserializeRobustness(unittest.IsolatedAsyncioTestCase):
 
     async def test_message_missing_event_key_is_ignored_not_raised(self):
         self.assertEqual(await self.serializer.deserialize(json.dumps({"foo": "bar"})), [])
+
+
+class TestTelnyxSharedParams(unittest.IsolatedAsyncioTestCase):
+    async def test_calls_sharing_params_keep_their_own_encoding(self):
+        params = TelnyxFrameSerializer.InputParams(auto_hang_up=False)
+        ulaw_call, _ = [
+            TelnyxFrameSerializer(
+                stream_id=STREAM_ID,
+                outbound_encoding=encoding,
+                inbound_encoding=encoding,
+                params=params,
+            )
+            for encoding in ("PCMU", "PCMA")
+        ]
+        await ulaw_call.setup(frame_processor_setup(audio_in_sample_rate=SAMPLE_RATE))
+        # Silence, which the two encodings write as different bytes.
+        pcm = b"\x00\x00" * 160
+        media = {"payload": base64.b64encode(b"\xff" * 160).decode()}
+
+        [received] = await ulaw_call.deserialize(json.dumps({"event": "media", "media": media}))
+        [sent] = await ulaw_call.serialize(
+            OutputAudioRawFrame(audio=pcm, sample_rate=SAMPLE_RATE, num_channels=1)
+        )
+
+        self.assertEqual(received.audio, pcm)
+        self.assertEqual(json.loads(sent)["media"], media)
 
 
 if __name__ == "__main__":
