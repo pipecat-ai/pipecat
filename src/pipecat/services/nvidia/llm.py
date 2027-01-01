@@ -17,6 +17,7 @@ https://docs.api.nvidia.com/nim/reference/llm-apis
 import inspect
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from typing import Any
 
 from loguru import logger
 from openai.types.chat import ChatCompletionChunk
@@ -118,6 +119,36 @@ class NvidiaLLMService(OpenAILLMService):
                 "An API key is required for the cloud endpoint. "
                 "Set base_url to your local NIM endpoint for local deployments."
             )
+
+    async def run_inference(
+        self,
+        context: LLMContext,
+        max_tokens: int | None = None,
+        system_instruction: str | None = None,
+        response_schema: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Run a one-shot, out-of-pipeline inference, leaving out a leading ``<think>`` block.
+
+        Args:
+            context: The LLM context containing conversation history.
+            max_tokens: Optional maximum number of tokens to generate.
+            system_instruction: Optional system instruction for this inference.
+            response_schema: Optional JSON schema the reply must follow.
+
+        Returns:
+            The LLM's answer, or None if the response holds no answer text.
+        """
+        text = await super().run_inference(
+            context, max_tokens, system_instruction, response_schema=response_schema
+        )
+        if not text:
+            return None
+        parser = TaggedLLMTextParser("<think>", "</think>")
+        chunks = parser.parse_next_chunk(text) + parser.flush()
+        answer = "".join(
+            chunk.text for chunk in chunks if chunk.kind == TaggedLLMTextParsedOutputChunkKind.TEXT
+        )
+        return answer or None
 
     def _reset_response_state(self):
         """Reset per-response state at the start of each LLM call.
