@@ -24,6 +24,7 @@ from sentencex import segment  # pyright: ignore[reportAttributeAccessIssue]
 _QUOTED_WORD_END = re.compile(r"(?<!\w)([\"'“‘«‹„‟「『]+)[\w.]+\.$")
 # A numbered-list marker such as "1." at the start of a line.
 _LIST_MARKER = re.compile(r"(?m)^[ \t]*\d+\.(?=[ \t])")
+_MARKDOWN_IMAGE_MARKER = re.compile(r"(^|\s|\[)!(?=\[)")
 
 
 def is_automatic_language(language: str) -> bool:
@@ -209,6 +210,8 @@ def match_endofsentence(text: str, *, language: str | None = None) -> int:
     # languages' rules (German, Finnish, Czech, ...) never start a sentence at a
     # digit, which would merge each item into the one before it.
     tokenizer_text = _LIST_MARKER.sub(lambda m: " " * len(m[0]), text)
+    if "![" in tokenizer_text:
+        tokenizer_text = _MARKDOWN_IMAGE_MARKER.sub(r"\1 ", tokenizer_text)
     sentences = _sent_tokenizer(resolve_sentence_tokenizer_language(language))(tokenizer_text)
 
     if not sentences:
