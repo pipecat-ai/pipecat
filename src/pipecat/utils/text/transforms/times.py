@@ -92,7 +92,7 @@ async def normalize_times(
     Args:
         text: Input text possibly containing clock times.
         text_type: Text type of the text frame (unused).
-        language: Language of the text. English, Spanish, Turkish and any language
+        language: Language of the text. English, Spanish, Turkish, Bengali and any language
             registered with
             :func:`~pipecat.utils.text.transforms.languages.register_language` that
             writes times are supported; text in any other language is left
