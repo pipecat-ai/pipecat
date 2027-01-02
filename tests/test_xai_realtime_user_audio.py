@@ -13,11 +13,15 @@ from unittest.mock import patch
 
 import pytest
 
-from pipecat.frames.frames import Frame, InputAudioRawFrame, InterruptionFrame
+from pipecat.frames.frames import Frame, InputAudioRawFrame, InterruptionFrame, TTSAudioRawFrame
+from pipecat.pipeline.worker import PipelineParams
 from pipecat.services.xai.realtime.events import (
     AudioConfiguration,
+    AudioInput,
     AudioOutput,
+    InputAudioTranscription,
     PCMAudioFormat,
+    PCMUAudioFormat,
     SessionProperties,
     TurnDetection,
 )
@@ -194,3 +198,77 @@ async def test_force_message_sends_force_message_item():
     item = server.sent[0]["item"]
     assert item["type"] == "force_message"
     assert item["content"][0]["text"] == "This call is being recorded."
+
+
+@pytest.mark.asyncio
+async def test_input_without_format_is_declared_at_the_pipeline_rate():
+    service = _make_service(
+        server_vad=True,
+        audio=AudioConfiguration(
+            input=AudioInput(transcription=InputAudioTranscription(language_hint="es"))
+        ),
+    )
+    server = _server()
+
+    await run_realtime(
+        service,
+        server,
+        [SleepFrame(sleep=0.05)],
+        pipeline_params=PipelineParams(audio_in_sample_rate=16000),
+    )
+
+    [update] = server.events("session.update")
+    assert update["session"]["audio"]["input"] == {
+        "format": {"type": "audio/pcm", "rate": 16000},
+        "transcription": {"language_hint": "es"},
+    }
+
+
+@pytest.mark.asyncio
+async def test_output_without_format_plays_audio_at_the_pipeline_rate():
+    service = _make_service(
+        server_vad=True, audio=AudioConfiguration(output=AudioOutput(speed=0.9))
+    )
+    server = _server()
+    audio_delta = {
+        "type": "response.output_audio.delta",
+        "response_id": "resp-1",
+        "item_id": "item-audio",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": base64.b64encode(bytes(4800)).decode(),
+    }
+
+    down, _ = await run_realtime(
+        service,
+        server,
+        [SleepFrame(sleep=0.05), ServerEventFrame(audio_delta), SleepFrame(sleep=0.05)],
+        pipeline_params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=48000),
+    )
+
+    assert [f.sample_rate for f in down if isinstance(f, TTSAudioRawFrame)] == [48000]
+    [update] = server.events("session.update")
+    assert update["session"]["audio"]["output"] == {
+        "format": {"type": "audio/pcm", "rate": 48000},
+        "speed": 0.9,
+    }
+
+
+@pytest.mark.asyncio
+async def test_audio_formats_set_by_the_user_are_kept():
+    service = _make_service(
+        server_vad=True,
+        audio=AudioConfiguration(
+            input=AudioInput(format=PCMUAudioFormat()),
+            output=AudioOutput(format=PCMAudioFormat(rate=48000)),
+        ),
+    )
+    server = _server()
+
+    await _run(service, server)
+
+    [update] = server.events("session.update")
+    assert update["session"]["audio"] == {
+        "input": {"format": {"type": "audio/pcmu"}},
+        "output": {"format": {"type": "audio/pcm", "rate": 48000}},
+    }
