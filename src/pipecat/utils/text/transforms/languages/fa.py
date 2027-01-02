@@ -165,6 +165,7 @@ class Persian(SpokenLanguage):
 
     decimal = "."
     group = ","
+    other_separators = "٬٫"
     point = "ممیز"
     minus = "منهای"
     to = "تا"

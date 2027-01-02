@@ -77,7 +77,7 @@ def _patterns(spoken: SpokenLanguage) -> _NumberPatterns:
         # Two numbers joined by a dash ("2-3 gün"), unspaced or spaced on both sides.
         # Neither may be glued to a word or another dash ("Q3-5", "1-2-3").
         range=re.compile(
-            rf"(?<![\w.,\-–])({spoken.grouped_digits})(?:[-–]|\s[-–]\s)"
+            rf"(?<![\w.,{re.escape(spoken.other_separators)}\-–])({spoken.grouped_digits})(?:[-–]|\s[-–]\s)"
             rf"(?=({spoken.grouped_digits})(?![\w%\-–]|[{joined}]\d))"
         ),
         missing_zero=missing_zero(rf"\b(?![{joined}]\d)", spoken.decimal),

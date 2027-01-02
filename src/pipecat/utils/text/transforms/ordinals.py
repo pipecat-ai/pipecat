@@ -45,7 +45,8 @@ def _patterns(spoken: SpokenLanguage) -> tuple[re.Pattern[str], re.Pattern[str] 
     """The patterns for an ordinal in digits and, if the language reads them, in Roman numerals."""
     # The number must stand alone, not end a longer number ("2.500") or a word, and
     # the mark must end the word ("3rd", not "3rds"; "3.", not "3.5").
-    digits = re.compile(rf"(?<![\w.,])(\d{{1,4}})({alternation(spoken.ordinal_marks)})(?!\w)")
+    sep = re.escape("".join(dict.fromkeys(".," + spoken.other_separators)))
+    digits = re.compile(rf"(?<![\w{sep}])(\d{{1,4}})({alternation(spoken.ordinal_marks)})(?!\w)")
     if not spoken.roman_ordinals or "." not in spoken.ordinal_marks:
         return digits, None
     return digits, re.compile(r"(?<![\w.,])([IVXLCDM]{1,7})\.(?!\w)")
