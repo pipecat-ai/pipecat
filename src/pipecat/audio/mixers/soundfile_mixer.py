@@ -19,6 +19,7 @@ import numpy as np
 import soundfile as sf
 from loguru import logger
 
+from pipecat.audio._nytro_audio import mix_pcm16 as _nytro_mix_pcm16
 from pipecat.audio.mixers.base_audio_mixer import BaseAudioMixer
 from pipecat.frames.frames import MixerControlFrame, MixerEnableFrame, MixerUpdateSettingsFrame
 
@@ -182,6 +183,13 @@ class SoundfileMixer(BaseAudioMixer):
         self._sound_pos = end_pos
 
         sound_np = sound[start_pos:end_pos]
+
+        if len(audio) >= 2048:
+            mixed_fast = _nytro_mix_pcm16(
+                audio, sound_np, 1.0, float(self._volume)
+            )
+            if mixed_fast is not None:
+                return mixed_fast
 
         mixed_audio = audio_np + sound_np * float(self._volume)
         return np.clip(mixed_audio, -32768, 32767).astype(np.int16).tobytes()
