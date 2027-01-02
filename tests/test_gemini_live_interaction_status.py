@@ -33,10 +33,13 @@ from loguru import logger
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
     InterruptionFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
+    LLMTextFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
@@ -574,3 +577,22 @@ async def test_partial_assistant_message_survives_interruption():
     ]
     assert assistant_messages, "the partial reply must be recorded on interruption"
     assert assistant_messages[-1]["content"] == "The answer is 42."
+
+
+@pytest.mark.asyncio
+async def test_output_transcription_announces_the_spoken_segment():
+    async with _running() as (pipeline, session):
+        await _deliver(pipeline, session, _message(transcript="Hello there."))
+        llm_text, announcement, spoken = [
+            f
+            for f in pipeline.downstream.frames
+            if isinstance(f, (LLMTextFrame, AggregatedTextFrame))
+        ]
+        assert isinstance(llm_text, LLMTextFrame)
+        assert type(announcement) is AggregatedTextFrame
+        assert isinstance(spoken, TTSTextFrame)
+        assert llm_text.text == announcement.text == spoken.text == "Hello there."
+        assert announcement.will_be_spoken and spoken.will_be_spoken
+        assert spoken.segment_id == announcement.id
+        assert not llm_text.append_to_context and not announcement.append_to_context
+        assert spoken.append_to_context

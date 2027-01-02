@@ -30,12 +30,21 @@ from aws_sdk_bedrock_runtime.models import (  # noqa: E402
     InvokeModelWithBidirectionalStreamOutputChunk,
 )
 
-from pipecat.frames.frames import ErrorFrame, LLMContextFrame, MetricsFrame  # noqa: E402
+from pipecat.frames.frames import (  # noqa: E402
+    AggregatedTextFrame,
+    ErrorFrame,
+    InterruptionFrame,
+    LLMContextFrame,
+    LLMTextFrame,
+    MetricsFrame,
+    TTSAudioRawFrame,
+    TTSTextFrame,
+)
 from pipecat.metrics.metrics import LLMTokenUsage, LLMUsageMetricsData  # noqa: E402
 from pipecat.pipeline.worker import PipelineParams  # noqa: E402
 from pipecat.processors.aggregators.llm_context import LLMContext  # noqa: E402
 from pipecat.services.aws.nova_sonic.llm import AWSNovaSonicLLMService  # noqa: E402
-from pipecat.tests.utils import SleepFrame, run_test  # noqa: E402
+from pipecat.tests.utils import SleepFrame, WaitUntilFrame, run_test  # noqa: E402
 
 
 class FakeNovaSonicStream:
@@ -160,3 +169,64 @@ async def test_usage_event_with_missing_details_is_safe():
     usage = await _reported_usage([{"usageEvent": {}}, _usage_event(1, 2)])
 
     assert [(u.prompt_tokens, u.completion_tokens) for u in usage] == [(1, 2)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_spoken_transcript_follows_audio_unless_interrupted(interrupted):
+    def text_start(stage):
+        return {
+            "contentStart": {
+                "role": "ASSISTANT",
+                "type": "TEXT",
+                "additionalModelFields": json.dumps({"generationStage": stage}),
+            }
+        }
+
+    events = [
+        text_start("SPECULATIVE"),
+        {"textOutput": {"content": "Hello there."}},
+        {"contentEnd": {"stopReason": "END_OF_CONTENT"}},
+    ]
+    if interrupted:
+        events.extend([text_start("FINAL"), {"contentEnd": {"stopReason": "INTERRUPTED"}}])
+
+    # A subsequent audio block must not replay a completed or interrupted segment.
+    audio_start = {"contentStart": {"role": "ASSISTANT", "type": "AUDIO"}}
+    events.extend(
+        [
+            audio_start,
+            {"audioOutput": {"content": "AAA="}},
+            {"contentEnd": {"stopReason": "END_OF_CONTENT"}},
+            audio_start,
+            {"contentEnd": {"stopReason": "END_TURN"}},
+            {"completionEnd": {}},
+        ]
+    )
+    stream = FakeNovaSonicStream(events)
+    frames, upstream = await run_test(
+        _service(stream),
+        frames_to_send=[
+            LLMContextFrame(context=LLMContext()),
+            WaitUntilFrame(condition=stream.received.empty),
+        ],
+    )
+    assert not any(isinstance(f, ErrorFrame) for f in upstream)
+    assert any(isinstance(f, TTSAudioRawFrame) for f in frames)
+    if interrupted:
+        assert any(isinstance(f, InterruptionFrame) for f in frames)
+        assert not any(isinstance(f, TTSTextFrame) for f in frames)
+        return
+
+    llm_text, announcement, audio, spoken = [
+        f for f in frames if isinstance(f, (LLMTextFrame, AggregatedTextFrame, TTSAudioRawFrame))
+    ]
+    assert isinstance(llm_text, LLMTextFrame)
+    assert type(announcement) is AggregatedTextFrame
+    assert isinstance(audio, TTSAudioRawFrame)
+    assert isinstance(spoken, TTSTextFrame)
+    assert llm_text.text == announcement.text == spoken.text == "Hello there."
+    assert not llm_text.append_to_context and not announcement.append_to_context
+    assert spoken.append_to_context
+    assert announcement.will_be_spoken and spoken.will_be_spoken
+    assert spoken.segment_id == announcement.id

@@ -42,15 +42,12 @@ from pipecat.frames.frames import (
     LLMServiceKind,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
-    LLMTextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
-    TextType,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
-    TTSTextFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
@@ -1165,18 +1162,8 @@ class InworldRealtimeLLMService(LLMService[InworldRealtimeLLMAdapter]):
             await self._push_output_transcript_text_frames(evt.delta, evt.item_id)
 
     async def _push_output_transcript_text_frames(self, text: str, item_id: str):
-        # Push LLMTextFrame for RTVI "bot-llm-text" events (not appended to context
-        # to avoid duplication since the realtime API manages its own context).
-        llm_text_frame = LLMTextFrame(text)
-        llm_text_frame.append_to_context = False
-        llm_text_frame.llm_provider_item_id = item_id
-        await self.push_frame(llm_text_frame)
-
-        # Push TTSTextFrame for output aggregation
-        tts_text_frame = TTSTextFrame(text, text_type=TextType.SENTENCE)
-        tts_text_frame.includes_inter_frame_spaces = True
-        tts_text_frame.llm_provider_item_id = item_id
-        await self.push_frame(tts_text_frame)
+        for frame in self._speech_to_speech_text_frames(text, item_id=item_id):
+            await self.push_frame(frame)
 
     async def _handle_evt_function_call_arguments_done(self, evt):
         """Handle function call arguments done event."""

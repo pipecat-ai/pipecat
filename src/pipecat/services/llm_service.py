@@ -38,6 +38,7 @@ from pipecat.expressive.instructions import (
 from pipecat.expressive.perception import PerceptionCapabilities
 from pipecat.expressive.policy import ExpressionPolicy
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
     BackgroundWorkFinishedFrame,
     BackgroundWorkStartedFrame,
     CancelFrame,
@@ -66,7 +67,9 @@ from pipecat.frames.frames import (
     PerceptionMetadataFrame,
     ServiceMetadataFrame,
     StartFrame,
+    TextType,
     TTSMetadataFrame,
+    TTSTextFrame,
     UserTurnResponseCancelFrame,
 )
 from pipecat.processors.aggregators.llm_context import (
@@ -1329,6 +1332,31 @@ class LLMService(AIService, Generic[TAdapter]):
             await self.stop_ttfat_metrics()
 
         await self.push_frame(LLMTextFrame(text))
+
+    @staticmethod
+    def _speech_to_speech_text_frames(
+        text: str, *, item_id: str | None = None
+    ) -> tuple[LLMTextFrame, AggregatedTextFrame, TTSTextFrame]:
+        """Build the LLM text, segment announcement and spoken text for an audio reply.
+
+        RTVI uses the LLM text for bot-llm-text and the announcement to display
+        the segment before its spoken update. Only the spoken text enters context.
+        """
+        llm_text = LLMTextFrame(text)
+        llm_text.append_to_context = False
+        llm_text.llm_provider_item_id = item_id
+
+        announcement = AggregatedTextFrame(text, TextType.SENTENCE)
+        announcement.append_to_context = False
+        announcement.will_be_spoken = True
+        announcement.includes_inter_frame_spaces = True
+        announcement.llm_provider_item_id = item_id
+
+        spoken = TTSTextFrame(text, TextType.SENTENCE, segment_id=announcement.id)
+        spoken.will_be_spoken = True
+        spoken.includes_inter_frame_spaces = True
+        spoken.llm_provider_item_id = item_id
+        return llm_text, announcement, spoken
 
     async def _handle_interruptions(self, _: InterruptionFrame):
         for function_name, entry in self._functions.items():

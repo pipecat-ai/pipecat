@@ -37,15 +37,12 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMServiceMetadataFrame,
     LLMSetToolsFrame,
-    LLMTextFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     SpeechOutputAudioRawFrame,
-    TextType,
     TranscriptionFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
-    TTSTextFrame,
 )
 from pipecat.metrics.metrics import LLMTokenUsage
 from pipecat.processors.aggregators.llm_context import LLMContext, LLMStandardMessage
@@ -1000,16 +997,8 @@ class OpenAILiveLLMService(LLMService[OpenAILiveLLMAdapter]):
     async def _push_assistant_text(self, text: str):
         if not text:
             return
-        # RTVI relies on LLMTextFrames for its "bot-llm-text" event, but the
-        # assistant aggregator records the TTSTextFrame, so the LLMTextFrame
-        # must not also be appended to the context.
-        llm_text_frame = LLMTextFrame(text)
-        llm_text_frame.append_to_context = False
-        await self.push_frame(llm_text_frame)
-
-        tts_text_frame = TTSTextFrame(text, text_type=TextType.SENTENCE)
-        tts_text_frame.includes_inter_frame_spaces = True
-        await self.push_frame(tts_text_frame)
+        for frame in self._speech_to_speech_text_frames(text):
+            await self.push_frame(frame)
 
     async def _push_interim_transcription(self, transcript: str, evt: events.ServerEvent):
         if not transcript.strip():

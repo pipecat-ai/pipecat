@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
     Frame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
@@ -28,7 +29,9 @@ from pipecat.frames.frames import (
     LLMContextFrame,
     LLMMessagesAppendFrame,
     StartFrame,
+    TextType,
     TranscriptionFrame,
+    TTSTextFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.frame_processor import FrameDirection
@@ -135,6 +138,17 @@ class TestUltravoxUserTranscripts(unittest.IsolatedAsyncioTestCase):
             result={"temperature": 72},
             properties=FunctionCallResultProperties(is_final=is_final),
         )
+
+    async def test_voice_agent_transcript_is_a_spoken_word(self):
+        await self.socket.feed(
+            {"type": "transcript", "role": "agent", "medium": "voice", "delta": "Hello"}
+        )
+
+        (word,) = [f for f in self.frames if isinstance(f, AggregatedTextFrame)]
+        self.assertIsInstance(word, TTSTextFrame)
+        self.assertEqual(word.text, "Hello")
+        self.assertEqual(word.text_type, TextType.WORD)
+        self.assertTrue(word.will_be_spoken)
 
     async def test_what_the_user_said_is_pushed(self):
         await self._report_user_transcript("What's the weather?")

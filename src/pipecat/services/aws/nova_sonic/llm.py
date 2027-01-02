@@ -32,7 +32,6 @@ from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.adapters.llm.services.aws_nova_sonic_adapter import AWSNovaSonicLLMAdapter, Role
 from pipecat.audio.utils import create_stream_resampler
 from pipecat.frames.frames import (
-    AggregatedTextFrame,
     CancelFrame,
     EndFrame,
     Frame,
@@ -44,8 +43,6 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMServiceKind,
     LLMServiceMetadataFrame,
-    LLMTextFrame,
-    TextType,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSStartedFrame,
@@ -505,7 +502,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             create_task=lambda coro: self.create_task(coro),
             cancel_task=lambda task, timeout: self.cancel_task(task, timeout=timeout),
         )
-        self._pending_speculative_text: str | None = None
+        self._pending_spoken_text: TTSTextFrame | None = None
 
         file_path = files("pipecat.services.aws.nova_sonic").joinpath("ready.wav")
         with wave.open(file_path.open("rb"), "rb") as wav_file:
@@ -938,7 +935,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
             self._connected_time = None
             self._user_text_buffer = ""
             self._audio_input_started = False
-            self._pending_speculative_text = None
+            self._pending_spoken_text = None
             self._context_sync.session_ended()
 
             # Stop session continuation monitor and notify of disconnect
@@ -1590,6 +1587,7 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
                     # END_TURN on barge-in, before this), but the
                     # output transport's audio buffer is still draining
                     # — broadcast unconditionally to clear it.
+                    self._pending_spoken_text = None
                     await self.broadcast_interruption()
                     if self._assistant_is_responding:
                         # No AUDIO contentEnd will arrive — close here.
@@ -1680,24 +1678,19 @@ class AWSNovaSonicLLMService(LLMService[AWSNovaSonicLLMAdapter]):
         """
         logger.debug(f"Assistant speculative text: {text}")
 
-        llm_text_frame = LLMTextFrame(text)
-        llm_text_frame.append_to_context = False
-        await self.push_frame(llm_text_frame)
+        if not text:
+            self._pending_spoken_text = None
+            return
 
-        aggregated_text_frame = AggregatedTextFrame(text, text_type=TextType.SENTENCE)
-        aggregated_text_frame.append_to_context = False
-        await self.push_frame(aggregated_text_frame)
-
-        self._pending_speculative_text = text
+        llm_text, announcement, self._pending_spoken_text = self._speech_to_speech_text_frames(text)
+        await self.push_frame(llm_text)
+        await self.push_frame(announcement)
 
     async def _report_tts_text(self):
-        if self._pending_speculative_text:
-            tts_text_frame = TTSTextFrame(
-                self._pending_speculative_text, text_type=TextType.SENTENCE
-            )
-            tts_text_frame.includes_inter_frame_spaces = True
-            await self.push_frame(tts_text_frame)
-            self._pending_speculative_text = None
+        if self._pending_spoken_text is not None:
+            spoken = self._pending_spoken_text
+            self._pending_spoken_text = None
+            await self.push_frame(spoken)
 
     async def _report_assistant_response_ended(self):
         if not self._context:  # should never happen
