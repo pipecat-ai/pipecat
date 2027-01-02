@@ -336,7 +336,7 @@ class RTVIObserver(BaseObserver):
         # (see _is_transcript_announcement)
         self._transcript_announced = False
         # The announcement that started the sentence being gathered, and the last
-        # one a sentence was sent as (see _send_transcript_sentence)
+        # one whose id a sentence took (see _send_transcript_sentence)
         self._transcript_sentence_id: int | None = None
         self._transcript_last_sentence_id: int | None = None
         # Announced transcript deltas whose spoken text hasn't come yet
@@ -902,9 +902,10 @@ class RTVIObserver(BaseObserver):
             self._queued_aggregated_text_frames.clear()
             self._bot_is_speaking = True
         elif isinstance(frame, BotStoppedSpeakingFrame):
+            # The last sentence goes out before the message that ends the turn.
+            await self._flush_transcript()
             if self._params.bot_speaking_enabled:
                 await self.send_rtvi_message(RTVI.BotStoppedSpeakingMessage())
-            await self._flush_transcript()
             self._forget_interrupted_segments()
             self._bot_is_speaking = False
 
@@ -912,9 +913,10 @@ class RTVIObserver(BaseObserver):
         """Tell clients the bot's output was cut off, and drop what it won't say."""
         # The bot's in-flight output was cut off (VAD barge-in or a programmatic
         # run_immediately interrupt). Let clients drop what it was mid-saying.
+        # The sentence cut off goes out first, so that clients drop it with the rest.
+        await self._flush_transcript()
         if self._params.bot_speaking_enabled:
             await self.send_rtvi_message(RTVI.BotInterruptedMessage())
-        await self._flush_transcript()
         # The output transport drops the spoken text of an interrupted delta.
         self._transcript_announcement_ids.clear()
         self._skipped_segments_interrupted = True
@@ -1122,7 +1124,7 @@ class RTVIObserver(BaseObserver):
         sentence_id = self._transcript_sentence_id
         if sentence_id is not None and sentence_id != self._transcript_last_sentence_id:
             announcement.id = sentence_id
-        self._transcript_last_sentence_id = announcement.id
+            self._transcript_last_sentence_id = sentence_id
         spoken = TTSTextFrame(text, TextType.SENTENCE, segment_id=announcement.id)
         spoken.will_be_spoken = True
         spoken.includes_inter_frame_spaces = True

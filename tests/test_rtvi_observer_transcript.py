@@ -6,6 +6,7 @@
 
 """Tests for the bot output RTVIObserver sends for a speech-to-speech transcript."""
 
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -22,9 +23,11 @@ from pipecat.observers.base_observer import FramePushed
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.frameworks.rtvi.observer import RTVIObserver, RTVIObserverParams
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
+from pipecat.tests.utils import WaitUntilFrame
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import TransportParams
 from pipecat.utils.text.base_text_aggregator import TextType
+from tests.openai_realtime_helpers import FakeRealtimeServer, ServerEventFrame, run_realtime
 
 DELTAS = ["Sure", ",", " let", "'s", " talk", " about", " Kal", "di", ".", " It", " began", " in"]
 
@@ -110,6 +113,27 @@ class TestRTVIObserverTranscript(unittest.IsolatedAsyncioTestCase):
         await self._push(InterruptionFrame())
 
         self.assertEqual(self._output_texts(), ["Sure, let's talk about Kaldi.", "It began in"])
+
+    def _message_types(self):
+        return [call.args[0].type for call in self.observer.send_rtvi_message.await_args_list]
+
+    async def test_the_last_sentence_goes_out_before_bot_stopped_speaking(self):
+        self.observer = self._observer(bot_speaking_enabled=True)
+        await self._push_deltas()
+        await self._push(BotStoppedSpeakingFrame())
+
+        types = self._message_types()
+        last_output = len(types) - 1 - types[::-1].index("bot-output")
+        self.assertLess(last_output, types.index("bot-stopped-speaking"))
+
+    async def test_the_sentence_cut_off_goes_out_before_bot_interrupted(self):
+        self.observer = self._observer(bot_speaking_enabled=True)
+        await self._push_deltas()
+        await self._push(InterruptionFrame())
+
+        types = self._message_types()
+        last_output = len(types) - 1 - types[::-1].index("bot-output")
+        self.assertLess(last_output, types.index("bot-interrupted"))
 
     async def test_each_sentence_is_a_segment_of_its_own(self):
         await self._push_deltas()
@@ -214,6 +238,18 @@ class TestRTVIObserverAnnouncedTranscript(TestRTVIObserverTranscript):
 
         self.assertEqual([data.segment_id for data in self._outputs()], [first[0].id] * 2)
 
+    async def test_sentences_in_one_delta_each_get_their_own_segment(self):
+        await self._push(BotStartedSpeakingFrame())
+        delta = _announced_delta("Hello. Good morning. Welcome back.")
+        for frame in delta:
+            await self._push(frame)
+        await self._push(BotStoppedSpeakingFrame())
+
+        new = self._new_outputs()
+        self.assertEqual([data.text for data in new], ["Hello.", "Good morning.", "Welcome back."])
+        self.assertEqual(new[0].segment_id, delta[0].id)
+        self.assertEqual(len({data.segment_id for data in new}), 3)
+
     async def test_the_sentence_that_never_ends_is_sent_when_the_bot_stops(self):
         await self._push_deltas()
         await self._push(BotStoppedSpeakingFrame())
@@ -264,23 +300,46 @@ class TestRTVIObserverAnnouncedTranscript(TestRTVIObserverTranscript):
 class TestRTVIObserverServiceTranscript(unittest.IsolatedAsyncioTestCase):
     """The transcript frames OpenAI Realtime pushes, whichever shape they have."""
 
-    async def test_openai_realtime_transcript_is_sent_as_whole_sentences(self):
+    async def _transcript_frames(self):
+        # Run OpenAI Realtime against a fake server that sends the transcript deltas.
         service = OpenAIRealtimeLLMService(api_key="test-key")
-        pushed = []
+        pushed = asyncio.Event()
+        count = 0
 
-        async def push_frame(frame, direction=FrameDirection.DOWNSTREAM):
-            pushed.append(frame)
+        @service.event_handler("on_after_push_frame")
+        async def on_after_push_frame(processor, frame):
+            nonlocal count
+            if isinstance(frame, TTSTextFrame):
+                count += 1
+                if count == len(DELTAS):
+                    pushed.set()
 
-        service.push_frame = push_frame
-        for text in DELTAS:
-            await service._push_output_transcript_text_frames(text, "item_1")
+        events = [
+            ServerEventFrame(
+                {
+                    "type": "response.output_audio_transcript.delta",
+                    "response_id": "response-1",
+                    "item_id": "item_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": text,
+                }
+            )
+            for text in DELTAS
+        ]
+        frames, _ = await run_realtime(
+            service,
+            FakeRealtimeServer(),
+            [*events, WaitUntilFrame(condition=pushed.is_set)],
+        )
+        return [frame for frame in frames if isinstance(frame, AggregatedTextFrame)]
 
+    async def test_openai_realtime_transcript_is_sent_as_whole_sentences(self):
         observer = RTVIObserver(params=RTVIObserverParams())
         observer.send_rtvi_message = AsyncMock()
         transport = BaseOutputTransport(TransportParams())
-        frames = [BotStartedSpeakingFrame()]
-        frames += [frame for frame in pushed if isinstance(frame, AggregatedTextFrame)]
-        frames += [BotStoppedSpeakingFrame()]
+        frames = [BotStartedSpeakingFrame(), *await self._transcript_frames()]
+        frames.append(BotStoppedSpeakingFrame())
         for frame in frames:
             await observer.on_push_frame(
                 FramePushed(
