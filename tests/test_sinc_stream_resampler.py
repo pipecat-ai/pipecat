@@ -205,9 +205,13 @@ class TestSincStreamAudioResamplerLifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_flush_after_an_inactivity_clear_is_empty(self):
         with self.assertWarns(DeprecationWarning):
             resampler = SincStreamAudioResampler(clear_after_secs=0.2)
-        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time.time", return_value=100.0):
+        with patch(
+            "pipecat.audio.resamplers.sinc_stream_resampler.time.monotonic", return_value=100.0
+        ):
             await resampler.resample(self.CHUNK.tobytes(), 24000, 8000)
-        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time.time", return_value=100.5):
+        with patch(
+            "pipecat.audio.resamplers.sinc_stream_resampler.time.monotonic", return_value=100.5
+        ):
             await resampler.resample(b"", 24000, 8000)
 
         self.assertEqual(await resampler.flush(), b"")
@@ -225,9 +229,13 @@ class TestSincStreamAudioResamplerLifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_inactivity_discards_the_held_audio(self):
         with self.assertWarns(DeprecationWarning):
             resampler = SincStreamAudioResampler(clear_after_secs=0.2)
-        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time.time", return_value=100.0):
+        with patch(
+            "pipecat.audio.resamplers.sinc_stream_resampler.time.monotonic", return_value=100.0
+        ):
             await stream(resampler, tone(1000, 24000), chunk_sizes(24000, 960), 24000, 8000)
-        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time.time", return_value=100.5):
+        with patch(
+            "pipecat.audio.resamplers.sinc_stream_resampler.time.monotonic", return_value=100.5
+        ):
             after_pause = await resampler.resample(self.CHUNK.tobytes(), 24000, 8000)
 
         self.assertEqual(after_pause, await self._fresh_output())
@@ -235,21 +243,60 @@ class TestSincStreamAudioResamplerLifecycle(unittest.IsolatedAsyncioTestCase):
     async def test_a_short_pause_keeps_the_held_audio(self):
         with self.assertWarns(DeprecationWarning):
             resampler = SincStreamAudioResampler(clear_after_secs=0.2)
-        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time.time", return_value=100.0):
+        with patch(
+            "pipecat.audio.resamplers.sinc_stream_resampler.time.monotonic", return_value=100.0
+        ):
             await stream(resampler, tone(1000, 24000), chunk_sizes(24000, 960), 24000, 8000)
-        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time.time", return_value=100.1):
+        with patch(
+            "pipecat.audio.resamplers.sinc_stream_resampler.time.monotonic", return_value=100.1
+        ):
             after_pause = await resampler.resample(self.CHUNK.tobytes(), 24000, 8000)
 
         self.assertNotEqual(after_pause, await self._fresh_output())
 
     async def test_a_long_pause_keeps_the_held_audio_by_default(self):
         resampler = SincStreamAudioResampler()
-        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time.time", return_value=100.0):
+        with patch(
+            "pipecat.audio.resamplers.sinc_stream_resampler.time.monotonic", return_value=100.0
+        ):
             await stream(resampler, tone(1000, 24000), chunk_sizes(24000, 960), 24000, 8000)
-        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time.time", return_value=110.0):
+        with patch(
+            "pipecat.audio.resamplers.sinc_stream_resampler.time.monotonic", return_value=110.0
+        ):
             after_pause = await resampler.resample(self.CHUNK.tobytes(), 24000, 8000)
 
         self.assertNotEqual(after_pause, await self._fresh_output())
+
+    async def test_backward_wall_clock_jump_does_not_keep_stale_audio(self):
+        with self.assertWarns(DeprecationWarning):
+            resampler = SincStreamAudioResampler(clear_after_secs=0.2)
+        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time") as clock:
+            clock.time.return_value = 1000.0
+            clock.monotonic.return_value = 100.0
+            await resampler.resample(self.CHUNK.tobytes(), 24000, 8000)
+            clock.time.return_value = 900.0
+            clock.monotonic.return_value = 100.5
+            after_pause = await resampler.resample(self.CHUNK.tobytes(), 24000, 8000)
+
+        self.assertEqual(after_pause, await self._fresh_output())
+
+    async def test_forward_wall_clock_jump_does_not_cut_continuous_audio(self):
+        reference = SincStreamAudioResampler()
+        await reference.resample(self.CHUNK.tobytes(), 24000, 8000)
+        continuous = await reference.resample(self.CHUNK.tobytes(), 24000, 8000)
+        self.assertNotEqual(continuous, await self._fresh_output())
+
+        with self.assertWarns(DeprecationWarning):
+            resampler = SincStreamAudioResampler(clear_after_secs=0.2)
+        with patch("pipecat.audio.resamplers.sinc_stream_resampler.time") as clock:
+            clock.time.return_value = 1000.0
+            clock.monotonic.return_value = 100.0
+            await resampler.resample(self.CHUNK.tobytes(), 24000, 8000)
+            clock.time.return_value = 4600.0
+            clock.monotonic.return_value = 100.1
+            after_pause = await resampler.resample(self.CHUNK.tobytes(), 24000, 8000)
+
+        self.assertEqual(after_pause, continuous)
 
     def test_clear_after_secs_none_does_not_warn(self):
         with warnings.catch_warnings():
