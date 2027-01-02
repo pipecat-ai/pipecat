@@ -49,11 +49,20 @@ from tests.frame_processor_helpers import frame_processor_setup  # noqa: E402
 MAX_ERROR_DETAIL = 200
 
 
-def _tool(name, properties=None, required=None, description="A tool.", defs=None):
+def _tool(
+    name,
+    properties=None,
+    required=None,
+    description="A tool.",
+    defs=None,
+    definitions=None,
+):
     """Build a fake MCP server tool as returned by ``session.list_tools()``."""
     input_schema = {"properties": properties or {}, "required": required or []}
     if defs:
         input_schema["$defs"] = defs
+    if definitions:
+        input_schema["definitions"] = definitions
     return SimpleNamespace(name=name, description=description, input_schema=input_schema)
 
 
@@ -397,6 +406,346 @@ class TestTools(MCPClientTestBase):
         )
         tools_schema = await client.tools()
         self.assertEqual([t.name for t in tools_schema.standard_tools], ["tool_b"])
+        await client.close()
+
+    async def test_tools_inlines_draft07_definitions_references(self):
+        # Draft-07 / OpenAPI / TypeScript MCP servers emit `definitions` rather than `$defs`.
+        order = {
+            "description": "An order.",
+            "properties": {"item": {"type": "string"}},
+            "required": ["item"],
+            "type": "object",
+        }
+        color = {"enum": ["red", "green"], "type": "string"}
+        properties = {
+            "order": {"$ref": "#/definitions/Order", "description": "The order."},
+            "colors": {"type": "array", "items": {"$ref": "#/definitions/Color"}},
+        }
+        client, _ = self._make_client(
+            [_tool("tool_a", properties=properties, definitions={"Order": order, "Color": color})]
+        )
+        tools_schema = await client.tools()
+        schema = tools_schema.standard_tools[0]
+        self.assertEqual(
+            schema.properties,
+            {
+                "order": {**order, "description": "The order."},
+                "colors": {"type": "array", "items": color},
+            },
+        )
+        await client.close()
+
+    async def test_tools_inlines_internal_property_and_array_pointers(self):
+        # zod-to-json-schema (used by TypeScript MCP servers) points repeated parameter
+        # schemas back at `#/properties/<name>` even when the schema has no `$defs`.
+        address = {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        }
+        properties = {
+            "origin": address,
+            "destination": {"$ref": "#/properties/origin", "description": "Destination."},
+            "filter": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+            "fallback_filter": {"$ref": "#/properties/filter/anyOf/0"},
+        }
+        client, _ = self._make_client([_tool("ship", properties=properties)])
+        tools_schema = await client.tools()
+        schema = tools_schema.standard_tools[0]
+        self.assertEqual(
+            schema.properties,
+            {
+                "origin": address,
+                "destination": {**address, "description": "Destination."},
+                "filter": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                "fallback_filter": {"type": "string"},
+            },
+        )
+        await client.close()
+
+    async def test_tools_inlines_ref_to_property_hidden_by_tools_arguments(self):
+        # Hiding a fixed parameter from advertised properties must not break another
+        # parameter whose `$ref` points at `#/properties/<hidden>`.
+        address = {"type": "object", "properties": {"city": {"type": "string"}}}
+        properties = {
+            "origin": address,
+            "destination": {"$ref": "#/properties/origin"},
+        }
+        client, _ = self._make_client(
+            [_tool("ship", properties=properties, required=["origin", "destination"])],
+            tools_arguments={"ship": {"origin": {"city": "SF"}}},
+        )
+        tools_schema = await client.tools()
+        schema = tools_schema.standard_tools[0]
+        self.assertEqual(schema.properties, {"destination": address})
+        self.assertEqual(schema.required, ["destination"])
+        await client.close()
+
+    async def test_tools_inlines_rfc6901_escaped_and_percent_encoded_pointers(self):
+        defs = {
+            "a/b": {"type": "string"},
+            "a~b": {"type": "integer"},
+            "a~1b": {"type": "boolean"},
+            "Order Item": {"type": "number"},
+        }
+        properties = {
+            "slash": {"$ref": "#/$defs/a~1b"},
+            "tilde": {"$ref": "#/$defs/a~0b"},
+            "tilde_one": {"$ref": "#/$defs/a~01b"},
+            "spaced": {"$ref": "#/$defs/Order%20Item"},
+        }
+        client, _ = self._make_client([_tool("tool_a", properties=properties, defs=defs)])
+        tools_schema = await client.tools()
+        schema = tools_schema.standard_tools[0]
+        self.assertEqual(
+            schema.properties,
+            {
+                "slash": {"type": "string"},
+                "tilde": {"type": "integer"},
+                "tilde_one": {"type": "boolean"},
+                "spaced": {"type": "number"},
+            },
+        )
+        await client.close()
+
+    async def test_tools_inlines_chained_and_diamond_definition_refs(self):
+        # A diamond DAG reuses the same definition in two siblings without recursing.
+        definitions = {
+            "Address": {"type": "object", "properties": {"zip": {"type": "string"}}},
+            "AddressAlias": {"$ref": "#/definitions/Address"},
+            "Order": {
+                "type": "object",
+                "properties": {
+                    "billing": {"$ref": "#/definitions/AddressAlias"},
+                    "shipping": {"$ref": "#/definitions/Address"},
+                },
+            },
+        }
+        logs = self._capture_logs()
+        client, _ = self._make_client(
+            [
+                _tool(
+                    "tool_a",
+                    properties={"order": {"$ref": "#/definitions/Order"}},
+                    definitions=definitions,
+                )
+            ]
+        )
+        tools_schema = await client.tools()
+        schema = tools_schema.standard_tools[0]
+        expected_addr = {"type": "object", "properties": {"zip": {"type": "string"}}}
+        self.assertEqual(
+            schema.properties,
+            {
+                "order": {
+                    "type": "object",
+                    "properties": {"billing": expected_addr, "shipping": expected_addr},
+                }
+            },
+        )
+        self.assertEqual(logs.getvalue(), "")
+        await client.close()
+
+    async def test_tools_breaks_recursion_for_definitions_property_and_root_refs(self):
+        # Cycle detection applies uniformly across `#/definitions/...`, `#/properties/...`,
+        # and root `#` references without unrolling a self-referencing property twice.
+        definitions = {
+            "Node": {
+                "type": "object",
+                "properties": {"child": {"$ref": "#/definitions/Node"}},
+            }
+        }
+        properties = {
+            "tree": {"$ref": "#/definitions/Node"},
+            "self_prop": {
+                "type": "object",
+                "properties": {"next": {"$ref": "#/properties/self_prop"}},
+            },
+            "root_ref": {"$ref": "#", "description": "Recursive root."},
+        }
+        logs = self._capture_logs()
+        client, _ = self._make_client(
+            [_tool("tool_a", properties=properties, definitions=definitions)]
+        )
+        tools_schema = await client.tools()
+        schema = tools_schema.standard_tools[0]
+        self.assertEqual(
+            schema.properties,
+            {
+                "tree": {"type": "object", "properties": {"child": {}}},
+                "self_prop": {"type": "object", "properties": {"next": {}}},
+                "root_ref": {"description": "Recursive root."},
+            },
+        )
+        warning = logs.getvalue()
+        self.assertIn("#", warning)
+        self.assertIn("#/definitions/Node", warning)
+        self.assertIn("#/properties/self_prop", warning)
+        await client.close()
+
+    async def test_tools_preserves_unresolvable_and_external_refs_while_inlining_siblings(self):
+        properties = {
+            "filter": {"anyOf": [{"type": "string"}]},
+            "broken": {
+                "$ref": "#/definitions/Missing",
+                "items": {"$ref": "#/definitions/Tag"},
+            },
+            "bad_index": {"$ref": "#/properties/filter/anyOf/99"},
+            "leading_zero": {"$ref": "#/properties/filter/anyOf/01"},
+            "external": {"$ref": "https://example.com/schema.json"},
+        }
+        client, _ = self._make_client(
+            [_tool("tool_a", properties=properties, definitions={"Tag": {"type": "string"}})]
+        )
+        tools_schema = await client.tools()
+        schema = tools_schema.standard_tools[0]
+        self.assertEqual(
+            schema.properties,
+            {
+                "filter": {"anyOf": [{"type": "string"}]},
+                "broken": {"$ref": "#/definitions/Missing", "items": {"type": "string"}},
+                "bad_index": {"$ref": "#/properties/filter/anyOf/99"},
+                "leading_zero": {"$ref": "#/properties/filter/anyOf/01"},
+                "external": {"$ref": "https://example.com/schema.json"},
+            },
+        )
+        await client.close()
+
+    async def test_tools_preserves_literal_values_containing_ref_keys(self):
+        # Literal values (`const`, `default`, `enum`, `examples`) may contain
+        # `$ref` keys as data, not JSON Schema references; property names that
+        # share those names inside `properties` are still subschemas.
+        literal_only_properties = {
+            "const_param": {"type": "object", "const": {"$ref": "#"}},
+            "default_param": {"type": "object", "default": {"$ref": "#/$defs/Item"}},
+            "enum_param": {
+                "enum": [{"$ref": "#"}, {"nested": [{"$ref": "#/properties/const_param"}]}]
+            },
+            "examples_param": {"type": "object", "examples": [{"$ref": "#"}]},
+        }
+        mixed_properties = {
+            "with_ref": {
+                "$ref": "#/$defs/Item",
+                "default": {"$ref": "#"},
+                "examples": [{"$ref": "#/$defs/Item"}],
+            },
+            "container": {
+                "type": "object",
+                "properties": {
+                    "const": {"$ref": "#/$defs/Item"},
+                    "default": {"$ref": "#/$defs/Item"},
+                },
+            },
+        }
+        defs = {
+            "Item": {
+                "type": "object",
+                "const": {"$ref": "#"},
+                "properties": {"name": {"type": "string"}},
+            },
+            "Leaf": {"type": "string"},
+            "Wrapper": {
+                "type": "object",
+                "$defs": {
+                    "Alias": {
+                        "$anchor": "local",
+                        "allOf": [{"$ref": "#/$defs/Leaf"}],
+                    }
+                },
+                "properties": {"value": {"$ref": "#local"}},
+            },
+        }
+        mixed_properties["wrapped"] = {"$ref": "#/$defs/Wrapper"}
+        logs = self._capture_logs()
+        client, _ = self._make_client(
+            [
+                _tool("literal_only", properties=literal_only_properties),
+                _tool("mixed", properties=mixed_properties, defs=defs),
+            ]
+        )
+        tools_schema = await client.tools()
+        by_name = {t.name: t for t in tools_schema.standard_tools}
+        self.assertEqual(by_name["literal_only"].properties, literal_only_properties)
+        self.assertEqual(
+            by_name["mixed"].properties,
+            {
+                "with_ref": {
+                    "type": "object",
+                    "const": {"$ref": "#"},
+                    "properties": {"name": {"type": "string"}},
+                    "default": {"$ref": "#"},
+                    "examples": [{"$ref": "#/$defs/Item"}],
+                },
+                "container": {
+                    "type": "object",
+                    "properties": {
+                        "const": {
+                            "type": "object",
+                            "const": {"$ref": "#"},
+                            "properties": {"name": {"type": "string"}},
+                        },
+                        "default": {
+                            "type": "object",
+                            "const": {"$ref": "#"},
+                            "properties": {"name": {"type": "string"}},
+                        },
+                    },
+                },
+                "wrapped": {
+                    "type": "object",
+                    "$defs": {
+                        "Alias": {
+                            "$anchor": "local",
+                            "allOf": [{"type": "string"}],
+                        }
+                    },
+                    "properties": {"value": {"$ref": "#local"}},
+                },
+            },
+        )
+        self.assertEqual(logs.getvalue(), "")
+        await client.close()
+
+    async def test_tools_handles_deeply_nested_schemas_without_recursion_error(self):
+        # Deeply nested schemas (250+ levels) must not hit Python's recursion
+        # limit in either reference detection or inlining.
+        def build_nested_object(depth: int, leaf: dict) -> dict:
+            schema = leaf
+            for _ in range(depth):
+                schema = {"type": "object", "properties": {"next": schema}}
+            return schema
+
+        def build_nested_literal(depth: int) -> dict:
+            val: dict = {"$ref": "#"}
+            for _ in range(depth):
+                val = {"inner": val}
+            return val
+
+        deep_ref_free = build_nested_object(250, {"type": "string"})
+        deep_with_ref = build_nested_object(250, {"$ref": "#/definitions/Leaf"})
+        expected_deep_inlined = build_nested_object(250, {"type": "integer"})
+        deep_literal = build_nested_literal(250)
+
+        client, _ = self._make_client(
+            [
+                _tool("deep_plain", properties={"root": deep_ref_free}),
+                _tool(
+                    "deep_ref",
+                    properties={
+                        "root": deep_with_ref,
+                        "meta": {"type": "object", "default": deep_literal},
+                    },
+                    definitions={"Leaf": {"type": "integer"}},
+                ),
+                _tool("control", properties={"x": {"type": "string"}}),
+            ]
+        )
+        tools_schema = await client.tools()
+        by_name = {t.name: t for t in tools_schema.standard_tools}
+        self.assertEqual(set(by_name), {"deep_plain", "deep_ref", "control"})
+        self.assertEqual(by_name["deep_plain"].properties, {"root": deep_ref_free})
+        self.assertEqual(by_name["deep_ref"].properties["root"], expected_deep_inlined)
+        self.assertEqual(by_name["deep_ref"].properties["meta"]["default"], deep_literal)
         await client.close()
 
     async def test_tools_is_idempotent_on_connection(self):

@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from typing import Any, TypeAlias
+from urllib.parse import unquote
 
 from loguru import logger
 
@@ -150,51 +151,261 @@ def _connect_failure_cause(*candidates: BaseException | None) -> Exception | Non
 
 _MAX_INLINED_SCHEMA_NODES = 100_000
 
+# JSON Schema keywords whose values are subschemas, rather than literal data
+# such as `const`, `default`, `enum`, or `examples`.
+_SUBSCHEMA_KEYWORDS = frozenset(
+    {
+        "additionalItems",
+        "additionalProperties",
+        "contains",
+        "contentSchema",
+        "else",
+        "if",
+        "not",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+_SUBSCHEMA_LIST_KEYWORDS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SUBSCHEMA_MAP_KEYWORDS = frozenset(
+    {
+        "$defs",
+        "definitions",
+        "dependencies",
+        "dependentSchemas",
+        "patternProperties",
+        "properties",
+    }
+)
 
-def _inline_defs(schema: Any, defs: dict[str, Any], recursive: set[str]) -> Any:
-    """Replace each ``#/$defs/<name>`` reference in a tool schema with its definition.
+
+def _parse_local_pointer(ref: str) -> tuple[str, ...] | None:
+    """Parse a local JSON Pointer fragment (``#`` or ``#/...``) per RFC 6901."""
+    if ref == "#":
+        return ()
+    if not ref.startswith("#/"):
+        return None
+    decoded = unquote(ref[2:])
+    return tuple(token.replace("~1", "/").replace("~0", "~") for token in decoded.split("/"))
+
+
+def _resolve_local_pointer(root: dict[str, Any], tokens: tuple[str, ...]) -> Any:
+    """Follow decoded JSON Pointer tokens inside ``root``, or return ``None``."""
+    current: Any = root
+    for token in tokens:
+        if isinstance(current, dict) and token in current:
+            current = current[token]
+        elif isinstance(current, list):
+            if token == "0" or (token.isascii() and token.isdigit() and not token.startswith("0")):
+                index = int(token)
+                if index < len(current):
+                    current = current[index]
+                    continue
+            return None
+        else:
+            return None
+    return current
+
+
+def _has_local_ref(properties: dict[str, Any]) -> bool:
+    """Return whether any schema location in ``properties`` has a local JSON Pointer ``$ref``."""
+    stack = [schema for schema in properties.values() if isinstance(schema, dict)]
+    while stack:
+        schema = stack.pop()
+        ref = schema.get("$ref")
+        if isinstance(ref, str) and (ref == "#" or ref.startswith("#/")):
+            return True
+        for key, value in schema.items():
+            if key in _SUBSCHEMA_KEYWORDS:
+                if isinstance(value, dict):
+                    stack.append(value)
+            elif key == "items":
+                if isinstance(value, dict):
+                    stack.append(value)
+                elif isinstance(value, list):
+                    stack.extend(item for item in value if isinstance(item, dict))
+            elif key in _SUBSCHEMA_LIST_KEYWORDS:
+                if isinstance(value, list):
+                    stack.extend(item for item in value if isinstance(item, dict))
+            elif key in _SUBSCHEMA_MAP_KEYWORDS:
+                if isinstance(value, dict):
+                    stack.extend(sub for sub in value.values() if isinstance(sub, dict))
+    return False
+
+
+def _inline_refs(
+    properties: dict[str, Any], root: dict[str, Any], recursive: set[str]
+) -> dict[str, Any]:
+    """Replace local JSON Pointer ``$ref`` entries in ``properties`` with their targets.
 
     Only the ``properties`` and ``required`` of a tool's input schema reach the LLM,
-    so its ``$defs`` are dropped and a reference into them would point at nothing.
-    A reference back into a definition being expanded (a recursive model) keeps
-    only the keywords beside it, so it accepts any value.
+    so ``$defs`` and Draft-07 ``definitions`` are dropped, and reused parameter
+    references such as ``#/properties/<name>`` (emitted by ``zod-to-json-schema``)
+    can point to sibling or hidden properties. A reference back into an ancestor
+    already being expanded (a recursive schema) keeps only the keywords beside it,
+    so it accepts any value. Only JSON Schema subschema locations are traversed, so
+    literal values such as ``const``, ``default``, ``enum``, and ``examples`` are
+    preserved unchanged.
 
     Args:
-        schema: The schema to process.
-        defs: The ``$defs`` of the tool's input schema.
+        properties: The advertised ``properties`` mapping to process.
+        root: The full tool ``input_schema`` used to resolve local pointers.
         recursive: Collects the references that recursed.
 
     Returns:
-        A copy of the schema with its references inlined.
+        A copy of ``properties`` with resolvable local references inlined.
 
     Raises:
         ValueError: If the copy would exceed ``_MAX_INLINED_SCHEMA_NODES`` dicts and
-            lists, as each reference gets its own copy of its definition.
+            lists, as each reference gets its own copy of its target.
     """
-    nodes = 0
+    nodes = 1
 
-    def inline(node: Any, expanding: tuple[str, ...]) -> Any:
+    def bump_nodes() -> None:
         nonlocal nodes
-        if isinstance(node, (dict, list)):
-            nodes += 1
-            if nodes > _MAX_INLINED_SCHEMA_NODES:
-                raise ValueError(f"inlining exceeds {_MAX_INLINED_SCHEMA_NODES} schema nodes")
-        if isinstance(node, list):
-            return [inline(item, expanding) for item in node]
-        if not isinstance(node, dict):
-            return node
-        ref = node.get("$ref")
-        if isinstance(ref, str) and ref.startswith("#/$defs/"):
-            siblings = {k: inline(v, expanding) for k, v in node.items() if k != "$ref"}
-            if ref in expanding:
-                recursive.add(ref)
-                return siblings
-            target = defs.get(ref.removeprefix("#/$defs/"))
-            if isinstance(target, dict):
-                return {**inline(target, expanding + (ref,)), **siblings}
-        return {k: inline(v, expanding) for k, v in node.items()}
+        nodes += 1
+        if nodes > _MAX_INLINED_SCHEMA_NODES:
+            raise ValueError(f"inlining exceeds {_MAX_INLINED_SCHEMA_NODES} schema nodes")
 
-    return inline(schema, ())
+    def copy_literal(value: Any) -> Any:
+        if not isinstance(value, (dict, list)):
+            return value
+        bump_nodes()
+        root_copy: Any = {} if isinstance(value, dict) else [None] * len(value)
+        copy_stack: list[tuple[Any, Any]] = [(value, root_copy)]
+        while copy_stack:
+            src, dst = copy_stack.pop()
+            if isinstance(src, dict):
+                for k, v in src.items():
+                    if isinstance(v, dict):
+                        bump_nodes()
+                        child: Any = {}
+                        dst[k] = child
+                        copy_stack.append((v, child))
+                    elif isinstance(v, list):
+                        bump_nodes()
+                        child = [None] * len(v)
+                        dst[k] = child
+                        copy_stack.append((v, child))
+                    else:
+                        dst[k] = v
+            else:
+                for i, v in enumerate(src):
+                    if isinstance(v, dict):
+                        bump_nodes()
+                        child = {}
+                        dst[i] = child
+                        copy_stack.append((v, child))
+                    elif isinstance(v, list):
+                        bump_nodes()
+                        child = [None] * len(v)
+                        dst[i] = child
+                        copy_stack.append((v, child))
+                    else:
+                        dst[i] = v
+        return root_copy
+
+    # Stack entries are (resolve_ref, target_dict, source_schema, expanding, path).
+    # Pushing sibling entries before the `$ref` target ensures target keys are
+    # populated first and sibling keywords override them, without Python recursion.
+    work: list[
+        tuple[bool, dict[str, Any], dict[str, Any], frozenset[tuple[str, ...]], tuple[str, ...]]
+    ] = []
+
+    def populate_entries(
+        out: dict[str, Any],
+        source: dict[str, Any],
+        expanding: frozenset[tuple[str, ...]],
+        path: tuple[str, ...],
+        *,
+        skip_ref: bool,
+    ) -> None:
+        pending: list[
+            tuple[bool, dict[str, Any], dict[str, Any], frozenset[tuple[str, ...]], tuple[str, ...]]
+        ] = []
+        for key, value in source.items():
+            if skip_ref and key == "$ref":
+                continue
+            key_path = (*path, key)
+            if key in _SUBSCHEMA_KEYWORDS and isinstance(value, dict):
+                child_out: dict[str, Any] = {}
+                out[key] = child_out
+                pending.append((True, child_out, value, expanding | {key_path}, key_path))
+            elif key == "items" and isinstance(value, dict):
+                child_out = {}
+                out[key] = child_out
+                pending.append((True, child_out, value, expanding | {key_path}, key_path))
+            elif (key == "items" or key in _SUBSCHEMA_LIST_KEYWORDS) and isinstance(value, list):
+                bump_nodes()
+                out_list: list[Any] = []
+                out[key] = out_list
+                list_expanding = expanding | {key_path}
+                for i, item in enumerate(value):
+                    if isinstance(item, dict):
+                        item_path = (*key_path, str(i))
+                        item_out: dict[str, Any] = {}
+                        out_list.append(item_out)
+                        pending.append(
+                            (True, item_out, item, list_expanding | {item_path}, item_path)
+                        )
+                    else:
+                        out_list.append(copy_literal(item))
+            elif key in _SUBSCHEMA_MAP_KEYWORDS and isinstance(value, dict):
+                bump_nodes()
+                out_map: dict[str, Any] = {}
+                out[key] = out_map
+                map_expanding = expanding | {key_path}
+                for sub_key, sub_val in value.items():
+                    if isinstance(sub_val, dict):
+                        sub_path = (*key_path, sub_key)
+                        sub_out: dict[str, Any] = {}
+                        out_map[sub_key] = sub_out
+                        pending.append(
+                            (True, sub_out, sub_val, map_expanding | {sub_path}, sub_path)
+                        )
+                    else:
+                        out_map[sub_key] = copy_literal(sub_val)
+            else:
+                out[key] = copy_literal(value)
+        work.extend(reversed(pending))
+
+    result: dict[str, Any] = {}
+    for prop_name, prop_schema in properties.items():
+        if isinstance(prop_schema, dict):
+            prop_path = ("properties", prop_name)
+            prop_out: dict[str, Any] = {}
+            result[prop_name] = prop_out
+            work.append((True, prop_out, prop_schema, frozenset({(), prop_path}), prop_path))
+        else:
+            result[prop_name] = copy_literal(prop_schema)
+
+    while work:
+        resolve_ref, out, source, expanding, path = work.pop()
+        if not resolve_ref:
+            populate_entries(out, source, expanding, path, skip_ref=True)
+            continue
+        bump_nodes()
+        ref = source.get("$ref")
+        if isinstance(ref, str):
+            tokens = _parse_local_pointer(ref)
+            if tokens is not None:
+                if tokens in expanding:
+                    recursive.add(ref)
+                    populate_entries(out, source, expanding, path, skip_ref=True)
+                    continue
+                target = _resolve_local_pointer(root, tokens)
+                if isinstance(target, dict):
+                    work.append((False, out, source, expanding, path))
+                    work.append((True, out, target, expanding | {tokens}, tokens))
+                    continue
+                out["$ref"] = ref
+                populate_entries(out, source, expanding, path, skip_ref=True)
+                continue
+        populate_entries(out, source, expanding, path, skip_ref=False)
+
+    return result
 
 
 class _ToolWrapperWithCleanup:
@@ -572,8 +783,9 @@ class MCPClient(BaseObject):
         logger.debug(f"Converting schema for tool '{tool_name}'")
         logger.trace(f"Original schema: {json.dumps(tool_schema, indent=2)}")
 
-        properties = tool_schema["input_schema"].get("properties", {})
-        required = tool_schema["input_schema"].get("required", [])
+        input_schema = tool_schema["input_schema"]
+        properties = input_schema.get("properties", {})
+        required = input_schema.get("required", [])
 
         fixed = self._tools_arguments.get(tool_name)
         if fixed:
@@ -581,10 +793,9 @@ class MCPClient(BaseObject):
             properties = {k: v for k, v in properties.items() if k not in fixed}
             required = [r for r in required if r not in fixed]
 
-        defs = tool_schema["input_schema"].get("$defs")
-        if defs:
+        if _has_local_ref(properties):
             recursive: set[str] = set()
-            properties = _inline_defs(properties, defs, recursive)
+            properties = _inline_refs(properties, input_schema, recursive)
             if recursive:
                 logger.warning(
                     f"{self} tool '{tool_name}' has a recursive schema"
