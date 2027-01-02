@@ -52,6 +52,7 @@ CASES = {
         (Language.EN, "Call at 9.05 am.", "Call at nine oh five am."),
         (Language.EN, "We open at 10.30.", "We open at ten point three zero."),
         (Language.EN, "Open 10.00 am.", "Open 10.00 am."),
+        (Language.EN, "Call at 25.30 am.", "Call at 25.30 am."),
         (Language.EN, "With version 2.10 am I affected?", "With version 2.10 am I affected?"),
     ],
     "expand_numbers(digit_cutoff=2025)": [
@@ -137,6 +138,7 @@ CASES = {
         (Language.EN, "Open 10.00 am.", "Open 10.00 am."),
         (Language.EN, "We open at 10.30.", "We open at 10.30."),
         (Language.EN, "Due 05.03.2026", "Due 05.03.2026"),
+        (Language.EN, "Call at 25.30 am.", "Call at 25.30 am."),
         (Language.EN, "With version 2.10 am I affected?", "With version 2.10 am I affected?"),
     ],
     "expand_ordinals": [
