@@ -58,7 +58,9 @@ _KEEPALIVE_SILENCE_DURATION = 0.1
 
 # Most recent audio, in seconds, held during a reconnect and replayed after it. A
 # longer outage loses its oldest audio, so the bot isn't answering stale speech.
-_MAX_RECONNECT_AUDIO_SECS = 10.0
+# Providers can take replayed audio at little more than real time (Deepgram: 1.25x),
+# so live transcripts stay late for several times this long.
+_MAX_RECONNECT_AUDIO_SECS = 5.0
 
 
 class TranscriptionType(StrEnum):

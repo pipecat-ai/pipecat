@@ -253,11 +253,11 @@ async def test_a_long_outage_replays_only_its_most_recent_audio():
         await run.send(*[_numbered_audio(n, seconds=1.0) for n in range(15)])
 
         second = await server.connection(1)
-        await second.wait_received(10)
+        await second.wait_received(5)
         await run.send(_numbered_audio(15))
-        await second.wait_received(11)
+        await second.wait_received(6)
 
-    assert _audio_numbers(second) == list(range(5, 16))
+    assert _audio_numbers(second) == list(range(10, 16))
 
 
 @pytest.mark.asyncio
