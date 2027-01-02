@@ -645,28 +645,21 @@ class AsyncAIHttpTTSService(TTSService):
             async with self._session.post(url, json=payload, headers=headers) as response:
                 if response.status != 200:
                     error_text = await response.text()
-                    await self.push_error(error_msg=f"Async API error: {error_text}")
-                    raise Exception(f"Async API returned status {response.status}: {error_text}")
+                    yield ErrorFrame(
+                        error=f"Async API error (status {response.status}): {error_text}"
+                    )
+                    return
 
-                # Read streaming bytes; stop TTFB on the *first* received chunk
-                buffer = bytearray()
-                async for chunk in response.content.iter_chunked(64 * 1024):
-                    if not chunk:
-                        continue
+                await self.start_tts_usage_metrics(text)
+
+                # HTTP chunk boundaries can fall mid-sample, so let the iterator
+                # helper keep emitted frames sample-aligned as chunks arrive.
+                async for frame in self._stream_audio_frames_from_iterator(
+                    response.content.iter_chunked(self.chunk_size),
+                    context_id=context_id,
+                ):
                     await self.stop_ttfb_metrics()
-                    buffer.extend(chunk)
-                audio_data = bytes(buffer)
-
-            await self.start_tts_usage_metrics(text)
-
-            frame = TTSAudioRawFrame(
-                audio=audio_data,
-                sample_rate=self.sample_rate,
-                num_channels=1,
-                context_id=context_id,
-            )
-
-            yield frame
+                    yield frame
 
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
