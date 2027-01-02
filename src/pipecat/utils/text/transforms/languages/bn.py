@@ -107,9 +107,22 @@ def _ascii(digits: str) -> str:
     return "".join(str(int(d)) for d in digits)
 
 
-def _genitive(noun: str) -> str:
-    """A noun with its genitive ending: "টাকার", but "ডলারের"."""
-    return noun + ("ের" if noun[-1].isalpha() else "র")
+# A letter or sign of a Bengali word; its vowel signs aren't word characters to ``re``.
+_LETTERS = r"[\u0980-\u09e3\u09f0\u09f1\u09fc\u200c\u200d]"
+
+# The endings read on a scale word or a currency: a case ("লাখের", "কোটিতে"), an emphasis
+# ("লাখও", "লাখই") or both ("লাখেরও").
+_ENDING = re.compile(r"(?:(?P<genitive>ের|র)|(?P<locative>ে|তে|য়|\u09df))?(?P<emphasis>[ওই])?")
+
+
+def _inflect(words: str, ending: re.Match) -> str:
+    """Put an ending on the last word, as that word takes it: "টাকার", but "ডলারের"."""
+    ends_in_consonant = words[-1].isalpha()
+    if ending["genitive"]:
+        words += "ের" if ends_in_consonant else "র"
+    elif ending["locative"]:
+        words += "ে" if ends_in_consonant else "য়" if words.endswith("া") else "তে"
+    return words + (ending["emphasis"] or "")
 
 
 class Bengali(SpokenLanguage):
@@ -140,6 +153,7 @@ class Bengali(SpokenLanguage):
         "Tk": Currency.RUPEE,
         "BDT": Currency.RUPEE,
         "USD": Currency.DOLLAR,
+        "US$": Currency.DOLLAR,
         "EUR": Currency.EURO,
         "GBP": Currency.POUND,
         "টাকা": Currency.RUPEE,
@@ -295,16 +309,11 @@ class Bengali(SpokenLanguage):
         """Whether Bengali is sure enough to say what was found.
 
         It isn't for a currency's name before a number, which may belong to what comes
-        before it ("মোট টাকা 500"); an amount whose currency is named again with an ending
-        ("₹500 টাকার"); or a code in Bengali digits ("০০৪৫১২").
+        before it ("মোট টাকা 500"), or a code in Bengali digits ("০০৪৫১২").
         """
         written = context.written
         if category is TransformCategory.CURRENCY:
-            if written[0].isalpha() and not written[0].isascii():
-                return False
-            # The word after may be given only up to its first vowel sign ("ট").
-            after, name = context.after or "", "টাকা"
-            return not (after and (after.startswith(name) or name.startswith(after)))
+            return written[0].isascii() or not written[0].isalpha()
         if category is TransformCategory.NUMBERS and re.match(r"০\d", written):
             return False
         return super().is_sure(category, context)
@@ -328,18 +337,21 @@ class Bengali(SpokenLanguage):
         """Rewrite here what the transforms would read wrong.
 
         An ordinal is said by its mark, which tells a day of the month from a place ("2রা",
-        "2য়"). An amount with a scale word moves the word's ending to the currency ("₹5
-        লাখের" is "পাঁচ লাখ টাকার"); what is left is read as any amount is.
+        "2য়"). An ending on an amount's scale word moves to the currency ("₹5 লাখের" is
+        "পাঁচ লাখ টাকার"); any amount without one is read by the transform.
         """
         if category is TransformCategory.ORDINALS:
             return _ORDINAL.sub(self._say_written_ordinal, text)
-        if category is TransformCategory.CURRENCY:
-            said = _SCALED_AMOUNT.sub(self._say_written_scaled_amount, text)
-            if said != text:
-                # The transform imports this package, so it can't be imported above.
-                from pipecat.utils.text.transforms.currency import expand_currency
+        if category is TransformCategory.CURRENCY and _AMOUNT.search(text):
+            # The transform imports this package, so it can't be imported above.
+            from pipecat.utils.text.transforms.currency import expand_currency
 
-                return await expand_currency(said, "*", self.region)
+            parts, pos = [], 0
+            for match in _AMOUNT.finditer(text):
+                before = await expand_currency(text[pos : match.start()], "*", self.region)
+                parts += [before, self._say_written_amount(match)]
+                pos = match.end()
+            return "".join(parts) + await expand_currency(text[pos:], "*", self.region)
         return None
 
     def _say_written_ordinal(self, match: re.Match) -> str:
@@ -354,41 +366,78 @@ class Bengali(SpokenLanguage):
             return f"{_TWENTY_BD if n == 20 else self.cardinal(n)}ে"
         return match[0]
 
-    def _say_written_scaled_amount(self, match: re.Match) -> str:
-        written = match["symbol"]
-        currencies = {**self.currency_symbols, **self.currency_codes}
-        currency = self.currency_names[currencies[written.rstrip(".")]]
-        name = currency.unit.one
-        if match["name"] not in (None, name):
+    def _say_written_amount(self, match: re.Match) -> str:
+        """Say an amount or a range found by ``_AMOUNT``, or leave it all as written."""
+        ending = _ENDING.fullmatch(match["ending"] or match["name_ending"] or "")
+        high = self._currency_written(match["symbol"] or match["low_symbol"])
+        low = self._currency_written(match["low_symbol"]) if match["low"] else high
+        name = match["name"]
+        if ending is None or (name and name != high.unit.one):
             return match[0]
-        scale = [self.scale_words[word] for word in match["scale"].lower().split()]
-
-        def number(written: str) -> str:
-            whole, _, fraction = written.partition(self.decimal)
-            return self._spell(int(ungroup(whole, self.group)), _ascii(fraction).rstrip("0"))
-
-        said = f"{number(match['number'])} {' '.join(scale)} "
+        said = self._say_part(match["number"], match["scale"], high)
         if match["low"]:
-            said = f"{number(match['low'])} {self.to} {said}"
+            if low is high and (match["low_scale"] or match["scale"]):
+                # The currency is said once, at the end.
+                first = self._spell(*self._parse(match["low"]))
+                first = " ".join([first, *self._scale_written(match["low_scale"])])
+            else:
+                first = self._say_part(match["low"], match["low_scale"], low)
+            said = f"{first} {self.to} {said}"
+        said = _inflect(said, ending)
         if match["minus"]:
             said = f"{self.minus} {said}"
-        return said + (_genitive(name) if match["ending"] or match["name_ending"] else name)
+        # A code this doesn't read stays apart from what is said ("AU$5 কোটি").
+        is_joined = match.string[: match.start()][-1:].isalpha()
+        return f" {said}" if is_joined else said
+
+    def _currency_written(self, symbol: str) -> CurrencyName:
+        currencies = {**self.currency_symbols, **self.currency_codes}
+        return self.currency_names[currencies.get(symbol) or currencies[symbol.rstrip(".")]]
+
+    def _parse(self, number: str) -> tuple[int, str]:
+        """A written number's whole part and fraction, without its trailing zeros."""
+        whole, _, fraction = number.partition(self.decimal)
+        return int(ungroup(whole, self.group) or "0"), _ascii(fraction).rstrip("0")
+
+    def _say_part(self, number: str, scale: str | None, currency: CurrencyName) -> str:
+        whole, fraction = self._parse(number)
+        if scale:
+            return self.say_scaled_amount(whole, fraction, self._scale_written(scale), currency)
+        return self.say_amount(whole, fraction, currency)
+
+    def _scale_written(self, scale: str | None) -> list[str]:
+        return [self.scale_words[word] for word in (scale or "").lower().split()]
 
 
-def _scaled_amount() -> re.Pattern[str]:
-    """An amount written symbol first, with a scale word ("₹5 কোটি", "₹2-3 লাখের")."""
-    symbols = alternation(s for s, c in Bengali.currency_symbols.items())
+def _amount() -> re.Pattern[str]:
+    """An amount written symbol first that the currency transform can't read on its own.
+
+    It has a scale word ("₹5 কোটি", "₹2-3 লাখের"), whose end the transform misses, or its
+    currency's name with an ending ("₹500 টাকার"). A range of two is matched whole.
+    """
+    symbols = alternation(Bengali.currency_symbols)
     codes = alternation(c for c in Bengali.currency_codes if c.isascii())
-    scale = rf"(?:{alternation(Bengali.scale_words)})"
+    symbol = rf"(?:(?<!\w)(?:{codes})\.?|{symbols})"
+    word = rf"(?:{alternation(Bengali.scale_words)})"
+    scale = rf"(?i:{word}(?:\s+{word})*)"
     names = alternation(n.unit.one for n in Bengali.currency_names.values())
     # No longer than a number can be said.
-    number = rf"(?=[\d,]{{1,24}}(?![\d,]))(?:{grouped_digits(',', lakh=True)})(?:\.\d{{1,9}})?"
+    whole = rf"(?=[\d,]{{1,24}}(?![\d,]))(?:{grouped_digits(',', lakh=True)})"
+    number = rf"(?:{whole}(?:\.\d{{1,9}})?|\.\d{{1,9}})(?!\d|[.,]\d)"
     return re.compile(
-        rf"(?:(?<![\w.,])(?P<minus>[-−]))?(?P<symbol>{symbols}|(?<!\w)(?:{codes})\.?)\s?"
-        rf"(?:(?P<low>{number})[-–])?(?P<number>{number})\s+"
-        rf"(?P<scale>(?i:{scale}(?:\s+{scale})*))(?P<ending>ের|র)?{_WORD_END}"
-        rf"(?:\s+(?P<name>{names})(?P<name_ending>ের|র)?{_WORD_END})?"
+        rf"""
+        (?:(?<![\w.,\u0980-\u09ff])(?P<minus>[-−]))?
+        (?:  # The start of a range. A spaced dash makes one only before a symbol.
+            (?P<low_symbol>{symbol})\s?(?P<low>{number})(?:\s+(?P<low_scale>{scale}))?
+            (?:[-–]|\s[-–]\s(?={symbol}))(?={symbol}\s?[\d.]|{number}\s+(?:{scale}|{names}))
+        )?
+        (?P<symbol>(?(low){symbol}?|{symbol}))\s?(?P<number>{number})
+        (?:\s+(?P<scale>{scale})(?P<ending>{_LETTERS}+)?(?!{_LETTERS}|\w))?
+        (?(ending)|(?:\s+(?P<name>{names})(?P<name_ending>{_LETTERS}+)?(?!{_LETTERS}|\w))?)
+        (?(scale)|(?(low_scale)|(?(name)|(?!))))  # At least one of the three.
+        """,
+        re.VERBOSE,
     )
 
 
-_SCALED_AMOUNT = _scaled_amount()
+_AMOUNT = _amount()
