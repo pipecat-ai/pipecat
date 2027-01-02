@@ -13,11 +13,18 @@ from contextlib import asynccontextmanager
 
 import pytest
 from loguru import logger
+from websockets.asyncio.server import serve
 from websockets.protocol import State
 
-from pipecat.frames.frames import StartFrame, TTSUpdateSettingsFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    StartFrame,
+    TTSSpeakFrame,
+    TTSUpdateSettingsFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.asyncai.tts import AsyncAITTSService
+from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
 from tests.frame_processor_helpers import frame_processor_setup
 
@@ -129,3 +136,28 @@ async def test_a_field_that_is_not_in_the_init_message_still_warns(monkeypatch):
 
         assert "pace" in sink.getvalue()
         assert len(websockets) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_error_without_a_context_id_is_reported():
+    async def handler(ws):
+        async for message in ws:
+            if json.loads(message).get("transcript", "").startswith("Hello"):
+                # The documented shape of an error.
+                error = {"error_code": "invalid_voice", "message": "Voice not found"}
+                await ws.send(json.dumps(error))
+
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = next(iter(server.sockets)).getsockname()[1]
+        service = AsyncAITTSService(
+            api_key="test-key",
+            url=f"ws://127.0.0.1:{port}",
+            settings=AsyncAITTSService.Settings(voice="v1"),
+        )
+
+        _, up = await run_test(
+            service, frames_to_send=[TTSSpeakFrame("Hello."), SleepFrame(sleep=0.2)]
+        )
+
+    errors = [f.error for f in up if isinstance(f, ErrorFrame)]
+    assert "Async API error (invalid_voice): Voice not found" in errors

@@ -5,6 +5,7 @@
 #
 
 import asyncio
+import base64
 import json
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qsl, urlsplit
@@ -13,11 +14,13 @@ import pytest
 from websockets.protocol import State
 
 from pipecat.frames.frames import (
+    ErrorFrame,
     Frame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     StartFrame,
+    TTSAudioRawFrame,
     TTSSpeakFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -184,6 +187,53 @@ async def test_non_json_service_defaults_to_coda_without_a_voice(monkeypatch):
     assert url.startswith("wss://users.rime.ai/ws?")
     assert connection.query["modelId"] == "coda"
     assert "speaker" not in connection.query
+
+
+class _ErroringWebsocket(FakeWebsocket):
+    """Websocket that answers a text with an error, then with its audio."""
+
+    def __init__(self):
+        super().__init__()
+        self._replies: asyncio.Queue[dict | None] = asyncio.Queue()
+
+    async def send(self, msg: str):
+        await super().send(msg)
+        context_id = self.sent[-1].get("contextId")
+        if context_id:
+            # As documented for /ws3: errors carry no contextId, everything else does.
+            self._replies.put_nowait({"type": "error", "message": "bad text"})
+            audio = base64.b64encode(b"\x01\x00" * 240).decode()
+            self._replies.put_nowait({"type": "chunk", "data": audio, "contextId": context_id})
+            self._replies.put_nowait({"type": "done", "contextId": context_id})
+
+    async def close(self):
+        await super().close()
+        self._replies.put_nowait(None)
+
+    async def __anext__(self):
+        reply = await self._replies.get()
+        if reply is None:
+            raise StopAsyncIteration
+        return json.dumps(reply)
+
+
+@pytest.mark.asyncio
+async def test_an_error_without_a_context_id_is_reported(monkeypatch):
+    websocket = _ErroringWebsocket()
+
+    async def connect(_uri, **_kwargs):
+        return websocket
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", connect)
+    service = RimeTTSService(api_key="test-api-key")
+
+    down, up = await run_test(
+        service, frames_to_send=[TTSSpeakFrame("Hello."), SleepFrame(sleep=0.2)]
+    )
+
+    assert [f.error for f in up if isinstance(f, ErrorFrame)] == ["Error: bad text"]
+    # The error doesn't cost the turn the audio Rime still sends for it.
+    assert any(isinstance(f, TTSAudioRawFrame) for f in down)
 
 
 class _ErrorResponse:

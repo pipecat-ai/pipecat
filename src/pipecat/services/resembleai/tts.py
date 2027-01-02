@@ -305,6 +305,15 @@ class ResembleAITTSService(WebsocketTTSService):
             msg_type = msg.get("type")
             request_id = msg.get("request_id")
 
+            # An error about the connection or an unreadable request carries no request_id.
+            if msg_type == "error" and request_id is None:
+                await self.stop_all_metrics()
+                await self.push_error(
+                    error_msg=f"Error: {msg.get('error_name', 'Unknown')} "
+                    f"(status {msg.get('status_code', 0)}): {msg.get('message', 'Unknown error')}"
+                )
+                continue
+
             # Convert request_id to string for audio context tracking
             context_id = self._request_id_to_context.get(request_id, str(request_id))
 
