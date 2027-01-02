@@ -90,6 +90,7 @@ from pipecat.processors.frameworks.rtvi.models import BotOutputTransformResult
 from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.utils.deprecation import warn_deprecated
 from pipecat.utils.string import match_endofsentence
+from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
 from pipecat.utils.time import time_now_iso8601
 
 if TYPE_CHECKING:
@@ -328,6 +329,18 @@ class RTVIObserver(BaseObserver):
         self._skipped_segment_ids: set[int] = set()
         # Whether an interruption cut off the skipped segments still remembered
         self._skipped_segments_interrupted = False
+        # Gathers a speech-to-speech service's transcript deltas into sentences
+        # (see _send_transcript_delta)
+        self._transcript_aggregator = SimpleTextAggregator()
+        # Whether the transcript being gathered is announced before it is spoken
+        # (see _is_transcript_announcement)
+        self._transcript_announced = False
+        # The announcement that started the sentence being gathered, and the last
+        # one whose id a sentence took (see _send_transcript_sentence)
+        self._transcript_sentence_id: int | None = None
+        self._transcript_last_sentence_id: int | None = None
+        # Announced transcript deltas whose spoken text hasn't come yet
+        self._transcript_announcement_ids: set[int] = set()
         # Processors that read how the user spoke, from their
         # PerceptionMetadataFrame, and the transcriptions pushed to one that
         # haven't been read yet (see _handle_transcription_push)
@@ -889,6 +902,8 @@ class RTVIObserver(BaseObserver):
             self._queued_aggregated_text_frames.clear()
             self._bot_is_speaking = True
         elif isinstance(frame, BotStoppedSpeakingFrame):
+            # The last sentence goes out before the message that ends the turn.
+            await self._flush_transcript()
             if self._params.bot_speaking_enabled:
                 await self.send_rtvi_message(RTVI.BotStoppedSpeakingMessage())
             self._forget_interrupted_segments()
@@ -898,8 +913,12 @@ class RTVIObserver(BaseObserver):
         """Tell clients the bot's output was cut off, and drop what it won't say."""
         # The bot's in-flight output was cut off (VAD barge-in or a programmatic
         # run_immediately interrupt). Let clients drop what it was mid-saying.
+        # The sentence cut off goes out first, so that clients drop it with the rest.
+        await self._flush_transcript()
         if self._params.bot_speaking_enabled:
             await self.send_rtvi_message(RTVI.BotInterruptedMessage())
+        # The output transport drops the spoken text of an interrupted delta.
+        self._transcript_announcement_ids.clear()
         self._skipped_segments_interrupted = True
         # Queued text whose speech was cut off would otherwise go out with the
         # next speech, and hold back text that won't be spoken.
@@ -1024,8 +1043,116 @@ class RTVIObserver(BaseObserver):
         # A word is skipped with the segment it was spoken in.
         return segment_id in self._skipped_segment_ids
 
-    async def _send_aggregated_llm_text(self, frame: AggregatedTextFrame):
-        """Send aggregated LLM text messages."""
+    def _is_transcript_delta(self, frame: AggregatedTextFrame) -> bool:
+        """Whether the frame is a piece of a speech-to-speech service's transcript.
+
+        A speech-to-speech service has no TTS to build sentences, so it pushes each
+        transcript delta as a spoken-text frame of its own, with the spaces between
+        deltas inside the text. The frame either has no segment, or belongs to a
+        transcript announcement (see _is_transcript_announcement).
+        """
+        if not isinstance(frame, TTSTextFrame) or self._is_legacy_client:
+            return False
+        if frame.segment_id is not None:
+            return frame.segment_id in self._transcript_announcement_ids
+        return (
+            frame.text_type == TextType.SENTENCE
+            and frame.includes_inter_frame_spaces
+            and not frame.will_be_spoken
+        )
+
+    def _is_transcript_announcement(self, frame: AggregatedTextFrame) -> bool:
+        """Whether the frame announces a transcript delta that is spoken next.
+
+        A speech-to-speech service may announce each delta before its spoken text,
+        which then carries the announcement as its segment, so that clients can
+        show the text as soon as it is spoken. A TTS service announces whole
+        segments, without the spaces between them in the text.
+        """
+        return (
+            type(frame) is AggregatedTextFrame
+            and frame.text_type == TextType.SENTENCE
+            and frame.includes_inter_frame_spaces
+            and frame.will_be_spoken
+            and not self._is_legacy_client
+        )
+
+    async def _send_transcript_delta(self, frame: TTSTextFrame):
+        """Send a transcript delta as it is, and its bot output once its sentence is whole.
+
+        Clients put a separator between the segments of bot output, as between
+        sentences, so a delta such as "'s" can't be a segment of its own.
+        """
+        announced = frame.segment_id is not None
+        if announced:
+            self._transcript_announcement_ids.discard(frame.segment_id)
+        if self._is_skipped(frame):
+            return
+        await self._send_aggregated_llm_text(frame, bot_output=False)
+        self._transcript_announced = announced
+        if not self._transcript_aggregator.text.text:
+            self._transcript_sentence_id = frame.segment_id
+        async for sentence in self._transcript_aggregator.aggregate(frame.text):
+            await self._send_transcript_sentence(sentence.text)
+            # What is left of the delta starts the next sentence.
+            self._transcript_sentence_id = frame.segment_id
+
+    async def _flush_transcript(self):
+        """Send the transcript text that no end of sentence has closed."""
+        remainder = await self._transcript_aggregator.flush()
+        if remainder:
+            await self._send_transcript_sentence(remainder.text)
+        self._transcript_sentence_id = None
+
+    async def _send_transcript_sentence(self, text: str):
+        """Send a transcript sentence as bot output.
+
+        An announced transcript is sent as a segment that is announced and then
+        spoken, the shape a TTS service's sentence has. The segment keeps the id of
+        the announcement that started the sentence, unless an earlier sentence
+        already took it.
+        """
+        if not text.strip():
+            return
+        if not self._transcript_announced:
+            sentence = TTSTextFrame(text, text_type=TextType.SENTENCE)
+            sentence.includes_inter_frame_spaces = True
+            await self._send_aggregated_llm_text(sentence, tts_messages=False)
+            return
+        announcement = AggregatedTextFrame(text, TextType.SENTENCE)
+        announcement.will_be_spoken = True
+        sentence_id = self._transcript_sentence_id
+        if sentence_id is not None and sentence_id != self._transcript_last_sentence_id:
+            announcement.id = sentence_id
+            self._transcript_last_sentence_id = sentence_id
+        spoken = TTSTextFrame(text, TextType.SENTENCE, segment_id=announcement.id)
+        spoken.will_be_spoken = True
+        spoken.includes_inter_frame_spaces = True
+        await self._send_aggregated_llm_text(announcement, tts_messages=False)
+        await self._send_aggregated_llm_text(spoken, tts_messages=False)
+
+    async def _send_aggregated_llm_text(
+        self,
+        frame: AggregatedTextFrame,
+        *,
+        bot_output: bool = True,
+        tts_messages: bool = True,
+    ):
+        """Send aggregated LLM text messages.
+
+        Args:
+            frame: The text to send.
+            bot_output: Whether to send the bot output message.
+            tts_messages: Whether to send the messages that carry the spoken text as it is.
+        """
+        if bot_output and tts_messages:
+            if self._is_transcript_announcement(frame):
+                # Its sentence is sent once the spoken text has made it whole.
+                self._transcript_announcement_ids.add(frame.id)
+                return
+            if self._is_transcript_delta(frame):
+                await self._send_transcript_delta(cast(TTSTextFrame, frame))
+                return
         if self._is_skipped(frame):
             return
         # A unit that is only tags reaches the context, with no words to show.
@@ -1057,7 +1184,7 @@ class RTVIObserver(BaseObserver):
         segment_id = frame.id
         if isinstance(frame, TTSTextFrame) and frame.segment_id is not None:
             segment_id = frame.segment_id
-        if self._params.bot_output_enabled and not suppress_bot_output:
+        if bot_output and self._params.bot_output_enabled and not suppress_bot_output:
             if will_be_spoken:
                 if isTTS:
                     # push_text_frames path: TTSTextFrame arrives after synthesis completes
@@ -1096,6 +1223,7 @@ class RTVIObserver(BaseObserver):
             TextType.EXPRESSION_PAUSE,
         )
 
+        spoken_words = spoken_words and tts_messages
         if spoken_words and self._params.tts_raw_text_enabled and self._client_supports_raw_text:
             await self.send_rtvi_message(
                 RTVI.TTSRawTextMessage(data=RTVI.TextMessageData(text=text))
