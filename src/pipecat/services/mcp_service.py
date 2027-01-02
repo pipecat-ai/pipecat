@@ -171,6 +171,8 @@ _SUBSCHEMA_KEYWORDS = frozenset(
 _SUBSCHEMA_LIST_KEYWORDS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
 _SUBSCHEMA_MAP_KEYWORDS = frozenset(
     {
+        "$defs",
+        "definitions",
         "dependencies",
         "dependentSchemas",
         "patternProperties",

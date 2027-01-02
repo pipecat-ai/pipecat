@@ -642,8 +642,20 @@ class TestTools(MCPClientTestBase):
                 "type": "object",
                 "const": {"$ref": "#"},
                 "properties": {"name": {"type": "string"}},
-            }
+            },
+            "Leaf": {"type": "string"},
+            "Wrapper": {
+                "type": "object",
+                "$defs": {
+                    "Alias": {
+                        "$anchor": "local",
+                        "allOf": [{"$ref": "#/$defs/Leaf"}],
+                    }
+                },
+                "properties": {"value": {"$ref": "#local"}},
+            },
         }
+        mixed_properties["wrapped"] = {"$ref": "#/$defs/Wrapper"}
         logs = self._capture_logs()
         client, _ = self._make_client(
             [
@@ -678,6 +690,16 @@ class TestTools(MCPClientTestBase):
                             "properties": {"name": {"type": "string"}},
                         },
                     },
+                },
+                "wrapped": {
+                    "type": "object",
+                    "$defs": {
+                        "Alias": {
+                            "$anchor": "local",
+                            "allOf": [{"type": "string"}],
+                        }
+                    },
+                    "properties": {"value": {"$ref": "#local"}},
                 },
             },
         )
