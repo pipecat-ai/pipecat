@@ -8,10 +8,6 @@ from __future__ import annotations
 
 try:
     from nytro.stdlib.audio import (
-        g711_alaw_decode as _nytro_alaw_decode,
-        g711_alaw_encode as _nytro_alaw_encode,
-        g711_ulaw_decode as _nytro_ulaw_decode,
-        g711_ulaw_encode as _nytro_ulaw_encode,
         pcm16_mix_gain_clip_u8 as _nytro_mix_gain_clip,
         pcm16_rms_dbfs_u8 as _nytro_rms_dbfs,
     )
@@ -20,10 +16,6 @@ try:
 except Exception:  # pragma: no cover - optional acceleration
     _nytro_mix_gain_clip = None
     _nytro_rms_dbfs = None
-    _nytro_ulaw_encode = None
-    _nytro_ulaw_decode = None
-    _nytro_alaw_encode = None
-    _nytro_alaw_decode = None
     HAS_NYTRO_AUDIO = False
 
 
