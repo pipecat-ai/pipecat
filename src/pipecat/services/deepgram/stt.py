@@ -576,8 +576,8 @@ class DeepgramSTTService(WebsocketSTTService):
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send audio data to Deepgram for transcription.
 
-        Audio that arrives while the connection is down is dropped; the receive
-        loop reconnects in the background.
+        The receive loop reconnects a dropped connection in the background, and
+        the base class buffers and replays the audio that arrives meanwhile.
 
         Args:
             audio: Raw audio bytes to transcribe.

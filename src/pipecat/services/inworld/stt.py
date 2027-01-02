@@ -284,7 +284,7 @@ class InworldSTTService(WebsocketSTTService):
             None, as transcripts arrive from the websocket.
         """
         # The receive loop reconnects a dropped socket; audio arriving
-        # meanwhile is dropped.
+        # meanwhile is buffered by the base class and replayed.
         websocket = self._websocket
         if websocket and websocket.state is State.OPEN:
             try:
