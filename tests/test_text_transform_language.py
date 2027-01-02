@@ -741,6 +741,51 @@ def test_registering_checks_the_new_categories(category, attributes, problem):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("written", "before", "after"),
+    [
+        ("कीमत 5% ज़्यादा है", "कीमत", "ज़्यादा"),
+        ("વ્યાજ 5% લાખથી", "વ્યાજ", "લાખથી"),
+        # A vowel sign written as a letter and a combining accent.
+        ("cafe\u0301 5% de\u0301but", "cafe\u0301", "de\u0301but"),
+        ("up 5% now, x5 5%", "up", "now"),
+        # The heart ends in a variation selector, which is a mark.
+        ("\u2764\ufe0fup 5% now", "up", "now"),
+        # The information sign counts as a letter, but not when shown as an emoji.
+        ("\u2139\ufe0fup 5% now", "up", "now"),
+        # Invisible joiners stay in the word.
+        ("क्\u200dष 5% क्\u200cष", "क्\u200dष", "क्\u200cष"),
+        ("5%", None, None),
+        ("a,5% -b", None, None),
+    ],
+)
+async def test_a_language_is_given_the_whole_words_around_a_match(written, before, after):
+    contexts: list[Context] = []
+
+    class _Recording(SpokenLanguage):
+        language = Language.HI
+        categories = frozenset({TransformCategory.PERCENTAGES})
+        decimal, group = ".", ","
+        point, minus, to, percent = "<point>", "<minus>", "<to>", "<percent>"
+
+        def cardinal(self, n):
+            return str(n)
+
+        def is_sure(self, category, context):
+            contexts.append(context)
+            return True
+
+    register_language(_Recording)
+    try:
+        contexts.clear()
+        await expand_percentages()(written, "*", Language.HI)
+    finally:
+        unregister_language(_Recording)
+
+    assert (contexts[0].before, contexts[0].after) == (before, after)
+
+
+@pytest.mark.asyncio
 async def test_a_duration_takes_a_languages_own_abbreviations():
     class _Abbreviating(Spanish):
         unit_abbreviations = {"std": Unit.HOUR, "sek": Unit.SECOND}
