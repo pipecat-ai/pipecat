@@ -14,9 +14,13 @@ various audio formats used in Pipecat pipelines.
 import io
 import wave
 
-import loudness
 import numpy as np
 
+from pipecat.audio._nytro_audio import (
+    is_silence_pcm16 as _nytro_is_silence,
+    mix_pcm16 as _nytro_mix_pcm16,
+    scale_pcm16 as _nytro_scale_pcm16,
+)
 from pipecat.audio.resamplers.base_audio_resampler import BaseAudioResampler
 from pipecat.audio.resamplers.sinc_resampler import SincAudioResampler
 from pipecat.audio.resamplers.sinc_stream_resampler import SincStreamAudioResampler
@@ -70,21 +74,26 @@ def mix_audio(audio1: bytes, audio2: bytes) -> bytes:
     Returns:
         Mixed audio data as raw bytes with samples clipped to 16-bit range.
     """
+    if len(audio1) == len(audio2) and 640 <= len(audio1) <= 3200:
+        mixed_fast = _nytro_mix_pcm16(audio1, audio2, 1.0, 1.0)
+        if mixed_fast is not None:
+            return mixed_fast
+
     data1 = np.frombuffer(audio1, dtype=np.int16)
     data2 = np.frombuffer(audio2, dtype=np.int16)
 
     # Max length
     max_length = max(len(data1), len(data2))
 
-    # Zero-pad the arrays to the same length
-    padded1 = np.pad(data1, (0, max_length - len(data1)), mode="constant")
-    padded2 = np.pad(data2, (0, max_length - len(data2)), mode="constant")
+    # Zero-pad only if lengths actually differ (avoid copying equal-length buffers)
+    if len(data1) != max_length:
+        data1 = np.pad(data1, (0, max_length - len(data1)), mode="constant")
+    if len(data2) != max_length:
+        data2 = np.pad(data2, (0, max_length - len(data2)), mode="constant")
 
     # Mix the arrays
-    mixed_audio = padded1.astype(np.int32) + padded2.astype(np.int32)
-    mixed_audio = np.clip(mixed_audio, -32768, 32767).astype(np.int16)
-
-    return mixed_audio.astype(np.int16).tobytes()
+    mixed_audio = data1.astype(np.int32) + data2.astype(np.int32)
+    return np.clip(mixed_audio, -32768, 32767).astype(np.int16).tobytes()
 
 
 def scale_audio(audio: bytes, factor: float) -> bytes:
@@ -100,6 +109,11 @@ def scale_audio(audio: bytes, factor: float) -> bytes:
     Returns:
         Scaled audio data as raw bytes with samples clipped to 16-bit range.
     """
+    if len(audio) >= 4096:
+        scaled_fast = _nytro_scale_pcm16(audio, factor)
+        if scaled_fast is not None:
+            return scaled_fast
+
     data = np.frombuffer(audio, dtype=np.int16).astype(np.float32) * factor
     return np.clip(data, -32768, 32767).astype(np.int16).tobytes()
 
@@ -240,6 +254,8 @@ def calculate_audio_volume(audio: bytes | bytearray | memoryview, sample_rate: i
     Raises:
         ValueError: If the audio is shorter than a gating block.
     """
+    import loudness
+
     audio_np = np.frombuffer(audio, dtype=np.int16)
     audio_float = audio_np.astype(np.float32) / 32768.0
 
@@ -399,14 +415,21 @@ def is_silence(pcm_bytes: bytes) -> bool:
         (SPEAKING_THRESHOLD) is set well below typical speech levels to
         reliably detect silence vs. speech.
     """
+    if 640 <= len(pcm_bytes) <= 1024:
+        silence_fast = _nytro_is_silence(pcm_bytes, SPEAKING_THRESHOLD)
+        if silence_fast is not None:
+            return silence_fast
+
     # Convert raw audio bytes to a NumPy array of int16 samples
     audio_data = np.frombuffer(pcm_bytes, dtype=np.int16)
+    if audio_data.size == 0:
+        return True
 
-    # Check the maximum absolute amplitude in the frame
-    max_value = np.abs(audio_data.astype(np.int32)).max()
-
-    # If max value is lower than SPEAKING_THRESHOLD, consider it as silence
-    return max_value <= SPEAKING_THRESHOLD
+    # Check bounds directly in int16 (avoids int32 + abs full-array allocations)
+    return bool(
+        audio_data.min() >= -SPEAKING_THRESHOLD
+        and audio_data.max() <= SPEAKING_THRESHOLD
+    )
 
 
 def detect_speech_onset(
