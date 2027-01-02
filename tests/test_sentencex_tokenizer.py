@@ -11,6 +11,7 @@ from pipecat.utils.text.simple_text_aggregator import SimpleTextAggregator
     [
         ("Hello.   Next", "en", "Hello."),
         ("**Great**![", "en", "**Great**!"),
+        ("Bravo ![1] Ensuite.", "fr", "Bravo ![1]"),
         ("Hello.\n\nNext", "en", "Hello."),
         ("\n\nHello. Next", "en", "\n\nHello."),
         ("👋 Hello. 😀 Next", "en", "👋 Hello."),
@@ -40,6 +41,8 @@ def test_source_character_offsets(text, language, prefix):
         ("de-DE", ["Das ist z.B. wichtig.", "Weiter geht es."]),
         ("pt-BR", ["O Sr. Silva chegou.", "Depois saiu."]),
         ("fr", ["Voir p. 12 pour les détails.", "Ensuite continuez."]),
+        ("fr", ["Bravo ![1]", "Ensuite."]),
+        ("fr", ["Bravo ![1][2]", "Ensuite."]),
         ("pl", ["Prof. Kowalski przyszedł.", "Potem wyszedł."]),
         ("it", ["Il dott. Rossi arriva.", "Poi parte."]),
         ("nl", ["Dr. Jansen komt.", "Daarna vertrekt hij."]),

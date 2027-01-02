@@ -24,7 +24,8 @@ from sentencex import segment  # pyright: ignore[reportAttributeAccessIssue]
 _QUOTED_WORD_END = re.compile(r"(?<!\w)([\"'“‘«‹„‟「『]+)[\w.]+\.$")
 # A numbered-list marker such as "1." at the start of a line.
 _LIST_MARKER = re.compile(r"(?m)^[ \t]*\d+\.(?=[ \t])")
-_MARKDOWN_IMAGE_MARKER = re.compile(r"(^|\s|\[)!(?=\[)")
+_MARKDOWN_IMAGE_MARKER = re.compile(r"(^|\s|\[)!(?=\[[^\[\]]*(?:\]\(|$))")
+_TRAILING_CITATION = re.compile(r"\s!(?:\[\d+\])+\s+$")
 
 
 def is_automatic_language(language: str) -> bool:
@@ -199,6 +200,7 @@ def match_endofsentence(text: str, *, language: str | None = None) -> int:
     Returns:
         The position of the end of the sentence if found, otherwise 0.
     """
+    source = text
     text = text.rstrip()
 
     if not text:
@@ -234,6 +236,8 @@ def match_endofsentence(text: str, *, language: str | None = None) -> int:
     # A single span can be an incomplete fragment; require terminal punctuation.
     if len(sentences) == 1 and first_sentence == tokenizer_text:
         if text and text[-1] in SENTENCE_ENDING_PUNCTUATION:
+            return len(text)
+        if text.endswith("]") and _TRAILING_CITATION.search(source):
             return len(text)
         # Additional punctuation can delimit sentences outside the selected rules.
         for i, ch in enumerate(text):
