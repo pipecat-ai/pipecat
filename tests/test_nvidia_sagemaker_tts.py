@@ -21,7 +21,9 @@ from aws_sdk_sagemaker_runtime_http2.models import (  # noqa: E402
 
 import pipecat.services.nvidia.sagemaker.tts as nvidia_sagemaker_tts  # noqa: E402
 from pipecat.frames.frames import (  # noqa: E402
+    BotStartedSpeakingFrame,
     ErrorFrame,
+    InterruptionFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
@@ -29,6 +31,7 @@ from pipecat.frames.frames import (  # noqa: E402
 )
 from pipecat.services.nvidia.sagemaker.tts import NvidiaSageMakerTTSService  # noqa: E402
 from pipecat.tests.utils import SleepFrame, run_test  # noqa: E402
+from tests.websocket_service_helpers import ServiceRun, wait_until  # noqa: E402
 
 
 class _FakeBidiClient:
@@ -42,6 +45,8 @@ class _FakeBidiClient:
         self.is_active = True
 
     async def send_json(self, data: dict):
+        if not self.is_active:
+            raise RuntimeError("BiDi session not active")
         if data["type"] == "input_text.commit":
             audio = base64.b64encode(b"\x00\x01" * 8000).decode()
             self._respond({"type": "conversation.item.speech.data", "audio": audio})
@@ -87,3 +92,45 @@ async def test_audio_plays_in_its_audio_context(monkeypatch):
     ] * 3
     assert not [f for f in up if isinstance(f, ErrorFrame)]
     assert service.is_usable
+
+
+@pytest.mark.asyncio
+async def test_text_is_spoken_after_an_interruption_during_a_reconnect(monkeypatch):
+    """An interruption while the next session opens leaves that session to be read."""
+    clients = []
+    finish_reconnect = asyncio.Event()
+
+    class SlowToReopen(_FakeBidiClient):
+        """Completes the first session's speech, then opens the second when told to."""
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            clients.append(self)
+
+        async def start_session(self):
+            if len(clients) > 1:
+                await finish_reconnect.wait()
+            await super().start_session()
+
+        async def send_json(self, data: dict):
+            await super().send_json(data)
+            if data["type"] == "input_text.commit" and len(clients) == 1:
+                self._respond({"type": "conversation.item.speech.completed"})
+
+    monkeypatch.setattr(nvidia_sagemaker_tts, "SageMakerBidiClient", SlowToReopen)
+    service = NvidiaSageMakerTTSService(
+        endpoint_name="endpoint", region="us-west-2", sample_rate=16000
+    )
+    async with ServiceRun(service).running() as run:
+        await run.worker.queue_frame(TTSSpeakFrame("One."))
+        await run.worker.queue_frame(BotStartedSpeakingFrame())
+        await wait_until(lambda: len(clients) == 2, "the reconnect to start")
+        await run.worker.queue_frame(InterruptionFrame())
+        await asyncio.sleep(0.05)
+        finish_reconnect.set()
+
+        await run.worker.queue_frame(TTSSpeakFrame("Two."))
+        await wait_until(lambda: len(run.downstream.of_type(TTSAudioRawFrame)) == 2, "audio")
+
+    assert len(clients) == 2
+    assert not run.errors

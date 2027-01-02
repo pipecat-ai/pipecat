@@ -12,6 +12,7 @@ the main pipeline execution.
 """
 
 import asyncio
+import traceback
 import weakref
 from typing import Any
 
@@ -46,6 +47,12 @@ class Proxy:
     queue: asyncio.Queue
     task: asyncio.Task
     observer: BaseObserver
+
+
+class _PipelineSetupSignal:
+    """Internal sentinel queued first to an observer added after setup."""
+
+    pass
 
 
 class _PipelineStartedSignal:
@@ -84,7 +91,7 @@ class WorkerObserver(BaseObserver):
             **kwargs: Additional arguments passed to the base observer.
         """
         super().__init__(**kwargs)
-        self._observers = observers or []
+        self._observers = list(dict.fromkeys(observers or []))
         self._proxies: dict[BaseObserver, Proxy] | None = (
             None  # Becomes a dict after setup() is called
         )
@@ -96,15 +103,22 @@ class WorkerObserver(BaseObserver):
     def add_observer(self, observer: BaseObserver):
         """Add a new observer to the managed list.
 
+        Adding an observer that is already managed has no effect. An observer
+        added after setup() is set up on its own proxy task before it gets any
+        event, so a slow setup doesn't hold the pipeline or the other observers.
+
         Args:
             observer: The observer to add.
         """
-        # Add the observer to the list.
+        if observer in self._observers:
+            return
+
         self._observers.append(observer)
 
         # After setup(), create the proxy immediately; setup() handles earlier additions.
         if self._proxies is not None:
             proxy = self._create_proxy(observer)
+            proxy.queue.put_nowait(_PipelineSetupSignal())
             self._proxies[observer] = proxy
 
     async def remove_observer(self, observer: BaseObserver):
@@ -113,6 +127,11 @@ class WorkerObserver(BaseObserver):
         Args:
             observer: The observer to remove.
         """
+        # Leave the list before any await, so adding the observer back while
+        # it is cleaned up below takes effect.
+        if observer in self._observers:
+            self._observers.remove(observer)
+
         # If the observer has a proxy, remove it.
         if self._proxies and observer in self._proxies:
             proxy = self._proxies[observer]
@@ -125,10 +144,6 @@ class WorkerObserver(BaseObserver):
                 await self.cancel_task(proxy.task)
             # Shutdown only cleans up the observers in _proxies.
             await observer.cleanup()
-
-        # Remove the observer from the list.
-        if observer in self._observers:
-            self._observers.remove(observer)
 
     async def setup(self, task_manager: BaseTaskManager):
         """Set up a proxy for every managed observer.
@@ -247,16 +262,20 @@ class WorkerObserver(BaseObserver):
         while True:
             data = await queue.get()
 
-            if isinstance(data, _PipelineStartedSignal):
-                await observer.on_pipeline_started()
-            elif isinstance(data, FramePushed):
-                await observer.on_push_frame(data)
-            elif isinstance(data, FrameProcessed):
-                await observer.on_process_frame(data)
-            elif isinstance(data, ProcessorSetUp):
-                await observer.on_processor_setup(data)
-            elif isinstance(data, StartupWarmup):
-                await observer.on_startup_warmup(data)
+            # A failing observer must not end this task, or it would get
+            # nothing more while its queue keeps growing.
+            try:
+                await self._notify_observer(observer, data)
+            except Exception as e:
+                # Cancellation still ends the task, even when the observer turns it into an error.
+                if (task := asyncio.current_task()) and task.cancelling():
+                    raise
+                tb = traceback.extract_tb(e.__traceback__)
+                last = tb[-1]
+                logger.error(
+                    f"{self}: uncaught exception in observer {observer} "
+                    f"({last.filename}:{last.lineno}): {e}"
+                )
 
             queue.task_done()
 
@@ -264,3 +283,18 @@ class WorkerObserver(BaseObserver):
             proxy = self._proxies.get(observer) if self._proxies else None
             if not proxy or proxy.queue is not queue:
                 break
+
+    async def _notify_observer(self, observer: BaseObserver, data: Any):
+        """Call the observer callback that matches the queued data."""
+        if isinstance(data, _PipelineSetupSignal):
+            await observer.setup(self.task_manager)
+        elif isinstance(data, _PipelineStartedSignal):
+            await observer.on_pipeline_started()
+        elif isinstance(data, FramePushed):
+            await observer.on_push_frame(data)
+        elif isinstance(data, FrameProcessed):
+            await observer.on_process_frame(data)
+        elif isinstance(data, ProcessorSetUp):
+            await observer.on_processor_setup(data)
+        elif isinstance(data, StartupWarmup):
+            await observer.on_startup_warmup(data)

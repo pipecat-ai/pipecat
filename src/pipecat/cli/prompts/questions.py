@@ -10,6 +10,7 @@ import sys
 from dataclasses import dataclass, field
 
 import questionary
+from prompt_toolkit.formatted_text import FormattedText
 from questionary import Choice, Style
 from rich.console import Console
 
@@ -57,6 +58,32 @@ def replace_question_with_answer(question: str, answer: str | list[str] | None):
     console.print(f"[green]✔[/green] {question} [cyan]{answer_str}[/cyan]")
 
 
+def print_welcome() -> None:
+    """Print the banner that opens the interactive wizard."""
+    console.print("[bold cyan]Let's create your Pipecat project![/bold cyan]\n")
+
+
+def ask_project_directory(default: str) -> str:
+    """Ask for the directory to scaffold into, as the wizard's first question.
+
+    ``default`` is shown as a placeholder rather than pre-filled text, so typing a name
+    replaces it and pressing Enter on an empty line accepts it.
+
+    Raises:
+        KeyboardInterrupt: If the developer cancels.
+    """
+    directory = questionary.text(
+        "Project directory:",
+        style=custom_style,
+        placeholder=FormattedText([("fg:#6c6c6c", default)]),
+    ).ask()
+    if directory is None:
+        raise KeyboardInterrupt("Project creation cancelled")
+    directory = directory.strip() or default
+    replace_question_with_answer("Project directory:", directory)
+    return directory
+
+
 @dataclass
 class ProjectConfig:
     """Configuration for a Pipecat project."""
@@ -90,8 +117,8 @@ class ProjectConfig:
     # Daily PSTN specific
     daily_pstn_mode: str | None = None  # "dial-in" or "dial-out"
 
-    # Twilio + Daily SIP specific
-    twilio_daily_sip_mode: str | None = None  # "dial-in" or "dial-out"
+    # SIP specific
+    sip_mode: str | None = None  # "dial-in" or "dial-out"
 
     # Features
     video_input: bool = False
@@ -102,41 +129,28 @@ class ProjectConfig:
     # Deployment
     deploy_to_cloud: bool = False
     enable_krisp: bool = False
+    # Pipecat Cloud agents kept warm (billed while idle); 0 scales to zero.
+    min_agents: int = 0
 
     # Observability
     enable_observability: bool = False
 
-    # Evals: add an "eval" entry to transport_params so `pipecat eval` can drive
-    # the bot for behavioral evals. Off by default.
-    enable_eval: bool = False
+    # Evals: scaffold starter scenarios and the eval tooling so `pipecat eval` can
+    # drive the bot for behavioral evals. On by default.
+    enable_eval: bool = True
 
 
-def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
+def ask_project_questions(project_name: str) -> ProjectConfig:
     """Ask user for project configuration through interactive prompts.
 
     Args:
-        default_name: Optional default for the project name prompt (e.g. the basename
-            of the target directory when scaffolding in place).
+        project_name: The project's name. ``pipecat init`` passes the name of the
+            directory it scaffolds into, which the developer has already chosen.
 
     Returns:
         ProjectConfig with user's selections
     """
-    console.print("[bold cyan]Let's create your Pipecat project![/bold cyan]\n")
-
-    # Question 1: Project name
-    project_name = questionary.text(
-        "Project name:",
-        default=default_name or "",
-        style=custom_style,
-        validate=lambda text: len(text) > 0 or "Project name cannot be empty",
-    ).ask()
-
-    if not project_name:
-        raise KeyboardInterrupt("Project creation cancelled")
-
-    replace_question_with_answer("Project name:", project_name)
-
-    # Question 2: Bot type
+    # Question 1: Bot type
     bot_type = questionary.select(
         "Bot type:",
         choices=[
@@ -151,7 +165,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
 
     replace_question_with_answer("Bot type:", "Web/Mobile" if bot_type == "web" else "Telephony")
 
-    # Question 2b: Client framework (only for web/mobile)
+    # Question 1b: Client framework (only for web/mobile)
     generate_client = False
     client_framework = None
     client_server = None
@@ -202,14 +216,14 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         else:
             client_framework = None  # Set to None if user chose "none"
 
-    # Question 3: Primary transport selection
+    # Question 2: Primary transport selection
     transport_options = ServiceLoader.get_transport_options(bot_type)
 
-    # For Daily PSTN and Twilio + Daily SIP, show a single option and ask for mode separately
-    # Filter out the mode-specific variants and show just "Daily PSTN" and "Twilio + Daily SIP"
+    # For Daily PSTN and SIP, show a single option and ask for mode separately
+    # Filter out the mode-specific variants and show just "Daily PSTN" and "SIP"
     display_transport_options = []
     seen_daily_pstn = False
-    seen_twilio_daily_sip = False
+    seen_sip = False
     for svc in transport_options:
         if svc.value in ["daily_pstn_dialin", "daily_pstn_dialout"]:
             if not seen_daily_pstn:
@@ -218,17 +232,17 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
                     type("ServiceDef", (), {"label": "Daily PSTN", "value": "daily_pstn"})()
                 )
                 seen_daily_pstn = True
-        elif svc.value in ["twilio_daily_sip_dialin", "twilio_daily_sip_dialout"]:
-            if not seen_twilio_daily_sip:
-                # Create a generic "Twilio + Daily SIP" option
+        elif svc.value in ["sip_dialin", "sip_dialout"]:
+            if not seen_sip:
+                # Create a generic "SIP" option
                 display_transport_options.append(
                     type(
                         "ServiceDef",
                         (),
-                        {"label": "Twilio + Daily SIP", "value": "twilio_daily_sip"},
+                        {"label": "SIP", "value": "sip"},
                     )()
                 )
-                seen_twilio_daily_sip = True
+                seen_sip = True
         else:
             display_transport_options.append(svc)
 
@@ -249,9 +263,9 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
     if not primary_transport:
         raise KeyboardInterrupt("Project creation cancelled")
 
-    # Question 3a: If Daily PSTN selected, ask for mode
+    # Question 2a: If Daily PSTN selected, ask for mode
     daily_pstn_mode = None
-    twilio_daily_sip_mode = None
+    sip_mode = None
 
     if primary_transport == "daily_pstn":
         daily_pstn_mode = questionary.select(
@@ -272,9 +286,9 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         # Map mode to actual service value
         primary_transport = f"daily_pstn_{daily_pstn_mode.replace('-', '')}"
 
-    elif primary_transport == "twilio_daily_sip":
-        twilio_daily_sip_mode = questionary.select(
-            "Twilio + Daily SIP mode:",
+    elif primary_transport == "sip":
+        sip_mode = questionary.select(
+            "SIP mode:",
             choices=[
                 Choice(title="Dial-in (Receive calls)", value="dial-in"),
                 Choice(title="Dial-out (Make calls)", value="dial-out"),
@@ -282,14 +296,14 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             style=custom_style,
         ).ask()
 
-        if not twilio_daily_sip_mode:
+        if not sip_mode:
             raise KeyboardInterrupt("Project creation cancelled")
 
-        mode_display = "Dial-in" if twilio_daily_sip_mode == "dial-in" else "Dial-out"
-        replace_question_with_answer("Twilio + Daily SIP mode:", mode_display)
+        mode_display = "Dial-in" if sip_mode == "dial-in" else "Dial-out"
+        replace_question_with_answer("SIP mode:", mode_display)
 
         # Map mode to actual service value
-        primary_transport = f"twilio_daily_sip_{twilio_daily_sip_mode.replace('-', '')}"
+        primary_transport = f"sip_{sip_mode.replace('-', '')}"
 
     transports = [primary_transport]
 
@@ -300,70 +314,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
     )
     replace_question_with_answer("Transport:", primary_label)
 
-    # Question 3b: Additional transport (different for web vs telephony)
-    if bot_type == "web":
-        # For web bots: offer to add another transport (commonly for local testing)
-        add_backup = questionary.confirm(
-            "Add another transport for local testing?",
-            default=False,
-            style=custom_style,
-        ).ask()
-
-        replace_question_with_answer(
-            "Add another transport for local testing?", "Yes" if add_backup else "No"
-        )
-
-        if add_backup:
-            # Filter out the already-selected primary transport
-            backup_choices = [c for c in transport_choices if c.value != primary_transport]
-
-            if backup_choices:
-                backup_transport = questionary.select(
-                    "Additional transport:",
-                    choices=backup_choices,
-                    style=custom_style,
-                ).ask()
-
-                if backup_transport:
-                    transports.append(backup_transport)
-                    backup_label = next(
-                        (svc.label for svc in transport_options if svc.value == backup_transport),
-                        backup_transport,
-                    )
-                    replace_question_with_answer("Additional transport:", backup_label)
-
-    elif bot_type == "telephony":
-        # For telephony bots: offer to add WebRTC for local testing
-        add_webrtc = questionary.confirm(
-            "Add a WebRTC transport for local testing?",
-            default=False,
-            style=custom_style,
-        ).ask()
-
-        replace_question_with_answer(
-            "Add a WebRTC transport for local testing?", "Yes" if add_webrtc else "No"
-        )
-
-        if add_webrtc:
-            # Allows the user to choose between SmallWebRTC and Daily as a backup transport
-            webrtc_choices = [
-                Choice(title="SmallWebRTC", value="smallwebrtc"),
-                Choice(title="Daily", value="daily"),
-            ]
-            webrtc_transport = questionary.select(
-                "WebRTC provider:",
-                choices=webrtc_choices,
-                style=custom_style,
-            ).ask()
-
-            if webrtc_transport:
-                transports.append(webrtc_transport)
-                replace_question_with_answer(
-                    "WebRTC provider:",
-                    "SmallWebRTC" if webrtc_transport == "smallwebrtc" else "Daily",
-                )
-
-    # Question 4: Pipeline mode
+    # Question 3: Pipeline mode
     mode = questionary.select(
         "Pipeline architecture:",
         choices=[
@@ -391,12 +342,17 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         client_framework=client_framework,
         client_server=client_server,
         daily_pstn_mode=daily_pstn_mode,
-        twilio_daily_sip_mode=twilio_daily_sip_mode,
+        sip_mode=sip_mode,
+    )
+
+    console.print(
+        "\n[dim]Not sure which service to pick? Choose any: swapping one later is a small "
+        "change, and your coding agent can make it.[/dim]\n"
     )
 
     # Conditional questions based on mode
     if mode == "cascade":
-        # Question 5a: STT Service
+        # Question 4a: STT Service
         stt_choices = [
             Choice(
                 title=svc.label,
@@ -416,7 +372,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         )
         replace_question_with_answer("Speech-to-Text:", stt_label)
 
-        # Question 5b: LLM Service
+        # Question 4b: LLM Service
         llm_choices = [
             Choice(
                 title=svc.label,
@@ -436,7 +392,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         )
         replace_question_with_answer("Language model:", llm_label)
 
-        # Question 5c: TTS Service
+        # Question 4c: TTS Service
         tts_choices = [
             Choice(
                 title=svc.label,
@@ -457,7 +413,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         replace_question_with_answer("Text-to-Speech:", tts_label)
 
     else:  # realtime mode
-        # Question 5d: Realtime Service
+        # Question 4d: Realtime Service
         realtime_choices = [
             Choice(
                 title=svc.label,
@@ -481,17 +437,17 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         )
         replace_question_with_answer("Realtime service:", realtime_label)
 
-    # Question 6: Feature customization gate
+    # Video options apply only when the main transport carries video.
+    offers_video = any(t in ServiceRegistry.VIDEO_TRANSPORTS for t in config.transports)
+
+    # Question 5: Feature customization gate
     console.print("\n[bold]Default feature settings:[/bold]")
     console.print("  • Audio recording: [dim]No[/dim]")
     console.print("  • Transcription logging: [dim]No[/dim]")
-    if config.mode == "cascade":
-        console.print("  • Smart turn-taking: [green]Yes[/green] [dim](recommended)[/dim]")
-    if config.bot_type == "web":
+    if offers_video:
         console.print("  • Video avatar service: [dim]No[/dim]")
         console.print("  • Video input: [dim]No[/dim]")
         console.print("  • Video output: [dim]No[/dim]")
-    console.print("  • Observability: [dim]No[/dim]")
 
     customize_features = questionary.confirm(
         "Customize feature settings?",
@@ -503,7 +459,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
     )
 
     if customize_features:
-        # Question 6a: Recording
+        # Question 5a: Recording
         config.recording = questionary.confirm(
             "Audio recording?",
             default=False,
@@ -511,7 +467,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         ).ask()
         replace_question_with_answer("Audio recording?", "Yes" if config.recording else "No")
 
-        # Question 6b: Transcription
+        # Question 5b: Transcription
         config.transcription = questionary.confirm(
             "Transcription logging?",
             default=False,
@@ -521,8 +477,8 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             "Transcription logging?", "Yes" if config.transcription else "No"
         )
 
-        # Question 6d: Video avatar service (only for web/mobile bots)
-        if config.bot_type == "web":
+        # Question 5d: Video avatar service
+        if offers_video:
             use_video_service = questionary.confirm(
                 "Use video avatar service?",
                 default=False,
@@ -557,8 +513,8 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
                     )
                     replace_question_with_answer("Video avatar service:", video_label)
 
-        # Question 6e: Video input (only for web/mobile bots)
-        if config.bot_type == "web":
+        # Question 5e: Video input
+        if offers_video:
             config.video_input = questionary.confirm(
                 "Video input?",
                 default=False,
@@ -566,11 +522,10 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             ).ask()
             replace_question_with_answer("Video input?", "Yes" if config.video_input else "No")
         else:
-            # Telephony bots don't support video
             config.video_input = False
 
-        # Question 6f: Video output (only for web/mobile bots, skip if video service selected)
-        if config.bot_type == "web":
+        # Question 5f: Video output (enabled automatically with a video service)
+        if offers_video:
             if config.video_service:
                 # Video service requires video output, enable automatically
                 config.video_output = True
@@ -584,18 +539,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
                     "Video output?", "Yes" if config.video_output else "No"
                 )
         else:
-            # Telephony bots don't support video
             config.video_output = False
-
-        # Question 6g: Observability
-        config.enable_observability = questionary.confirm(
-            "Enable observability?",
-            default=False,
-            style=custom_style,
-        ).ask()
-        replace_question_with_answer(
-            "Enable observability?", "Yes" if config.enable_observability else "No"
-        )
     else:
         # Apply default feature settings
         config.video_service = None
@@ -603,9 +547,8 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         config.video_output = False
         config.recording = False
         config.transcription = False
-        config.enable_observability = False
 
-    # Question 7: Pipecat Cloud deployment
+    # Question 6: Pipecat Cloud deployment
     config.deploy_to_cloud = questionary.confirm(
         "Deploy to Pipecat Cloud?",
         default=True,
@@ -615,7 +558,7 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
         "Deploy to Pipecat Cloud?", "Yes" if config.deploy_to_cloud else "No"
     )
 
-    # Question 8: Krisp noise cancellation (only if deploying to cloud)
+    # Question 7: Krisp noise cancellation (only if deploying to cloud)
     if config.deploy_to_cloud:
         config.enable_krisp = questionary.confirm(
             "Enable Krisp noise cancellation?",
@@ -626,14 +569,15 @@ def ask_project_questions(default_name: str | None = None) -> ProjectConfig:
             "Enable Krisp noise cancellation?", "Yes" if config.enable_krisp else "No"
         )
 
-    # Question 9: Eval transport (behavioral evals). Bot-type agnostic; off by
-    # default — it adds an inert "eval" entry to transport_params that is only used
-    # when the eval harness connects.
-    config.enable_eval = questionary.confirm(
-        "Enable evals?",
-        default=False,
-        style=custom_style,
-    ).ask()
-    replace_question_with_answer("Enable evals?", "Yes" if config.enable_eval else "No")
+        # Question 7b: warm agents (only if deploying to cloud). Asked rather than
+        # defaulted, because a warm agent is billed while idle.
+        warm_question = "Keep one agent warm for instant starts? (billed while idle)"
+        keep_warm = questionary.confirm(
+            warm_question,
+            default=False,
+            style=custom_style,
+        ).ask()
+        config.min_agents = 1 if keep_warm else 0
+        replace_question_with_answer(warm_question, "Yes" if keep_warm else "No")
 
     return config

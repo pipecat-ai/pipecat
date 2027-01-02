@@ -144,9 +144,13 @@ class SessionConfig(BaseModel):
         delegation: Delegation mode. Omitted selects client delegation. The
             mode is immutable: switching needs a new session.
         input: Prior text-only conversation messages. Startup-only.
+        speech_eagerness: How readily the model starts speaking during a
+            pause. Startup-only; the server default is ``medium``.
         store: Whether the server keeps the session for 30 days, as a
             downloadable recording and as a source for a fork. Startup-only;
             the server default is false.
+        safety_identifier: Stable identifier for the end user the session
+            serves, used by OpenAI for safety monitoring and abuse detection.
     """
 
     model: str
@@ -154,7 +158,9 @@ class SessionConfig(BaseModel):
     audio: AudioConfig | None = None
     delegation: ClientDelegationConfig | ResponsesDelegationConfig | None = None
     input: list[InputItem] | None = None
+    speech_eagerness: Literal["low", "medium", "high"] | None = None
     store: bool | None = None
+    safety_identifier: str | None = None
 
 
 class SessionUpdateConfig(BaseModel):

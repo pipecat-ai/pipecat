@@ -124,6 +124,28 @@ class TestFlagPrecedence:
         resolved = _dry_run(["--config", str(config_path), "--enable-krisp"])
         assert resolved["enable_krisp"] is True
 
+    def test_min_agents_from_file_and_flag(self, tmp_path):
+        config_path = _write_config(tmp_path, min_agents=2)
+        assert _dry_run(["--config", str(config_path)])["min_agents"] == 2
+        resolved = _dry_run(["--config", str(config_path), "--min-agents", "0"])
+        assert resolved["min_agents"] == 0
+
+    def test_min_agents_without_cloud_fails(self, tmp_path):
+        result = runner.invoke(
+            app,
+            [
+                "init",
+                "--config",
+                str(_write_config(tmp_path)),
+                "--no-deploy-to-cloud",
+                "--min-agents",
+                "1",
+                "--dry-run",
+            ],
+        )
+        assert result.exit_code == 1
+        assert "--min-agents requires --deploy-to-cloud" in result.stdout
+
     def test_boolean_file_value_applies_when_flag_omitted(self, tmp_path):
         """With no flag, the file value still drives the setting — it's the flag that flips it."""
         config_path = _write_config(tmp_path, enable_eval=True)

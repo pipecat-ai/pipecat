@@ -20,17 +20,21 @@ from typing_extensions import override
 from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
+    Frame,
     InterimTranscriptionFrame,
     ProposedUserStartedSpeakingFrame,
     ProposedUserStoppedSpeakingFrame,
     STTMetadataFrame,
     TranscriptionFrame,
+    VADUserStoppedSpeakingFrame,
 )
-from pipecat.processors.frame_processor import FrameProcessorSetup
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.settings import STTSettings
+from pipecat.services.stt_latency import DEEPGRAM_FLUX_TTFS_P99
 from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.turns.eager_end_of_turn_mixin import EagerEndOfTurnSTTServiceMixin
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.tracing.service_decorators import traced_stt
@@ -62,20 +66,73 @@ class FluxFatalError(Exception):
 def language_to_deepgram_flux_language(language: Language) -> str:
     """Convert a Pipecat Language to a Deepgram Flux language code.
 
-    Only honored by the ``flux-general-multi`` model. Locale variants
-    (e.g. ``Language.EN_GB``) fall back to the base code.
+    Only honored by multilingual Flux models. ``flux-general-multi-v1.5``
+    supports 55 languages; ``flux-general-multi-v1.0`` accepts only de, en,
+    es, fr, hi, it, ja, nl (including nl-BE), pt and ru, and Deepgram rejects
+    any other hint with a 400. Locale variants (e.g. ``Language.EN_GB``) fall back to the
+    base code, except Chinese and Flemish, which Flux takes by region.
     """
     LANGUAGE_MAP = {
+        Language.AF: "af",
+        Language.AR: "ar",
+        Language.BE: "be",
+        Language.BG: "bg",
+        Language.BN: "bn",
+        Language.BS: "bs",
+        Language.CA: "ca",
+        Language.CS: "cs",
+        Language.DA: "da",
         Language.DE: "de",
+        Language.EL: "el",
         Language.EN: "en",
         Language.ES: "es",
+        Language.ET: "et",
+        Language.FA: "fa",
+        Language.FI: "fi",
         Language.FR: "fr",
+        Language.GL: "gl",
+        Language.GU: "gu",
+        Language.HE: "he",
         Language.HI: "hi",
+        Language.HR: "hr",
+        Language.HU: "hu",
+        Language.ID: "id",
         Language.IT: "it",
         Language.JA: "ja",
+        Language.KN: "kn",
+        Language.KO: "ko",
+        Language.LT: "lt",
+        Language.LV: "lv",
+        Language.MK: "mk",
+        Language.MR: "mr",
+        Language.MS: "ms",
+        Language.NB: "no",
         Language.NL: "nl",
+        Language.NL_BE: "nl-BE",
+        Language.NO: "no",
+        Language.PL: "pl",
         Language.PT: "pt",
+        Language.RO: "ro",
         Language.RU: "ru",
+        Language.SK: "sk",
+        Language.SL: "sl",
+        Language.SR: "sr",
+        Language.SV: "sv",
+        Language.TA: "ta",
+        Language.TE: "te",
+        Language.TH: "th",
+        Language.TL: "tl",
+        Language.TR: "tr",
+        Language.UK: "uk",
+        Language.VI: "vi",
+        Language.XH: "xh",
+        Language.ZU: "zu",
+        # Flux has no bare Chinese code: Mandarin is zh-CN / zh-TW, Cantonese zh-HK.
+        Language.YUE: "zh-HK",
+        Language.ZH: "zh-CN",
+        Language.ZH_CN: "zh-CN",
+        Language.ZH_HK: "zh-HK",
+        Language.ZH_TW: "zh-TW",
     }
     return resolve_language(language, LANGUAGE_MAP, use_base_code=True)
 
@@ -119,6 +176,7 @@ class FluxMessageType(StrEnum):
     TURN_INFO = "TurnInfo"
     CONFIGURE_SUCCESS = "ConfigureSuccess"
     CONFIGURE_FAILURE = "ConfigureFailure"
+    WARNING = "Warning"
 
 
 class FluxEventType(StrEnum):
@@ -144,6 +202,7 @@ class DeepgramFluxSTTSettings(STTSettings):
             Lower values = more aggressive (faster response, more LLM calls).
             Higher values = more conservative (slower response, fewer LLM calls).
         eot_threshold: End-of-turn confidence required to finish a turn (default 0.7).
+            At 1.0 Flux ends a turn only on ``eot_timeout_ms`` or ``ForceEndTurn``.
         eot_timeout_ms: Time in ms after speech to finish a turn regardless of EOT
             confidence (default 5000).
         keyterm: Keyterms to boost recognition accuracy for specialized terminology.
@@ -155,8 +214,15 @@ class DeepgramFluxSTTSettings(STTSettings):
         redact: Remove sensitive numbers from the transcript: ``"numbers"`` or
             ``"aggressive_numbers"``. Read only from the connection URL, so an
             update is applied by reconnecting.
-        language_hints: Languages to bias transcription toward. Only honored by the
-            ``flux-general-multi`` model. An empty list clears any active hints;
+        redact_usage: Store keyterms as ``[REDACTED]`` in Deepgram's usage
+            records. Turning it on via ``STTUpdateSettingsFrame`` applies to the
+            live connection. Flux keeps it on for the rest of a connection once
+            enabled, so turning it off is applied by reconnecting.
+        language_hints: Languages to bias transcription toward. Only honored by
+            ``flux-general-multi`` and its versioned names (e.g.
+            ``flux-general-multi-v1.5``); see
+            :func:`language_to_deepgram_flux_language` for the languages each
+            version accepts. An empty list clears any active hints;
             ``None``/``NOT_GIVEN`` means no hints (auto-detect). Can be updated
             mid-stream via ``STTUpdateSettingsFrame``.
     """
@@ -169,6 +235,7 @@ class DeepgramFluxSTTSettings(STTSettings):
     numerals: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     profanity_filter: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     redact: str | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
+    redact_usage: bool | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
     language_hints: list[Language] | None | NotGiven = field(default_factory=lambda: NOT_GIVEN)
 
 
@@ -191,16 +258,13 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         "language_hints",
         "numerals",
         "profanity_filter",
+        "redact_usage",
     }
     # Fields Flux only accepts in the connection URL, so changing them reconnects.
     _CONNECTION_FIELDS = {"model", "redact"}
     # Fields applied to results as they arrive, so no connection change is needed.
     _LOCAL_FIELDS = {"min_confidence"}
     _MULTILINGUAL_MODEL = "flux-general-multi"
-    # How long to wait for Flux to confirm a new connection. An endpoint that
-    # rejects a connection parameter sends neither a Connected message nor an
-    # error, so the wait needs a bound.
-    _CONNECTION_TIMEOUT = 10.0
     # Flux error codes whose cause a retry cannot clear. Rejected credentials
     # don't appear here: those fail the HTTP handshake and are classified from
     # its status code, never reaching a Flux error message. Anything not listed
@@ -226,9 +290,12 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         mip_opt_out: bool | None = None,
         tag: list | None = None,
         should_interrupt: bool = True,
+        vad_force_turn_endpoint: bool = False,
         watchdog_min_timeout: float = 0.5,
         enable_eager_end_of_turn: bool = False,
+        connection_timeout: float = 10.0,
         settings: Settings,
+        ttfs_p99_latency: float | None = DEEPGRAM_FLUX_TTFS_P99,
         **kwargs,
     ):
         """Initialize the Deepgram Flux STT base service.
@@ -241,7 +308,12 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
                 the user is speaking. Passed along to the user turn strategies
                 this service recommends, which own the interruption; a
                 user-supplied ``user_turn_strategies`` overrides the
-                recommendation and this setting with it.
+                recommendation and this setting with it. Ignored with
+                ``vad_force_turn_endpoint=True``.
+            vad_force_turn_endpoint: Whether the pipeline's user turn strategies
+                decide when user turns end, instead of Flux. Each
+                ``VADUserStoppedSpeakingFrame`` then asks Flux to finalize the
+                audio sent so far. Defaults to False.
             watchdog_min_timeout: minimum idle timeout before sending silence to
                 prevent dangling turns. The actual threshold is
                 ``max(chunk_duration * 2, watchdog_min_timeout)``. Defaults to 0.5.
@@ -252,13 +324,34 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
                 the ones Flux withdraws. Turning it on sets
                 ``eager_eot_threshold`` to ``_DEFAULT_EAGER_EOT_THRESHOLD`` when the settings leave it
                 unset, since Flux reports no prediction without it.
+            connection_timeout: Seconds to wait for a new connection to be
+                confirmed before treating it as failed. Defaults to 10.0.
             settings: Fully resolved settings instance (built by concrete subclass).
+            ttfs_p99_latency: P99 latency from speech end to final transcript in
+                seconds. Only reported with ``vad_force_turn_endpoint=True``.
             **kwargs: Additional arguments passed to the parent STTService (e.g.
                 ``sample_rate``, ``reconnect_on_error``).
+
+        Raises:
+            ValueError: If ``enable_eager_end_of_turn`` and
+                ``vad_force_turn_endpoint`` are both set.
         """
+        if vad_force_turn_endpoint and enable_eager_end_of_turn:
+            raise ValueError(
+                "enable_eager_end_of_turn is not supported with vad_force_turn_endpoint=True, "
+                "where the pipeline's user turn strategies decide when the turn ends"
+            )
+
         super().__init__(
-            settings=settings, enable_eager_end_of_turn=enable_eager_end_of_turn, **kwargs
+            settings=settings,
+            enable_eager_end_of_turn=enable_eager_end_of_turn,
+            ttfs_p99_latency=ttfs_p99_latency,
+            **kwargs,
         )
+
+        # An endpoint that rejects a connection parameter sends neither a
+        # Connected message nor an error, so the wait for one needs a bound.
+        self._connection_timeout = connection_timeout
 
         # Flux reports no prediction unless a threshold asks for one, so an
         # unconfigured threshold would leave the feature silently inert.
@@ -269,7 +362,14 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         self._mip_opt_out = mip_opt_out
         self._tag = tag or []
         self._should_interrupt = should_interrupt
+        self._vad_force_turn_endpoint = vad_force_turn_endpoint
         self._watchdog_min_timeout = watchdog_min_timeout
+
+        if vad_force_turn_endpoint and not should_interrupt:
+            logger.warning(
+                f"{self}: should_interrupt is ignored with vad_force_turn_endpoint=True; "
+                "configure interruptions on the user turn start strategy instead"
+            )
 
         # Connection readiness: Flux sends a "Connected" message when ready
         self._connection_established_event = asyncio.Event()
@@ -309,6 +409,11 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         """
         return True
 
+    @property
+    def supports_ttfs(self) -> bool:
+        """Whether TTFS applies: only when VAD, not Flux, marks the end of speech."""
+        return self._vad_force_turn_endpoint
+
     def service_metadata_frame(self) -> STTMetadataFrame:
         """Recommend turn strategies that leave turn detection to Flux.
 
@@ -317,12 +422,14 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         resolves those rather than running local VAD/smart-turn. With
         ``enable_eager_end_of_turn``, the recommendation also answers Flux's
         predicted end of turn. Applied unless the user passed their own
-        ``user_turn_strategies``.
+        ``user_turn_strategies``. Nothing is recommended with
+        ``vad_force_turn_endpoint=True``.
         """
         frame = super().service_metadata_frame()
-        frame.user_turn_strategies = self.recommended_user_turn_strategies(
-            enable_interruptions=self._should_interrupt,
-        )
+        if not self._vad_force_turn_endpoint:
+            frame.user_turn_strategies = self.eager_user_turn_strategies(
+                enable_interruptions=self._should_interrupt,
+            ) or ExternalUserTurnStrategies(enable_interruptions=self._should_interrupt)
         return frame
 
     # ------------------------------------------------------------------
@@ -394,17 +501,21 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
 
         Raises:
             FluxConnectionNotConfirmedError: If no confirmation arrives within
-                ``_CONNECTION_TIMEOUT``.
+                ``connection_timeout``.
         """
         try:
             await asyncio.wait_for(
-                self._connection_established_event.wait(), timeout=self._CONNECTION_TIMEOUT
+                self._connection_established_event.wait(), timeout=self._connection_timeout
             )
         except TimeoutError:
             raise FluxConnectionNotConfirmedError(
-                f"Flux did not confirm the connection within {self._CONNECTION_TIMEOUT}s; "
+                f"Flux did not confirm the connection within {self._connection_timeout}s; "
                 "the endpoint may not accept the current connection settings"
             ) from None
+
+    def _is_multilingual_model(self) -> bool:
+        """Whether the configured model is ``flux-general-multi``, at any version."""
+        return str(self._settings.model).startswith(self._MULTILINGUAL_MODEL)
 
     def _build_query_string(self) -> str:
         """Build query string from current settings and init-only connection config."""
@@ -432,6 +543,9 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         if self._settings.redact is not None:
             params.append(urlencode({"redact": self._settings.redact}))
 
+        if self._settings.redact_usage is not None:
+            params.append(f"redact_usage={str(self._settings.redact_usage).lower()}")
+
         if self._mip_opt_out is not None:
             params.append(f"mip_opt_out={str(self._mip_opt_out).lower()}")
 
@@ -443,15 +557,15 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         for tag_value in self._tag:
             params.append(urlencode({"tag": tag_value}))
 
-        # Add language_hint parameters (only valid on flux-general-multi)
+        # Add language_hint parameters (only valid on multilingual models)
         hints = self._settings.language_hints
         if hints and is_given(hints):
-            if self._settings.model == self._MULTILINGUAL_MODEL:
+            if self._is_multilingual_model():
                 for code in _prepare_language_hints(hints):
                     params.append(urlencode({"language_hint": code}))
             else:
                 logger.warning(
-                    f"language_hints only supported on {self._MULTILINGUAL_MODEL}; "
+                    f"language_hints only supported on {self._MULTILINGUAL_MODEL} models; "
                     f"ignoring hints for model {self._settings.model!r}"
                 )
 
@@ -509,8 +623,36 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
             await self.push_error(error_msg=f"Error sending CloseStream: {e}", exception=e)
 
     # ------------------------------------------------------------------
+    # Turn control
+    # ------------------------------------------------------------------
+
+    async def force_end_turn(self) -> None:
+        """Ask Flux to finalize the audio sent so far, e.g. on a push-to-talk release.
+
+        Does nothing while no turn is in progress.
+        """
+        if not self._transport_is_active() or not self._user_is_speaking:
+            return
+
+        self.request_finalize()
+        logger.trace(f"{self}: sending ForceEndTurn")
+        await self._transport_send_json({"type": "ForceEndTurn"})
+
+    # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Process frames, calling :meth:`force_end_turn` on each VAD stop when enabled.
+
+        Args:
+            frame: The frame to process.
+            direction: The direction of frame processing.
+        """
+        await super().process_frame(frame, direction)
+
+        if isinstance(frame, VADUserStoppedSpeakingFrame) and self._vad_force_turn_endpoint:
+            await self.force_end_turn()
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the service and connect.
@@ -590,6 +732,9 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         if "profanity_filter" in fields:
             message["profanity_filter"] = self._settings.profanity_filter
 
+        if "redact_usage" in fields:
+            message["redact_usage"] = self._settings.redact_usage
+
         thresholds: dict[str, Any] = {}
         if "eot_threshold" in fields:
             thresholds["eot_threshold"] = self._settings.eot_threshold
@@ -601,9 +746,9 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
             message["thresholds"] = thresholds
 
         if "language_hints" in fields:
-            if self._settings.model != self._MULTILINGUAL_MODEL:
+            if not self._is_multilingual_model():
                 logger.warning(
-                    f"language_hints only supported on {self._MULTILINGUAL_MODEL}; "
+                    f"language_hints only supported on {self._MULTILINGUAL_MODEL} models; "
                     f"skipping Configure update for model {self._settings.model!r}"
                 )
             else:
@@ -614,6 +759,10 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
                     message["language_hints"] = []
                 else:
                     message["language_hints"] = _prepare_language_hints(hints)
+
+        if len(message) == 1:
+            # Every changed field was skipped, so there is nothing to configure.
+            return
 
         self._configure_in_flight = True
         self._configure_sent_at = time.monotonic()
@@ -655,8 +804,9 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         """Apply a settings delta.
 
         Fields in ``_CONFIGURE_FIELDS`` are sent to Deepgram via a Configure
-        message. Fields Flux only reads from the connection URL trigger a
-        reconnect, which waits until the user stops speaking.
+        message. Fields Flux only reads from the connection URL, and turning
+        ``redact_usage`` off, trigger a reconnect, which waits until the user
+        stops speaking.
         """
         changed = await super()._update_settings(delta)
 
@@ -664,10 +814,18 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
             return changed
 
         configure_fields = changed.keys() & self._CONFIGURE_FIELDS
+        reconnect = bool(changed.keys() & self._CONNECTION_FIELDS)
+
+        # Flux keeps redact_usage on for the rest of a connection once it is
+        # enabled, so only a new connection can turn it off.
+        if changed.get("redact_usage") and not self._settings.redact_usage:
+            configure_fields.discard("redact_usage")
+            reconnect = True
+
         if configure_fields and self._transport_is_active():
             await self._send_configure(configure_fields)
 
-        if changed.keys() & self._CONNECTION_FIELDS:
+        if reconnect:
             await self._request_reconnect()
 
         self._warn_unhandled_updated_settings(
@@ -738,6 +896,8 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
                 logger.warning(f"{self}: {error_msg}")
                 await self._on_configure_acked()
                 await self.push_error(error_msg=error_msg)
+            case FluxMessageType.WARNING:
+                await self._handle_warning(data)
 
     async def _handle_connection_established(self, data: dict[str, Any]):
         """Handle successful connection establishment to Deepgram Flux.
@@ -746,9 +906,31 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         established and ready to receive audio data for transcription processing.
         """
         request_id = data.get("request_id")
-        logger.info(f"{self}: Connected to Flux - ready to stream audio ({request_id=})")
+        # A bare model name is served by whichever version Deepgram points it
+        # at; Flux may name that version in the optional `model_info`.
+        try:
+            model = data["model_info"][0]["name"]
+        except (KeyError, IndexError, TypeError):
+            model = self._settings.model
+        logger.info(f"{self}: Connected to Flux - ready to stream audio ({request_id=}, {model=})")
         # Notify connection is established
         self._connection_established_event.set()
+
+    async def _handle_warning(self, data: dict[str, Any]):
+        """Log non-fatal Warning messages from Deepgram Flux.
+
+        ``FORCE_END_TURN_NO_ACTIVE_TURN`` means Flux had already ended the turn,
+        so it is logged at trace.
+
+        Args:
+            data: The Warning message data.
+        """
+        code = data.get("code", "unknown")
+        description = data.get("description", "no description")
+        if code == "FORCE_END_TURN_NO_ACTIVE_TURN":
+            logger.trace(f"{self}: ForceEndTurn arrived with no active turn")
+        else:
+            logger.warning(f"{self}: Flux warning: [{code}] {description}")
 
     async def _handle_fatal_error(self, data: dict[str, Any]):
         """Handle fatal error messages from Deepgram Flux.
@@ -812,8 +994,9 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         of a new speaking turn.
 
         The service will:
-        - Propose a turn start, which the user turn strategies resolve into a
-          UserStartedSpeakingFrame and an interruption
+        - Propose a turn start, unless ``vad_force_turn_endpoint`` is set, which
+          the user turn strategies resolve into a UserStartedSpeakingFrame and an
+          interruption
 
         Args:
             transcript: maybe the first few words of the turn.
@@ -822,7 +1005,8 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         self._user_is_speaking = True
         self._turn_transcript = transcript
         self._turn_language = None
-        await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
+        if not self._vad_force_turn_endpoint:
+            await self.broadcast_frame(ProposedUserStartedSpeakingFrame)
         await self._call_event_handler("on_start_of_turn", transcript)
         if transcript:
             logger.trace(f"Start of turn transcript: {transcript}")
@@ -862,13 +1046,14 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         """Extract the primary detected language from a TurnInfo payload.
 
         On ``flux-general-multi`` the language is read from TurnInfo's
-        ``languages`` field. On ``flux-general-en`` the field is absent, so we
-        fall back to ``Language.EN`` to match the model's fixed language.
+        ``languages`` field. On ``flux-general-en`` (at any version) the field
+        is absent, so we fall back to ``Language.EN`` to match the model's
+        fixed language.
         """
         codes = data.get("languages") or []
         if codes:
             return _code_to_pipecat_language(codes[0])
-        if self._settings.model == "flux-general-en":
+        if str(self._settings.model).startswith("flux-general-en"):
             return Language.EN
         return None
 
@@ -883,18 +1068,23 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         The service will:
         - Create and send a final TranscriptionFrame with the complete transcript
         - Trigger transcription handling with tracing for metrics
-        - Propose a turn stop, which the user turn strategies resolve into a
-          UserStoppedSpeakingFrame
+        - Propose a turn stop, unless ``vad_force_turn_endpoint`` is set, which
+          the user turn strategies resolve into a UserStoppedSpeakingFrame
 
         Args:
             transcript: The final transcript text for the completed turn.
             data: The TurnInfo message data containing event type, transcript and some extra metadata.
         """
-        logger.debug("User stopped speaking")
+        trigger = data.get("trigger")
+        logger.debug(f"User stopped speaking ({trigger=})")
         self._user_is_speaking = False
         self._turn_transcript = ""
         # The turn is committed, so any eager prediction it followed is resolved.
         self._clear_eager_end_of_turn()
+
+        # Only a "manual" trigger answers our ForceEndTurn.
+        if trigger == "manual":
+            self.confirm_finalize()
 
         # Compute the average confidence
         average_confidence = self._calculate_average_confidence(data)
@@ -927,7 +1117,8 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
             )
 
         await self._handle_transcription(transcript, True, detected_language)
-        await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
+        if not self._vad_force_turn_endpoint:
+            await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
         await self._call_event_handler("on_end_of_turn", transcript)
 
     async def _handle_eager_end_of_turn(self, transcript: str, data: dict[str, Any]):
@@ -960,8 +1151,8 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
         A Flux turn lives in one connection, so a new connection never ends the
         old one's turn. The transcript received so far is pushed as the turn's
         transcription, unfinalized since Flux never committed it, and the turn
-        stop is proposed. If the user keeps talking on a new connection, the
-        rest is transcribed as a new turn.
+        stop is proposed unless ``vad_force_turn_endpoint`` is set. If the user
+        keeps talking on a new connection, the rest is transcribed as a new turn.
         """
         if not self._user_is_speaking:
             return
@@ -976,7 +1167,8 @@ class DeepgramFluxSTTBase(EagerEndOfTurnSTTServiceMixin, STTService):
                     transcript, self._user_id, time_now_iso8601(), self._turn_language
                 )
             )
-        await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
+        if not self._vad_force_turn_endpoint:
+            await self.broadcast_frame(ProposedUserStoppedSpeakingFrame)
 
     async def _handle_update(self, transcript: str, data: dict[str, Any]):
         """Handle Update events from Deepgram Flux.

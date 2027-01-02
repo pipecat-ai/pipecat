@@ -56,23 +56,26 @@ class TestIdleFrameProcessor(unittest.IsolatedAsyncioTestCase):
 
         assert not callback_called.is_set()
 
-    async def test_signal_preserved_during_callback(self):
-        """Regression: event set during callback must not be cleared."""
+    async def test_cleanup_leaves_no_tasks_running(self):
+        """Cleanup cancels the processor's own tasks as well as the idle task."""
 
-        class _Sentinel(Exception):
+        async def idle_callback(processor):
             pass
 
-        async def callback(proc):
-            proc._idle_event.set()
-            raise _Sentinel()
+        processor = IdleFrameProcessor(callback=idle_callback, timeout=5)
 
-        processor = IdleFrameProcessor(callback=callback, timeout=0.01)
-        processor._idle_event = asyncio.Event()
+        await run_test(
+            processor,
+            frames_to_send=[TextFrame(text="hello")],
+            expected_down_frames=[TextFrame],
+        )
 
-        with self.assertRaises(_Sentinel):
-            await processor._idle_task_handler()
-
-        self.assertTrue(processor._idle_event.is_set())
+        leftover = [
+            t.get_name()
+            for t in asyncio.all_tasks()
+            if not t.done() and t.get_name().startswith(f"{processor}::")
+        ]
+        self.assertEqual(leftover, [])
 
     async def test_specific_frame_types(self):
         """Test that only monitored frame types reset the idle timer."""

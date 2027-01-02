@@ -63,10 +63,13 @@ Get the current source branch name:
 git rev-parse --abbrev-ref HEAD
 ```
 
-In the docs repo, create a new branch off main with a matching name:
+In the docs repo, create a new branch with a matching name. Docs for unreleased
+changes don't go to `main`: branch from the holding branch for this source repo,
+listed under "Which Branch?" in the docs repo's `CONTRIBUTING.md`, and use it as
+the PR base.
 
 ```bash
-cd DOCS_PATH && git checkout main && git pull && git checkout -b {branch-name}-docs
+cd DOCS_PATH && git fetch origin && git checkout -b {branch-name}-docs origin/{holding-branch}
 ```
 
 For example, if the source branch is `feat/new-service`, the docs branch becomes `feat/new-service-docs`.

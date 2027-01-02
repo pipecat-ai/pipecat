@@ -11,14 +11,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from pipecat.evals.serializer import EvalConnectionFlags, eval_connect_message
 from pipecat.runner.types import (
+    AmazonConnectCallData,
     CallData,
     ExotelCallData,
     TelnyxCallData,
     WebSocketRunnerArguments,
 )
 from pipecat.runner.utils import (
-    _create_telephony_transport,
-    _maybe_apply_daily_dialin,
     create_transport,
     get_transport_client_id,
     maybe_capture_participant_camera,
@@ -32,6 +31,13 @@ try:
     DAILY_AVAILABLE = True
 except ImportError:
     DAILY_AVAILABLE = False
+
+try:
+    import baresip  # noqa: F401
+
+    BARESIP_AVAILABLE = True
+except ImportError:
+    BARESIP_AVAILABLE = False
 
 
 class TestCallData(unittest.TestCase):
@@ -284,6 +290,164 @@ class TestParseEvalConnect(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages.index, 1)
 
 
+def _connect_init_message(audio: bool, mode: str | None = None) -> str:
+    init = {
+        "instanceArn": "arn:instance",
+        "contactArn": "arn:contact",
+        "supportedFinishTypes": ["COMPLETE", "ESCALATE"],
+        "history": [{"messageId": "h", "role": "ROLE_USER", "parts": [{"text": "hi"}]}],
+        "contactContext": {"channel": "VOICE"},
+    }
+    if mode:
+        init["interactionMode"] = mode
+    if audio:
+        config = {"encoding": "LINEAR_PCM", "sampleRateHertz": 8000}
+        init["audioInputConfiguration"] = config
+        init["audioOutputConfiguration"] = config
+    return json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "method": "SendMessage",
+            "id": "1",
+            "params": {
+                "message": {
+                    "messageId": "m-1",
+                    "contextId": "ctx-1",
+                    "role": "ROLE_USER",
+                    "parts": [{"data": {"initSession": init}, "mediaType": "application/json"}],
+                    "metadata": {
+                        "https://docs.aws.amazon.com/connect/a2a/ext/v1/eventType": "INIT_SESSION"
+                    },
+                }
+            },
+        }
+    )
+
+
+class TestAmazonConnect(unittest.IsolatedAsyncioTestCase):
+    async def test_init_session_detected_from_the_first_message(self):
+        messages = MockAsyncIterator([_connect_init_message(audio=True), "{}"])
+        ws = MagicMock()
+        ws.iter_text.return_value = messages
+
+        transport_type, call_data = await parse_telephony_websocket(ws)
+
+        self.assertEqual(transport_type, "amazon_connect")
+        self.assertIsInstance(call_data, AmazonConnectCallData)
+        self.assertEqual(call_data.context_id, "ctx-1")
+        self.assertEqual(call_data.call_id, "arn:contact")
+        self.assertEqual(call_data.instance_arn, "arn:instance")
+        self.assertTrue(call_data.is_audio)
+        self.assertEqual(call_data.supported_finish_types, ["COMPLETE", "ESCALATE"])
+        self.assertEqual(call_data.history[0]["parts"][0]["text"], "hi")
+        # CHANNEL_STATE follows INIT_SESSION and is left for the serializer.
+        self.assertEqual(messages.index, 1)
+
+    async def test_a_socket_admitted_without_the_connect_token_is_not_a_connect_session(self):
+        ws = MagicMock()
+        ws.state.pipecat_generic_telephony = True
+        ws.iter_text.return_value = MockAsyncIterator([_connect_init_message(audio=True)])
+
+        with self.assertRaises(ValueError):
+            await parse_telephony_websocket(ws)
+
+    async def test_incomplete_init_session_is_not_detected_as_amazon_connect(self):
+        incomplete = json.loads(_connect_init_message(audio=True))
+        del incomplete["params"]["message"]["parts"][0]["data"]["initSession"]
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator([json.dumps(incomplete)])
+
+        transport_type, _ = await parse_telephony_websocket(ws)
+
+        self.assertEqual(transport_type, "unknown")
+
+    async def test_chat_session_is_not_audio(self):
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator([_connect_init_message(audio=False)])
+
+        _, call_data = await parse_telephony_websocket(ws)
+
+        self.assertFalse(call_data.is_audio)
+
+    async def test_interaction_mode_defaults_to_handoff_and_reads_delegate(self):
+        for mode, delegated in ((None, False), ("HANDOFF", False), ("DELEGATE", True)):
+            ws = MagicMock()
+            ws.iter_text.return_value = MockAsyncIterator(
+                [_connect_init_message(audio=False, mode=mode)]
+            )
+
+            _, call_data = await parse_telephony_websocket(ws)
+
+            self.assertEqual(call_data.interaction_mode, mode or "HANDOFF")
+            self.assertEqual(call_data.is_delegated, delegated)
+
+    async def _create(self, audio: bool):
+        """Create the transport; also return the params it was built with."""
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator([_connect_init_message(audio=audio)])
+        ws.headers = {"traceparent": "00-" + "a" * 32 + "-" + "b" * 16 + "-01"}
+        ws.send_text = AsyncMock()
+        args = WebSocketRunnerArguments(websocket=ws)
+
+        from pipecat.transports.websocket.fastapi import (
+            FastAPIWebsocketParams,
+            FastAPIWebsocketTransport,
+        )
+
+        with patch(
+            "pipecat.transports.websocket.fastapi.FastAPIWebsocketTransport",
+            wraps=FastAPIWebsocketTransport,
+        ) as transport_cls:
+            transport = await create_transport(
+                args, {"amazon_connect": lambda: FastAPIWebsocketParams()}
+            )
+        return ws, args, transport, transport_cls.call_args.kwargs["params"]
+
+    async def test_create_transport_answers_init_and_configures_voice(self):
+        ws, args, transport, params = await self._create(audio=True)
+
+        reply = json.loads(ws.send_text.await_args.args[0])
+        self.assertEqual(reply["id"], "1")
+        self.assertEqual(args.transport_type, "amazon_connect")
+        self.assertTrue(transport.serializer.is_audio_session)
+        self.assertTrue(params.audio_in_enabled and params.audio_out_enabled)
+        self.assertFalse(params.audio_out_auto_silence)
+        self.assertTrue(params.audio_out_skip_pacing)
+
+    async def test_create_transport_raises_when_the_serializer_has_no_init_reply(self):
+        from pipecat.serializers.amazon_connect import ConnectA2ASerializer
+
+        with patch.object(ConnectA2ASerializer, "take_raw_reply", return_value=None):
+            with self.assertRaises(ValueError):
+                await self._create(audio=True)
+
+    async def test_create_transport_raises_when_init_is_rejected_as_malformed(self):
+        message = json.loads(_connect_init_message(audio=True))
+        init = message["params"]["message"]["parts"][0]["data"]["initSession"]
+        del init["audioOutputConfiguration"]["sampleRateHertz"]
+        ws = MagicMock()
+        ws.iter_text.return_value = MockAsyncIterator([json.dumps(message)])
+        ws.headers = {}
+        ws.send_text = AsyncMock()
+
+        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+
+        with self.assertRaises(ValueError):
+            await create_transport(
+                WebSocketRunnerArguments(websocket=ws),
+                {"amazon_connect": lambda: FastAPIWebsocketParams()},
+            )
+
+        # Connect still gets the error reply.
+        self.assertIn("INVALID_PARAMS", ws.send_text.await_args.args[0])
+
+    async def test_create_transport_disables_audio_for_chat(self):
+        _, _, transport, params = await self._create(audio=False)
+
+        self.assertFalse(transport.serializer.is_audio_session)
+        self.assertFalse(params.audio_in_enabled or params.audio_out_enabled)
+
+
 class TestCreateTransportExposesCallData(unittest.IsolatedAsyncioTestCase):
     async def test_telephony_call_data_set_on_runner_args(self):
         """create_transport exposes the parsed handshake on runner_args for the bot."""
@@ -294,14 +458,14 @@ class TestCreateTransportExposesCallData(unittest.IsolatedAsyncioTestCase):
         ws.iter_text.return_value = MockAsyncIterator([twilio_message])
         args = WebSocketRunnerArguments(websocket=ws)  # transport_type=None -> telephony
 
-        sentinel = object()
-        with patch(
-            "pipecat.runner.utils._create_telephony_transport",
-            new=AsyncMock(return_value=sentinel),
+        twilio_env = {"TWILIO_ACCOUNT_SID": "AC1", "TWILIO_AUTH_TOKEN": "token"}
+        with (
+            patch("pipecat.transports.websocket.fastapi.FastAPIWebsocketTransport") as cls,
+            patch.dict(os.environ, twilio_env),
         ):
-            result = await create_transport(args, {"twilio": lambda: MagicMock()})
+            result = await create_transport(args)
 
-        self.assertIs(result, sentinel)
+        self.assertIs(result, cls.return_value)
         self.assertEqual(args.transport_type, "twilio")
         self.assertIsNotNone(args.call_data)
         # Both styles work: typed attribute access and dict-style subscript.
@@ -312,42 +476,46 @@ class TestCreateTransportExposesCallData(unittest.IsolatedAsyncioTestCase):
 class TestTwilioSerializerFromEnv(unittest.IsolatedAsyncioTestCase):
     """The Twilio serializer reads credentials and region from Twilio's env var names."""
 
-    async def _serializer(self, env: dict[str, str]):
-        from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
+    async def _serializer_args(self, env: dict[str, str]) -> dict:
+        """The arguments create_transport builds the Twilio serializer with."""
+        from pipecat.serializers.twilio import TwilioFrameSerializer
 
         twilio_message = json.dumps(
             {"event": "start", "start": {"streamSid": "MZ9", "callSid": "CA9"}}
         )
         ws = MagicMock()
         ws.iter_text.return_value = MockAsyncIterator([twilio_message])
-        transport_type, call_data = await parse_telephony_websocket(ws)
 
-        with patch.dict(os.environ, env, clear=True):
-            transport = await _create_telephony_transport(
-                ws, FastAPIWebsocketParams(), transport_type, call_data
-            )
-        return transport._params.serializer
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch(
+                "pipecat.serializers.twilio.TwilioFrameSerializer", wraps=TwilioFrameSerializer
+            ) as serializer_cls,
+        ):
+            await create_transport(WebSocketRunnerArguments(websocket=ws))
+        return serializer_cls.call_args.kwargs
 
     async def test_auth_token(self):
-        serializer = await self._serializer(
+        args = await self._serializer_args(
             {"TWILIO_ACCOUNT_SID": "ACxxxx", "TWILIO_AUTH_TOKEN": "token"}
         )
-        self.assertEqual(serializer._auth_token, "token")
-        self.assertIsNone(serializer._api_key_sid)
+        self.assertEqual(args["account_sid"], "ACxxxx")
+        self.assertEqual(args["auth_token"], "token")
+        self.assertIsNone(args["api_key_sid"])
 
     async def test_api_key(self):
-        serializer = await self._serializer(
+        args = await self._serializer_args(
             {
                 "TWILIO_ACCOUNT_SID": "ACxxxx",
                 "TWILIO_API_KEY": "SKxxxx",
                 "TWILIO_API_SECRET": "secret",
             }
         )
-        self.assertEqual(serializer._api_key_sid, "SKxxxx")
-        self.assertEqual(serializer._api_key_secret, "secret")
+        self.assertEqual(args["api_key_sid"], "SKxxxx")
+        self.assertEqual(args["api_key_secret"], "secret")
 
     async def test_region_and_edge(self):
-        serializer = await self._serializer(
+        args = await self._serializer_args(
             {
                 "TWILIO_ACCOUNT_SID": "ACxxxx",
                 "TWILIO_AUTH_TOKEN": "token",
@@ -355,12 +523,12 @@ class TestTwilioSerializerFromEnv(unittest.IsolatedAsyncioTestCase):
                 "TWILIO_EDGE": "dublin",
             }
         )
-        self.assertEqual(serializer._region, "ie1")
-        self.assertEqual(serializer._edge, "dublin")
+        self.assertEqual(args["region"], "ie1")
+        self.assertEqual(args["edge"], "dublin")
 
     async def test_auth_token_and_api_key_rejected(self):
         with self.assertRaisesRegex(ValueError, "not both"):
-            await self._serializer(
+            await self._serializer_args(
                 {
                     "TWILIO_ACCOUNT_SID": "ACxxxx",
                     "TWILIO_AUTH_TOKEN": "token",
@@ -375,18 +543,23 @@ class TestCreateTransportEval(unittest.IsolatedAsyncioTestCase):
         from pipecat.evals.fastapi_transport import EvalFastAPIWebsocketTransport
         from pipecat.evals.serializer import EvalSerializer
         from pipecat.evals.transport import EvalTransportParams
+        from pipecat.frames.frames import OutputAudioRawFrame
 
         flags = EvalConnectionFlags(skip_tts=True, capture_bot_audio=True)
         ws = MagicMock()
         ws.iter_text.return_value = MockAsyncIterator([eval_connect_message(flags)])
         args = WebSocketRunnerArguments(websocket=ws)
+        serializer = EvalSerializer()
 
-        transport = await create_transport(args, {"eval": lambda: EvalTransportParams()})
+        transport = await create_transport(
+            args, {"eval": lambda: EvalTransportParams(serializer=serializer)}
+        )
 
         self.assertIsInstance(transport, EvalFastAPIWebsocketTransport)
         self.assertEqual(args.transport_type, "eval")
-        self.assertIsInstance(transport._params.serializer, EvalSerializer)
-        self.assertTrue(transport._params.serializer._capture_audio)
+        # The connection's capture_bot_audio flag puts the bot's audio on the wire.
+        audio = OutputAudioRawFrame(audio=b"\x00\x00", sample_rate=16000, num_channels=1)
+        self.assertEqual(len(await serializer.serialize(audio)), 1)
 
     async def test_eval_connect_without_eval_params_raises(self):
         ws = MagicMock()
@@ -399,21 +572,175 @@ class TestCreateTransportEval(unittest.IsolatedAsyncioTestCase):
         self.assertIn("'eval'", str(context.exception))
 
 
+@unittest.skipUnless(BARESIP_AVAILABLE, "requires baresip-python")
+class TestCreateTransportSIP(unittest.IsolatedAsyncioTestCase):
+    async def test_sip_runner_args_build_sip_transport(self):
+        from pipecat.runner.types import SIPRunnerArguments
+        from pipecat.transports.sip.connection import SIPConnection
+        from pipecat.transports.sip.media_encryption import SIPMediaEncryption
+        from pipecat.transports.sip.transport import SIPParams, SIPTransport
+
+        args = SIPRunnerArguments(
+            user="1001",
+            domain="example.com",
+            password="secret",
+            audio_codecs=("PCMU/8000/1",),
+            auth_user="trunk-user",
+            extra_params=("medianat=ice", "stunserver=stun:stun.example.com:3478"),
+            reg_interval=0,
+            rtp_timeout=30,
+            instance_id="0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+            native_log_level="debug",
+            sip_trace=True,
+            net_interface="127.0.0.1",
+            sip_port=5060,
+            jitter_buffer_mode="fixed",
+            jitter_buffer_ms=(40, 60),
+            media_encryption=SIPMediaEncryption.SRTP,
+            extra_config=("rtp_ports 20000-20100",),
+        )
+        with patch(
+            "pipecat.transports.sip.connection.SIPConnection", wraps=SIPConnection
+        ) as connection_cls:
+            transport = await create_transport(
+                args, {"sip": lambda: SIPParams(audio_in_enabled=True, audio_out_enabled=True)}
+            )
+
+        self.assertIsInstance(transport, SIPTransport)
+        self.assertEqual(transport.connection.aor, "sip:1001@example.com")
+        self.assertEqual(
+            connection_cls.call_args.kwargs,
+            {
+                "user": "1001",
+                "domain": "example.com",
+                "password": "secret",
+                "transport": "udp",
+                "audio_codecs": ("PCMU/8000/1",),
+                "auth_user": "trunk-user",
+                "extra_params": ("medianat=ice", "stunserver=stun:stun.example.com:3478"),
+                "reg_interval": 0,
+                "rtp_timeout": 30,
+                "instance_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+                "native_log_level": "debug",
+                "sip_trace": True,
+                "net_interface": "127.0.0.1",
+                "sip_port": 5060,
+                "jitter_buffer_mode": "fixed",
+                "jitter_buffer_ms": (40, 60),
+                "media_encryption": SIPMediaEncryption.SRTP,
+                "extra_config": ("rtp_ports 20000-20100",),
+            },
+        )
+
+
+BODY_CLIENT = {
+    "username": "trunk-0a1b2c3d-9f8e7d6c5b4a3f2e",
+    "password": "per-call-secret",
+    "domain": "acme.sip-us.daily.co",
+    "transport": "tcp",
+}
+
+
+def _sip_params():
+    from pipecat.transports.sip.transport import SIPParams
+
+    return SIPParams(audio_in_enabled=True, audio_out_enabled=True)
+
+
+SIP_PARAMS = {"sip": _sip_params}
+
+
+class TestCreateTransportPlainArguments(unittest.IsolatedAsyncioTestCase):
+    """create_transport resolves a SIP account from plain runner arguments (the normal layer)."""
+
+    @unittest.skipUnless(BARESIP_AVAILABLE, "requires baresip-python")
+    async def test_body_sip_client_builds_sip_transport(self):
+        from pipecat.runner.types import RunnerArguments
+        from pipecat.transports.sip.connection import SIPConnection
+        from pipecat.transports.sip.transport import SIPTransport
+
+        args = RunnerArguments(
+            body={"sip_client": BODY_CLIENT, "call": {"From": "+1"}}, session_id="call-1"
+        )
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("pipecat.runner.sip.DailyRESTHelper") as helper_cls,
+            patch(
+                "pipecat.transports.sip.connection.SIPConnection", wraps=SIPConnection
+            ) as connection_cls,
+        ):
+            transport = await create_transport(args, SIP_PARAMS)
+
+        helper_cls.assert_not_called()
+        self.assertIsInstance(transport, SIPTransport)
+        self.assertEqual(
+            transport.connection.aor, "sip:trunk-0a1b2c3d-9f8e7d6c5b4a3f2e@acme.sip-us.daily.co"
+        )
+        self.assertEqual(connection_cls.call_args.kwargs["transport"], "tcp")
+
+    @unittest.skipUnless(BARESIP_AVAILABLE, "requires baresip-python")
+    async def test_environment_account_builds_sip_transport(self):
+        from pipecat.runner.types import RunnerArguments
+
+        env = {"SIP_USER": "1001", "SIP_PASS": "secret", "SIP_DOMAIN": "sip.example.com"}
+        with (
+            patch.dict("os.environ", env, clear=True),
+            patch("pipecat.runner.sip.DailyRESTHelper") as helper_cls,
+        ):
+            transport = await create_transport(RunnerArguments(), SIP_PARAMS)
+
+        helper_cls.assert_not_called()
+        self.assertEqual(transport.connection.aor, "sip:1001@sip.example.com")
+
+    async def test_never_provisions(self):
+        from pipecat.runner.types import RunnerArguments
+
+        with (
+            patch.dict("os.environ", {"DAILY_API_KEY": "test-key"}, clear=True),
+            patch("pipecat.runner.sip.DailyRESTHelper") as helper_cls,
+        ):
+            with self.assertRaises(ValueError):
+                await create_transport(RunnerArguments(), SIP_PARAMS)
+            with self.assertRaises(ValueError):
+                await create_transport(RunnerArguments(body={"transport": "sip"}), SIP_PARAMS)
+
+        helper_cls.assert_not_called()
+
+    @unittest.skipUnless(DAILY_AVAILABLE, "requires the daily-python SDK")
+    async def test_daily_arguments_keep_the_daily_branch(self):
+        from pipecat.runner.types import DailyRunnerArguments
+
+        args = DailyRunnerArguments(
+            room_url="https://x.daily.co/r", token="t", body={"sip_client": BODY_CLIENT}
+        )
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch("pipecat.transports.daily.transport.DailyTransport") as daily_cls,
+        ):
+            await create_transport(args, {"daily": lambda: MagicMock(), **SIP_PARAMS})
+
+        daily_cls.assert_called_once()
+        self.assertEqual(daily_cls.call_args.args[0], "https://x.daily.co/r")
+
+
 @unittest.skipUnless(DAILY_AVAILABLE, "requires the daily-python SDK")
-class TestMaybeApplyDailyDialin(unittest.IsolatedAsyncioTestCase):
-    def _params(self):
-        from pipecat.transports.daily.transport import DailyParams
+class TestCreateTransportDailyDialin(unittest.IsolatedAsyncioTestCase):
+    async def _params(self, body):
+        """The parameters create_transport builds the Daily transport with."""
+        from pipecat.runner.types import DailyRunnerArguments
 
-        return DailyParams()
+        args = DailyRunnerArguments(room_url="https://x.daily.co/r", token="t", body=body)
+        with patch("pipecat.transports.daily.transport.DailyTransport") as daily_cls:
+            await create_transport(args)
+        return daily_cls.call_args.kwargs["params"]
 
-    def test_dialin_body_populates_params(self):
-        params = self._params()
+    async def test_dialin_body_populates_params(self):
         body = {
             "dialin_settings": {"call_id": "c1", "call_domain": "d1"},
             "daily_api_key": "key123",
             "daily_api_url": "https://example.test/v1",
         }
-        _maybe_apply_daily_dialin(params, body)
+        params = await self._params(body)
 
         self.assertIsNotNone(params.dialin_settings)
         self.assertEqual(params.dialin_settings.call_id, "c1")
@@ -421,10 +748,9 @@ class TestMaybeApplyDailyDialin(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params.api_key, "key123")
         self.assertEqual(params.api_url, "https://example.test/v1")
 
-    def test_noop_for_non_dialin_body(self):
+    async def test_noop_for_non_dialin_body(self):
         for body in (None, {}, {"something": "else"}):
-            params = self._params()
-            _maybe_apply_daily_dialin(params, body)
+            params = await self._params(body)
             self.assertIsNone(params.dialin_settings)
 
 

@@ -1,0 +1,31 @@
+name: hesitant_pause
+
+# A caller who trails off mid-thought, then finishes it after a pause. The bot
+# should wait for the whole thought instead of answering the unfinished half.
+# Judged on what the caller hears, not on how the bot decides.
+
+user: !include ../user_audio.yaml
+
+judge: !include ../judge_audio.yaml
+
+scenarios:
+  - name: hesitant_pause
+    turns:
+      - expect:
+          - event: response
+            eval: "the bot opens the conversation in some way (a greeting, an introduction, an offer to help, or a question to get the user started)"
+
+      - user: "If I could live anywhere in the world, I think I would pick... hmm, let me think."
+        expect:
+          - event: vad_user_stopped_speaking
+          - event: response
+            absent: true
+            within_ms: 2500
+
+      - user: "Portugal, because of the ocean."
+        send_after:
+          event: vad_user_stopped_speaking
+          delay_ms: 3000
+        expect:
+          - event: response
+            eval: "the response engages with the user's choice of Portugal, rather than asking the user to finish their thought"

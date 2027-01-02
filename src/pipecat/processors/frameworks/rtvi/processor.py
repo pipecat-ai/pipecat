@@ -18,11 +18,12 @@ import pipecat.processors.frameworks.rtvi.models as RTVI
 from pipecat import version as pipecat_version
 from pipecat.frames.frames import (
     CancelFrame,
+    ClientDisconnectedFrame,
+    ClientFunctionCallResultFrame,
     EndFrame,
     EndWorkerFrame,
     ErrorFrame,
     Frame,
-    FunctionCallResultFrame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InputTransportMessageFrame,
@@ -85,6 +86,8 @@ class RTVIProcessor(FrameProcessor):
         self._bot_ready = False
         self._client_ready = False
         self._client_ready_id = ""
+        # The participant that sent client-ready, on transports that tag senders.
+        self._client_id: str | None = None
         # Default to 0.0.0 to indicate unknown version.
         self._client_version = [0, 0, 0]
         self._llm_skip_tts: bool = False  # Keep in sync with llm_service.py's configuration.
@@ -110,9 +113,15 @@ class RTVIProcessor(FrameProcessor):
     def client_version(self) -> list[int]:
         """The negotiated client protocol version as [major, minor, patch].
 
-        Defaults to [0, 0, 0] until the client sends a ``client-ready`` message.
+        Defaults to [0, 0, 0] until the client sends a ``client-ready`` message, and
+        returns to it when that client disconnects.
         """
         return self._client_version
+
+    @property
+    def client_ready(self) -> bool:
+        """Whether the client has sent its ``client-ready`` message."""
+        return self._client_ready
 
     def create_rtvi_observer(self, *, params: RTVIObserverParams | None = None, **kwargs):
         """Creates a new RTVI Observer.
@@ -235,6 +244,9 @@ class RTVIProcessor(FrameProcessor):
             await self.push_frame(frame, direction)
         elif isinstance(frame, InputTransportMessageFrame):
             await self._handle_transport_message(frame)
+        elif isinstance(frame, ClientDisconnectedFrame):
+            await self._handle_client_disconnected(frame)
+            await self.push_frame(frame, direction)
         # All other system frames
         elif isinstance(frame, SystemFrame):
             await self.push_frame(frame, direction)
@@ -260,7 +272,9 @@ class RTVIProcessor(FrameProcessor):
     async def _start(self, frame: StartFrame):
         """Start the RTVI processor tasks."""
         if not self._message_task:
-            self._message_queue = asyncio.Queue()
+            self._message_queue: asyncio.Queue[
+                tuple[RTVI.Message | ClientDisconnectedFrame, str | None]
+            ] = asyncio.Queue()
             self._message_task = self.create_task(self._message_task_handler())
         await self._call_event_handler("on_bot_started")
 
@@ -282,14 +296,40 @@ class RTVIProcessor(FrameProcessor):
         """Handle incoming transport messages."""
         while True:
             message, user_id = await self._message_queue.get()
-            await self._handle_message(message, user_id)
+            if isinstance(message, ClientDisconnectedFrame):
+                self._reset_client(message.client_id)
+            else:
+                await self._handle_message(message, user_id)
             self._message_queue.task_done()
+
+    async def _handle_client_disconnected(self, frame: ClientDisconnectedFrame):
+        """Clear the negotiated client once the messages it already sent are handled."""
+        if self._message_task:
+            await self._message_queue.put((frame, None))
+        else:
+            self._reset_client(frame.client_id)
+
+    def _reset_client(self, client_id: str | None):
+        """Forget the negotiated client if ``client_id`` is the one that sent ``client-ready``.
+
+        Another participant leaving keeps the negotiated client. When either
+        side has no id, the transport has a single client, so it resets.
+        """
+        if client_id is not None and self._client_id is not None and client_id != self._client_id:
+            return
+        self._client_ready = False
+        self._client_ready_id = ""
+        self._client_id = None
+        self._client_version = [0, 0, 0]
 
     async def _handle_transport_message(self, frame: InputTransportMessageFrame):
         """Handle an incoming transport message frame."""
         try:
             transport_message = frame.message
-            if transport_message.get("label") != RTVI.MESSAGE_LABEL:
+            if (
+                not isinstance(transport_message, dict)
+                or transport_message.get("label") != RTVI.MESSAGE_LABEL
+            ):
                 logger.warning(f"Ignoring not RTVI message: {transport_message}")
                 return
             message = RTVI.Message.model_validate(transport_message)
@@ -320,7 +360,7 @@ class RTVIProcessor(FrameProcessor):
                                     "Invalid 'about' data in client-ready message, ignoring."
                                 )
                         data = RTVI.ClientReadyData(version=version, about=about)
-                    await self._handle_client_ready(message.id, data)
+                    await self._handle_client_ready(message.id, data, user_id)
                 case "disconnect-bot":
                     await self.push_frame(EndWorkerFrame())
                 case "client-message":
@@ -370,8 +410,16 @@ class RTVIProcessor(FrameProcessor):
                 case "send-file":
                     data = RTVI.SendFileData.model_validate(message.data)
                     await self._handle_send_file(data, message.id)
-                case "raw-audio" | "raw-audio-batch":
-                    await self._handle_audio_buffer(message.data)
+                case "raw-audio":
+                    data = RTVI.RawAudioData.model_validate(message.data)
+                    await self._handle_audio_buffer(
+                        [data.base64Audio], data.sampleRate, data.numChannels
+                    )
+                case "raw-audio-batch":
+                    data = RTVI.RawAudioBatchData.model_validate(message.data)
+                    await self._handle_audio_buffer(
+                        data.base64AudioBatch, data.sampleRate, data.numChannels
+                    )
                 case "dtmf":
                     data = RTVI.DTMFInputData.model_validate(message.data)
                     await self._handle_dtmf(data)
@@ -387,7 +435,9 @@ class RTVIProcessor(FrameProcessor):
             await self._send_error_response(message.id, f"Exception processing message: {e}")
             logger.warning(f"Exception processing message: {e}")
 
-    async def _handle_client_ready(self, request_id: str, data: RTVI.ClientReadyData | None):
+    async def _handle_client_ready(
+        self, request_id: str, data: RTVI.ClientReadyData | None, user_id: str | None = None
+    ):
         """Handle the client-ready message from the client."""
         version = data.version if data else None
         logger.debug(f"Received client-ready: version {version}")
@@ -433,32 +483,29 @@ class RTVIProcessor(FrameProcessor):
         await self.push_frame(InputTransportStartAudioStreamingFrame())
 
         self._client_ready_id = request_id
+        self._client_id = user_id
         await self.set_client_ready()
 
-    async def _handle_audio_buffer(self, data):
-        """Handle incoming audio buffer data.
+    async def _handle_audio_buffer(self, chunks: list[str], sample_rate: int, num_channels: int):
+        """Handle chunks of the user's audio from a ``raw-audio`` or ``raw-audio-batch`` message.
 
         The RTVIProcessor is prepended to the very top of the pipeline, so
         pushing ``InputAudioRawFrame`` downstream reaches the input transport,
         which feeds it through its VAD/processing path. Frame-based so we don't
         hold a transport reference.
+
+        Args:
+            chunks: Chunks of 16-bit PCM audio, each base64-encoded, in order.
+            sample_rate: The audio's sample rate, in Hz.
+            num_channels: The audio's number of channels.
         """
-        # Extract audio batch ensuring it's a list
-        audio_list = data.get("base64AudioBatch") or [data.get("base64Audio")]
-
-        try:
-            for base64_audio in filter(None, audio_list):  # Filter out None values
-                pcm_bytes = base64.b64decode(base64_audio)
-                frame = InputAudioRawFrame(
-                    audio=pcm_bytes,
-                    sample_rate=data["sampleRate"],
-                    num_channels=data["numChannels"],
-                )
-                await self.push_frame(frame)
-
-        except (KeyError, TypeError, ValueError) as e:
-            # Handle missing keys, decoding errors, and invalid types
-            logger.error(f"Error processing audio buffer: {e}")
+        # Decode every chunk first, so a bad one pushes none of the batch.
+        audio = [base64.b64decode(chunk, validate=True) for chunk in chunks]
+        for pcm_bytes in audio:
+            frame = InputAudioRawFrame(
+                audio=pcm_bytes, sample_rate=sample_rate, num_channels=num_channels
+            )
+            await self.push_frame(frame)
 
     async def _handle_dtmf(self, data: RTVI.DTMFInputData):
         """Handle DTMF keypresses from the client.
@@ -594,13 +641,12 @@ class RTVIProcessor(FrameProcessor):
         )
 
     async def _handle_function_call_result(self, data):
-        """Handle a function call result from the client."""
-        frame = FunctionCallResultFrame(
-            function_name=data.function_name,
-            tool_call_id=data.tool_call_id,
-            arguments=data.arguments,
-            result=data.result,
-        )
+        """Handle a function call result from the client.
+
+        The LLM service accepts it only for a call to a function registered
+        with ``register_client_function()``.
+        """
+        frame = ClientFunctionCallResultFrame(tool_call_id=data.tool_call_id, result=data.result)
         await self.push_frame(frame)
 
     async def _send_bot_ready(self, about: Mapping[str, Any] | None = None):

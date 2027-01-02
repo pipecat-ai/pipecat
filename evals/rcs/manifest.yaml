@@ -1,0 +1,35 @@
+# RCS evals manifest: one entry per model, all running the same scenario
+# files. An entry's runner_body describes the LLM service bot.py builds; see
+# the bot's module docstring for the fields.
+#
+# Run with ./run.sh (pipecat eval suite over this file); see README.md.
+
+bots_dir: .
+scenarios_dir: scenarios
+concurrency: 16
+runs_dir: test-runs
+record: false
+spawn: "{python} {bot} --port {port}"
+
+scenario_files: &all
+  - reading
+  - writing
+  - combined
+  - drift
+
+suite:
+  - bot: bot.py
+    name: openai/gpt-4.1
+    runner_body:
+      data: {kwargs: {api_key: $OPENAI_API_KEY}, model: gpt-4.1, service: pipecat.services.openai.llm.OpenAILLMService}
+    scenarios: *all
+  - bot: bot.py
+    name: anthropic/claude-sonnet-4-6
+    runner_body:
+      data: {kwargs: {api_key: $ANTHROPIC_API_KEY}, model: claude-sonnet-4-6, service: pipecat.services.anthropic.llm.AnthropicLLMService}
+    scenarios: *all
+  - bot: bot.py
+    name: google/gemini-3.6-flash
+    runner_body:
+      data: {kwargs: {api_key: $GOOGLE_API_KEY}, model: gemini-3.6-flash, service: pipecat.services.google.llm.GoogleLLMService, settings: {thinking: {thinking_level: minimal}}}
+    scenarios: *all

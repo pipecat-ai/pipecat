@@ -1,0 +1,1 @@
+- Removed the reasoning-effort defaults for `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5-pro`, `o3` and `o3-pro` in the OpenAI Responses services, following OpenAI's shutdown of those models on 2026-12-11.

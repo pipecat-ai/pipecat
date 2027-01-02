@@ -56,7 +56,7 @@ class SambaNovaLLMService(OpenAILLMService):
 
         Args:
             api_key: The API key for accessing SambaNova API.
-            model: The model identifier to use. Defaults to "Meta-Llama-3.3-70B-Instruct".
+            model: The model identifier to use. Defaults to "gemma-4-31B-it".
 
                 .. deprecated:: 0.0.105
                     Use ``settings=SambaNovaLLMService.Settings(model=...)`` instead.
@@ -68,7 +68,7 @@ class SambaNovaLLMService(OpenAILLMService):
             **kwargs: Additional keyword arguments passed to OpenAILLMService.
         """
         # 1. Initialize default_settings with hardcoded defaults
-        default_settings = self.Settings(model="Meta-Llama-3.3-70B-Instruct")
+        default_settings = self.Settings(model="gemma-4-31B-it")
 
         # 2. Apply direct init arg overrides (deprecated)
         if model is not None:

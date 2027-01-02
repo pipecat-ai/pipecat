@@ -43,6 +43,8 @@ class EvalFastAPIWebsocketInputTransport(FastAPIWebsocketInputTransport):
 
     A vision bot asks for the user's camera image; under eval there is no
     camera, so the image the harness registered for the turn is served instead.
+    With no image registered, the request is answered with an error, so the
+    function call that made it still finishes.
     """
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -57,9 +59,9 @@ class EvalFastAPIWebsocketInputTransport(FastAPIWebsocketInputTransport):
         if isinstance(serializer, EvalSerializer):
             image = await serializer.user_image_frame(request)
         if image is None:
-            logger.warning(f"{self}: UserImageRequestFrame but no eval image registered")
-            return
-        await self.push_frame(image)
+            await self._answer_image_requests([request], "No user image is registered.")
+        else:
+            await self.push_frame(image)
 
 
 class EvalFastAPIWebsocketOutputTransport(FastAPIWebsocketOutputTransport):
@@ -74,7 +76,13 @@ class EvalFastAPIWebsocketOutputTransport(FastAPIWebsocketOutputTransport):
         """Report output images; otherwise behave like the base output transport."""
         await super().process_frame(frame, direction)
         if isinstance(frame, OutputImageRawFrame):
-            await self._write_frame(frame)
+            await self._send_frame(frame)
+
+    async def write_frame(self, frame: Frame) -> bool:
+        """Write a frame, except an image, which was reported as it arrived."""
+        if isinstance(frame, OutputImageRawFrame):
+            return False
+        return await super().write_frame(frame)
 
 
 class EvalFastAPIWebsocketTransport(FastAPIWebsocketTransport):
@@ -107,7 +115,7 @@ class EvalFastAPIWebsocketTransport(FastAPIWebsocketTransport):
         """
         super().__init__(
             websocket,
-            FastAPIWebsocketParams(**params.model_dump()),
+            FastAPIWebsocketParams(**params.model_dump(exclude_unset=True)),
             input_name=input_name,
             output_name=output_name,
         )

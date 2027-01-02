@@ -49,6 +49,21 @@ To judge with OpenAI's [Decisions API](https://developers.openai.com/api/docs/gu
 instead, set `factory: evals.judges.openai_classifier`. It needs the `openai`
 extra and `OPENAI_API_KEY` exported.
 
+To judge with Google's Decisions API instead, set
+`factory: evals.judges.google_classifier`. It needs the `google` extra and
+`GOOGLE_API_KEY` exported.
+
+To judge with Zoom's [Decisions API](https://developers.zoom.us/docs/ai-services/decisions/)
+instead, set `factory: evals.judges.zoom_classifier` (add
+`model: zoom-decisions-pro` for the larger model). It needs the `zoom-ai` extra
+and `ZOOM_AI_API_KEY` exported.
+
+To judge with NVIDIA [Nemotron Decision](https://build.nvidia.com/nvidia/nemotron-3.5-decision-8b)
+instead, set `factory: evals.judges.nemotron_classifier`. It needs the `nvidia`
+extra and `NVIDIA_API_KEY` exported, or `endpoint:` set to a self-hosted
+server's base URL, such as `http://localhost:8080/v1` for llama.cpp's
+`llama-server` or `http://localhost:30000/v1` for SGLang.
+
 These classifiers give verdicts but not reasons. So a local LLM, the
 **explainer**, is told every `no` and every verdict the classifier is not sure
 about, and points to what in the conversation supports it. That is evidence to
@@ -247,7 +262,7 @@ A few things to know when writing one:
 Shared `judge:` and `user:` blocks live in small files in `scenarios/`
 (`judge_audio.yaml`, `judge_text.yaml`, `user_audio.yaml`, and
 `simulator.yaml` for simulations). Scenarios pull them in with `!include`,
-relative to the scenario file:
+relative to the file that names it:
 
 ```yaml
 user: !include ../user_audio.yaml
@@ -302,7 +317,8 @@ When writing one:
   pipeline down before the goodbye reaches the harness.
 
 The bots pick their LLM from `$LLM_PROVIDER` (default `openai_responses`;
-`hello_world` always uses Google): `LLM_PROVIDER=anthropic ./run.sh -p flows`,
+`hello_world` and `clinic_appointments` always use Google):
+`LLM_PROVIDER=anthropic ./run.sh -p flows`,
 also `google` and `aws`. `llm_switching` needs OpenAI, Google and Anthropic
 keys. `warm_transfer.py` needs Daily and a live human agent, so it isn't
 covered.
@@ -410,6 +426,9 @@ A real call is judged the same way. `EvalConversationObserver` records a bot's
 conversation in the same format and reports it once the pipeline is done:
 
 ```python
+import json
+from pathlib import Path
+
 from pipecat.evals.conversation_observer import EvalConversationObserver
 
 observer = EvalConversationObserver()

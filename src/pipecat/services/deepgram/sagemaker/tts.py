@@ -406,6 +406,7 @@ class DeepgramSageMakerTTSService(TTSService):
             return
         try:
             await self._client.send_json({"type": "Speak", "text": text})
+            await self.start_tts_usage_metrics(text)
             yield None
         except Exception as e:
             yield ErrorFrame(error=f"Unknown error occurred: {e}")

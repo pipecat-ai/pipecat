@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit settings for this repository, merged over the organization's
+# central config (pipecat-ai/coderabbit). Settings shared across the org,
+# including the review bar and review timing, live there.
+
+inheritance: true
+
+reviews:
+  # Generated or vendored files come from scripts, not hand edits, and
+  # changelog fragments are release notes reviewed with the PR description.
+  path_filters:
+    - "!uv.lock"
+    - "!scripts/deprecations/deprecations.json"
+    - "!src/pipecat/flows/flow_config.schema.json"
+    - "!src/pipecat/cli/registry/_imports.py"
+    - "!src/pipecat/cli/templates/client/_pipecat_ui/**"
+    - "!changelog/**"
+
+  path_instructions:
+    - path: "src/pipecat/services/**"
+      instructions: |
+        Weigh most: frames lost, duplicated or reordered across
+        interruptions and reconnects; tasks not cancelled on stop/cancel;
+        sockets left open; blocking work inside process_frame; errors that
+        are swallowed instead of pushed with push_error.
+    - path: "tests/**"
+      instructions: |
+        Report only a test that passes when the behavior it names is broken,
+        or one that is flaky because of timing. Nothing else.
+    - path: "examples/**"
+      instructions: |
+        Report only what makes the example crash, hang, or teach a pattern
+        that is unsafe (leaking secrets, passing caller input into prompts
+        or templates unescaped). Examples are not production code.
+    - path: "scripts/**"
+      instructions: |
+        Report only defects that make the script give a wrong result or fail
+        on the inputs it is run with.
+
+  tools:
+    # Ruff in pre-commit and CI covers Python lint and style.
+    ruff:
+      enabled: false
+    flake8:
+      enabled: false
+    pylint:
+      enabled: false

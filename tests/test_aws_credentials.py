@@ -6,20 +6,28 @@
 
 """Unit tests for AWS credential resolution and renewal."""
 
+import asyncio
 import datetime
 import os
 import unittest
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
-import aiobotocore.session
 import pytest
 from aiobotocore.credentials import AioRefreshableCredentials
+from aiobotocore.session import AioSession
+from botocore.exceptions import BotoCoreError
+from websockets.protocol import State
 
+from pipecat.frames.frames import ErrorFrame, LLMContextFrame, STTUpdateSettingsFrame, TTSSpeakFrame
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.services.aws.agent_core import AWSAgentCoreProcessor
 from pipecat.services.aws.llm import AWSBedrockLLMService
 from pipecat.services.aws.stt import AWSTranscribeSTTService
 from pipecat.services.aws.tts import AWSPollyTTSService
 from pipecat.services.aws.utils import AWSCredentials, resolve_credentials
+from pipecat.tests.utils import WaitUntilFrame, run_test
+from pipecat.transcriptions.language import Language
 
 
 class TestResolveCredentials(unittest.TestCase):
@@ -146,89 +154,190 @@ def _renewing_credentials() -> AioRefreshableCredentials:
     )
 
 
+class RequestCaptured(BotoCoreError):
+    """Raised in place of sending a request, once its signature is recorded."""
+
+    fmt = "request captured"
+
+
+class DefaultChainSession(AioSession):
+    """An aiobotocore session whose default chain hands out ``credentials``.
+
+    Its clients record the keys each request is signed with and send nothing.
+
+    Args:
+        credentials: What the default chain returns, or None for no credentials.
+    """
+
+    def __init__(self, credentials: AioRefreshableCredentials | None):
+        super().__init__()
+        self.credentials = credentials
+        self.signed: list[tuple[str, str]] = []
+        self.register("before-send", self.capture)
+
+    async def get_credentials(self):
+        return self.credentials
+
+    def capture(self, request, **kwargs):
+        """Record the access key and session token a request is signed with."""
+        authorization = request.headers["Authorization"].decode()
+        access_key = authorization.split("Credential=")[1].split("/")[0]
+        self.signed.append((access_key, request.headers["X-Amz-Security-Token"].decode()))
+        raise RequestCaptured()
+
+
 @pytest.fixture
 def no_configured_keys(monkeypatch):
     for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
         monkeypatch.delenv(name, raising=False)
 
 
+def _context_frame() -> LLMContextFrame:
+    return LLMContextFrame(LLMContext(messages=[{"role": "user", "content": "Hello"}]))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "make_service,client_name",
+    "make_service,make_frame",
     [
-        (lambda: AWSBedrockLLMService(), "bedrock-runtime"),
-        (lambda: AWSPollyTTSService(), "polly"),
+        (lambda: AWSBedrockLLMService(), _context_frame),
+        # A request that fails leaves its audio context to time out.
+        (lambda: AWSPollyTTSService(stop_frame_timeout_s=0.05), lambda: TTSSpeakFrame("Hello")),
         (
             lambda: AWSAgentCoreProcessor(
                 agentArn="arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/test"
             ),
-            "bedrock-agentcore",
+            _context_frame,
         ),
     ],
     ids=["bedrock", "polly", "agentcore"],
 )
 async def test_clients_sign_with_renewed_default_chain_credentials(
-    no_configured_keys, make_service, client_name
+    no_configured_keys, make_service, make_frame
 ):
-    """Without configured keys, each client signs with the session's current credentials."""
+    """Without configured keys, each request signs with the session's current credentials."""
+    session = DefaultChainSession(_renewing_credentials())
     # The default chain has credentials while the service is built, so a copy
     # taken then would be what every client signs with.
     snapshot = MagicMock(access_key="snapshot", secret_key="snapshot", token="snapshot")
-    with patch("botocore.session.Session") as session_cls:
+    with (
+        patch("botocore.session.Session") as session_cls,
+        patch("aiobotocore.session.get_session", return_value=session),
+    ):
         session_cls.return_value.get_credentials.return_value.get_frozen_credentials.return_value = snapshot
         service = make_service()
-    service._aws_session._credentials = _renewing_credentials()
 
-    signing_keys = []
-    for _ in range(2):
-        async with service._aws_session.create_client(client_name, **service._aws_params) as client:
-            frozen = await client._request_signer._credentials.get_frozen_credentials()
-            signing_keys.append(frozen.access_key)
+    await run_test(
+        service,
+        frames_to_send=[
+            make_frame(),
+            WaitUntilFrame(condition=lambda: len(session.signed) == 1),
+            make_frame(),
+            WaitUntilFrame(condition=lambda: len(session.signed) == 2),
+        ],
+    )
 
-    assert signing_keys[0] != signing_keys[1]
-    assert all(key.startswith("key-") for key in signing_keys)
+    assert session.signed == [("key-1", "token-1"), ("key-2", "token-2")]
+
+
+class FakeTranscribeConnection:
+    """An AWS Transcribe connection that stays open until it is closed."""
+
+    def __init__(self):
+        self.state = State.OPEN
+        self.closed = asyncio.Event()
+
+    async def send(self, message: str | bytes):
+        pass
+
+    async def close(self):
+        self.state = State.CLOSED
+        self.closed.set()
+
+    async def __aiter__(self):
+        await self.closed.wait()
+        return
+        yield
+
+
+def _signed_with(url: str) -> tuple[str, str | None]:
+    """The access key and session token a presigned URL is signed with."""
+    query = parse_qs(urlparse(url).query)
+    access_key = query["X-Amz-Credential"][0].split("/")[0]
+    token = query.get("X-Amz-Security-Token", [None])[0]
+    return access_key, token
+
+
+@pytest.fixture
+def transcribe_urls(monkeypatch) -> list[str]:
+    """Connect AWS Transcribe to fake connections, returning the URLs it connects to."""
+    urls = []
+
+    async def websocket_connect(url, **kwargs):
+        urls.append(url)
+        return FakeTranscribeConnection()
+
+    monkeypatch.setattr("pipecat.services.websocket_service.websocket_connect", websocket_connect)
+    return urls
 
 
 @pytest.mark.asyncio
-async def test_transcribe_signs_each_connection_with_current_keys(no_configured_keys):
+async def test_transcribe_signs_each_connection_with_current_keys(
+    no_configured_keys, transcribe_urls
+):
     """Without configured keys, Transcribe signs every connection with renewed keys."""
-    service = AWSTranscribeSTTService()
-    service._aws_session = aiobotocore.session.get_session()
-    service._aws_session._credentials = _renewing_credentials()
+    service = AWSTranscribeSTTService(
+        settings=AWSTranscribeSTTService.Settings(language=Language.EN)
+    )
+    session = DefaultChainSession(_renewing_credentials())
 
-    first = await service._signing_credentials()
-    second = await service._signing_credentials()
+    with patch("aiobotocore.session.get_session", return_value=session):
+        _, up_frames = await run_test(
+            service,
+            frames_to_send=[
+                STTUpdateSettingsFrame(delta=AWSTranscribeSTTService.Settings(language=Language.ES))
+            ],
+        )
 
-    assert first["access_key"] != second["access_key"]
-    assert second["session_token"] == second["access_key"].replace("key", "token")
+    assert [f for f in up_frames if isinstance(f, ErrorFrame)] == []
+
+    assert [_signed_with(url) for url in transcribe_urls] == [
+        ("key-1", "token-1"),
+        ("key-2", "token-2"),
+    ]
 
 
 @pytest.mark.asyncio
-async def test_transcribe_signs_with_configured_keys_as_given(no_configured_keys):
+async def test_transcribe_signs_with_configured_keys_as_given(no_configured_keys, transcribe_urls):
     """Configured keys are used without consulting the default chain."""
     service = AWSTranscribeSTTService(
         api_key="secret", aws_access_key_id="key", aws_session_token="token"
     )
 
-    credentials = await service._signing_credentials()
+    with patch("aiobotocore.session.get_session") as get_session:
+        _, up_frames = await run_test(service, frames_to_send=[])
 
-    assert credentials == {"access_key": "key", "secret_key": "secret", "session_token": "token"}
-    assert service._aws_session is None
+    assert [f for f in up_frames if isinstance(f, ErrorFrame)] == []
+    assert [_signed_with(url) for url in transcribe_urls] == [("key", "token")]
+    get_session.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_transcribe_without_any_credentials_raises(no_configured_keys):
-    """With no keys anywhere, signing fails with a clear error."""
+async def test_transcribe_without_any_credentials_reports_an_error(
+    no_configured_keys, transcribe_urls
+):
+    """With no keys anywhere, connecting fails with a clear error."""
     service = AWSTranscribeSTTService()
-    service._aws_session = aiobotocore.session.get_session()
 
-    async def no_credentials():
-        return None
+    with patch("aiobotocore.session.get_session", return_value=DefaultChainSession(None)):
+        _, up_frames = await run_test(service, frames_to_send=[])
 
-    service._aws_session.get_credentials = no_credentials
-
-    with pytest.raises(ValueError, match="No AWS credentials found"):
-        await service._signing_credentials()
+    assert transcribe_urls == []
+    assert isinstance(up_frames[0], ErrorFrame)
+    assert up_frames[0].error == (
+        "Unable to connect to AWS Transcribe: "
+        "No AWS credentials found in the parameters, environment or chain."
+    )
 
 
 if __name__ == "__main__":

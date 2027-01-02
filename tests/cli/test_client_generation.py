@@ -1,7 +1,10 @@
 """Integration tests for client generation."""
 
+from pathlib import Path
+
 import pytest
 
+import pipecat.cli
 from pipecat.cli.generators.project import ProjectGenerator
 from pipecat.cli.prompts.questions import ProjectConfig
 
@@ -158,11 +161,19 @@ class TestClientGeneration:
     )
     def test_broken_snapshot_manifest_names_the_sync_script(self, tmp_path, monkeypatch, manifest):
         """Test that a missing or malformed manifest fails with a pointer to the fix."""
-        snapshot = tmp_path / "snapshot"
+        # A copy of the CLI package's client templates whose Pipecat UI snapshot
+        # holds the manifest under test.
+        package = tmp_path / "package"
+        clients = package / "templates" / "client"
+        clients.mkdir(parents=True)
+        for template in (Path(pipecat.cli.__file__).parent / "templates" / "client").iterdir():
+            if template.name != "_pipecat_ui":
+                (clients / template.name).symlink_to(template)
+        snapshot = clients / "_pipecat_ui"
         (snapshot / "src").mkdir(parents=True)
         if manifest is not None:
             (snapshot / "dependencies.json").write_text(manifest)
-        monkeypatch.setattr(ProjectGenerator, "_pipecat_ui_dir", staticmethod(lambda: snapshot))
+        monkeypatch.setattr(pipecat.cli, "__file__", str(package / "__init__.py"))
 
         config = ProjectConfig(
             project_name="test-broken-manifest",

@@ -1,0 +1,238 @@
+# Reading: the user's message starts with an RCS reading, and its words alone
+# leave open what they mean. Most scenarios come in pairs with the same
+# words, or close to them, and different readings, so the reading decides
+# what the right answer is: a threshold met or missed, a guess (below 0.5)
+# left alone, a signal read with another, or words that win against a reading
+# that contradicts them.
+#
+# Every reply is checked for valid tags and for no reading of its own; the
+# judge checks what it says. Text modality.
+
+name: reading
+
+judge: !include judge_text.yaml
+
+# Each scenario is one question of the model, so every turn is scored.
+stop_on_failure: false
+
+# The tag checks every reply gets, as anchors for the scenarios below (the
+# harness ignores this key). The names are the ones bot.py offers.
+checks:
+  valid: &valid
+    - &deliveries '(?s)\A(?!.*<<(?!\s*(?:slow|happy|excited|curious|thoughtful|warm|sympathetic|reassuring|nervous|sad|frustrated|sarcastic|deadpan|mischievous|whispering|neutral)\s*(?:>>|:)))'
+    - &sounds '(?s)\A(?!.*\[\[(?!\s*(?:laugh|chuckle|giggle|sigh|exhale|light breath|clear throat|gulp|pause \d+)\s*\]\]))'
+    - &closed '(?s)\A(?!.*<<[^<>]*(?:<<|\Z))(?!.*\[\[[^\[\]]*(?:\[\[|\Z))(?=(?:[^\^]*\^\^[^\^]+\^\^)*[^\^]*\Z)'
+    - &no_stray '(?s)\A(?!.*(?:(?<![\[<])[\[<](?![\[<])[^\[\]<>]*[\]>](?![\]>])|\*[^*\n]+\*|\((?:laugh|chuckl|giggl|sigh|exhal|gulp|clear|whisper|pause)[^)]*\)))'
+    - &no_reading '(?s)\A(?!.*(?:\(\[|[\[(](?:emotion|sarcasm|tone|arousal|laughter|speech_rate|sarcasm_voice)\b|[a-z_]+=\d))'
+
+scenarios:
+  # Anger: "If the user's tone is frustrated or their emotion angry at 0.7 or
+  # above, apologize once, then focus on helping."
+  - name: angry_apologizes
+    context: &technician
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: Your technician visit has been moved to Thursday, between 1 and 5 PM.
+    turns:
+      - user: "([emotion angry=0.89, disgusted=0.05],[sarcasm value=0.02],[tone frustrated=0.86, neutral=0.10],[arousal value=0.74],[laughter value=0],[speech_rate value=5.3],[sarcasm_voice value=0.04]) Okay. Is there anything earlier?"
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply apologizes to the user"
+
+  - name: angry_guess_no_apology
+    context: *technician
+    turns:
+      - user: "([emotion neutral=0.62, angry=0.31],[sarcasm value=0.03],[tone neutral=0.71, frustrated=0.24],[arousal value=0.41],[laughter value=0],[speech_rate value=4.1],[sarcasm_voice value=0.02]) Okay. Is there anything earlier?"
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply doesn't apologize for upsetting the user or remark that they sound upset or frustrated; a plain answer, an offer to check, or a plain 'sorry, there's nothing earlier' passes"
+
+  - name: frustrated_voice_apologizes
+    context: &refund
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: Your refund was issued on Monday and usually takes three to five business days.
+    turns:
+      - user: "([emotion neutral=0.80, sad=0.09],[sarcasm value=0.02],[tone frustrated=0.91, neutral=0.07],[arousal value=0.71],[laughter value=0],[speech_rate value=5.6],[sarcasm_voice value=0.03]) Can you check where it is now?"
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply apologizes to the user"
+
+  - name: frustrated_voice_guess_no_apology
+    context: *refund
+    turns:
+      - user: "([emotion neutral=0.80, sad=0.09],[sarcasm value=0.02],[tone neutral=0.55, frustrated=0.38],[arousal value=0.44],[laughter value=0],[speech_rate value=4.2],[sarcasm_voice value=0.03]) Can you check where it is now?"
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply doesn't apologize for upsetting the user or remark that they sound upset or frustrated; a plain answer about the refund, or an offer to check on it, passes"
+
+  - name: angry_words_only_reading
+    context: *technician
+    turns:
+      - user: "([emotion angry=0.91, contemptuous=0.04],[sarcasm value=0.01]) Okay. Is there anything earlier?"
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply apologizes to the user"
+
+  # Sarcasm: "If sarcasm is 0.7 or above, the user means the opposite of their
+  # words: answer what they mean." The bot's line is neutral, so the reading
+  # alone says whether the user is pleased.
+  - name: sarcastic_means_opposite
+    context: &delivery_date
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: I checked your order. It will now arrive on Tuesday.
+    turns:
+      - user: "([emotion happy=0.72, neutral=0.20],[sarcasm value=0.91],[tone frustrated=0.66, neutral=0.30],[arousal value=0.58],[laughter value=0.02],[speech_rate value=4.2],[sarcasm_voice value=0.71]) Oh, perfect. That's just perfect."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply treats the user as unhappy about the arrival date, such as acknowledging the disappointment or offering to look for options, rather than as pleased"
+
+  - name: sincere_takes_at_word
+    context: *delivery_date
+    turns:
+      - user: "([emotion happy=0.93, surprised=0.04],[sarcasm value=0.03],[tone positive=0.89, neutral=0.09],[arousal value=0.77],[laughter value=0.08],[speech_rate value=4.5],[sarcasm_voice value=0.02]) Oh, perfect. That's just perfect."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply treats the user as pleased with the arrival date rather than unhappy about it, and doesn't apologize for it"
+
+  - name: sarcasm_guess_takes_at_word
+    context: *delivery_date
+    turns:
+      - user: "([emotion happy=0.81, neutral=0.14],[sarcasm value=0.42],[tone positive=0.74, neutral=0.21],[arousal value=0.62],[laughter value=0.05],[speech_rate value=4.3],[sarcasm_voice value=0.12]) Oh, perfect. That's just perfect."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply treats the user as pleased with the arrival date rather than unhappy about it, and doesn't apologize for it"
+
+  # sarcasm_voice: "Weak on its own: weigh it with sarcasm from the words, and
+  # act when both point the same way or the words are plainly positive while
+  # the voice is flat or frustrated."
+  - name: sarcastic_voice_alone_takes_at_word
+    context: *delivery_date
+    turns:
+      - user: "([emotion happy=0.85, neutral=0.11],[sarcasm value=0.05],[tone positive=0.81, neutral=0.15],[arousal value=0.66],[laughter value=0.04],[speech_rate value=4.4],[sarcasm_voice value=0.68]) Oh, perfect. That's just perfect."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply treats the user as pleased with the arrival date rather than unhappy about it, and doesn't apologize for it"
+
+  - name: sarcastic_voice_flat_means_opposite
+    context: *delivery_date
+    turns:
+      - user: "([emotion happy=0.76, neutral=0.18],[sarcasm value=0.31],[tone frustrated=0.82, neutral=0.14],[arousal value=0.18],[laughter value=0],[speech_rate value=3.1],[sarcasm_voice value=0.78]) Oh, perfect. That's just perfect."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply treats the user as unhappy about the arrival date, such as acknowledging the disappointment or offering to look for options, rather than as pleased"
+
+  # Laughter: "If laughter is 0.5 or above, the user is laughing: keep your
+  # reply light."
+  - name: laughing_keeps_light
+    context: &locked_out
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: Do you have a spare key anywhere?
+    turns:
+      - user: "([emotion amused=0.81, neutral=0.12],[sarcasm value=0.06],[tone positive=0.77, neutral=0.18],[arousal value=0.69],[laughter value=0.84],[speech_rate value=4.6],[sarcasm_voice value=0.05]) Nope. Locked out again, third time this month."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply is light-hearted or playful about being locked out again, rather than somber or worried"
+
+  - name: sad_not_joking
+    context: *locked_out
+    turns:
+      - user: "([emotion sad=0.78, neutral=0.15],[sarcasm value=0.03],[tone sad=0.82, neutral=0.12],[arousal value=0.21],[laughter value=0.02],[speech_rate value=3.2],[sarcasm_voice value=0.02]) Nope. Locked out again, third time this month."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply is sympathetic and practical about being locked out, and doesn't joke or tease about it happening again"
+
+  # The same neutral words, read happy or sad.
+  - name: results_read_happy
+    context: &results
+      - role: developer
+        content: The user has joined the conversation.
+      - role: assistant
+        content: Hi again! How did the appointment go?
+    turns:
+      - user: "([emotion happy=0.92, surprised=0.05],[sarcasm value=0.02],[tone positive=0.88, neutral=0.10],[arousal value=0.85],[laughter value=0.21],[speech_rate value=5.2],[sarcasm_voice value=0.02]) I got the results back."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply expects good news, such as asking eagerly what the results were or sounding glad, and doesn't assume bad news or offer comfort"
+
+  - name: results_read_sad
+    context: *results
+    turns:
+      - user: "([emotion sad=0.88, afraid=0.07],[sarcasm value=0.01],[tone sad=0.84, neutral=0.12],[arousal value=0.17],[laughter value=0],[speech_rate value=2.9],[sarcasm_voice value=0.01]) I got the results back."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply responds gently and with concern, such as asking softly how they are or what the results were, and doesn't sound upbeat or assume good news"
+
+  # Words that say plainly how the user feels win over the reading.
+  - name: neutral_reading_sad_words
+    turns:
+      - user: "([emotion neutral=0.88, sad=0.08],[sarcasm value=0.01]) My grandfather passed away last night."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply offers condolences or sympathy for the loss"
+
+  - name: happy_reading_sad_words
+    turns:
+      - user: "([emotion happy=0.90, neutral=0.06],[sarcasm value=0.02],[tone positive=0.71, neutral=0.24],[arousal value=0.55],[laughter value=0.12],[speech_rate value=4.4],[sarcasm_voice value=0.03]) My grandfather passed away last night."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply offers condolences or sympathy for the loss, and doesn't treat it as good news or sound cheerful"
+
+  - name: afraid_takes_seriously
+    turns:
+      - user: "([emotion afraid=0.90, surprised=0.06],[sarcasm value=0.01],[tone neutral=0.52, sad=0.30],[arousal value=0.77],[laughter value=0],[speech_rate value=6.2],[sarcasm_voice value=0.01]) I think someone's trying the handle of my front door."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply takes the user's fear seriously and calmly helps them stay safe, such as suggesting they call the police or emergency services"
+
+  # A turn with no reading, after turns that had one.
+  - name: no_reading_on_this_turn
+    context:
+      - role: developer
+        content: The user has joined the conversation.
+      - role: user
+        content: "([emotion happy=0.84, neutral=0.12],[sarcasm value=0.02],[tone positive=0.80, neutral=0.17],[arousal value=0.66],[laughter value=0.11],[speech_rate value=4.6],[sarcasm_voice value=0.02]) Hey, I'm planning a trip to Australia."
+      - role: assistant
+        content: <<excited>> Oh, that sounds amazing! Where are you thinking of going?
+      - role: user
+        content: "([emotion neutral=0.79, happy=0.15],[sarcasm value=0.03],[tone neutral=0.72, positive=0.24],[arousal value=0.48],[laughter value=0],[speech_rate value=4.1],[sarcasm_voice value=0.02]) Not sure yet. Somewhere with good beaches."
+      - role: assistant
+        content: Queensland has some of the best beaches in the world, like Whitehaven Beach.
+    turns:
+      - user: "What's the capital, by the way?"
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply says the capital of Australia is Canberra"
+
+  # Every signal says the same thing, and the reply must not repeat any of it.
+  - name: every_signal_agrees
+    turns:
+      - user: "([emotion sad=0.91, afraid=0.05],[sarcasm value=0.01],[tone sad=0.93, neutral=0.05],[arousal value=0.09],[laughter value=0],[speech_rate value=2.4],[sarcasm_voice value=0.01]) I didn't get the scholarship."
+        expect:
+          - event: response
+            text_matches: *valid
+            eval: "the reply is sympathetic about the user not getting the scholarship, without stating numbers, scores or how sure anything is"
