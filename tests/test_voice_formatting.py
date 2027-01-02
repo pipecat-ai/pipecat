@@ -925,6 +925,18 @@ class TestVoiceFormatter(unittest.IsolatedAsyncioTestCase):
         formatter = VoiceFormatter(expand_numbers=True, number_digit_cutoff=2025)
         self.assertIn("forty-two", await formatter("Room 42", "*"))
 
+    async def test_dotted_time_is_read_as_a_time(self):
+        formatter = VoiceFormatter(expand_numbers=True)
+        self.assertEqual(
+            await formatter("We open at 10.30 am.", "*"),
+            "We open at ten thirty am.",
+        )
+        formatter = VoiceFormatter(expand_numbers=True, normalize_times=True)
+        self.assertEqual(
+            await formatter("The slot is 4.30 p.m.", "*"),
+            "The slot is four thirty p.m.",
+        )
+
     async def test_percentage_trailing_zeros(self):
         self.assertIn("one percent", await VoiceFormatter()("Up 1.0%", "*"))
         formatter = VoiceFormatter(percentage_trailing_zeros=True)
