@@ -14,6 +14,8 @@ import pytest
 from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
+    InterruptionFrame,
     LLMTextFrame,
     TextType,
     TTSTextFrame,
@@ -89,12 +91,21 @@ async def test_spoken_reply_announces_each_segment_once(service_class, item_id):
 
 
 @pytest.mark.asyncio
-async def test_rtvi_reports_the_transcript_as_new_then_completed():
+@pytest.mark.parametrize(
+    ("end_frame", "end_message"),
+    [
+        (BotStoppedSpeakingFrame, "bot-stopped-speaking"),
+        (InterruptionFrame, "bot-interrupted"),
+    ],
+)
+async def test_rtvi_reports_the_transcript_as_new_then_completed(end_frame, end_message):
     llm_text, announcement, spoken = await _spoken_reply(OpenAIRealtimeLLMService, "item-1")
-    observer = RTVIObserver(params=RTVIObserverParams())
-    observer.send_rtvi_message = AsyncMock()
+    observer = RTVIObserver(params=RTVIObserverParams(tts_raw_text_enabled=True))
+    sent = []
+    observer.send_rtvi_message = AsyncMock(side_effect=sent.append)
     transport = BaseOutputTransport(TransportParams())
-    for frame in [BotStartedSpeakingFrame(), llm_text, announcement, spoken]:
+
+    async def push(frame):
         await observer.on_push_frame(
             FramePushed(
                 source=transport,
@@ -106,11 +117,22 @@ async def test_rtvi_reports_the_transcript_as_new_then_completed():
             )
         )
 
-    outputs = [
-        call.args[0].data
-        for call in observer.send_rtvi_message.await_args_list
-        if call.args[0].type == "bot-output"
-    ]
+    def raw_text():
+        return [m.data.text for m in sent if m.type == "tts-raw-text"]
+
+    for frame in [BotStartedSpeakingFrame(), llm_text, announcement]:
+        await push(frame)
+
+    # Raw text streams as spoken, even when bot-output waits for a sentence boundary.
+    assert raw_text() == []
+    await push(spoken)
+    assert raw_text() == ["Hello there."]
+
+    await push(end_frame())
+    assert raw_text() == ["Hello there."]
+    events = ("bot-output", "bot-stopped-speaking", "bot-interrupted")
+    assert [m.type for m in sent if m.type in events] == ["bot-output", "bot-output", end_message]
+    outputs = [m.data for m in sent if m.type == "bot-output"]
     assert [(d.text, d.will_be_spoken, d.spoken_status) for d in outputs] == [
         ("Hello there.", True, "new"),
         ("Hello there.", True, "completed"),
