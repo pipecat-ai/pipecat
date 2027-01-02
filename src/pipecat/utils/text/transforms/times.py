@@ -12,7 +12,7 @@ from functools import cache
 from pipecat.frames.frames import TextType
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.transforms._amount import word_after
-from pipecat.utils.text.transforms._matches import say_matches
+from pipecat.utils.text.transforms._matches import is_sure_at, say_matches
 from pipecat.utils.text.transforms.languages import (
     SpokenLanguage,
     TransformCategory,
@@ -53,9 +53,23 @@ def _say_dotted_times(spoken: SpokenLanguage, text: str) -> str:
     """Expand dotted clock times before am/pm; times on the hour are left written."""
     if TransformCategory.TIMES not in spoken.categories:
         return text
+
+    def say(match: re.Match) -> str:
+        # Respect number-level exclusions such as a version number before reading
+        # the dotted pair as a time ("version 2.10 am I affected?").
+        if not is_sure_at(
+            spoken,
+            TransformCategory.NUMBERS,
+            match.string,
+            match.start(),
+            match.end(),
+        ):
+            return match.group(0)
+        return _say_dotted(match, spoken)
+
     return say_matches(
         _DOTTED_TIME,
-        lambda match: _say_dotted(match, spoken),
+        say,
         text,
         spoken,
         TransformCategory.TIMES,
