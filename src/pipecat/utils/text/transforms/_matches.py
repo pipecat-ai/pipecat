@@ -34,9 +34,11 @@ def number_separators(spoken: SpokenLanguage) -> str:
     """The separators that, next to a number, make it part of a longer one.
 
     A dot does in every language ("1.2.3"), and so does the language's decimal
-    separator; both do in a language that mixes separators.
+    separator; both do in a language that mixes separators, alongside any extra
+    separators in :attr:`~pipecat.utils.text.transforms.languages.SpokenLanguage.other_separators`.
     """
-    return ".," if spoken.mixes_separators else "".join(dict.fromkeys("." + spoken.decimal))
+    base = ".," if spoken.mixes_separators else "." + spoken.decimal
+    return "".join(dict.fromkeys(base + spoken.other_separators))
 
 
 def may_be_thousands(spoken: SpokenLanguage, whole: str, fraction: str | None) -> bool:
@@ -58,9 +60,10 @@ def _price_pattern(spoken: SpokenLanguage) -> re.Pattern[str]:
     named = spoken.currency_names
     symbols = alternation(s for s, c in spoken.currency_symbols.items() if c in named)
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
+    sep = re.escape("".join(dict.fromkeys(".," + spoken.other_separators)))
     return re.compile(
         rf"(?P<before>(?:(?<!\w)(?:{codes})|{symbols})\s?)?"
-        rf"(?<![\d.,])(?P<amount>\d+(?:[.,]\d+)*)(?!\d)"
+        rf"(?<![\d{sep}])(?P<amount>\d+(?:[{sep}]\d+)*)(?!\d|[{sep}]\d)"
         rf"(?P<after>\s?(?:(?:{codes})(?!\w)|{symbols}))?"
     )
 
@@ -70,16 +73,26 @@ def unread_prices(
 ) -> list[tuple[int, int]]:
     """Where *text* has amounts of money still in digits, currency included.
 
-    In a language that mixes separators, ``expand_currency`` leaves an amount it isn't
-    sure of as written, and so do the transforms after it. With *thousands_only*, only
-    the amounts that may be thousands ("$1,500") are found.
+    In a language that mixes separators or defines :attr:`SpokenLanguage.other_separators`,
+    ``expand_currency`` leaves an amount it isn't sure of as written, and so do the
+    transforms after it. With *thousands_only*, only the amounts that may be thousands
+    ("$1,500") are found.
     """
-    if not spoken.mixes_separators:
+    if not spoken.mixes_separators and not spoken.other_separators:
         return []
     found = [m for m in _price_pattern(spoken).finditer(text) if m["before"] or m["after"]]
-    if thousands_only:
+    if not spoken.mixes_separators:
+        other = set(spoken.other_separators)
+        found = [m for m in found if any(c in other for c in m["amount"])]
+    elif thousands_only:
+        other = set(spoken.other_separators)
         parts = [m["amount"].partition(spoken.decimal) for m in found]
-        found = [m for m, p in zip(found, parts) if may_be_thousands(spoken, p[0], p[2])]
+        found = [
+            m
+            for m, p in zip(found, parts)
+            if (other and any(c in other for c in m["amount"]))
+            or may_be_thousands(spoken, p[0], p[2])
+        ]
     return [m.span() for m in found]
 
 

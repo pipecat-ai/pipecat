@@ -328,6 +328,11 @@ class SpokenLanguage:
     where the decimal is a point) is then left whole, and so is an amount of money that
     may be thousands ("$1,500" where it is a comma)."""
 
+    other_separators: str = ""
+    """Extra digit-grouping or decimal characters the language leaves unread
+    (``"٬٫"`` in Persian), so no part of a number written with them is matched on its
+    own."""
+
     lakh_grouping: bool = False
     """Whether a number may also be grouped in lakhs and crores ("1,00,000")."""
 

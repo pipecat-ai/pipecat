@@ -45,20 +45,22 @@ class _PercentPatterns:
 
 
 @cache
-def _patterns(decimal: str, group: str) -> _PercentPatterns:
+def _patterns(decimal: str, group: str, other_separators: str = "") -> _PercentPatterns:
     """Build the patterns for numbers written with these separators."""
     d, g = re.escape(decimal), re.escape(group)
+    sep = re.escape("".join(dict.fromkeys(".," + other_separators)))
+    other_or_dg = re.escape("".join(dict.fromkeys(decimal + group + other_separators)))
     number = rf"\d(?:[\d{g}]*\d)?(?:{d}\d+)?"
     # A percentage written with its sign first. The number must not go on after it, so
     # one with the other language's separators ("%12.5" in Turkish) is left whole.
-    first = rf"%{SPACES}?({grouped_digits(group, lakh=False)})(?:{d}(\d+))?(?!\d|[{d}{g}]\d)"
+    first = rf"%{SPACES}?({grouped_digits(group, lakh=False)})(?:{d}(\d+))?(?!\d|[{other_or_dg}]\d)"
     return _PercentPatterns(
         # A whole number, grouped or not, and an optional fraction. It must start a
         # number, not follow a digit or a digit and a separator, so a number written
         # with the other language's separators ("12,5%" in English) is left whole
         # rather than read from its last digits.
         percent=re.compile(
-            rf"(?<!\d)(?<!\d[.,]){NOT_AFTER_SPACE_GROUP}"
+            rf"(?<!\d)(?<!\d[{sep}]){NOT_AFTER_SPACE_GROUP}"
             rf"({grouped_digits(group, lakh=False)})(?:{d}(\d+))?\s*%"
         ),
         # A percentage written with its sign first ("%18", "% 18").
@@ -68,16 +70,16 @@ def _patterns(decimal: str, group: str) -> _PercentPatterns:
         # or both. The first number must not be glued to a word or another dash
         # ("Q3-5%", "1-2-3%"), and the dash is spaced on both sides or neither, so
         # "5% -2%" keeps its minus sign.
-        range=re.compile(rf"(?<![\w.,\-–])({number})(\s*%)?(?:[-–]|\s[-–]\s)({number})(\s*%)"),
+        range=re.compile(rf"(?<![\w{sep}\-–])({number})(\s*%)?(?:[-–]|\s[-–]\s)({number})(\s*%)"),
         # A range written with the sign first ("%5-10", "% 5-10", "%5-%10").
         range_first=re.compile(
-            rf"(?<![\w%])%{SPACES}?({number})[-–]%?({number})(?![\d%]|[{d}{g}]\d)"
+            rf"(?<![\w%])%{SPACES}?({number})[-–]%?({number})(?![\d%]|[{other_or_dg}]\d)"
         ),
         # A minus sign in front of a percentage, not a hyphen joined to a preceding
         # word or number.
-        negative=re.compile(rf"(?<![\w.,%/+])[-−](?={number}\s*%)"),
+        negative=re.compile(rf"(?<![\w{sep}%/+])[-−](?={number}\s*%)"),
         # The same, in front of a percentage written with its sign first ("-%5").
-        negative_first=re.compile(rf"(?<![\w.,%/+])[-−](?={first})"),
+        negative_first=re.compile(rf"(?<![\w{sep}%/+])[-−](?={first})"),
         # A number written with these separators, unlike "2.5" in Turkish.
         number=re.compile(rf"{grouped_digits(group, lakh=False)}(?:{d}\d+)?"),
     )
@@ -167,7 +169,7 @@ def _percent_transform(
 
         A range with a number not written with the language's separators is left too.
         """
-        number = _patterns(spoken.decimal, spoken.group).number
+        number = _patterns(spoken.decimal, spoken.group, spoken.other_separators).number
         if not (number.fullmatch(low) and number.fullmatch(high)):
             return match.group(0)
         word = spoken.range_word(word_after(match.string, match.end()))
@@ -219,7 +221,7 @@ def _percent_transform(
         return spoken.say_percent(whole, fraction)
 
     def _write(spoken: SpokenLanguage, text: str) -> str:
-        patterns = _patterns(spoken.decimal, spoken.group)
+        patterns = _patterns(spoken.decimal, spoken.group, spoken.other_separators)
         text = patterns.missing_zero.sub("0", text)
         if spoken.percent_before:
             text = say_minus(patterns.negative_first, text, spoken.minus)

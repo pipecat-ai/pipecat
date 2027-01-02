@@ -157,6 +157,9 @@ def _written_units(spoken: SpokenLanguage) -> tuple[dict[str, Unit], dict[str, U
 def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
     """Build the patterns for the quantities *spoken* names, written the way it writes them."""
     d, g = re.escape(spoken.decimal), re.escape(spoken.group)
+    other = re.escape(spoken.other_separators)
+    not_after_other = rf"(?<!\d[{other}])" if other else ""
+    not_before_other = rf"(?![{other}]\d)" if other else ""
     units, rates = _written_units(spoken)
     named = {a for a, unit in units.items() if unit in spoken.unit_names}
     all_units = alternation(named)
@@ -174,8 +177,8 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
     degree_with_scale = _degree_tail("([CFcf])") if reads_degrees else "(?!)"
     # A number as it is written before a unit, and as part of a range.
     # It starts at its first digit, so a long run of digits is tried only once.
-    number = rf"(?<!\d)\d+(?:{d}\d+)?"
-    grouped = rf"\d[\d{g}]*(?:{d}\d+)?"
+    number = rf"{not_after_other}(?<!\d)\d+(?:{d}\d+)?{not_before_other}"
+    grouped = rf"{not_after_other}\d[\d{g}]*(?:{d}\d+)?{not_before_other}"
 
     # What follows the number of a quantity that expand_units will rewrite: a
     # degree, a rate, an unambiguous unit, or an ambiguous unit written tight
@@ -200,7 +203,7 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
     second = rf"(?:s|{written(Unit.SECOND)})"
     below_60 = r"[0-5]?\d"
     duration = re.compile(
-        rf"(?<![\w.,])(?:(\d+(?:[.,]\d+)*)\s*{hour}{SPACES}*)?"
+        rf"(?<![\w.,{other}])(?:(\d+(?:[.,]\d+)*)\s*{hour}{SPACES}*)?"
         rf"({below_60})\s*{minute}"
         rf"(?:{SPACES}*({below_60}(?:[.,]\d+)?)\s*{second})?\b"
         # Seconds spelled out mark a duration and stay as written.
@@ -238,13 +241,13 @@ def _patterns(spoken: SpokenLanguage) -> _UnitPatterns:
         # from the lookbehind so "−5–10°C" is not treated as a positive range that
         # leaves the sign behind.
         range=re.compile(
-            r"(?<![\w.,\-–−])(?:([-−])\s*)?(" + grouped + attached + r"?)"
+            rf"(?<![\w.,{other}\-–−])(?:([-−])\s*)?(" + grouped + attached + r"?)"
             r"(?:[-–]|\s[-–]\s)(?:([-−])\s*)?(?=(" + quantity + r"))"
         ),
         # A minus sign in front of a unit quantity, not a hyphen joined to a
         # preceding word or number. Like the percentage transform, also exclude + and
         # / so a tolerance such as "+/-0.5°C" is left alone.
-        negative=re.compile(rf"(?<![\w.,/+])[-−](?={quantity})"),
+        negative=re.compile(rf"(?<![\w.,{other}/+])[-−](?={quantity})"),
     )
 
 

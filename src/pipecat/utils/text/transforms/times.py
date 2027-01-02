@@ -33,15 +33,18 @@ def _is_hour_with_am_pm(match: re.Match, minute: str) -> bool:
 
 
 @cache
-def _patterns(separators: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+def _patterns(
+    separators: str, other_separators: str = ""
+) -> tuple[re.Pattern[str], re.Pattern[str]]:
     """A clock time ("9:05", "14:30"), and a range of two, written with these separators.
 
     Hours and minutes stand alone: no part of a longer number, a date ("05.03.2026")
     or a ratio with more parts ("1:2:3") is read. A range's dash is unspaced or
     spaced on both sides ("13:00-17:00", "13:00 - 17:00").
     """
+    sep = re.escape("".join(dict.fromkeys(".," + other_separators)))
     time = rf"(\d{{1,2}})[{re.escape(separators)}](\d{{2}})"
-    before, after = r"(?<![\w.,:])", r"(?![\w:]|[.,]\d)"
+    before, after = rf"(?<![\w{sep}:])", rf"(?![\w:]|[{sep}]\d)"
     return (
         re.compile(before + time + after),
         re.compile(before + time + r"(?:[-–]|\s[-–]\s)" + time + after),
@@ -49,7 +52,7 @@ def _patterns(separators: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
 
 
 def _write_times(spoken: SpokenLanguage, text: str) -> str:
-    time, time_range = _patterns(spoken.time_separators)
+    time, time_range = _patterns(spoken.time_separators, spoken.other_separators)
 
     def said(hour: str, minute: str) -> str | None:
         h, m = int(hour), int(minute)

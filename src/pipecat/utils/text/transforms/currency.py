@@ -114,6 +114,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     """Build the patterns for amounts written the way *spoken* writes them."""
     d, g = re.escape(spoken.decimal), re.escape(spoken.group)
     joined = re.escape(number_separators(spoken))
+    sep = re.escape("".join(dict.fromkeys(".," + spoken.other_separators)))
     named = spoken.currency_names
     symbols = alternation(s for s, c in spoken.currency_symbols.items() if c in named)
     codes = alternation(code for code, c in spoken.currency_codes.items() if c in named)
@@ -175,7 +176,7 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     shared_symbol_range = re.compile(
         rf"({amount.pattern})[-–](\d[\d{g}]*(?:{d}\d+)?)"
         rf"({second_scale})?+"
-        r"(?![\w%]|[.,/:]\d|[-–]\w|\s*%)",
+        rf"(?![\w%]|[{sep}/:]\d|[-–]\w|\s*%)",
         re.IGNORECASE,
     )
 
@@ -194,8 +195,8 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     after = rf"(?:{symbols}|(?-i:{codes})(?!\w))"
     number = rf"\d[\d{g}]*(?:{d}\d+)?"
     amount_after = re.compile(
-        rf"(?<![\w.,:]){NOT_AFTER_SPACE_GROUP}({whole}|(?={d}\d))(?!\d)"
-        rf"(?:{point}(\d+))?(?<=\d)(?![.,]\d){NOT_BEFORE_SPACE_GROUP}"
+        rf"(?<![\w{sep}:]){NOT_AFTER_SPACE_GROUP}({whole}|(?={d}\d))(?!\d)"
+        rf"(?:{point}(\d+))?(?<=\d)(?![{sep}]\d){NOT_BEFORE_SPACE_GROUP}"
         rf"(?:\s+(?i:({scale_word}(?:\s+{scale_word})*)))?\s?({after})(?i:{_name_after(spoken)})"
     )
     # A range of them writes the symbol after the second amount ("10-20 €") or after
@@ -203,7 +204,8 @@ def _patterns(spoken: SpokenLanguage) -> _CurrencyPatterns:
     # and its symbol are captured, so the first number can agree with the currency and
     # the word after the range is found.
     range_after = re.compile(
-        rf"(?<![\w.,\-–])({number})(\s?{after})?(?:[-–]|\s[-–]\s)(?=({number}\s?({after})))"
+        rf"(?<![\w{sep}\-–])({number})(\s?{after})?(?:[-–]|\s[-–]\s)"
+        rf"(?=({number}(?![{sep}]\d)\s?({after})))"
     )
     negative_after = minus_before(rf"{number}\s?{after}")
     return _CurrencyPatterns(
