@@ -611,6 +611,121 @@ class TestTools(MCPClientTestBase):
         )
         await client.close()
 
+    async def test_tools_preserves_literal_values_containing_ref_keys(self):
+        # Literal values (`const`, `default`, `enum`, `examples`) may contain
+        # `$ref` keys as data, not JSON Schema references; property names that
+        # share those names inside `properties` are still subschemas.
+        literal_only_properties = {
+            "const_param": {"type": "object", "const": {"$ref": "#"}},
+            "default_param": {"type": "object", "default": {"$ref": "#/$defs/Item"}},
+            "enum_param": {
+                "enum": [{"$ref": "#"}, {"nested": [{"$ref": "#/properties/const_param"}]}]
+            },
+            "examples_param": {"type": "object", "examples": [{"$ref": "#"}]},
+        }
+        mixed_properties = {
+            "with_ref": {
+                "$ref": "#/$defs/Item",
+                "default": {"$ref": "#"},
+                "examples": [{"$ref": "#/$defs/Item"}],
+            },
+            "container": {
+                "type": "object",
+                "properties": {
+                    "const": {"$ref": "#/$defs/Item"},
+                    "default": {"$ref": "#/$defs/Item"},
+                },
+            },
+        }
+        defs = {
+            "Item": {
+                "type": "object",
+                "const": {"$ref": "#"},
+                "properties": {"name": {"type": "string"}},
+            }
+        }
+        logs = self._capture_logs()
+        client, _ = self._make_client(
+            [
+                _tool("literal_only", properties=literal_only_properties),
+                _tool("mixed", properties=mixed_properties, defs=defs),
+            ]
+        )
+        tools_schema = await client.tools()
+        by_name = {t.name: t for t in tools_schema.standard_tools}
+        self.assertEqual(by_name["literal_only"].properties, literal_only_properties)
+        self.assertEqual(
+            by_name["mixed"].properties,
+            {
+                "with_ref": {
+                    "type": "object",
+                    "const": {"$ref": "#"},
+                    "properties": {"name": {"type": "string"}},
+                    "default": {"$ref": "#"},
+                    "examples": [{"$ref": "#/$defs/Item"}],
+                },
+                "container": {
+                    "type": "object",
+                    "properties": {
+                        "const": {
+                            "type": "object",
+                            "const": {"$ref": "#"},
+                            "properties": {"name": {"type": "string"}},
+                        },
+                        "default": {
+                            "type": "object",
+                            "const": {"$ref": "#"},
+                            "properties": {"name": {"type": "string"}},
+                        },
+                    },
+                },
+            },
+        )
+        self.assertEqual(logs.getvalue(), "")
+        await client.close()
+
+    async def test_tools_handles_deeply_nested_schemas_without_recursion_error(self):
+        # Deeply nested schemas (250+ levels) must not hit Python's recursion
+        # limit in either reference detection or inlining.
+        def build_nested_object(depth: int, leaf: dict) -> dict:
+            schema = leaf
+            for _ in range(depth):
+                schema = {"type": "object", "properties": {"next": schema}}
+            return schema
+
+        def build_nested_literal(depth: int) -> dict:
+            val: dict = {"$ref": "#"}
+            for _ in range(depth):
+                val = {"inner": val}
+            return val
+
+        deep_ref_free = build_nested_object(250, {"type": "string"})
+        deep_with_ref = build_nested_object(250, {"$ref": "#/definitions/Leaf"})
+        expected_deep_inlined = build_nested_object(250, {"type": "integer"})
+        deep_literal = build_nested_literal(250)
+
+        client, _ = self._make_client(
+            [
+                _tool("deep_plain", properties={"root": deep_ref_free}),
+                _tool(
+                    "deep_ref",
+                    properties={
+                        "root": deep_with_ref,
+                        "meta": {"type": "object", "default": deep_literal},
+                    },
+                    definitions={"Leaf": {"type": "integer"}},
+                ),
+                _tool("control", properties={"x": {"type": "string"}}),
+            ]
+        )
+        tools_schema = await client.tools()
+        by_name = {t.name: t for t in tools_schema.standard_tools}
+        self.assertEqual(set(by_name), {"deep_plain", "deep_ref", "control"})
+        self.assertEqual(by_name["deep_plain"].properties, {"root": deep_ref_free})
+        self.assertEqual(by_name["deep_ref"].properties["root"], expected_deep_inlined)
+        self.assertEqual(by_name["deep_ref"].properties["meta"]["default"], deep_literal)
+        await client.close()
+
     async def test_tools_is_idempotent_on_connection(self):
         client, server = self._make_client([_tool("tool_a")])
         await client.tools()
