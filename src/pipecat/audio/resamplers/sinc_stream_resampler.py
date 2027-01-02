@@ -116,7 +116,7 @@ class SincStreamAudioResampler(BaseAudioResampler):
 
     def _maybe_clear(self, resampler: StreamResampler):
         """Discard the held audio after more than `clear_after_secs` of inactivity."""
-        now = time.time()
+        now = time.monotonic()
         if (
             self._clear_after_secs is not None
             and now - self._last_resample_time > self._clear_after_secs
