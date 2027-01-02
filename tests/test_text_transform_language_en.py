@@ -46,6 +46,12 @@ CASES = {
         (Language.EN, "Got 0 of 10, 0.5 left", "Got zero of ten, zero point five left"),
         (Language.EN, "Due 13/45/2026", "Due 13/45/2026"),
         (Language.EN, "I have 3. then 4", "I have three. then four"),
+        # A dotted clock time before am/pm is a time, not a decimal.
+        (Language.EN, "We open at 10.30 am.", "We open at ten thirty am."),
+        (Language.EN, "The slot is 4.30 p.m.", "The slot is four thirty p.m."),
+        (Language.EN, "Call at 9.05 am.", "Call at nine oh five am."),
+        (Language.EN, "We open at 10.30.", "We open at ten point three zero."),
+        (Language.EN, "Open 10.00 am.", "Open 10.00 am."),
     ],
     "expand_numbers(digit_cutoff=2025)": [
         (Language.EN, "Code 2030", "Code 2 0 3 0"),
@@ -123,6 +129,13 @@ CASES = {
         (Language.EN, "Doors open 7:30 pm", "Doors open seven thirty pm"),
         (Language.EN, "Open 9:00-17:30", "Open nine o'clock to seventeen thirty"),
         (Language.EN, "Open 18:00-00:00", "Open eighteen hundred to midnight"),
+        # A dotted clock time before am/pm is read like the colon form.
+        (Language.EN, "We open at 10.30 am.", "We open at ten thirty am."),
+        (Language.EN, "The slot is 4.30 p.m.", "The slot is four thirty p.m."),
+        (Language.EN, "Call at 9.05 am.", "Call at nine oh five am."),
+        (Language.EN, "Open 10.00 am.", "Open 10.00 am."),
+        (Language.EN, "We open at 10.30.", "We open at 10.30."),
+        (Language.EN, "Due 05.03.2026", "Due 05.03.2026"),
     ],
     "expand_ordinals": [
         (Language.EN, "She finished 3rd", "She finished third"),
@@ -134,6 +147,7 @@ CASES = {
     ],
     "VoiceFormatter(all)": [
         (Language.EN, "The 2nd call is at 9:05", "The second call is at nine oh five"),
+        (Language.EN, "We open at 10.30 am.", "We open at ten thirty am."),
     ],
 }
 
@@ -201,6 +215,11 @@ EVERYDAY = [
         "Your appointment is at 9:30 on 2025-03-14.",
         "Your appointment is at 9:30 on March 14th, twenty twenty-five.",
         "Your appointment is at nine thirty on March fourteenth, twenty twenty-five.",
+    ),
+    (
+        "We are open from 10.30 am to 6.30 pm.",
+        "We are open from 10.30 am to 6.30 pm.",
+        "We are open from ten thirty am to six thirty pm.",
     ),
     ("Your code is 004512.", "Your code is 004512.", "Your code is 004512."),
     (

@@ -34,6 +34,7 @@ from pipecat.utils.text.transforms.languages import (
     write_in_language,
 )
 from pipecat.utils.text.transforms.text_transform import TextTransform
+from pipecat.utils.text.transforms.times import _DOTTED_TIME, _say_dotted_times
 
 _NEGATIVE_NUMBER_RE = minus_before(r"\d")
 
@@ -111,7 +112,8 @@ def expand_numbers(
     Decimals are read as the whole part followed by their fractional digits, one at a
     time, so every written digit is spoken (``"1.0"`` → ``"one point zero"``). A
     decimal written without its leading zero reads as if it had one (``".5"`` →
-    ``"zero point five"``).
+    ``"zero point five"``). A dotted clock time before "am" or "pm" (``"10.30 am"``)
+    is read as a clock time, not as a decimal.
 
     Some numbers are left as written for the TTS service: the parts of a numeric date
     (``"15/07/2026"``, which ``normalize_dates`` reads), a number written as an ordinal
@@ -174,11 +176,16 @@ def expand_numbers(
         return await write_in_language(TransformCategory.NUMBERS, text, language, _write)
 
     def _write(spoken: SpokenLanguage, text: str) -> str:
+        text = _say_dotted_times(spoken, text)
         patterns = _patterns(spoken)
         text = patterns.missing_zero.sub("0", text)
         text = patterns.range.sub(lambda m: _range(m, spoken), text)
         text = say_minus(_NEGATIVE_NUMBER_RE, text, spoken.minus)
-        left_whole = [m.span() for m in _DATE_RE.finditer(text)] + unread_prices(spoken, text)
+        left_whole = (
+            [m.span() for m in _DATE_RE.finditer(text)]
+            + unread_prices(spoken, text)
+            + [m.span() for m in _DOTTED_TIME.finditer(text)]
+        )
 
         def _say(match: re.Match) -> str:
             is_left = any(start <= match.start() < end for start, end in left_whole)
